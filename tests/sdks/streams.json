@@ -4,7 +4,7 @@
   "reads": [
     {
       "name": "a new client learns its cursor at once, before anything is sent, and then each record as it comes",
-      "begins": { "from_start": false, "at_position": null, "cursor": "g/7" },
+      "begins": { "from": "end", "cursor": "g/7" },
       "pages": [
         { "after": "g/7", "is_late": true, "answer": { "records": [{ "cursor": "g/8", "position": 8, "id": "a", "key": "cat", "sent": "2026-12-24T08:00:01.123456+00:00", "headers": { "tenant": "acme" }, "payload": { "order": 1 } }] } },
         { "after": "g/8", "is_late": true, "answer": { "records": [{ "cursor": "g/9", "position": 9, "id": "b", "key": null, "sent": "2026-12-24T08:00:02+00:00", "headers": {}, "payload": null }] } }
@@ -32,14 +32,14 @@
       "name": "a client without a cursor begins at the oldest record when it asks for the start, also with the empty cursor of a new connection",
       "after": "",
       "from": "start",
-      "begins": { "from_start": true, "at_position": null, "cursor": "g/-1" },
+      "begins": { "from": "start", "cursor": "g/-1" },
       "pages": [{ "after": "g/-1", "answer": { "records": [{ "cursor": "g/0", "position": 0, "id": "a", "key": null, "sent": "2026-12-24T08:00:01Z", "headers": {}, "payload": 1 }] } }],
       "events": [{ "record": "g/0", "position": 0, "id": "a", "key": null, "sent": "2026-12-24T08:00:01.000Z", "headers": {}, "payload": 1 }]
     },
     {
       "name": "a client without a cursor begins at the position it states",
       "from": 1200,
-      "begins": { "from_start": false, "at_position": 1200, "cursor": "g/1199" },
+      "begins": { "from": "1200", "cursor": "g/1199" },
       "pages": [{ "after": "g/1199", "answer": { "records": [{ "cursor": "g/1200", "position": 1200, "id": "a", "key": null, "sent": "2026-12-24T08:00:01Z", "headers": {}, "payload": 1 }] } }],
       "events": [{ "record": "g/1200", "position": 1200, "id": "a", "key": null, "sent": "2026-12-24T08:00:01.000Z", "headers": {}, "payload": 1 }]
     },

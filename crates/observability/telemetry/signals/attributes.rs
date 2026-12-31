@@ -1,6 +1,4 @@
 use core::fmt;
-#[cfg(feature = "storage")]
-use std::collections::BTreeMap;
 
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, ArrayValue, KeyValue, KeyValueList};
@@ -86,25 +84,6 @@ pub fn text<'attributes>(attributes: &'attributes [KeyValue], key: &str) -> Opti
     match attribute(attributes, key)? {
         Value::StringValue(value) if !value.is_empty() => Some(value),
         _ => None,
-    }
-}
-
-#[cfg(feature = "storage")]
-pub(crate) fn labels(attributes: &[KeyValue]) -> BTreeMap<String, serde_json::Value> {
-    attributes.iter().map(|attribute| (attribute.key.clone(), attribute.value.as_ref().map_or_default(json))).collect()
-}
-
-#[cfg(feature = "storage")]
-pub(crate) fn json(value: &AnyValue) -> serde_json::Value {
-    match &value.value {
-        None | Some(Value::StringValueStrindex(_)) => serde_json::Value::Null,
-        Some(Value::StringValue(text)) => text.as_str().into(),
-        Some(Value::BoolValue(flag)) => (*flag).into(),
-        Some(Value::IntValue(number)) => (*number).into(),
-        Some(Value::DoubleValue(number)) => (*number).into(),
-        Some(Value::ArrayValue(array)) => array.values.iter().map(json).collect(),
-        Some(Value::KvlistValue(list)) => list.values.iter().map(|entry| (entry.key.clone(), entry.value.as_ref().map_or_default(json))).collect(),
-        Some(Value::BytesValue(bytes)) => hex::encode(bytes).into(),
     }
 }
 

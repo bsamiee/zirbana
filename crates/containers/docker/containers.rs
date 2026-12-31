@@ -7,23 +7,22 @@ use std::path::PathBuf;
 use bollard::models::{ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, ContainerSummary, ContainerSummaryStateEnum, ContainerUpdateBody, RestartPolicyNameEnum, Volume};
 use bollard::query_parameters::{ListContainersOptions, RemoveContainerOptions, RenameContainerOptions, WaitContainerOptions};
 use bollard::{container::StartContainerResult, errors::Error};
-use futures::{StreamExt, TryStreamExt, future, stream};
+use futures::{TryStreamExt, future};
 use itertools::Itertools;
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize};
 
-use crate::client::{Docker, ProjectClient, filters};
+use crate::client::{Docker, ProjectClient, filters, run_bounded};
 use crate::errors::{DockerError, allow_missing};
 use crate::ownership::{Label, Namespace};
 use crate::ports::{self, ContainerPort, PublishedPort};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-pub mod attachment;
+pub(crate) mod attachment;
+pub mod commands;
 pub mod comparison;
 pub mod connections;
 pub mod events;
-pub mod exec;
 pub mod files;
 pub mod health;
 pub mod liveness;
@@ -63,22 +62,6 @@ pub enum State {
     Exited(Exit),
     Removing(Exit),
     Dead(Exit),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
-#[display("status {status}{}", cause.as_ref().map_or_default(|cause| format!(" ({cause})")))]
-pub struct Exit {
-    pub status: u32,
-    pub cause: Option<ExitCause>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
-#[serde(rename_all = "camelCase")]
-pub enum ExitCause {
-    #[display("it ran out of memory")]
-    OutOfMemory,
-    #[display("{_0}")]
-    Engine(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,11 +105,6 @@ impl Container {
 
     pub const fn is_active(&self) -> bool { matches!(self.state, State::Running | State::Paused | State::Restarting(_)) }
 
-    pub(crate) fn ran(&self) -> Option<Duration> {
-        let until = self.finished.filter(|finished| Some(*finished) >= self.started).unwrap_or_else(Timestamp::now);
-        Duration::try_from(until.duration_since(self.started?)).ok()
-    }
-
     pub const fn exit(&self) -> Option<&Exit> {
         match &self.state {
             State::Restarting(exit) | State::Exited(exit) | State::Removing(exit) | State::Dead(exit) => Some(exit),
@@ -134,16 +112,18 @@ impl Container {
         }
     }
 
+    pub(crate) fn restart_policy(&self) -> Option<RestartPolicyNameEnum> { self.inspection.host_config.as_ref()?.restart_policy.as_ref()?.name }
+
     pub fn has_ended(&self) -> bool {
         let State::Exited(exit) = &self.state else { return false };
-        match self.inspection.host_config.as_ref().and_then(|host| host.restart_policy.as_ref()?.name) {
+        match self.restart_policy() {
             None | Some(RestartPolicyNameEnum::NO | RestartPolicyNameEnum::EMPTY) => true,
-            Some(RestartPolicyNameEnum::ON_FAILURE) => exit.status == 0,
+            Some(RestartPolicyNameEnum::ON_FAILURE) => exit.is_success(),
             Some(RestartPolicyNameEnum::ALWAYS | RestartPolicyNameEnum::UNLESS_STOPPED) => false,
         }
     }
 
-    pub fn is_completed(&self) -> bool { self.has_ended() && self.exit().is_some_and(|exit| exit.status == 0) }
+    pub fn is_completed(&self) -> bool { self.has_ended() && self.exit().is_some_and(Exit::is_success) }
 
     pub const fn has_restarted(&self) -> bool { self.restarts > 0 || self.finished.is_some() }
 
@@ -178,28 +158,13 @@ impl State {
             ContainerStateStatusEnum::CREATED => Some(refusal.map_or(Self::Created, |reason| Self::Refused(reason.clone()))),
             ContainerStateStatusEnum::RUNNING | ContainerStateStatusEnum::STOPPING => Some(Self::Running),
             ContainerStateStatusEnum::PAUSED => Some(Self::Paused),
-            ContainerStateStatusEnum::RESTARTING => Some(Self::Restarting(state.into())),
-            ContainerStateStatusEnum::EXITED | ContainerStateStatusEnum::STOPPED => Some(Self::Exited(state.into())),
-            ContainerStateStatusEnum::REMOVING => Some(Self::Removing(state.into())),
-            ContainerStateStatusEnum::DEAD => Some(Self::Dead(state.into())),
+            ContainerStateStatusEnum::RESTARTING => Some(Self::Restarting(recorded_exit(state))),
+            ContainerStateStatusEnum::EXITED | ContainerStateStatusEnum::STOPPED => Some(Self::Exited(recorded_exit(state))),
+            ContainerStateStatusEnum::REMOVING => Some(Self::Removing(recorded_exit(state))),
+            ContainerStateStatusEnum::DEAD => Some(Self::Dead(recorded_exit(state))),
             ContainerStateStatusEnum::EMPTY => None,
         }
     }
-}
-
-impl From<&ContainerState> for Exit {
-    fn from(state: &ContainerState) -> Self {
-        let killed = (state.oom_killed == Some(true)).then_some(ExitCause::OutOfMemory);
-        Self { status: state.exit_code.map_or_default(exit_code), cause: killed.or_else(|| ExitCause::engine(state.error.clone())) }
-    }
-}
-
-impl Exit {
-    pub fn signal(&self) -> Option<i32> { self.status.checked_sub(128).filter(|signal| (1..=64).contains(signal)).map(u32::cast_signed) }
-}
-
-impl ExitCause {
-    fn engine(reason: Option<String>) -> Option<Self> { reason.filter(|reason| !reason.is_empty()).map(Self::Engine) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -216,13 +181,11 @@ impl Docker {
     pub async fn container(&self, name: &str) -> Result<Option<Container>, DockerError> { allow_missing(self.api().inspect_container(name, None).await)?.map(Container::try_from).transpose() }
 
     pub async fn occupied_ports(&self) -> Result<BTreeSet<NonZero<u16>>, DockerError> {
-        const REQUESTS: usize = 8;
+        const REQUESTS: NonZero<usize> = NonZero::new(8).unwrap();
         let listed = self.containers(HashMap::new()).await?;
         let publishes = |summary: &&ContainerSummary| matches!(summary.state, Some(ContainerSummaryStateEnum::RUNNING | ContainerSummaryStateEnum::PAUSED));
         let (publishing, idle): (Vec<_>, Vec<_>) = listed.iter().partition(publishes);
-        let idle = idle.into_iter().map(|summary| summary_id(summary).map(str::to_owned)).collect::<Result<Vec<_>, _>>()?;
-        let inspecting = stream::iter(idle).map(async |id: String| self.container(&id).await).buffer_unordered(REQUESTS);
-        let inspected = inspecting.try_collect::<Vec<_>>().await?.into_iter().flatten().collect::<Vec<_>>();
+        let inspected = run_bounded(idle.into_iter().map(async |summary| self.container(summary_id(summary)?).await).collect(), REQUESTS).await?.into_iter().flatten().collect::<Vec<_>>();
         let published = publishing.into_iter().flat_map(|summary| summary.ports.iter().flatten()).filter_map(|port| NonZero::new(port.public_port?));
         Ok(published.chain(published_ports(&inspected)).collect())
     }
@@ -242,6 +205,15 @@ pub(crate) fn instant(text: Option<&str>) -> Result<Option<Timestamp>, jiff::Err
 }
 
 fn exit_code(status: i64) -> u32 { u32::try_from(status).unwrap_or(u32::MAX) }
+
+pub(crate) fn recorded_exit(state: &ContainerState) -> Exit {
+    let killed = (state.oom_killed == Some(true)).then_some(ExitCause::OutOfMemory);
+    exit(state.exit_code.unwrap_or_default(), killed.or_else(|| reported(state.error.clone())))
+}
+
+fn exit(status: i64, cause: Option<ExitCause>) -> Exit { Exit { status: exit_code(status), cause: cause.filter(|_| status != 0) } }
+
+fn reported(reason: Option<String>) -> Option<ExitCause> { reason.filter(|reason| !reason.is_empty()).map(ExitCause::Runtime) }
 
 // --- [CHANGES]
 
@@ -291,10 +263,7 @@ impl Docker {
             let exit = self.wait_once(container, options.clone()).await?;
             match self.container(container).await? {
                 Some(current) if current.is_active() => (),
-                current => {
-                    let recorded = current.as_ref().filter(|_| exit.status != 0).and_then(|current| current.exit()?.cause.clone());
-                    break Ok(Exit { cause: exit.cause.or(recorded), ..exit });
-                }
+                current => break Ok(current.and_then(|current| current.exit().cloned()).unwrap_or(exit)),
             }
         }
     }
@@ -306,7 +275,7 @@ impl Docker {
             Ok(None) => return Err(DockerError::missing(container)),
             Err(source) => return Err(source.into()),
         };
-        Ok(Exit { status: exit_code(status), cause: ExitCause::engine(error) })
+        Ok(exit(status, reported(error)))
     }
 }
 
@@ -345,7 +314,7 @@ impl ProjectClient {
 
 impl Docker {
     async fn remove_beside(&self, id: &str, anonymous: &[Volume]) -> Result<(), DockerError> {
-        self.remove_by_force(id).await?;
+        self.remove(id).await?;
         let removing = anonymous.iter().map(async |volume| match self.remove_observed_volume(volume).await {
             Err(in_use) if in_use.status() == Some(409) => Ok(()),
             removed => removed,
@@ -353,19 +322,19 @@ impl Docker {
         future::join_all(removing).await.into_iter().collect()
     }
 
-    pub async fn remove(&self, container: &str) -> Result<(), DockerError> {
-        match self.container(container).await? {
-            Some(current) => self.remove_by_force(&current.id).await,
-            None => Ok(()),
-        }
-    }
-
     pub async fn remove_stopped(&self, id: &str) -> Result<(), DockerError> {
         let options = RemoveContainerOptions { v: true, ..RemoveContainerOptions::default() };
         allow_missing(self.api().remove_container(id, Some(options)).await).map(drop)
     }
 
-    pub(crate) async fn remove_by_force(&self, container: &str) -> Result<(), DockerError> {
+    pub(crate) async fn remove_unless_running(&self, id: &str) -> Result<(), DockerError> {
+        match self.remove_stopped(id).await {
+            Err(running) if running.status() == Some(409) => Ok(()),
+            removed => removed,
+        }
+    }
+
+    pub async fn remove(&self, container: &str) -> Result<(), DockerError> {
         let options = RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() };
         match self.api().remove_container(container, Some(options)).await {
             Err(Error::DockerResponseServerError { status_code: 409, message }) if message.ends_with(" is already in progress") => self.wait_removed(container).await,
@@ -374,9 +343,16 @@ impl Docker {
     }
 
     pub async fn wait_removed(&self, container: &str) -> Result<(), DockerError> {
-        match self.wait_exit(container, Some(WaitContainerOptions { condition: "removed".to_owned() })).await {
-            Err(gone) if gone.status() == Some(404) => Ok(()),
-            ended => ended.map(drop),
+        let exit = match self.wait_once(container, Some(WaitContainerOptions { condition: "removed".to_owned() })).await {
+            Err(gone) if gone.status() == Some(404) => return Ok(()),
+            woken => woken?,
+        };
+        match self.container(container).await? {
+            Some(Container { name, state: State::Dead(_), .. }) => {
+                let failed = Error::DockerContainerWaitError { error: "another removal of it failed".to_owned(), code: exit.status.into() };
+                Err(DockerError::operation("remove container", name)(failed))
+            }
+            Some(_) | None => Ok(()),
         }
     }
 
@@ -388,6 +364,7 @@ impl Docker {
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
+pub use zirbana_service_manager::runs::{Exit, ExitCause};
 pub use zirbana_service_manager::supervision::{Reload, Signal};
 
 pub use self::revision::Revision;

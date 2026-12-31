@@ -28,7 +28,7 @@ use tokio::time::{Instant, sleep};
 use zirbana_kubernetes::claims::{AccessMode, Claim, Storage};
 use zirbana_kubernetes::program::{Listener, Mount, Program, User};
 use zirbana_kubernetes::proposal::Finding;
-use zirbana_kubernetes::routes::{self, Route, Share, Split};
+use zirbana_kubernetes::routes::{self, Route, Share};
 use zirbana_kubernetes::services::{Backend, Origin, StableService};
 use zirbana_kubernetes::tasks::{Dispatch, Outcome};
 use zirbana_kubernetes::traffic::Traffic;
@@ -66,7 +66,11 @@ async fn replace(kubeconfig: &SecretString, image: &str, database: &SecretString
     }
 
     migrate(&namespace, &program).await?;
-    if let Err(failure) = next.start(workload, COPIES, within(5)).await {
+    let starting = async {
+        next.apply(workload, COPIES).await?;
+        next.wait_ready(within(5)).await
+    };
+    if let Err(failure) = starting.await {
         next.end(within(1)).await?;
         return Err(failure.into());
     }
@@ -84,18 +88,18 @@ async fn replace(kubeconfig: &SecretString, image: &str, database: &SecretString
 
 async fn migrate(namespace: &Namespace, program: &Program) -> Result<(), Box<dyn Error>> {
     let migration = Program { arguments: vec!["migrate".to_owned()], listener: None, ..program.clone() };
-    let task = namespace.prepare_task("migrate-r2", migration.workload("migrate-r2", &BTreeMap::new())).await?;
+    let task = namespace.prepare_task(migration.workload("migrate-r2", &BTreeMap::new())).await?;
     let start_by = Instant::now() + Duration::from_mins(10);
     let outcome = task
         .supervise(start_by, Some(Duration::from_mins(5)), async || {
-            fs_err::tokio::write("migrate-r2.json", serde_json::to_vec(task.attempt())?).await?;
+            fs_err::tokio::write("migrate-r2.json", serde_json::to_vec(&task.attempt)?).await?;
             Ok::<_, Box<dyn Error>>(Dispatch::Start)
         })
         .await?;
     println!("{outcome}\n{}", task.output(20).await?.unwrap_or_default());
     task.remove().await?;
     match outcome {
-        Outcome::Exited(exit) if exit.status == 0 && exit.cause.is_none() => Ok(()),
+        Outcome::Exited { exit, .. } if exit.is_success() => Ok(()),
         failed => Err(failed.to_string().into()),
     }
 }
@@ -107,7 +111,7 @@ fn traffic(version: &str) -> Traffic {
         hostname: "api.example.com".to_owned(),
         path: "/".to_owned(),
         timeout: None,
-        split: Split([(version.to_owned(), share)].into()),
+        split: [(version.to_owned(), share)].into(),
     };
     let service = StableService { origin: Origin::Created { port: PORT }, backend: backend(version) };
     Traffic { routes: [("api".to_owned(), route)].into(), services: [("api".to_owned(), service)].into() }
@@ -116,7 +120,7 @@ fn traffic(version: &str) -> Traffic {
 fn backend(version: &str) -> Backend { Backend::Service { name: format!("api-{version}"), port: PORT } }
 ```
 
-`image` names a digest, as in `ghcr.io/acme/api@sha256:<digest>`. After an interruption, `start`, `publish` and `end` can be repeated as they are. A migration must not run twice, so [follow the recorded attempt](#07-tasks) first.
+`image` names a digest, as in `ghcr.io/acme/api@sha256:<digest>`. After an interruption, `apply`, `publish` and `end` can be repeated as they are. Requests fail when the cluster has not answered within 90 seconds, also on a connection that died, except for logs. A migration must not run twice, so [follow the recorded attempt](#07-tasks) first.
 
 `Namespace::create` makes a namespace that the owner has to itself, and returns once the cluster accepts pods in it. `Namespace::observe` gives the UID of a namespace, and the owner its labels name.
 
@@ -145,22 +149,24 @@ fn backend(version: &str) -> Backend { Backend::Service { name: format!("api-{ve
 - Ask in `liveness` for the program alone, or a database that is down restarts every copy
 - `Check::Grpc` without a service needs a connection alone. With one, it asks the health service of the server, and `""` stands for all of it
 - Without a `group` in `user`, the image says which one its user has
-- Copies spread over nodes and zones by the default of the scheduler, which needs no zone on the nodes. A disruption budget lets a node drain take one copy at a time
+- Copies spread over nodes and zones by the default of the scheduler, which needs no zone on the nodes
+- Disruption budgets let a node drain take one copy at a time
 
 What an image says for itself does not all apply in a cluster:
 - Nothing reads its `HEALTHCHECK`. Give the same command, interval, limit and count of failures in `readiness`
 - Data at its `VOLUME` paths is gone after a restart. Mount a claim at each path whose data has to stay
 
-For anything else a pod can have, change `Workload::template` between `workload` and `propose`.
+For anything else a pod can have, change `Workload::template` between `workload` and `propose`. Readiness, exit status and output are those of its container `Program::CONTAINER`, also beside containers of yours.
 
 ## [03]-[VERSIONS]
 
-- `start` brings a version to its copies, and `scale` changes their number without the program, down to zero and up again
-- Both return when all copies are ready and the pods of those that leave are gone, with their volumes unmounted
-- `runs` answers whether a version was last started with this workload, so an unchanged one can stay
+- `apply` brings a version to its copies, and `resize` changes their number without the program, down to zero and up again
+- `wait_ready` returns when all copies are ready and the pods of those that leave are gone, with their volumes unmounted
+- `Rollout::runs` answers whether a version was last applied with this workload, so an unchanged one can stay
 - `end` removes the version with its secrets, service and budget, and returns when its programs have stopped
-- `observe` answers where a version stands, with the `obstacle` that keeps it from its copies. `Namespace::versions` lists all the owner runs
+- `observe` answers where a version stands, with its copies and its [`progress`](#031-without_waiting). `Namespace::versions` lists all the owner runs
 - `Rollout::pods` has the pods of a version, oldest first, with their nodes. Each is ready, ending, or has an obstacle of its own
+- `PodStatus` and `Obstacle` implement `Serialize`, `Deserialize` and `JsonSchema`
 - `backends` lists addresses for callers in the cluster, and with `Exposure::Nodes` those of every ready node, by its name
 - Nodes under maintenance are left out of `backends` while others are ready. Ask again after the nodes of a cluster changed
 - Without the right to list nodes, `backends` has only those that run a ready copy
@@ -169,7 +175,7 @@ For anything else a pod can have, change `Workload::template` between `workload`
 
 ### [03.1]-[WITHOUT_WAITING]
 
-`start` is `apply` and a wait, and `scale` is `resize` and a wait. A program that holds a lock, or that may be stopped at any moment, calls the first half and asks `progress` whenever it likes. Any process can ask, as all it takes stands in the cluster.
+`apply` and `resize` do not wait. A program that holds a lock, or that may be stopped at any moment, asks where the version stands whenever it likes. Any process can ask, as all it takes stands in the cluster.
 
 ```rust
 use zirbana_kubernetes::KubernetesError;
@@ -177,12 +183,11 @@ use zirbana_kubernetes::program::Workload;
 use zirbana_kubernetes::versions::{Progress, Version};
 
 async fn is_serving(version: &Version, workload: &Workload, copies: u16) -> Result<bool, KubernetesError> {
-    if !version.runs(workload).await? {
-        version.apply(workload.clone(), copies).await?;
-    }
-    let progress = version.progress().await?;
-    println!("{progress}");
-    Ok(progress == Progress::Ready)
+    let Some(rollout) = version.observe().await?.filter(|rollout| rollout.runs(workload)) else {
+        return version.apply(workload.clone(), copies).await.map(|()| false);
+    };
+    println!("{}", rollout.progress);
+    Ok(rollout.progress == Progress::Ready)
 }
 ```
 
@@ -192,14 +197,14 @@ async fn is_serving(version: &Version, workload: &Workload, copies: u16) -> Resu
 |  [02]   | `Pending`  | It can still come right by itself. The caller decides how long to wait for that                   |
 |  [03]   | `Failed`   | It will not come right by itself, and never had all its copies. End it, or apply another workload |
 
-`Failed` has one of these reasons. `start` and `scale` end with `KubernetesError::RolloutFailed` for them:
+`Failed` has one of these reasons. `wait_ready` ends with `KubernetesError::RolloutFailed` for them:
 - For 15 seconds the cluster refuses a pod, or a container cannot start or its program exits, which is enough for a second attempt
 - Programs run for longer than `ready_within` and were never ready. One that restarts gets that time again
 - For 15 seconds nobody finishes an `apply` that was cut off (`Obstacle::Interrupted`). Apply it again
 
 Nothing else fails a version early. A node that fits can still appear, and a copy that was ready once can become ready again, as after an outage of its database. A copy without a check was ready if its last run took `min_ready` or longer. A version that had all its copies once stays `Pending` whatever happens to it, also with another workload or number of copies. A version applied without copies has proved nothing, so its first ones can still fail.
 
-At their deadline, `start` and `scale` end with `KubernetesError::Pending`, which has the `Obstacle` in the words of pods and events. `apply` and `resize` answer with it while a version of the same name still ends.
+At its deadline, `wait_ready` ends with `KubernetesError::Pending`, which has the `Obstacle` in the words of pods and events. `apply` and `resize` answer with it while a version of the same name still ends. Call `end` again to wait for that.
 
 `is_ready` puts such a limit on `progress`: it is `false` while a version can still come right, and fails with the obstacle once the time you give it is over.
 
@@ -209,17 +214,15 @@ All times are those the cluster recorded, compared by the clock of its API serve
 
 `propose` changes nothing. It sends the server every request of a start and an end as a dry run, with a pod as the cluster would make it, and compares that pod with the one that comes back.
 
-| [INDEX] | [FINDING]            | [MEANING]                                                                                                     |
-| :-----: | :------------------- | :------------------------------------------------------------------------------------------------------------ |
-|  [01]   | `Refused`            | Answer of the API server, a policy or a webhook in its own words, also for a right the login lacks            |
-|  [02]   | `Absent`             | Claim or namespace that does not exist yet                                                                    |
-|  [03]   | `Dropped`, `Changed` | Part of the pod that the cluster leaves out or sets otherwise, by its path                                    |
-|  [04]   | `Limited`, `Sidecar` | Limit or container that the cluster adds                                                                      |
-|  [05]   | `Access`             | Claim that one copy or one node alone can mount                                                               |
-|  [06]   | `Unreadable`         | File for root alone, while nothing says which user the image runs as                                          |
-|  [07]   | `Nodes`              | Fewer nodes than copies are large enough for one, however empty they are                                      |
-|  [08]   | `Quota`              | Quota that allows fewer copies than wanted, however little of it is used                                      |
-|  [09]   | `Unknown`            | Question the login has no right to ask, a webhook does not answer in a dry run, or a full quota keeps from it |
+| [INDEX] | [FINDING]    | [MEANING]                                                                                                     |
+| :-----: | :----------- | :------------------------------------------------------------------------------------------------------------ |
+|  [01]   | `Refused`    | Answer of the API server, a policy or a webhook in its own words, also for a right the login lacks            |
+|  [02]   | `Absent`     | Claim or namespace that does not exist yet                                                                    |
+|  [03]   | `Limited`    | Quota or claim that allows fewer copies than wanted, however little of it is used, with its `Room`            |
+|  [04]   | `Crowded`    | Fewer nodes than copies are large enough for one, or a claim that one node at a time can mount                |
+|  [05]   | `Changed`    | Part of the pod that the cluster leaves out, adds or sets otherwise, by its path                              |
+|  [06]   | `Unreadable` | File for root alone, while nothing says which user the image runs as                                          |
+|  [07]   | `Unknown`    | Question the login has no right to ask, a webhook does not answer in a dry run, or a full quota keeps from it |
 
 `Finding::prevents_start` tells which of them keep a version from starting. Rights on the namespace are enough. Without the right to list nodes, their size is `Unknown`.
 
@@ -227,29 +230,30 @@ Ask before the namespace exists too. Each right the login lacks is then a `Refus
 
 `Namespace::propose` asks the same for the namespace itself, and `propose_claim` for a claim. A claim without a class is `Refused` where the cluster has no default storage class, as nothing would bind it.
 
-`room` says how many copies fit beside the other versions at this moment, and which quota, claim or GPU limits them. Without a limit, it answers `None`. To make room, `scale` the former version down before you `start` the next one.
+`room` says how many copies fit beside the other versions at this moment, and which quota, claim or version with GPUs limits them. Without a limit, it answers `None`. To make room, `resize` the former version before you `apply` the next one.
 
-Free space on nodes is no part of it, as the scheduler alone decides that and many clusters add nodes when they need them. Where no node fits, `start` fails at its deadline with `Obstacle::Unschedulable` in the words of the scheduler, and the former version still serves.
+Free space on nodes is no part of it, as the scheduler alone decides that and many clusters add nodes when they need them. Where no node fits, `wait_ready` fails at its deadline with `Obstacle::Unschedulable` in the words of the scheduler, and the former version still serves.
 
 ## [05]-[TRAFFIC]
 
 `Traffic` says who leads where: routes on a gateway, with a weight for each version, and services as stable names inside the cluster. `publish` takes the cluster from one `Traffic` to the next. Swap both to go back.
 
-Record both before you publish. After an interruption, call `publish` with them in either order, as often as needed. It waits for pods of each version that is new in `next`, changes services and routes, and returns once the gateway has taken every route. What `next` leaves out is removed last.
+Record both before you publish. After an interruption, call `publish` with them in either order, as often as needed. It waits for pods of each version that is new in `next`, reads the services, and refuses before its first change what cannot lead there. Then it changes services and routes, and returns once the gateway has taken every route. What `next` leaves out is removed last.
 
 - Services lead to one version, as Kubernetes gives them no weights
-- `Split::leading` picks the largest weight, and at a tie the version its service led to before
+- `Share::leading` picks the largest weight of a split, and at a tie the version its service led to before
 - Nodes learn of a new service on their own, mostly within a second, and no request says when all have
 - Programs cannot connect to a new service until their node knows it. Later changes leave no such gap
 - `Backend::External` leads to sockets outside the cluster. It takes the right to create `endpointslices`, which the role `admin` lacks
 - `Namespace::propose_external` says before a change whether the login has that right
 - Without a version in its split, a route stays and visitors get 503. `Backend::NOBODY` leads a service to nobody
 - State `Protocol::Http2` in `Listener` or `Backend::External` for a gRPC program, or a gateway sends it HTTP/1.1
-- `propose_routes` names what stands in the way, such as a gateway that does not exist or serve, or an older route for the same hostname and path
+- `propose_routes` has the [findings](#04-proposal) for each route by its name
+- Gateways that are missing or do not serve yet are `Refused`, and so is a route after an older one for the same hostname and path
 - `listener` gives the scheme, port and addresses of a gateway
 - Without the right to read the gateway, `listener` fails with `PermissionDenied`, and routes work all the same
 
-To take over the name of a service somebody else made, record what `Namespace::adoption` returns and pass it as `Origin::Adopted`. `publish` changes the selector of that service and nothing else. Leave it out of `next` to give it back: it leads to its former pods again, and its owner can change the selector without a conflict. Refused are a service another project of yours leads, one that was made again since, and a version whose pods declare no container port for each port of the service.
+To take over the name of a service somebody else made, record the `Origin` that `Namespace::adoption` returns and pass it on. `publish` changes the selector of that service and nothing else. Leave it out of `next` to give it back: it leads to its former pods again, and its owner can change the selector without a conflict. Refused are a service another project of yours leads, one that was made again since, and a version whose pods declare no container port for each port of the service.
 
 `leading` names what still leads to a version, routes and services of others included. End the version once that is nothing. Kubernetes then waits for `Listener::drain`, sends the stop signal and gives open connections the time in `stop`.
 
@@ -274,7 +278,7 @@ To take over the name of a service somebody else made, record what `Namespace::a
 use tokio::io::AsyncRead;
 use zirbana_kubernetes::files::Folder;
 
-async fn restore(namespace: &Namespace, claim: &Claim, uid: &str, tools: &Program, archive: impl AsyncRead + Send) -> Result<(), Box<dyn Error>> {
+async fn restore(namespace: &Namespace, claim: &str, uid: &str, tools: &Program, archive: impl AsyncRead + Send) -> Result<(), Box<dyn Error>> {
     let within = || Instant::now() + Duration::from_mins(5);
     let files = namespace.open_claim(claim, uid, tools, within()).await?;
     let written = files.write(&Folder::new("restored-7")?, archive).await;
@@ -308,6 +312,7 @@ Calls that change files of one open claim take turns, also when you start them a
 One caller has a claim open at a time. The next `open_claim` waits for it until the deadline and then fails with `InUse`. A pod that never came up goes once the deadline of its own caller has passed. A pod of somebody else under the name `<claim>-files` is `Foreign`.
 
 - Its pod runs as root, as data belongs to the numbers in the archive. Namespaces that admit no root refuse it with `PermissionDenied`
+- When its image cannot be pulled, `open_claim` fails with `Refused` after 15 seconds
 - With `ReadWriteOnce`, it goes to the node where a program has the claim. With `ReadWriteOncePod`, `open_claim` refuses while a program runs
 - When its caller is gone, the pod removes what was filled halfway and ends within 2 minutes. `open_claim` and `delete_claim` remove ended ones
 - Callers that lost their pod touch nothing in the pod of the next one. Their operations fail, and they open the claim again
@@ -320,30 +325,43 @@ After an interruption, give the recorded attempt to `Namespace::task` and superv
 
 | [INDEX] | [OUTCOME] | [MEANING]                                                                                                          |
 | :-----: | :-------- | :----------------------------------------------------------------------------------------------------------------- |
-|  [01]   | `Exited`  | Exit status, with a cause where the program ran out of memory or time, or the cluster ended its pod                |
+|  [01]   | `Exited`  | [`Exit`](../../hosts/service-manager/README.md#08-runs), with a cause where memory, time or the cluster ended it   |
 |  [02]   | `Refused` | Program never ran, for the `Obstacle` it has. A refused image gets 15 seconds, a node that fits until the deadline |
 |  [03]   | `Retired` | Program never ran, as the task was withdrawn                                                                       |
-|  [04]   | `Unknown` | Program may have run, and its node was lost before it reported the end                                             |
-|  [05]   | `Missing` | Somebody removed the pod                                                                                           |
+|  [04]   | `Unknown` | Program may have run. Its node was lost before it reported the end, or somebody removed the pod                    |
 
-- Exit status 0 with a cause is no success. Programs often answer a stop signal with 0
+- Exit status 0 with a cause is no success, as `Exit::is_success` says. Programs often answer a stop signal with 0
+- Tasks have ended once all of their pod has. Nodes often report the end of a container before they know that memory ran out
+- Beside a container of yours that runs on, the first report of the node counts
+- Where the node never learns why it killed a program, the cause says so. Look at the memory first
 - With `KubernetesError::Pending`, the node is silent and the program may still run. Supervise the task again once the node is back or out of service
 - Limits count from the start of the program. While nobody follows the task, the cluster ends it after the limit and the time to start together
 - `Attempt` prints as one text and is read from it, for records that hold no more
 - `Task::progress` answers where a task stands and does not wait
+- `Failed` is a task that will not start by itself, as `Refused` says after `supervise`
+- `Silent` is a task whose node should have reported the end 50 seconds ago. Its program may still run
 - `Task::output` reads the last lines. The cluster drops the log of a pod it ended. Of a failed program, the end stays
-- To look at tasks from time to time, call `start`, `enforce`, `withdraw` and `stop` in place of `supervise`
-- `enforce` answers like `progress` and counts the limit from the start of the program
-- `withdraw` leaves a program that runs alone. `stop` ends it, and its outcome stays readable
+- Whoever looks at tasks from time to time can drop `supervise` at any moment and call it again
+- `start` and `withdraw` each do one step without a wait. `withdraw` leaves a program that runs alone
+- `end` stops a program and waits until it has ended. Its outcome stays readable
 - Pods of tasks stay until `Task::remove`. `Namespace::tasks` lists them, also those whose attempt was never recorded
 
 ## [08]-[SESSIONS]
 
 - `logs` reads all containers of the pods with your labels, also what they printed before their last restart
+- `PodLine` names the pod and the container beside the [`Line`](../../hosts/terminal/README.md#07-logs)
+- Kubernetes mixes both streams of a container, so each line counts as standard output
+- Without a time from the cluster, a line has the one in `since`, or 1970
 - With `follow`, `logs` reads later pods too, up to the time in `until` or until you drop it
 - `pod_logs` reads one pod, and ends with it
 - With `follow`, it goes on with new pods and restarted containers, and reconnects after a failure. Without it, the stream ends with what is there
-- `capture` runs a command and returns its output, within limits of time and bytes. Kubernetes cannot end a command, so it goes on after the time
+- `commands` runs programs in a pod, or in the container of it you name
+- `exec` returns what a program printed and fails unless it exits with 0
+- `run` returns the status and both streams whole
+- `exec` and `run` end after 2 minutes unless `within` says otherwise, and `with_input` gives them their input
+- `open` starts a program and returns its [`Process`](../../hosts/terminal/README.md#03-run_with_pipes), a stream without a time limit
+- Pass one `Process` to `success` of another to join pods by a pipe
+- Kubernetes cannot end a command, so it goes on after the time or once you drop its `Process`
 - `interact` connects a command to a terminal or to streams. It answers `None` when the reader of the output left
 - `port` opens one connection to a port of a pod
 

@@ -2,11 +2,11 @@ use core::future::ready;
 use core::iter;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, io};
 
-use itertools::Itertools;
+use itertools::{Itertools, chain};
 use rstest::rstest;
 use tempfile::TempDir;
 use tokio::time::sleep;
@@ -37,15 +37,27 @@ fn evaluated_during(host: &Host, work: impl Future<Output = io::Result<()>>) -> 
     Ok(definition?)
 }
 
-fn evaluated_during_install(host: &Host, lock: &Path, (package, installed): (&Path, &str)) -> Outcome<Definition> {
-    const INSTALL: Duration = Duration::from_millis(500);
+fn installed(host: &Host, lock: &Path, package: &Path, text: &str) -> Outcome<Definition> {
     let lock = LockFile::existing(lock).lock(Access::Exclusive)?;
-    evaluated_during(host, async {
-        sleep(INSTALL).await;
-        fs_err::write(package, installed)?;
+    let definition = evaluated_during(host, async {
+        sleep(Duration::from_millis(500)).await;
+        fs_err::write(package, text)?;
         drop(lock);
         Ok(())
-    })
+    })?;
+    assert_eq!(definition.document().backend.to_string(), "installed", "the package as it is once its installation has ended");
+    Ok(definition)
+}
+
+fn folder<'file>(files: impl IntoIterator<Item = (&'file str, &'file str)>) -> Outcome<(TempDir, PathBuf)> {
+    let folder = TempDir::new()?;
+    let checkout = fs_err::canonicalize(folder.path())?;
+    files.into_iter().try_for_each(|(name, text)| {
+        let file = checkout.join(name);
+        fs_err::create_dir_all(file.with_file_name(""))?;
+        fs_err::write(file, text.replace("<version>", Version::VERSION))
+    })?;
+    Ok((folder, checkout))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -78,15 +90,9 @@ fn an_edit_affects_the_definition_that_read_the_file_or_ran_a_program(
     #[case] tested: Option<&str>,
     #[values(false, true)] runs_a_program: bool,
 ) -> Outcome {
-    let ([part, manifest], folder) = (names, TempDir::new()?);
-    let checkout = fs_err::canonicalize(folder.path())?;
+    let [part, manifest] = names;
     let read = [("shared.txt", ""), ("team/site/index.html", ""), ("team/apps/web/server.js", ""), ("team/.git", ""), (manifest, "{}")];
-    let program = runs_a_program.then_some(("team/program", ""));
-    iter::chain(files.iter().copied(), iter::chain(read, program)).try_for_each(|(name, text)| {
-        let file = checkout.join(name);
-        fs_err::create_dir_all(file.with_file_name(""))?;
-        fs_err::write(file, text.replace("<version>", Version::VERSION))
-    })?;
+    let (_folder, checkout) = folder(chain!(files.iter().copied(), read, runs_a_program.then_some(("team/program", ""))))?;
     let definition = evaluated(&Host { root: checkout.join("team"), ..host(&checkout)? })?;
 
     let edits = [
@@ -112,12 +118,8 @@ fn an_edit_affects_the_definition_that_read_the_file_or_ran_a_program(
 #[case::npm("package-lock.json", &["node_modules/.modules.yaml", "node_modules/.package-lock.json"])]
 #[case::bun("bun.lock", &["node_modules", "node_modules/.bun", "node_modules/.modules.yaml", "node_modules/.package-lock.json", "team/node_modules"])]
 fn a_definition_of_a_workspace_reads_what_an_install_changes_last(#[case] lockfile: &str, #[case] changed: &[&str]) -> Outcome {
-    let folder = TempDir::new()?;
-    let checkout = fs_err::canonicalize(folder.path())?;
+    let (_folder, checkout) = folder([(".git", ""), (lockfile, "{}"), ("team/backend.ts", r#"export default { schema: "<version>", backend: "tools" };"#)])?;
     let team = checkout.join("team");
-    fs_err::create_dir(&team)?;
-    let backend = format!(r#"export default {{ schema: "{}", backend: "tools" }};"#, Version::VERSION);
-    [(".git", ""), (lockfile, "{}"), ("team/backend.ts", backend.as_str())].into_iter().try_for_each(|(name, text)| fs_err::write(checkout.join(name), text))?;
     let definition = evaluated(&Host { root: team.clone(), ..host(&checkout)? })?;
     let reads = definition.reads().map(|read| team.join(read)).collect::<BTreeSet<_>>();
     let states = ["node_modules", "node_modules/.bun", "node_modules/.modules.yaml", "node_modules/.package-lock.json", "team/node_modules"];
@@ -127,20 +129,15 @@ fn a_definition_of_a_workspace_reads_what_an_install_changes_last(#[case] lockfi
 
 #[test]
 fn a_definition_loads_the_packages_that_uv_is_installing() -> Outcome {
-    let folder = TempDir::new()?;
-    let checkout = fs_err::canonicalize(folder.path())?;
+    let (_folder, checkout) = folder([("backend.py", "from part import name\nfrom zirbana import backend\nproject = backend(name)\n"), (".venv/.lock", "")])?;
     let environment = checkout.join(".venv");
     let created = Command::new("python3").args(["-m", "venv", "--without-pip"]).arg(&environment).status()?;
     assert!(created.success(), "{created}");
     let library = fs_err::read_dir(environment.join("lib"))?.exactly_one().map_err(|_| "the environment holds the packages of one Python")??;
     let packages = library.path().join("site-packages");
     fs_err::write(packages.join("part.py"), "name = 'former'\n")?;
-    fs_err::write(environment.join(".lock"), "")?;
-    fs_err::write(checkout.join("backend.py"), "from part import name\nfrom zirbana import backend\nproject = backend(name)\n")?;
     let path = env::join_paths(iter::chain([environment.join("bin")], env::split_paths(&env::var_os("PATH").unwrap_or_default())))?;
-    let host = Host { path, ..host(&checkout)? };
-    let definition = evaluated_during_install(&host, &environment.join(".lock"), (&packages.join("part.py"), "name = 'installed'\n"))?;
-    assert_eq!(definition.document().backend.to_string(), "installed");
+    let definition = installed(&Host { path, ..host(&checkout)? }, &environment.join(".lock"), &packages.join("part.py"), "name = 'installed'\n")?;
     let relative = packages.strip_prefix(&checkout)?;
     assert_eq!(definition.reads().find(|read| *read == relative), Some(relative), "{:?}", definition.reads().collect_vec());
     Ok(())
@@ -148,16 +145,13 @@ fn a_definition_loads_the_packages_that_uv_is_installing() -> Outcome {
 
 #[test]
 fn a_definition_loads_the_packages_that_bun_is_linking() -> Outcome {
-    let folder = TempDir::new()?;
-    let checkout = fs_err::canonicalize(folder.path())?;
-    let (packages, backend) = (checkout.join("node_modules"), format!(r#"import {{ name }} from "part"; export default {{ schema: "{}", backend: name }};"#, Version::VERSION));
-    fs_err::create_dir_all(packages.join("part"))?;
-    fs_err::write(packages.join("part/package.json"), r#"{ "name": "part", "type": "module", "exports": "./index.js" }"#)?;
-    fs_err::write(packages.join("part/index.js"), "export const name = 'former';")?;
-    fs_err::write(checkout.join("backend.ts"), backend)?;
-    let definition = evaluated_during_install(&host(&checkout)?, &packages, (&packages.join("part/index.js"), "export const name = 'installed';"))?;
-    assert_eq!(definition.document().backend.to_string(), "installed");
-    Ok(())
+    let (_folder, checkout) = folder([
+        ("backend.ts", r#"import { name } from "part"; export default { schema: "<version>", backend: name };"#),
+        ("node_modules/part/package.json", r#"{ "name": "part", "type": "module", "exports": "./index.js" }"#),
+        ("node_modules/part/index.js", "export const name = 'former';"),
+    ])?;
+    let packages = checkout.join("node_modules");
+    installed(&host(&checkout)?, &packages, &packages.join("part/index.js"), "export const name = 'installed';").map(drop)
 }
 
 #[rstest]

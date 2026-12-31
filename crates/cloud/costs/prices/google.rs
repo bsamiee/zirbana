@@ -11,8 +11,12 @@ use rust_decimal::{Decimal, prelude::FromPrimitive};
 use zirbana_accounts::google::{Client, items};
 use zirbana_accounts::{Cache, ProviderError};
 
-use super::{Charge, Estimate, Measure, Price, PriceList, Product, Query, Tier, lists::day};
-use crate::{Gap, rates::Rate};
+use super::{Charge, Measure, Price, PriceList, Product, Quantity, Query, Tier, UnitPrice, lists::day};
+use crate::Partial;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub const COMPUTE_ENGINE: &str = "6F81-5844-456A";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -31,20 +35,12 @@ impl Meters {
 
     pub fn subjects(&self) -> impl Iterator<Item = &str> { self.0.keys().map(String::as_str) }
 
-    pub fn estimate(&self, meter: &str) -> Estimate { Estimate::of(meter, self.0.get(&subject(meter)).into_iter().flatten()) }
+    pub fn estimate(&self, meter: &str, quantity: Quantity) -> Partial<Price> { Partial::of(meter, self.0.get(&subject(meter)).into_iter().flatten(), quantity) }
 
-    pub fn hourly(&self, name: &str, parts: &[(String, Decimal)]) -> Estimate {
-        let rates = parts.iter().map(|(meter, quantity)| {
-            let used = |price: Price| match price.charge {
-                Charge::Usage { rate, measure } => Price { charge: rate.times(quantity / measure.map_or(Decimal::ONE, |measure| measure.bytes().into())).into(), ..price },
-                Charge::Prepaid { .. } | Charge::Metered { .. } => price,
-            };
-            self.estimate(meter).each(used).rate()
-        });
-        match Rate::sum(rates) {
-            Ok(rate) => Price { product: format!("{name} ({})", parts.iter().map(|(meter, _)| meter).format(", ")), charge: rate.rounded().into() }.into(),
-            Err(reason) => Gap::Omitted(format!("{name}: {reason}")).into(),
-        }
+    pub fn total(&self, name: &str, parts: &[(String, Quantity)]) -> Partial<Price> {
+        let prices = parts.iter().map(|(meter, quantity)| self.estimate(meter, *quantity)).collect::<Partial<Price>>();
+        let total = |cost| Price { product: format!("{name} ({})", parts.iter().map(|(meter, _)| meter).format(", ")), charge: Charge::Usage { cost } };
+        prices.cost().map(total).map_or(prices, Partial::from)
     }
 }
 
@@ -69,24 +65,20 @@ impl From<&Sku> for Product {
         let category = sku.category.iter().flat_map(|category| [("resourceFamily", &category.resource_family), ("resourceGroup", &category.resource_group), ("usageType", &category.usage_type)]);
         let attributes = category.chain([("description", &sku.description)]).map(|(name, value)| (name.to_owned(), value.clone()));
         let pricing = sku.pricing_info.last().and_then(|info| info.pricing_expression.as_ref());
-        let tiers = pricing.and_then(|pricing| pricing.tiered_rates.iter().map(|rate| tier(rate, &pricing.usage_unit)).collect::<Option<Vec<_>>>());
+        let rows = pricing.and_then(|pricing| pricing.tiered_rates.iter().map(|rate| row(rate, &pricing.usage_unit)).collect::<Option<Vec<_>>>());
         Self {
+            name: format!("{} ({})", sku.description, sku.sku_id),
             attributes: attributes.collect(),
             regions: (!is_global).then_some(regions),
-            price: Price::listed(format!("{} ({})", sku.description, sku.sku_id), Measure::Gigabyte, tiers.unwrap_or_default()),
+            unit_price: rows.and_then(|rows| UnitPrice::listed(Measure::Gigabyte, rows)),
         }
     }
 }
 
-fn tier(rate: &TierRate, unit: &str) -> Option<Tier> {
+fn row<'sku>(rate: &'sku TierRate, unit: &'sku str) -> Option<(Tier, &'sku str, &'sku str)> {
     let money = rate.unit_price.as_ref()?;
-    Some(Tier {
-        from: Decimal::from_f64(rate.start_usage_amount)?,
-        amount: Decimal::from(money.units) + Decimal::new(money.nanos.into(), 9),
-        currency: money.currency_code.clone(),
-        unit: unit.to_owned(),
-        monthly_cap: None,
-    })
+    let tier = Tier { from: Decimal::from_f64(rate.start_usage_amount)?, amount: Decimal::from(money.units) + Decimal::new(money.nanos.into(), 9), .. };
+    Some((tier, money.currency_code.as_str(), unit))
 }
 
 fn subject(description: &str) -> String {

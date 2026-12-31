@@ -100,7 +100,10 @@ impl Client {
         let (client, holding) = (self.clone(), dropped.clone().drop_guard());
         self.0.transport.tasks.spawn(async move {
             let (mut read, write) = channel.split();
-            let mut console = Console::new(output, sink());
+            let receiving = async {
+                let mut console = Console::new(output, sink());
+                while relay(&mut read, &mut console).await.is_err() {}
+            };
             let sending = async {
                 let mut writer = pin!(write.make_writer());
                 copy_buf(&mut BufReader::with_capacity(packet, input), &mut writer).await?;
@@ -111,7 +114,7 @@ impl Client {
             tokio::select! {
                 biased;
                 () = client.0.transport.ended.cancelled() => (),
-                _ = relay(&mut read, &mut console, None) => (),
+                () = receiving => (),
                 sent = sending => sent.unwrap_or_else(|error| tracing::debug!(%error, "a stream through SSH broke off")),
             }
             drop(write.close().await);

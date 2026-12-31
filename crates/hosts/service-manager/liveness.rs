@@ -1,16 +1,15 @@
 use core::cell::RefCell;
 use core::error::Error;
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use core::net::{IpAddr, SocketAddr};
 use core::num::NonZero;
 use core::pin::pin;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::{error::Report, io};
 
-use futures::future::{OptionFuture, join};
+use futures::future::OptionFuture;
 use futures::stream::{self, FuturesUnordered};
 use futures::{Stream, StreamExt};
-use itertools::Either;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
@@ -20,7 +19,7 @@ use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, timeout_at};
 use tokio_stream::StreamMap;
 
-use crate::checks::CheckError;
+use crate::checks::{CheckError, first_good_answer};
 use crate::supervision::Check;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -70,37 +69,26 @@ impl Probes {
     async fn ask<P: Programs>(&self, state: State, programs: &P, id: &str, process: &Process) -> Option<Result<(), CheckError<P::Error>>> {
         const PING: &[u8] = b"OPTIONS * HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
         let until = Instant::now() + self.liveness.within;
-        let question = match (state.stage, &self.readiness, &self.liveness.question) {
-            (Stage::Starting { .. }, Some(check), _) | (_, _, Question::Check(check)) => Either::Left(check),
-            (_, _, Question::Response(port)) => Either::Right(port),
+        let connect = async |address: IpAddr, port: NonZero<u16>| {
+            let address = SocketAddr::new(address, port.get());
+            Ok::<_, P::Error>((address, TcpStream::connect(address).await?))
         };
-        let asking = async |address: IpAddr| -> Option<Result<(), CheckError<P::Error>>> {
-            let connect = async |port: NonZero<u16>| {
-                let address = SocketAddr::new(address, port.get());
-                Ok::<_, io::Error>((address, TcpStream::connect(address).await?))
-            };
-            match question {
-                Either::Left(check) => Some(check.ask(until, async |port| Ok(connect(port).await?), async |words| programs.execute(id, words).await).await),
-                Either::Right(port) => match timeout_at(until, connect(*port)).await {
-                    Ok(Err(_)) => None,
-                    Err(silent) => Some(Err(silent.into())),
-                    Ok(Ok((_, mut stream))) => {
-                        let answering = async {
-                            if stream.write_all(PING).await.is_ok() {
-                                drop(stream.read_u8().await);
-                            }
-                        };
-                        Some(timeout_at(until, answering).await.map_err(CheckError::from))
-                    }
-                },
+        match (state.stage, &self.readiness, &self.liveness.question) {
+            (Stage::Starting { .. }, Some(check), _) | (_, _, Question::Check(check)) => {
+                let asking = async |address| check.ask(until, async |port| connect(address, port).await, async |words| programs.execute(id, words).await).await;
+                Some(first_good_answer(process.address.or(check.address()), asking).await)
             }
-        };
-        match (process.address, question) {
-            (Some(address), _) => asking(address).await,
-            (None, Either::Left(Check::Command(_))) => asking(Ipv4Addr::LOCALHOST.into()).await,
-            (None, Either::Left(Check::Tcp(_) | Check::Http { .. } | Check::Grpc { .. }) | Either::Right(_)) => {
-                let answers = join(asking(Ipv6Addr::LOCALHOST.into()), asking(Ipv4Addr::LOCALHOST.into())).await;
-                <[_; 2]>::from(answers).into_iter().flatten().min_by_key(|answer| (answer.is_err(), matches!(answer, Err(CheckError::Reach(_)))))
+            (_, _, Question::Response(port)) => {
+                let asking = async |address| {
+                    let (_, mut stream) = timeout_at(until, connect(address, *port)).await?.map_err(CheckError::Reach)?;
+                    let answering = async {
+                        if stream.write_all(PING).await.is_ok() {
+                            drop(stream.read_u8().await);
+                        }
+                    };
+                    Ok::<_, CheckError<P::Error>>(timeout_at(until, answering).await?)
+                };
+                Some(first_good_answer(process.address, asking).await).filter(|answer| !matches!(answer, Err(CheckError::Reach(_))))
             }
         }
     }
@@ -143,10 +131,9 @@ pub enum Kind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Start {
-    At(Timestamp),
-    Process(NonZero<u32>),
+pub struct Start {
+    pub at: Option<Timestamp>,
+    pub pid: Option<NonZero<u32>> = None,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,7 +227,7 @@ impl Watchdog {
             let id = id.to_owned();
             stream::once(async move { self.watch(programs, &id).await }).boxed_local()
         };
-        let (mut changes, mut watches, mut restarting) = (pin!(programs.changes()), StreamMap::new(), FuturesUnordered::new());
+        let (mut changes, mut watches, mut restarting) = (pin!(programs.changes().chain(stream::pending())), StreamMap::new(), FuturesUnordered::new());
         loop {
             tokio::select! {
                 Some(change) = changes.next() => match change {

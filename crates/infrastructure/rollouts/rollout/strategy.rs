@@ -3,10 +3,10 @@ use core::time::Duration;
 
 use itertools::Itertools;
 use serde::de::Error;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zirbana_monitoring::comparison::{Limits, Sample, Share};
 
-use super::{following, has_former};
+use super::has_former;
 use crate::copies::{Split, Weight, Workload};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -38,20 +38,17 @@ impl Steps {
     const fn is_empty(&self) -> bool { self.0.is_empty() }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "Bake", description = "How long each step is watched, and what it is judged by."))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[schemars(rename = "Bake", description = "How long each step is watched, and what it is judged by.")]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct Bake<Time = Duration> {
-    #[cfg_attr(feature = "schema", schemars(description = "Time both versions serve at least before the next step, such as `10m`."))]
+    #[schemars(description = "Time both versions serve at least before the next step, such as `10m`.")]
     pub(super) time: Time,
-    #[cfg_attr(
-        feature = "schema",
-        schemars(description = "Time from the beginning of a step within which its limits have to be decided, such as `2h`. The step goes on as soon as they are, and waits for a person after it. \
-            Defaults to `time`. Few requests reach the new version in a small step, so it needs the longest.")
-    )]
+    #[schemars(description = "Time from the beginning of a step within which its limits have to be decided, such as `2h`. The step goes on as soon as they are, and waits for a person after it. \
+            Defaults to `time`. Few requests reach the new version in a small step, so it needs the longest.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) within: Option<Time>,
-    #[cfg_attr(feature = "schema", schemars(description = "How much worse the new version may run. Above a limit the former one returns. Without limits the time alone passes."))]
+    #[schemars(description = "How much worse the new version may run. Above a limit the former one returns. Without limits the time alone passes.")]
     #[serde(default)]
     limits: Limits,
 }
@@ -73,37 +70,27 @@ impl<Time> Bake<Time> {
 
 impl<'de, Time: Deserialize<'de> + PartialOrd> Deserialize<'de> for Bake<Time> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        struct Declared<Time> {
-            time: Time,
-            within: Option<Time>,
-            #[serde(default)]
-            limits: Limits,
-        }
-        let Declared { time, within, limits } = Declared::deserialize(deserializer)?;
+        let Self { time, within, limits } = Self::deserialize(deserializer)?;
         Self::new(time, within, limits).map_err(D::Error::custom)
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "Rollout", description = "How a new version takes over from the one that runs."))]
+impl<Time: Serialize> Serialize for Bake<Time> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { Self::serialize(self, serializer) }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[schemars(rename = "Rollout", description = "How a new version takes over from the one that runs.")]
 #[serde(rename_all = "camelCase", deny_unknown_fields, bound(deserialize = "Time: Deserialize<'de> + PartialOrd"))]
 pub struct Strategy<Time = Duration> {
-    #[cfg_attr(
-        feature = "schema",
-        schemars(with = "Vec<Weight>", description = "Growing parts of the copies, and of the visitors of a routed process, that the new version gets before it gets all, such as `[0.1, 0.5]`.")
-    )]
+    #[schemars(with = "Vec<Weight>", description = "Growing parts of the copies, and of the visitors of a routed process, that the new version gets before it gets all, such as `[0.1, 0.5]`.")]
     #[serde(default, skip_serializing_if = "Steps::is_empty")]
     pub steps: Steps,
-    #[cfg_attr(
-        feature = "schema",
-        schemars(description = "Copies that may run beyond the declared number meanwhile, as a share of it. By default every former copy stays until the last step has passed. \
-            At 0, one former copy stops before each new one starts.")
-    )]
+    #[schemars(description = "Copies that may run beyond the declared number meanwhile, as a share of it. By default every former copy stays until the last step has passed. \
+            At 0, one former copy stops before each new one starts.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub surge: Option<Share>,
-    #[cfg_attr(feature = "schema", schemars(description = "Watch every step, the last one included, before the release goes on."))]
+    #[schemars(description = "Watch every step, the last one included, before the release goes on.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bake: Option<Bake<Time>>,
 }
@@ -117,21 +104,34 @@ impl<Time> Strategy<Time> {
 
     pub fn surge(&self, desired: usize) -> usize { self.surge.map_or(desired, |surge| Weight::try_from(f64::from(surge)).map_or(0, |weight| weight.of(desired))) }
 
-    pub fn weights<Key: Ord, Id: Ord>(&self, fleet: &[Workload<Key, Id>]) -> impl Iterator<Item = Weight> {
-        iter::successors(following(self, fleet, None), |&reached| following(self, fleet, Some(reached)))
+    pub fn weights<'fleet, Key: Ord + 'fleet, Id: Ord + 'fleet>(&self, fleet: impl IntoIterator<Item = &'fleet Workload<Key, Id>>) -> Vec<Weight> {
+        self.following(Split::Stable, &fleet.into_iter().collect_vec())
+    }
+
+    pub(super) fn following<Key: Ord, Id: Ord>(&self, reached: Split, fleet: &[&Workload<Key, Id>]) -> Vec<Weight> {
+        let (has_former, is_short) = (has_former(fleet), fleet.iter().any(|workload| workload.is_short()));
+        let later = self.steps.weights().filter(|&weight| Split::Both(weight) > reached && (has_former || weight == Weight::WHOLE));
+        let splits = iter::once((None, reached)).chain(later.map(|weight| (Some(weight), Split::Both(weight))));
+        let steps = splits.map(|(weight, split)| (weight, fleet.iter().map(|workload| workload.outlook(split)).collect_vec()));
+        steps.dedup_by(|(_, earlier), (_, later)| !is_short && earlier == later).filter_map(|(weight, _)| weight).collect()
     }
 }
 
 impl<Time: Copy + Into<Duration>> Strategy<Time> {
-    pub fn undecidable<Key: Ord, Id: Ord>(&self, fleet: &[Workload<Key, Id>], stable: &[Sample], every: Duration) -> impl Iterator<Item = (Weight, Option<Duration>)> {
-        let steps = self.weights(fleet).filter(|_| has_former(fleet)).collect_vec();
-        let compared = self.bake.iter().filter(|bake| bake.limits.errors.is_some() || bake.limits.latency.is_some());
-        compared.cartesian_product(steps).filter_map(move |(bake, weight)| {
-            let sent = fleet.iter().filter_map(|workload| workload.outlook(Split::Both(weight)).1.candidate).min()?;
-            let share = Share::try_from(f64::from(sent)).ok()?;
+    pub fn undecidable<'fleet, Key: Ord + 'fleet, Id: Ord + 'fleet>(
+        &self,
+        fleet: impl IntoIterator<Item = &'fleet Workload<Key, Id>>,
+        stable: &[Sample],
+        every: Duration,
+    ) -> Vec<(Weight, Option<Duration>)> {
+        let fleet = fleet.into_iter().collect_vec();
+        let compared = self.bake.iter().filter(|bake| has_former(&fleet) && (bake.limits.errors.is_some() || bake.limits.latency.is_some()));
+        let undecidable = compared.cartesian_product(self.following(Split::Stable, &fleet)).filter_map(|(bake, weight)| {
+            let share = Share::try_from(f64::from(Split::Both(weight).share(fleet.iter().copied())?)).ok()?;
             let needed = bake.limits.needed(stable, share).map(|periods| every.saturating_mul(periods));
             let is_enough = needed.is_some_and(|needed| needed <= (*bake.within()).into());
             (!is_enough).then_some((weight, needed))
-        })
+        });
+        undecidable.collect()
     }
 }

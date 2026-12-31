@@ -1,6 +1,5 @@
 #![feature(default_field_values)]
 #![cfg_attr(feature = "client", feature(error_reporter, type_changing_struct_update))]
-#![cfg_attr(feature = "docker", feature(impl_restriction))]
 
 // --- [MODULES] -------------------------------------------------------------------------
 

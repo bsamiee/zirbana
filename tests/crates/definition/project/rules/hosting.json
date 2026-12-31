@@ -15,7 +15,7 @@
             "resources": { "inbox": { "receive": { "queue": { "name": "mail" } } }, "media": { "bucket": { "name": "media" } } },
             "processes": { "fill": { "run": "release" } }
         },
-        { "id": "app:press", "source": { "node": { "path": "./press" } }, "resources": { "db": { "postgres": {} }, "log": { "stream": {} } } },
+        { "id": "app:press", "source": { "node": { "path": "./press" } }, "resources": { "db": { "postgres": {} }, "log": { "stream": {} }, "pages": { "queue": {} } } },
         { "id": "app:books", "source": { "node": { "path": "./books" } }, "resources": { "ledger": { "postgres": {} }, "db": { "postgres": {} } } },
         { "id": "app:idle", "source": { "node": { "path": "./idle" } }, "resources": { "db": { "postgres": {} }, "inbox": { "receive": { "queue": { "name": "idle" } } } } }
     ],
@@ -106,7 +106,7 @@
             "machines": [{ "id": "machine:one", "capacity": { "ssh": { "host": "one.internal" } } }, { "id": "machine:two", "capacity": { "ssh": { "host": "two.internal" } } }],
             "volumes": [{ "id": "volume:data" }],
             "instances": [
-                { "id": "instance:orders", "service": "postgres", "serves": ["app:shop"], "standbys": { "related": { "count": 2, "synchronous": 2, "failover": "lossless" } } },
+                { "id": "instance:orders", "service": "postgres", "serves": ["app:shop"], "settings": { "work_mem": "8MB", "data_directory": { "refused": "/srv" } }, "standbys": { "related": { "count": 2, "synchronous": 2, "failover": "lossless" } } },
                 { "id": "instance:ledger", "service": "postgres", "serves": ["app:books"], "standbys": { "count": 1, "synchronous": { "refused": 2 } } },
                 { "id": "instance:press", "service": "postgres", "serves": ["app:press"], "volume": "volume:data", "standbys": { "refused": { "count": 1 } } },
                 { "id": "instance:letters", "service": "postgres", "serves": ["app:mail"], "standbys": { "refused": { "count": 1, "failover": { "refused": "lossless" } } } },
@@ -114,7 +114,24 @@
                 { "id": "instance:events", "service": "stream", "standbys": { "count": 1, "failover": { "maxLag": "16 MB" } } },
                 { "id": "instance:sessions", "service": "kv", "standbys": { "refused": { "count": 1 } } }
             ],
-            "place": [{ "workload": "postgres", "on": { "refused": ["machine:one", "machine:two"] } }, { "workload": "instance:letters" }]
+            "place": [
+                { "workload": "postgres", "on": { "refused": ["machine:one", "machine:two"] } },
+                { "workload": "instance:letters" },
+                { "workload": "app:press/process:web", "replicas": { "autoscale": { "min": 0, "max": 2, "targets": [{ "queueAge": "1m" }] } } }
+            ]
+        },
+        {
+            "id": "environment:clustered",
+            "apps": ["app:shop", "app:docs"],
+            "machinePools": [{ "id": "machine-pool:burst", "capacity": { "aws.ec2": { "region": "eu-west-1", "instanceType": "t3.small", "launch": { "ami": "ami-1", "subnet": "subnet-1" } } }, "max": 2, "connection": { "user": "ubuntu" } }],
+            "clusters": [{ "id": "cluster:main", "distribution": { "kubernetes": {} } }],
+            "containers": [{ "id": "container:search", "image": "busybox:1.37.0" }],
+            "place": [
+                { "workload": "app:shop/process:web", "on": "cluster:main", "replicas": { "refused": "each" }, "service": "web" },
+                { "workload": "app:shop/process:work", "on": "machine-pool:burst", "replicas": { "refused": "each" }, "service": { "refused": "work" } },
+                { "workload": "app:docs", "on": { "refused": "cluster:ghost" }, "replicas": { "autoscale": { "min": 1, "max": 3, "targets": [{ "refused": { "requests": 50 } }] } } },
+                { "workload": "container:search", "on": { "refused": "cluster:main" }, "gpus": { "refused": 1 } }
+            ]
         }
     ]
 }

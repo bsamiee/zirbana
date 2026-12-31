@@ -18,7 +18,7 @@ static LOCK: LazyLock<PgAdvisoryLock> = LazyLock::new(|| PgAdvisoryLock::new("sy
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Policy {
     #[cfg_attr(feature = "schema", schemars(with = "BTreeSet<String>"))]
@@ -27,14 +27,16 @@ pub struct Policy {
 }
 
 impl Policy {
-    pub fn new(voters: BTreeSet<MemberName>, synchronous: usize) -> Result<Self, InvalidPolicy> {
-        let refusal = InvalidPolicy { voters: voters.len(), synchronous };
-        (synchronous <= voters.len()).ok_or(refusal).map(|()| Self { voters, synchronous })
+    pub fn new(voters: BTreeSet<MemberName>, synchronous: usize) -> Result<Self, PostgresError> {
+        let refused = || PostgresError::refused("quorum", format_args!("takes {synchronous} of {} standbys, so every commit would wait forever", voters.len()));
+        (synchronous <= voters.len()).ok_or_else(refused).map(|()| Self { voters, synchronous })
     }
 
     pub const fn voters(&self) -> &BTreeSet<MemberName> { &self.voters }
 
     pub const fn synchronous(&self) -> usize { self.synchronous }
+
+    pub fn relies_on(&self, member: &MemberName) -> bool { self.synchronous > 0 && self.voters.contains(member) }
 
     pub fn synchronous_standby_names(&self) -> String {
         match self.synchronous {
@@ -52,13 +54,6 @@ impl Policy {
     fn follows_from(&self, other: &Self) -> bool { self.synchronous + other.voters.difference(&self.voters).count() <= other.synchronous }
 
     fn weakest(&self, other: &Self) -> Self { Self { voters: &self.voters | &other.voters, synchronous: self.synchronous.min(other.synchronous) } }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("{synchronous} of {voters} standbys cannot flush each commit, so every commit would wait forever")]
-pub struct InvalidPolicy {
-    pub voters: usize,
-    pub synchronous: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,23 +89,17 @@ impl Quorum {
     }
 }
 
-#[derive(Debug)]
-pub struct Nonvoter<'record>(&'record MemberName);
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Nonvoter(MemberName);
 
-impl<'record> Nonvoter<'record> {
-    pub fn new(member: &'record MemberName, recorded: Option<&'record Quorum>) -> Result<Self, StillVoting> {
-        let relying = recorded.filter(|quorum| quorum.policy.synchronous > 0 && quorum.policy.voters.contains(member));
-        relying.map_or(Ok(Self(member)), |quorum| Err(StillVoting { member: member.clone(), timeline: quorum.timeline }))
+impl Nonvoter {
+    pub fn new(member: MemberName, recorded: Option<&Quorum>) -> Result<Self, PostgresError> {
+        const REASON: &str = "still votes, so it can be the only one with an acknowledged commit. Record the quorum without it before its data is replaced";
+        let is_voting = recorded.is_some_and(|quorum| quorum.policy.relies_on(&member));
+        (!is_voting).ok_or_else(|| PostgresError::refused(format_args!("member `{member}`"), REASON)).map(|()| Self(member))
     }
 
-    pub const fn member(&self) -> &MemberName { self.0 }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{member} still votes on timeline {timeline}, so it can be the only one with an acknowledged commit. Record the quorum without it before its data is replaced")]
-pub struct StillVoting {
-    pub member: MemberName,
-    pub timeline: u32,
+    pub const fn member(&self) -> &MemberName { &self.0 }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -143,7 +132,7 @@ impl Policy {
         const RUNNING: &str = "SELECT (pg_split_walfile_name(pg_walfile_name(pg_current_wal_flush_lsn()))).timeline_id::int, current_setting('synchronous_standby_names')";
         let (timeline, running) = sqlx::query_as::<_, (i32, String)>(RUNNING).fetch_one(&mut *connection).await.map_err(PostgresError::from)?;
         let timeline = timeline.cast_unsigned();
-        let kept = recorded.filter(|quorum| quorum.is_kept(timeline, &running)).map_or_else(|| Self { voters: BTreeSet::new(), synchronous: 0 }, |quorum| quorum.policy.clone());
+        let kept = recorded.filter(|quorum| quorum.is_kept(timeline, &running)).map_or_default(|quorum| quorum.policy.clone());
         let [during, quorum] = [kept.weakest(&self), self].map(|policy| Quorum::new(timeline, policy));
         if recorded != Some(&during) {
             record(&during).await?;
@@ -177,12 +166,7 @@ impl Policy {
         if self.synchronous == 0 {
             return Ok(());
         }
-        let checkpoints = async {
-            for _ in 0..2 {
-                execute(connection, "CHECKPOINT".to_owned()).await?;
-            }
-            Ok::<_, sqlx::Error>(())
-        };
+        let checkpoints = execute(&mut *connection, "CHECKPOINT; CHECKPOINT".to_owned());
         timeout_at(deadline, checkpoints).await.map_err(|_elapsed| overdue(Some("the writer still writes a checkpoint".to_owned())))??;
         let Text(lsn) = sqlx::query_scalar::<_, Text<Lsn>>("SELECT pg_current_wal_flush_lsn()::text").fetch_one(&mut *connection).await?;
         let voters = self.names();

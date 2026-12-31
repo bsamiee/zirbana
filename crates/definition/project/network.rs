@@ -9,8 +9,8 @@ use nonempty_collections::NEVec;
 use crate::errors::{Refusal, Site, prefixed};
 use crate::machine::{Capacity, MachineReference};
 use crate::names::{HttpsEndpoint, TailscaleTag, VariableName};
-use crate::provider::{ProviderLocation, ProviderName, ProviderScope};
-use crate::reference::{EnvironmentAddress, Id, Kind, Origin, ResourceOptions};
+use crate::provider::{ProviderAccount, ProviderName, ProviderScope, azure};
+use crate::reference::{EnvironmentAddress, Id, Kind, Origin};
 use crate::schema::{builder, record, words};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -21,7 +21,7 @@ pub const INTERNET: [IpNet; 2] = [IpNet::new_assert(IpAddr::V4(Ipv4Addr::UNSPECI
 
 // --- [CLOUD_NETWORKS]
 
-#[record]
+#[record(managed)]
 #[schemars(description = "Private address space with its subnets and routes.", transform = builder(&["id", "blocks"]))]
 pub struct Vpc {
     pub id: Id<{ Kind::Network }>,
@@ -38,15 +38,9 @@ pub struct Vpc {
     pub operators: Vec<IpNet> = Vec::new(),
     #[schemars(description = "Provider, account and location of the network. Omit it for a private network that already connects the machines.")]
     pub provider: Option<Provider> = None,
-    #[serde(flatten)]
-    pub origin: Origin = Origin::Create,
-    #[serde(flatten)]
-    pub options: ResourceOptions = ResourceOptions { .. },
 }
 
 impl Vpc {
-    pub(crate) fn contains(&self, machine: &Id<{ Kind::Machine }>) -> bool { self.subnets.iter().any(|subnet| subnet.contains(machine)) }
-
     pub fn is_peered_with(&self, other: &Self) -> bool { self.peers.contains(&other.id) || other.peers.contains(&self.id) }
 
     pub fn prefixes(&self) -> impl Iterator<Item = IpNet> {
@@ -55,10 +49,10 @@ impl Vpc {
     }
 }
 
-#[record]
+#[record(managed)]
 #[schemars(description = "Address range of a network, with the machines and routes in it.", transform = builder(&["cidr"]))]
 pub struct Subnet {
-    #[schemars(description = "Range of the subnet inside a block of its network. New subnets take `/16` to `/28` at AWS and DigitalOcean, and up to `/29` at Azure and Google Cloud.")]
+    #[schemars(description = "Range of the subnet in a block of its network. New ones take `/16` to `/28` at AWS, to `/24` beside the first at DigitalOcean, and to `/29` at Azure and Google Cloud.")]
     pub cidr: IpNet,
     #[schemars(description = "Machines with an address in the subnet, and pools whose members get one. A provider's machine joins one subnet.")]
     pub machines: BTreeSet<MachineReference> = BTreeSet::new(),
@@ -69,18 +63,6 @@ pub struct Subnet {
     pub ipv6: Option<Ipv6Access> = None,
     #[schemars(description = "NAT gateway for outbound traffic from this IPv4 subnet.")]
     pub nat: Option<Nat> = None,
-    #[serde(flatten)]
-    pub origin: Origin = Origin::Create,
-    #[serde(flatten)]
-    pub options: ResourceOptions = ResourceOptions { .. },
-}
-
-impl Subnet {
-    pub fn members(&self) -> impl Iterator<Item = &Id<{ Kind::Machine }>> + Clone {
-        self.machines.iter().filter_map(|reference| if let MachineReference::Machine(machine) = reference { Some(machine) } else { None })
-    }
-
-    pub(crate) fn contains(&self, machine: &Id<{ Kind::Machine }>) -> bool { self.members().any(|member| member == machine) }
 }
 
 #[words]
@@ -100,7 +82,7 @@ pub struct StaticRoute {
     pub via: Id<{ Kind::Machine }>,
 }
 
-#[record]
+#[record(managed)]
 #[schemars(description = "Gateway through which machines without a public address reach the internet.", transform = builder(&[]))]
 pub struct Nat {
     #[schemars(description = "Range of another subnet that holds the AWS gateway and has its own way to the internet. State it for a subnet in a constrained Availability Zone, where AWS supports \
@@ -110,10 +92,6 @@ pub struct Nat {
     pub size: Option<NonZero<u64>> = None,
     #[schemars(description = "Allocated, unassigned public IPv4 addresses of the provider account. DigitalOcean takes one, Azure up to 16. Omit to let the provider choose.")]
     pub addresses: BTreeSet<Ipv4Addr> = BTreeSet::new(),
-    #[serde(flatten)]
-    pub origin: Origin = Origin::Create,
-    #[serde(flatten)]
-    pub options: ResourceOptions = ResourceOptions { .. },
 }
 
 // --- [PROVIDERS]
@@ -175,9 +153,9 @@ pub struct Region {
 #[schemars(inline)]
 #[expect(clippy::struct_field_names, reason = "Each field is the option a team writes")]
 pub struct ResourceGroup {
-    pub subscription: ProviderName,
-    pub resource_group: ProviderName,
-    pub region: ProviderName,
+    pub subscription: azure::Name,
+    pub resource_group: azure::Name,
+    pub region: azure::Name,
     pub credential: Option<VariableName> = None,
 }
 
@@ -189,19 +167,16 @@ pub struct CloudProject {
 }
 
 impl Provider {
-    pub fn credential_scope(&self) -> Option<&VariableName> { self.provider_scope().credential }
-
     pub fn hosts(&self, capacity: &Capacity) -> bool { capacity.provider_scope().is_some_and(|held| self.provider_scope().shares_region(held)) }
 
     pub fn provider_scope(&self) -> ProviderScope<'_> {
-        let (credential, location, placement) = match self {
-            Self::Aws(Region { region, credential }) => (credential, ProviderLocation::Aws { region, zone: None }, None),
+        match self {
+            Self::Aws(Region { region, credential }) => ProviderAccount::Aws.scope(credential.as_ref(), Some(region)),
             Self::Azure(ResourceGroup { subscription, resource_group, region, credential }) =>
-                (credential, ProviderLocation::Azure { subscription, region: Some(region), zone: None }, Some(&**resource_group)),
-            Self::Digitalocean(Region { region, credential }) => (credential, ProviderLocation::Digitalocean { region: Some(region) }, None),
-            Self::Google(CloudProject { project, credential }) => (credential, ProviderLocation::Google { project, region: None, zone: None }, None),
-        };
-        ProviderScope { credential: credential.as_ref(), location, placement }
+                ProviderScope { placement: Some(resource_group), ..ProviderAccount::Azure { subscription }.scope(credential.as_ref(), Some(region)) },
+            Self::Digitalocean(Region { region, credential }) => ProviderAccount::Digitalocean.scope(credential.as_ref(), Some(region)),
+            Self::Google(CloudProject { project, credential }) => ProviderAccount::Google { project }.scope(credential.as_ref(), None),
+        }
     }
 
     pub(crate) const fn limits(&self) -> Limits {
@@ -259,7 +234,7 @@ impl Provider {
             (Self::Aws(Region { region, .. }), None) if *origin == Origin::Create => Some(format!("a new subnet needs its Availability Zone, such as `{region}a`")),
             (Self::Google(_), None) if *origin == Origin::Create => Some("a new subnet needs its region, such as `us-east1`".to_owned()),
             (Self::Aws(Region { region, .. }), Some(zone)) if !zone.starts_with(&**region) && !zone.contains("-az") => Some(format!("`{zone}` is no Availability Zone of `{region}`")),
-            (Self::Azure(ResourceGroup { region, .. }) | Self::Digitalocean(Region { region, .. }), Some(place)) if !place.eq_ignore_ascii_case(region) =>
+            (Self::Azure(_) | Self::Digitalocean(_), Some(place)) if let Some(region) = self.provider_scope().region.filter(|region| !place.eq_ignore_ascii_case(region)) =>
                 Some(format!("`{place}` is not `{region}`, the region of the whole network")),
             _ => None,
         }
@@ -332,12 +307,11 @@ pub struct Wireguard {
 
 impl Mesh {
     pub fn provider_scope(&self) -> Option<ProviderScope<'_>> {
-        let (credential, location) = match self {
-            Self::Tailscale(Tailnet { tailnet, credential, .. }) => (credential, ProviderLocation::Tailscale { tailnet }),
-            Self::Netbird(Netbird { endpoint, credential, .. }) => (credential, ProviderLocation::Netbird { endpoint }),
-            Self::Wireguard(_) => return None,
-        };
-        Some(ProviderScope { credential: credential.as_ref(), location, .. })
+        match self {
+            Self::Tailscale(Tailnet { tailnet, credential, .. }) => Some(ProviderAccount::Tailscale { tailnet }.scope(credential.as_ref(), None)),
+            Self::Netbird(Netbird { endpoint, credential, .. }) => Some(ProviderAccount::Netbird { endpoint }.scope(credential.as_ref(), None)),
+            Self::Wireguard(_) => None,
+        }
     }
 
     pub fn identity(&self, within: &EnvironmentAddress) -> String {

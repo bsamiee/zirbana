@@ -19,7 +19,7 @@ use crate::accounts::credentials::cluster_variable;
 use crate::errors::refused;
 use crate::host::ownership::NAMESPACE;
 use crate::operator::{Claimed, Operator};
-use crate::state::volumes::{NamedVolume, Place, Volumes};
+use crate::state::volumes::{Place, StoredVolume, Volumes};
 use crate::state::{Claim, Snapshot};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -101,9 +101,9 @@ pub(crate) fn version_id(release: Uuid) -> String {
 pub(crate) fn named_version(namespace: &Namespace, name: &str) -> Option<Version> { name.rsplit_once('-').map(|(program, id)| namespace.version(program, id)) }
 
 pub(crate) fn claim_name(volumes: &Volumes, volume: &Id<{ Kind::Volume }>) -> String {
-    let claim = |held: &NamedVolume| matches!(held.place, Place::Claim { .. }).then(|| held.volume.clone());
-    volumes.named.get(volume).and_then(claim).unwrap_or_else(|| {
-        let taken = volumes.named.values().filter_map(claim).collect::<BTreeSet<_>>();
+    let claim = |held: &StoredVolume| matches!(held.place, Place::Claim { .. }).then(|| held.volume.clone());
+    volumes.declared(volume).and_then(claim).unwrap_or_else(|| {
+        let taken = volumes.stored.values().filter_map(claim).collect::<BTreeSet<_>>();
         let name = label(volume.name().to_string(), LABEL - DIGITS - 1);
         let numbered = (1..).map(|number: usize| format!("{name}-{number}"));
         iter::once(name.clone()).chain(numbered).find(|name| !taken.contains(name)).unwrap_or_else(|| name.clone())

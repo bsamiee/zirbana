@@ -7,14 +7,18 @@ use object_store::aws::{AmazonS3Builder, AwsAuthorizer, AwsCredential, S3Conditi
 use object_store::client::{HttpConnector, HttpRequestBody, ReqwestConnector};
 use object_store::path::Path;
 use object_store::{ClientOptions, ObjectStore};
+use proptest::{prelude::ProptestConfig, test_runner::TestRunner};
 use rstest::rstest;
+use tokio::runtime::{Builder, Runtime};
+use uuid::Uuid;
 use zirbana_docker_tests::{Service, azurite};
 use zirbana_postgres_tests::{Database, SharedServer};
 use zirbana_state::{Partition, Postgres, Store};
 use zirbana_state_tests::over;
 
 use crate::key;
-use crate::model::{keeps, notifies};
+use crate::model::{End, Rivals};
+use crate::stores::{keeps, notifies};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -31,22 +35,35 @@ async fn s3(bucket: &str) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
 
 async fn azure(container: &str) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> { Ok(azurite(container).await?.1) }
 
-async fn keeps_sealed_state(store: impl Store + 'static) -> Result<(), Box<dyn Error>> { Ok(keeps(&Partition { key: Some(key()?), ..over(store) }).await?) }
+fn keeps_sealed_state(runtime: &Runtime, store: impl Store + 'static) -> Result<(), Box<dyn Error>> {
+    let environment = Partition { key: Some(key()?), ..over(store) };
+    runtime.block_on(keeps(&environment))?;
+    TestRunner::new(ProptestConfig { max_shrink_iters: 32, ..ProptestConfig::with_cases(8) }).run(&Rivals::ending(&[End::Release, End::TakeOver]), |rivals| {
+        let environment = Partition { root: Path::from(Uuid::new_v4().to_string()), ..environment.clone() };
+        Ok(runtime.block_on(rivals.hold(&environment))?)
+    })?;
+    Ok(())
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
 #[case::azure(azure)]
 #[case::s3(s3)]
-#[tokio::test]
-async fn an_object_store_keeps_state(#[case] open: impl AsyncFn(&str) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>>) -> Result<(), Box<dyn Error>> { keeps_sealed_state(open("state").await?).await }
+fn an_object_store_keeps_state(#[case] open: impl AsyncFn(&str) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
+    let runtime = Builder::new_current_thread().enable_all().build()?;
+    let store = runtime.block_on(open("state"))?;
+    keeps_sealed_state(&runtime, store)
+}
 
-#[tokio::test]
-async fn postgresql_keeps_state() -> Result<(), Box<dyn Error>> {
-    let Database { name, server, .. } = &SharedServer::of_this_run()?.database("state").await?;
-    let store = Postgres::open(server.login(name)).await?;
-    notifies(&over(store.clone())).await?;
-    keeps_sealed_state(store).await
+#[test]
+fn postgresql_keeps_state() -> Result<(), Box<dyn Error>> {
+    let runtime = Builder::new_current_thread().enable_all().build()?;
+    let _context = runtime.enter();
+    let Database { name, server, .. } = &runtime.block_on(SharedServer::of_this_run()?.database("state"))?;
+    let store = runtime.block_on(Postgres::open(server.login(name)))?;
+    runtime.block_on(notifies(&over(store.clone())))?;
+    keeps_sealed_state(&runtime, store)
 }
 
 #[tokio::test]

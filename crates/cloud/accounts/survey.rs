@@ -1,12 +1,11 @@
-use core::{fmt, iter};
-use std::{borrow::Cow, collections::BTreeSet, error::Report};
+use core::fmt;
+use std::{collections::BTreeSet, error::Report};
 
 use futures::{FutureExt, StreamExt, future::BoxFuture, stream};
 use itertools::{Either, Itertools};
 use serde::{Serialize, Serializer};
 use uuid::Uuid;
 
-use crate::comparison::SyncStatus;
 use crate::errors::ProviderError;
 use crate::resource::{Holder, Lookup, ObjectReference, Observation, Ownership, Resource};
 use crate::supplier::Supplier;
@@ -19,12 +18,6 @@ pub struct Records {
     pub requests: BTreeSet<Uuid>,
 }
 
-#[derive(Debug, Clone)]
-pub struct Declaration<'input, C> {
-    pub id: &'input str,
-    pub changes: Vec<C>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[schemars(rename = "Surveyed{T}")]
 pub struct Surveyed<T> {
@@ -33,8 +26,6 @@ pub struct Surveyed<T> {
     pub holder: Holder,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requested: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub declared: Vec<(Cow<'static, str>, SyncStatus)>,
 }
 
 impl<T> fmt::Display for Surveyed<T> {
@@ -43,8 +34,7 @@ impl<T> fmt::Display for Surveyed<T> {
         write!(line, "{}", identity.id)?;
         name.iter().filter(|name| **name != identity.id).try_for_each(|name| write!(line, " ({name})"))?;
         location.zone.as_ref().or(location.region.as_ref()).into_iter().try_for_each(|place| write!(line, " in {place}"))?;
-        write!(line, " belongs to {}", self.holder)?;
-        self.declared.iter().filter(|(_, standing)| *standing != SyncStatus::Synced).try_for_each(|(field, standing)| write!(line, ", {field} {standing}"))
+        write!(line, " belongs to {}", self.holder)
     }
 }
 
@@ -86,43 +76,41 @@ impl<T: Resource> dyn Supplier<T> + '_ {
         })
     }
 
-    pub fn survey<'survey, 'input, C: Sync>(&'survey self, records: &'survey Records, declared: &'survey [Declaration<'input, C>]) -> BoxFuture<'survey, Survey<T>>
-    where T: Resource<Change<'input> = C> {
-        let ids = declared.iter().map(|declaration| declaration.id.to_owned()).collect::<Vec<_>>();
+    pub fn survey<'survey>(&'survey self, records: &'survey Records, ids: &'survey [&'survey str]) -> BoxFuture<'survey, Survey<T>> {
         let survey = async move {
             let (mut discovered, undiscovered): (Vec<_>, Vec<_>) = self.discover().collect::<Vec<_>>().await.into_iter().partition_result();
-            let known = ids.into_iter().map(|id| {
-                let position = discovered.iter().positions(|found| found.identity.id.eq_ignore_ascii_case(&id)).exactly_one().ok();
+            let known = ids.iter().map(|&id| {
+                let position = discovered.iter().positions(|found| found.identity.id.eq_ignore_ascii_case(id)).exactly_one().ok();
                 (id, position.and_then(|index| discovered.try_remove(index)))
             });
-            let reads = stream::iter(known.collect::<Vec<_>>()).map(|(id, known)| self.requested(id, known)).buffered(self.limits().concurrency.get()).collect::<Vec<_>>().await;
-            let (reads, unread): (Vec<_>, Vec<_>) = iter::zip(declared, reads).map(|(declaration, read)| read.map(|found| (declaration, found))).partition_result();
-            let (requested, absent): (Vec<_>, Vec<_>) = reads.into_iter().partition_map(|(declaration, found)| match found {
-                Some(found) => Either::Left((found, Some(declaration))),
-                None => Either::Right(declaration.id.to_owned()),
+            let read = |(id, known): (&'survey str, Option<Observation<T>>)| {
+                async move {
+                    let found = if known.is_some() { Ok(known) } else { self.read(Lookup::Id(id)).await };
+                    found.map(|found| (id.to_owned(), found)).map_err(ProviderError::unread(id))
+                }
+                .boxed()
+            };
+            let reads = known.map(read).collect::<Vec<_>>();
+            let reads = stream::iter(reads).buffered(self.limits().concurrency.get()).collect::<Vec<_>>().await;
+            let (reads, unread): (Vec<_>, Vec<_>) = reads.into_iter().partition_result();
+            let (requested, absent): (Vec<_>, Vec<_>) = reads.into_iter().partition_map(|(id, found)| match found {
+                Some(found) => Either::Left((found, Some(id))),
+                None => Either::Right(id),
             });
+            let absent = if undiscovered.is_empty() { absent } else { Vec::new() };
             discovered.retain(|found| requested.iter().all(|(read, _)| read.identity != found.identity));
             let objects = requested.into_iter().chain(discovered.into_iter().map(|found| (found, None))).collect::<Vec<_>>();
             let is_undecided = |found: &Observation<T>| found.observed.native_account().is_none() && (found.owning_request().is_some() || self.guarantees().ownership != Ownership::Writable);
             let needs_account = records.objects.iter().any(|held| held.account.is_some()) && objects.iter().any(|(found, _)| is_undecided(found));
             let identified = if needs_account { self.account().await } else { Ok(None) };
             let (account, unidentified) = identified.map_or_else(|error| (None, Some(error)), |account| (account, None));
-            let resources = objects.into_iter().map(|(found, declaration)| {
+            let resources = objects.into_iter().map(|(found, requested)| {
                 let holder = self.holder(&found, records, found.observed.native_account().or(account.as_deref()));
-                let compared = |change: &C| self.compare(&found, change).fields();
-                let declared = declaration.map_or_default(|declaration| iter::chain([(Cow::Borrowed("owner"), holder.adoption())], declaration.changes.iter().flat_map(compared)).collect());
-                Surveyed { found, holder, requested: declaration.map(|declaration| declaration.id.to_owned()), declared }
+                Surveyed { found, holder, requested }
             });
             Survey { managed: T::MANAGED.iter().copied().collect(), resources: resources.collect(), absent, failures: undiscovered.into_iter().chain(unread).chain(unidentified).collect() }
         };
         survey.boxed()
-    }
-
-    async fn requested(&self, id: String, known: Option<Observation<T>>) -> Result<Option<Observation<T>>, ProviderError> {
-        match known {
-            Some(found) => Ok(Some(found)),
-            None => self.read(Lookup::Id(&id)).await.map_err(ProviderError::unread(&id)),
-        }
     }
 }
 

@@ -87,7 +87,7 @@ fn here(declared: &Backend) -> Result<(Document, Vec<Instance>), Failure> {
     Ok((document, instances))
 }
 
-fn read<P: ServicePlacement>(view: View<'_>, app: &App, instances: &[Instance<P>], servers: &Servers<'_>) -> Result<BTreeMap<String, String>, Failure> {
+fn read<P: ServicePlacement>(view: &View<'_>, app: &App, instances: &[Instance<P>], servers: &Servers<'_>) -> Result<BTreeMap<String, String>, Failure> {
     let values = Bindings::new(instances).connect(view, app, servers).map_err(Failure::Bindings)?;
     Ok(values.into_iter().map(|(variable, value)| (variable.to_string(), value.expose_secret().to_owned())).collect())
 }
@@ -99,24 +99,24 @@ fn read<P: ServicePlacement>(view: View<'_>, app: &App, instances: &[Instance<P>
 #[test]
 fn an_app_reads_each_connection_from_its_variables() -> Result<(), Failure> {
     let (document, instances) = trading()?;
-    let (view, records) = (View { document: &document, environment: None }, Records::new(&instances));
+    let (view, records) = (&View::local(&document), Records::new(&instances));
     let servers = records.servers(&instances, on_loopback);
     let [shop, _, blog] = document.apps.as_slice() else { return Err(Failure::Missing("app")) };
     let want = "
         DB_HOST=127.0.0.1 DB_PORT=40001 DB_USER=shop_db DB_PASSWORD=main-app-shop-db.shop_db. DB_DATABASE=shop_db DB_TLS=false
         DB_URL=postgresql://shop_db:main-app-shop-db.shop_db.@127.0.0.1:40001/shop_db?sslmode=disable
-        DB_POOL_URL=postgresql://shop_db:main-app-shop-db.shop_db.@127.0.0.1:40002/shop_db?sslmode=disable
-        DB_READ_URL=postgresql://shop_db_read:main-app-shop-db.shop_db_read.@127.0.0.1:40001/shop_db?sslmode=disable
+        DB_POOL_URL=postgresql://shop_db:main-app-shop-db.shop_db.@127.0.0.1:40002/shop_db~tx?sslmode=disable
+        DB_READ_URL=postgresql://shop_db_read:main-app-shop-db.shop_db_read.@127.0.0.1:40002/shop_db~ro?sslmode=disable
         FILES_ENDPOINT=http://127.0.0.1:40004 FILES_REGION=us-east-1 FILES_BUCKET=shop-files FILES_FORCE_PATH_STYLE=true FILES_REQUEST_CHECKSUM_CALCULATION=WHEN_REQUIRED FILES_TLS=false
         FILES_ACCESS_KEY_ID=bucket-app-shop-files.shop-files. FILES_SECRET_ACCESS_KEY=bucket-app-shop-files.shop-files.
         SESSIONS_HOST=127.0.0.1 SESSIONS_PORT=40003 SESSIONS_USER=shop_sessions SESSIONS_PASSWORD=cache-app-shop-sessions.shop_sessions. SESSIONS_PREFIX=shop_sessions: SESSIONS_TLS=false
         SESSIONS_URL=redis://shop_sessions:cache-app-shop-sessions.shop_sessions.@127.0.0.1:40003
         EVENTS_STORE=postgres EVENTS_NAME=shop_events EVENTS_APP=shop EVENTS_TLS=false
         EVENTS_URL=postgresql://shop_events:main-app-shop-events.shop_events.@127.0.0.1:40001/shop_events?sslmode=disable
-        EVENTS_POOL_URL=postgresql://shop_events:main-app-shop-events.shop_events.@127.0.0.1:40002/shop_events?sslmode=disable
+        EVENTS_POOL_URL=postgresql://shop_events:main-app-shop-events.shop_events.@127.0.0.1:40002/shop_events~tx?sslmode=disable
         MAIL_STORE=postgres MAIL_NAME=mail MAIL_TLS=false
         MAIL_URL=postgresql://shop_db:main-app-shop-db.shop_db.@127.0.0.1:40001/shop_db?sslmode=disable
-        MAIL_POOL_URL=postgresql://shop_db:main-app-shop-db.shop_db.@127.0.0.1:40002/shop_db?sslmode=disable
+        MAIL_POOL_URL=postgresql://shop_db:main-app-shop-db.shop_db.@127.0.0.1:40002/shop_db~tx?sslmode=disable
         DESK_HOST=127.0.0.1 DESK_PORT=8080 DESK_URL=http://127.0.0.1:8080/ DESK_TLS=false
     ";
     let want = want.split_whitespace().filter_map(|variable| variable.split_once('=')).map(|(name, value)| (format!("ZIRBANA_{name}"), value.to_owned()));
@@ -134,7 +134,7 @@ fn an_app_receives_no_login_but_those_of_its_requests(#[strategy = backends()] b
     let servers = records.servers(&instances, on_loopback);
     let logins = instances.iter().flat_map(|instance| instance.shares.iter().flat_map(move |share| share.logins().map(move |(owner, login)| (password(&instance.name, &login), owner)))).collect_vec();
     for app in &fleet.document.apps {
-        let values = read(fleet.view(), app, &instances, &servers)?;
+        let values = read(&fleet.view(), app, &instances, &servers)?;
         let is_own = |owner: &Address| Address::from(&app.id).contains(owner) || app.resources.iter().any(|(key, request)| request.address(&app.id, key) == *owner);
         let holds = |secret: &str| values.values().any(|value| value.contains(secret));
         let foreign = logins.iter().filter(|(secret, owner)| holds(secret) && !is_own(owner)).collect_vec();
@@ -147,7 +147,7 @@ fn a_request_that_an_endpoint_satisfies_starts_no_server_and_gets_no_variables()
     let shop = app("shop", node("shop")).resources("db", postgres()).resources("sessions", cache());
     let staging = ExternalEndpoint::new(ExternalEndpointFields::new().url(secret("STAGING_DB")), "studio/staging");
     let (document, instances) = here(&backend("studio").local(local().overrides(override_(&shop).resources("db", Binding::endpoint(staging)))).apps(shop))?;
-    let (view, records, shop) = (View { document: &document, environment: None }, Records::new(&instances), document.apps.first().ok_or(Failure::Missing("app"))?);
+    let (view, records, shop) = (&View::local(&document), Records::new(&instances), document.apps.first().ok_or(Failure::Missing("app"))?);
     let variables = read(view, shop, &instances, &records.servers(&instances, on_loopback))?;
     assert_eq!(instances.iter().map(|instance| instance.category).collect_vec(), [ServiceKind::Resource(ResourceKind::Cache)]);
     assert_eq!(variables.keys().filter(|variable| !variable.starts_with("ZIRBANA_SESSIONS_")).collect_vec(), Vec::<&String>::new());
@@ -161,7 +161,7 @@ fn a_database_that_was_deployed_without_an_outbox_supplies_no_sender() -> Result
     let (_, earlier) = here(&backend("studio").apps(app("shop", node("shop")).resources("db", postgres())))?;
     let (document, _) = trading()?;
     let shop = document.apps.first().ok_or(Failure::Missing("app"))?;
-    let bound = Bindings::new(&earlier).get(View { document: &document, environment: None }, shop, &literal!(Key, "mail"));
+    let bound = Bindings::new(&earlier).get(&View::local(&document), shop, &literal!(Key, "mail"));
     assert_matches!(bound, Err(PlanError::Unbound { owner }) if owner.to_string() == "queue:mail");
     Ok(())
 }
@@ -171,6 +171,10 @@ fn a_database_that_was_deployed_without_an_outbox_supplies_no_sender() -> Result
 #[rstest]
 #[case::of_a_router(
     DatabaseEndpoint { pool: Some(Pool::Routed), ..database("main.example") }, "shop_db", ["main.example:5432/shop_db", "main.example:5432/shop_db~tx", "main.example:5432/shop_db~ro"]
+)]
+#[case::of_a_pooler_beside_the_server(
+    DatabaseEndpoint { pool: Some(Pool::Shared { host: named("main-pgbouncer.example"), port: port(6_432) }), ..database("main.example") }, "shop_db",
+    ["main.example:5432/shop_db", "main-pgbouncer.example:6432/shop_db~tx", "main-pgbouncer.example:6432/shop_db~ro"]
 )]
 #[case::of_the_pool_that_a_supplier_has_for_its_login(
     DatabaseEndpoint { pool: Some(supplied()), ..database("main.example") }, "shop_db", ["main.example:5432/shop_db", "pool.example:25061/shop-pool", "main.example:5432/shop_db"]
@@ -210,7 +214,7 @@ fn a_program_gets_one_file_for_the_certificates_that_its_environment_shares() ->
         Endpoint::new(instance.category, &[(instance.hosting.to_string(), certified(certificate))].into())
     });
     let servers = Servers { bundle: Some("shared".to_owned()), workloads: [(web("desk"), certified("shared"))].into(), ..servers };
-    let variables = read(View { document: &document, environment: None }, app, &instances, &servers)?;
+    let variables = read(&View::local(&document), app, &instances, &servers)?;
     let files = ["DB", "FILES", "SESSIONS", "DESK"].map(|request| variables.get(&format!("ZIRBANA_{request}_AUTHORITY")).map(String::as_str));
     let [database, bucket, shared] = ["main-app-shop-db.pem", "bucket-app-shop-files.pem", "environment.crt"].map(|file| format!("/etc/ssl/authorities/{file}"));
     assert_eq!(files, [&database, &bucket, &shared, &shared].map(|file| Some(file.as_str())));

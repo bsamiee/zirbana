@@ -47,7 +47,7 @@ impl PublishedPort {
 
     pub fn socket(&self) -> Option<SocketAddr> { Some(SocketAddr::new(self.address?, self.port?.get())) }
 
-    fn overlaps(&self, other: &Self) -> bool {
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
         let shares_address = |(left, right): (IpAddr, IpAddr)| left == right || left.is_ipv4() == right.is_ipv4() && (left.is_unspecified() || right.is_unspecified());
         self.port.is_some() && self.port == other.port && self.container.protocol == other.container.protocol && self.address.zip(other.address).is_none_or(shares_address)
     }
@@ -97,26 +97,20 @@ pub fn publish(ports: impl IntoIterator<Item = PublishedPort>) -> PortMap {
 
 pub fn requested(host: Option<&HostConfig>) -> impl Iterator<Item = PublishedPort> {
     const ANY: &[PortBinding] = &[PortBinding { host_ip: None, host_port: None }];
-    let ports = host.and_then(|host| host.port_bindings.as_ref()).into_iter().flatten();
-    ports.flat_map(|(container, bindings)| decode_bindings(container, bindings.as_deref().filter(|bindings| !bindings.is_empty()).unwrap_or(ANY)))
+    bound(host.and_then(|host| host.port_bindings.as_ref()), ANY)
 }
 
-pub(crate) fn served(ports: Option<&PortMap>) -> impl Iterator<Item = PublishedPort> {
-    ports.into_iter().flatten().flat_map(|(container, bindings)| decode_bindings(container, bindings.as_deref().unwrap_or_default()))
-}
+pub(crate) fn served(ports: Option<&PortMap>) -> impl Iterator<Item = PublishedPort> { bound(ports, &[]) }
 
-fn decode_bindings(container: &str, bindings: &[PortBinding]) -> impl Iterator<Item = PublishedPort> {
-    let container = ContainerPort::parse(container);
-    bindings.iter().filter_map(move |binding| {
-        let address = binding.host_ip.as_deref().and_then(|address| address.parse::<IpAddr>().ok());
-        let port = binding.host_port.as_deref().and_then(|port| port.parse().ok());
-        Some(PublishedPort { container: container?, address: address.map(|address| address.to_canonical()), port })
+fn bound(ports: Option<&PortMap>, unstated: &'static [PortBinding]) -> impl Iterator<Item = PublishedPort> {
+    let bindings = ports.into_iter().flatten().flat_map(move |(container, bindings)| {
+        let stated = bindings.as_deref().filter(|bindings| !bindings.is_empty()).unwrap_or(unstated);
+        stated.iter().map(move |binding| (ContainerPort::parse(container), binding))
+    });
+    bindings.filter_map(|(container, PortBinding { host_ip, host_port })| {
+        let address = host_ip.as_deref().and_then(|address| address.parse::<IpAddr>().ok());
+        Some(PublishedPort { container: container?, address: address.map(|address| address.to_canonical()), port: host_port.as_deref().and_then(|port| port.parse().ok()) })
     })
-}
-
-pub(crate) fn conflict(next: Option<&HostConfig>, occupied: impl IntoIterator<Item = PublishedPort>) -> bool {
-    let occupied = occupied.into_iter().collect::<Vec<_>>();
-    requested(next).any(|next| occupied.iter().any(|held| next.overlaps(held)))
 }
 
 pub(crate) fn allocated(message: &str) -> Option<NonZero<u16>> {

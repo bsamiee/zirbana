@@ -1,6 +1,5 @@
 use core::time::Duration;
 use std::collections::BTreeSet;
-use std::error::Report;
 use std::sync::Arc;
 
 use futures::future::{OptionFuture, join_all};
@@ -12,7 +11,7 @@ use zirbana_placement::services::{Hosting, Instance};
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::docker::{self, ReplicatedServer};
 use zirbana_postgres::installation::ADMINISTRATOR;
-use zirbana_postgres::replication::{Member, MemberName, Mode, Policy, Quorum, Role, Standby, StandbyLogin};
+use zirbana_postgres::replication::{Member, MemberName, Mode, Policy, Quorum, Role, Standby};
 use zirbana_provisioning::execution::Step;
 use zirbana_provisioning::outputs::Outputs;
 use zirbana_state::records::Fingerprint;
@@ -27,12 +26,12 @@ use crate::services::ServiceTarget;
 use crate::services::hosts::Services;
 use crate::services::members::{Attendance, Attended, Members};
 use crate::services::operations::{Installing, OperationPart, Operations};
-use crate::state::Snapshot;
-use crate::state::record::{self, Location, Login, MemberDuty};
-use crate::state::replication::ReplicationClaim;
+use crate::state::logins::MemberCredentials;
+use crate::state::record::{self, Location, MemberDuty};
 use crate::state::volumes::stamp;
 use crate::state::work::Infrastructure;
-use crate::{DeploymentError, FailureClass};
+use crate::state::{Claim, Snapshot};
+use crate::{DeploymentError, FailureClass, during};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -62,34 +61,30 @@ impl Deploying<'_> {
 impl Replicating<'_, '_> {
     async fn converge(&self, settled: &impl Fn(&Id<{ Kind::Machine }>)) -> Result<(), DeploymentError> {
         let name = self.instance.name();
-        let admitting = self.deploying.claimed.claim.update(|next| {
-            next.services.instances.entry(name.clone().into()).or_default().credentials.admit_members();
-            Ok::<_, DeploymentError>(())
-        });
-        admitting.await?;
+        self.deploying.claimed.claim.update(|next| _ = next.services.instances.entry(name.clone().into()).or_default().member_logins.get_or_insert_with(MemberCredentials::generate)).await?;
 
         // --- [WRITER]
 
         let state = self.current().await?;
         let writer = &self.writer(&state)?;
-        let founding = state.replication(name).is_none().then(|| {
-            self.replicating(async |replicating| {
+        if state.replication(name).is_none() {
+            let founding = self.replicating(async |replicating| {
                 let installing = self.place(writer, true).await?;
                 self.runtime(writer)?.docker.launch(&self.server()).await?;
                 self.record(installing, writer, Some(replicating)).await
-            })
-        });
-        OptionFuture::from(founding).await.transpose()?;
+            });
+            founding.await?;
+        }
         if !self.has_data(&*self.current().await?, writer) {
-            self.enroll(writer, true).await?;
+            self.enroll(writer).await?;
             self.write(writer).await?;
         }
         let state = self.current().await?;
         let target = self.target(&state, writer)?;
-        let (server, credentials) = (target.postgres()?, &target.stored.instance.credentials);
-        let replication = credentials.replication.as_ref().map(|Login { user, password, .. }| StandbyLogin { user: user.clone(), password: password.clone() });
-        OptionFuture::from(replication.as_ref().map(|login| server.issue_replication_login(login))).await.transpose()?;
-        OptionFuture::from(credentials.router.as_ref().map(|Login { user, password, .. }| server.issue_router_login(user, password))).await.transpose()?;
+        let server = target.postgres()?;
+        for login in target.stored.member_logins()?.services() {
+            server.issue_service_login(login).await?;
+        }
 
         // --- [STANDBYS]
 
@@ -103,7 +98,7 @@ impl Replicating<'_, '_> {
         let is_unencrypted = !joining.is_empty() && self.members(&state, |members| members.lacks_certificate(writer));
         OptionFuture::from(is_unencrypted.then(|| self.write(writer))).await.transpose()?;
         let joined = join_all(joining.iter().map(async |on| self.follow(on).await.map(|()| settled(on)))).await;
-        DeploymentError::all(joined.into_iter().filter_map(Result::err))?;
+        DeploymentError::collected::<_, ()>(joined)?;
 
         // --- [CLUSTER]
 
@@ -117,7 +112,7 @@ impl Replicating<'_, '_> {
         let standing_alone = self.instance.hosting.sole_machine().map(|on| {
             self.replicating(async |replicating| {
                 UnitName::Member(name.to_string()).dismiss(self.runtime(on)?.connection.clone().into(), &self.deploying.claimed.project).await?;
-                self.enroll(on, false).await?;
+                self.withdraw(on).await?;
                 let installing = self.place(on, false).await?;
                 self.record(installing, on, Some(replicating)).await
             })
@@ -132,7 +127,7 @@ impl Replicating<'_, '_> {
     fn writer(&self, state: &Snapshot) -> Result<Id<{ Kind::Machine }>, DeploymentError> {
         let recorded = state.replication(self.instance.name()).map(|replication| &replication.writer);
         match recorded.or_else(|| state.writer_of(self.instance)) {
-            Some(writer) if state.is_down(writer.name()) => {
+            Some(writer) if state.target(writer.name()).is_down() => {
                 let reason = format!("{} writes on {writer}, which is lost or off. Apply again once another member has taken over or that machine is back", self.instance.address());
                 Err(DeploymentError::reported(FailureClass::Unavailable, reason))
             }
@@ -143,7 +138,7 @@ impl Replicating<'_, '_> {
     }
 
     fn standbys<'state>(&'state self, state: &'state Snapshot, writer: &'state Id<{ Kind::Machine }>) -> impl Iterator<Item = &'state Id<{ Kind::Machine }>> {
-        let is_fenced = |on: &Id<{ Kind::Machine }>| state.condition(on.name()).is_some_and(|condition| condition.fences.contains_key(&self.address(on)));
+        let is_fenced = |on: &Id<{ Kind::Machine }>| state.condition(on.name()).fences.contains_key(&self.address(on));
         let is_reached = |on: &Id<{ Kind::Machine }>| self.runtime(on).is_ok();
         self.instance.hosting.machines().filter(move |on| *on != writer && is_reached(on) && !is_fenced(on))
     }
@@ -167,7 +162,7 @@ impl Replicating<'_, '_> {
             let configure = async |_: &str| self.attend(writer, Some(policy.clone())).await.map(drop);
             let record = async |quorum: &Quorum| Ok(replicating.record_quorum(&address, quorum.clone()).await?);
             let server = self.target(&state, writer)?.postgres()?;
-            let enforced = server.with_session(ADMINISTRATOR, async |connection| Ok::<_, PostgresError>(policy.clone().enforce(recorded, connection, PATIENCE, configure, record).await));
+            let enforced = server.with_cluster(ADMINISTRATOR, async |connection| Ok::<_, PostgresError>(policy.clone().enforce(recorded, connection, PATIENCE, configure, record).await));
             Box::pin(enforced).await?.map(drop)
         });
         enforcing.await
@@ -196,20 +191,18 @@ impl Replicating<'_, '_> {
         let installing = self.replicating(async |_| self.place(on, true).await).await?;
         self.settle(on, Mode::Following).await?;
         self.record(installing, on, None).await?;
-        self.enroll(on, true).await
+        self.enroll(on).await
     }
 
     async fn place(&self, on: &Id<{ Kind::Machine }>, is_member: bool) -> Result<Installing, DeploymentError> {
         let (deploying, claimed, address) = (self.deploying, &self.deploying.claimed, self.instance.address());
         let (host, runtime, state) = (deploying.host(on.name())?, self.runtime(on)?, self.current().await?);
-        let (requests, refusals) = deploying.requests(host);
-        DeploymentError::all(refusals.into_iter().filter(|(owner, _)| *owner == address).map(|(_, error)| error))?;
         let membership = is_member.then(|| self.members(&state, |members| members.membership(on, members.policy_with_data(on)?, None)));
-        let requests = requests.into_iter().filter(|request| request.source.address() == address).collect();
+        let requests = deploying.requests(host).filter(|request| request.source.address() == address);
         let services = Services { membership: membership.transpose()?, ..deploying.services(host, requests)? };
         let observed = runtime.docker.observe().await?;
         let operations = services.operations(claimed.claim.into(), &observed, &BTreeSet::new(), |owner| *owner == address).await?;
-        let Operations { plan, mut parts, .. } = operations.of(|owner| *owner == address)?;
+        let Operations { plan, mut parts } = operations.of(|owner| *owner == address)?;
         let (plan, OperationPart { server: installing, failures, .. }) = (plan.without_removals(), parts.remove(&address).unwrap_or_default());
         DeploymentError::all(failures)?;
 
@@ -231,21 +224,23 @@ impl Replicating<'_, '_> {
 
     async fn attend(&self, on: &Id<{ Kind::Machine }>, policy: Option<Policy>) -> Result<(Fingerprint, bool), DeploymentError> {
         let (state, runtime, project) = (self.current().await?, self.runtime(on)?, &self.deploying.claimed.project);
-        let is_fenced = state.condition(on.name()).is_some_and(|condition| condition.fences.contains_key(&self.address(on)));
+        let is_fenced = state.condition(on.name()).fences.contains_key(&self.address(on));
         (!is_fenced).ok_or_else(|| refused(&self.address(on), "is fenced, as another server took its place"))?;
-        let (destination, version) = runtime.installed.as_ref().ok_or_else(|| refused(&on.into(), "has no engine that could attend its server"))?;
-        let machine = Machine::from(runtime.connection.clone());
+        let version = runtime.installed.as_ref().ok_or_else(|| refused(&on.into(), "has no engine that could attend its server"))?;
+        let (connection, facts) = self.deploying.host(on.name())?.reported()?;
+        let machine = Machine::from(connection.clone());
         let is_writer = self.writer(&state)? == *on;
         let installed = OptionFuture::from((is_writer && policy.is_none()).then(|| Attendance::read(&machine, project, self.instance.name()))).await.transpose()?.flatten();
         let policy = policy.or_else(|| installed.map(|installed| installed.server.membership.policy));
         let stanza = self.deploying.deployment.artifacts.archiving.get(self.instance.name()).map(|archiving| archiving.stanza.clone());
-        let (membership, is_replaceable) = self.members(&state, |members| {
+        let (membership, nonvoter) = self.members(&state, |members| {
             let policy = policy.map_or_else(|| if is_writer { members.policy_with_data(on) } else { members.policy(on) }, Ok)?;
-            Ok::<_, DeploymentError>((members.membership(on, policy, stanza)?, !is_writer && !members.votes(on, &self.writer(&state)?)?))
+            let nonvoter = if is_writer { None } else { members.nonvoter(on, &self.writer(&state)?)? };
+            Ok::<_, DeploymentError>((members.membership(on, policy, stanza)?, nonvoter))
         })?;
         let container = self.target(&state, on)?.postgres()?.container();
-        let attendance = Attendance { server: ReplicatedServer::new(&container, membership), is_replaceable };
-        let settings = attendance.install(machine, &destination.home, version).await?;
+        let (is_replaceable, attendance) = (nonvoter.is_some(), Attendance { server: ReplicatedServer::new(&container, membership), nonvoter });
+        let settings = attendance.install(machine, &facts.home, version).await?;
         let duty = Some(MemberDuty { settings, engine: version.clone() });
         let recorded = state.services.member(self.instance.name(), Some(on.name())).ok().and_then(|server| server.member.duty.as_ref());
         OptionFuture::from((recorded != duty.as_ref()).then(|| self.revise(on, |member| member.duty = duty))).await.transpose()?;
@@ -286,7 +281,7 @@ impl Replicating<'_, '_> {
     async fn require_followers(&self, state: &Snapshot, writer: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
         let others = self.instance.hosting.machines().filter(|on| *on != writer && self.has_data(state, on));
         let silent = join_all(others.map(async |on| self.sample(on).await.err().map(|error| error.at(self.address(on))))).await;
-        DeploymentError::all(silent.into_iter().flatten()).map_err(|error| error.during("restart the writer, which would wait for all of its standbys afterwards"))
+        DeploymentError::all(silent.into_iter().flatten()).map_err(during("restart the writer, which would wait for all of its standbys afterwards"))
     }
 
     // --- [DEPARTURES]
@@ -298,7 +293,7 @@ impl Replicating<'_, '_> {
             let name = self.members(&state, |members| members.name(on.name()))?;
             let quorum = state.replication(self.instance.name()).and_then(|replication| Some(replication.quorum.as_ref()?.without(&name)));
             OptionFuture::from(quorum.map(|quorum| replicating.record_quorum(&address, quorum))).await.transpose()?;
-            self.enroll(on, false).await
+            self.withdraw(on).await
         });
         expelling.await
     }
@@ -310,10 +305,10 @@ impl Replicating<'_, '_> {
         for (on, slot) in leaving {
             let releasing = self.replicating(async |_| {
                 self.end(on).await?;
-                let slot = slot.parse::<MemberName>().map_err(|error| DeploymentError::foreign(FailureClass::Defect, error))?;
+                let slot = slot.parse::<MemberName>().map_err(|error| DeploymentError::reported(FailureClass::Defect, error))?;
                 let released = join_all(staying.iter().map(async |(on, _)| Ok::<_, DeploymentError>(self.target(&state, on)?.postgres()?.release_wal(&slot).await?))).await;
-                DeploymentError::all(released.into_iter().filter_map(Result::err))?;
-                self.enroll(on, false).await
+                DeploymentError::collected::<_, ()>(released)?;
+                self.withdraw(on).await
             });
             releasing.await?;
         }
@@ -323,40 +318,33 @@ impl Replicating<'_, '_> {
     async fn end(&self, on: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
         let (runtime, claimed) = (self.runtime(on)?, &self.deploying.claimed);
         UnitName::Member(self.instance.name().to_string()).dismiss(runtime.connection.clone().into(), &claimed.project).await?;
-        for role in [ServiceRole::Server, ServiceRole::Pooler] {
-            runtime.remove(&role.container_name(&claimed.project, self.instance.name())).await?;
-        }
-        Ok(())
+        Ok(runtime.docker.remove_owned([self.server().as_str()]).await?)
     }
 
     // --- [RECORDS]
 
-    async fn replicating<T>(&self, work: impl AsyncFnOnce(ReplicationClaim<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        self.deploying.claimed.claim.replicating(&BTreeSet::from([self.instance.address()]), work).await
+    async fn replicating<T>(&self, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        self.deploying.claimed.claim.beside([self.instance.address().operation()], work).await
     }
 
-    async fn record(&self, installing: Installing, on: &Id<{ Kind::Machine }>, replicating: Option<ReplicationClaim<'_>>) -> Result<(), DeploymentError> {
+    async fn record(&self, installing: Installing, on: &Id<{ Kind::Machine }>, replicating: Option<&Claim>) -> Result<(), DeploymentError> {
         installing.record(&self.runtime(on)?.docker, self.deploying.claimed.claim, replicating).await
     }
 
-    async fn enroll(&self, on: &Id<{ Kind::Machine }>, has_data: bool) -> Result<(), DeploymentError> {
-        let state = self.current().await?;
-        let slot = has_data.then(|| self.members(&state, |members| members.name(on.name()))).transpose()?;
-        let enrolling = self.revise(on, |member| {
-            member.slot = slot.map(|name| name.to_string());
-            drop(member.duty.take_if(|_| !has_data));
-        });
-        enrolling.await
+    async fn enroll(&self, on: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
+        let slot = self.members(&*self.current().await?, |members| members.name(on.name()))?;
+        self.revise(on, |member| member.slot = Some(slot.to_string())).await
     }
+
+    async fn withdraw(&self, on: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> { self.revise(on, |member| (member.slot, member.duty) = (None, None)).await }
 
     async fn revise(&self, on: &Id<{ Kind::Machine }>, change: impl FnOnce(&mut record::Member)) -> Result<(), DeploymentError> {
         let revising = self.deploying.claimed.claim.update(|next| {
             if let Some(member) = next.services.instances.get_mut(self.instance.name()).and_then(|held| held.members.get_mut(&Location::from(Some(on)))) {
                 change(member);
             }
-            Ok::<_, DeploymentError>(())
         });
-        revising.await
+        Ok(revising.await?)
     }
 
     // --- [READING]
@@ -370,7 +358,7 @@ impl Replicating<'_, '_> {
             let reason = match self.sample(on).await {
                 Ok(member) if holds(&member) => return Ok(()),
                 Ok(_) => pending.to_owned(),
-                Err(silent) => format!("does not answer: {}", Report::new(silent)),
+                Err(silent) => format!("does not answer: {silent}"),
             };
             (Instant::now() < self.deadline).ok_or_else(|| DeploymentError::reported(FailureClass::Unavailable, format!("{} {reason}. Apply again once that is over", self.address(on))))?;
             sleep(INTERVAL).await;

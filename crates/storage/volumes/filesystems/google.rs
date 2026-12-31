@@ -11,26 +11,15 @@ use google_cloud_wkt::FieldMask;
 use jiff::Timestamp;
 use url::Host;
 use uuid::Uuid;
-use zirbana_accounts::google::{Mutation, Project, items, optional};
-use zirbana_accounts::{
-    Condition, Discovery, Guarantees, Idempotency, Kind, Location, Lookup, Natives, Observation, Operation, Owner, Ownership, Provider, ProviderError, Scope, Submission, Supplier,
-};
+use zirbana_accounts::google::{Mutation, PROVIDER, Project, items, optional};
+use zirbana_accounts::{Condition, Discovery, Guarantees, Idempotency, Kind, Location, Lookup, Natives, Observation, Operation, Owner, ProviderError, Scope, Submission, Supplier};
 
-use super::{Capabilities, ConnectMode, Connection, Files, MountTarget, MountTargets, Redundancy, Request, Setting, SettingName, SharedFilesystem, Snapshot, Tls};
+use super::{Capabilities, ConnectMode, Connection, Files, MountTarget, MountTargets, Redundancy, Request, Setting, SharedFilesystem, Snapshot, Tls};
 use crate::export::{Export, Locality, Network, Transport, Version};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(crate) const PROVIDER: Provider = Provider::Google;
-
 const SHARE: &str = "share";
-
-const CAPABILITIES: Capabilities = Capabilities {
-    mount_targets: MountTargets::Included,
-    needed: &[SettingName::Capacity, SettingName::Network],
-    fixed: &[SettingName::Redundancy, SettingName::Tier, SettingName::Network],
-    changeable: &[SettingName::Capacity, SettingName::Iops],
-};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -44,10 +33,7 @@ pub struct FilestoreSnapshot(model::Snapshot);
 
 // --- [FILESYSTEMS]
 
-#[async_trait]
 impl Natives<FilestoreInstance> for Project {
-    type Endpoint = ();
-
     fn rows(&self, (): (), _: Option<Lookup<'_>>) -> BoxStream<'_, Result<FilestoreInstance, ProviderError>> { instances(self).map_ok(FilestoreInstance).boxed() }
 
     async fn fetch(&self, (): (), id: &str) -> Result<Option<FilestoreInstance>, ProviderError> {
@@ -64,14 +50,19 @@ impl Natives<FilestoreInstance> for Project {
     async fn erase<T: Sync>(&self, (): (), found: &Observation<T>, _: Uuid) -> Result<Operation, ProviderError> { DeleteInstanceRequest::new().set_name(&found.identity.id).submit(self).await }
 }
 
-#[async_trait]
 impl Kind<Project> for SharedFilesystem {
     type Native = FilestoreInstance;
 
-    const ENDPOINT: () = ();
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
+    fn guarantees() -> Guarantees { Guarantees { idempotency: Idempotency::Name, .. } }
 
-    fn capabilities() -> Capabilities { CAPABILITIES }
+    fn capabilities() -> Capabilities {
+        Capabilities {
+            mount_targets: MountTargets::Included,
+            needed: &[Setting::Capacity, Setting::Network],
+            fixed: &[Setting::Redundancy, Setting::Tier, Setting::Network],
+            changeable: &[Setting::Capacity, Setting::Iops],
+        }
+    }
 
     fn observe(_: &Project, FilestoreInstance(native): FilestoreInstance, (): &()) -> Result<Observation<Self>, ProviderError> {
         let location = location_of(&native.name).ok_or_else(|| ProviderError::incomplete(PROVIDER, &native.name))?;
@@ -111,13 +102,11 @@ impl Kind<Project> for SharedFilesystem {
         Ok(Observation { location, revision, ..Observation::new(native.name, immutable, Owner::among(&native.labels), condition, observed) })
     }
 
-    fn check(_: &Project, request: &Request<'_>) -> Result<(), ProviderError> { request.check(PROVIDER, CAPABILITIES) }
-
     fn id(project: &Project, request: &Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> {
         Ok(Some(format!("{}/instances/{}", parent(project, request.redundancy)?, instance_id(owner))))
     }
 
-    async fn create(project: &Project, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(project: &Project, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let (parent, id) = (parent(project, request.redundancy)?, instance_id(owner));
         let network = request.connection.map(|Connection { network, mode, range }| {
             let mode = match mode {
@@ -128,7 +117,7 @@ impl Kind<Project> for SharedFilesystem {
         });
         let capacity = request.capacity.map(|capacity| PROVIDER.gibibytes::<i64>(capacity)).transpose()?;
         let native = Instance::new()
-            .set_tier(tier_of(request.redundancy, request.tier))
+            .set_tier(tier_of(&request.filesystem(None)))
             .set_protocol(instance::FileProtocol::NfsV41)
             .set_labels([(Owner::KEY, owner.to_string())])
             .set_file_shares([capacity.into_iter().fold(FileShareConfig::new().set_name(SHARE), FileShareConfig::set_capacity_gb)])
@@ -144,10 +133,10 @@ impl Kind<Project> for SharedFilesystem {
         update(project, Instance::new().set_name(native.name).set_etag(native.etag).set_labels(labels), ["labels"]).await
     }
 
-    async fn apply(project: &Project, filesystem: &Observation<Self>, desired: &Request<'_>, _: Uuid) -> Result<Operation, ProviderError> {
-        let changes = filesystem.observed.changes(*desired, CAPABILITIES).collect::<Vec<_>>();
-        let capacity = changes.iter().find_map(|(change, _)| if let Setting::Capacity(bytes) = change { Some(PROVIDER.gibibytes::<i64>(*bytes)) } else { None }).transpose()?;
-        let iops = changes.iter().find_map(|(change, _)| if let Setting::Iops(iops) = change { Some(performance(*iops)) } else { None });
+    async fn apply(project: &Project, filesystem: &Observation<Self>, desired: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
+        let Self { capacity, iops, .. } = desired.filesystem(Some(&filesystem.observed));
+        let capacity = capacity.filter(|_| capacity != filesystem.observed.capacity).map(|bytes| PROVIDER.gibibytes::<i64>(bytes)).transpose()?;
+        let iops = iops.filter(|_| iops != filesystem.observed.iops).map(performance);
         let FilestoreInstance(native) = Self::current(project, filesystem).await?;
         let fields = [capacity.map(|_| "file_shares"), iops.as_ref().map(|_| "performance_config")];
         let shares = native.file_shares.into_iter().map(|share| capacity.into_iter().fold(share, FileShareConfig::set_capacity_gb));
@@ -158,18 +147,18 @@ impl Kind<Project> for SharedFilesystem {
 
 fn instance_id(owner: Uuid) -> String { Owner::name("filesystem", owner) }
 
-pub(crate) fn tier_of(redundancy: Redundancy, declared: Option<&str>) -> instance::Tier {
-    let usual = match redundancy {
-        Redundancy::Regional => instance::Tier::Regional,
-        Redundancy::Zonal => instance::Tier::Zonal,
+pub(crate) fn tier_of(filesystem: &SharedFilesystem) -> instance::Tier {
+    let usual = match filesystem.redundancy {
+        Some(Redundancy::Zonal) => instance::Tier::Zonal,
+        Some(Redundancy::Regional) | None => instance::Tier::Regional,
     };
-    declared.map_or(usual, instance::Tier::from)
+    filesystem.tier.as_deref().map_or(usual, instance::Tier::from)
 }
 
 fn parent(project: &Project, redundancy: Redundancy) -> Result<String, ProviderError> {
     let location = match redundancy {
         Redundancy::Regional => project.region()?,
-        Redundancy::Zonal => project.location.zone.as_deref().ok_or_else(|| PROVIDER.refuse("a zonal Filestore instance", "it needs a zone"))?,
+        Redundancy::Zonal => project.zone()?,
     };
     Ok(format!("projects/{}/locations/{location}", project.id))
 }
@@ -209,7 +198,7 @@ fn timestamp(at: google_cloud_wkt::Timestamp) -> Option<Timestamp> { Timestamp::
 
 #[async_trait]
 impl Supplier<MountTarget> for Project {
-    fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name } }
+    fn guarantees(&self) -> Guarantees { Guarantees { .. } }
 
     fn list(&self) -> Discovery<'_, MountTarget> { stream::empty().boxed() }
 }
@@ -218,10 +207,7 @@ impl Files for Project {}
 
 // --- [SNAPSHOTS]
 
-#[async_trait]
 impl Natives<FilestoreSnapshot> for Project {
-    type Endpoint = ();
-
     fn rows(&self, (): (), _: Option<Lookup<'_>>) -> BoxStream<'_, Result<FilestoreSnapshot, ProviderError>> {
         let mountable = instances(self).try_filter(|native| ready(native.protocol == instance::FileProtocol::NfsV41));
         mountable.map_ok(|native| snapshots(self, native.name)).try_flatten().map_ok(FilestoreSnapshot).boxed()
@@ -235,12 +221,10 @@ impl Natives<FilestoreSnapshot> for Project {
     async fn erase<T: Sync>(&self, (): (), found: &Observation<T>, _: Uuid) -> Result<Operation, ProviderError> { DeleteSnapshotRequest::new().set_name(&found.identity.id).submit(self).await }
 }
 
-#[async_trait]
 impl Kind<Project> for Snapshot {
     type Native = FilestoreSnapshot;
 
-    const ENDPOINT: () = ();
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
+    fn guarantees() -> Guarantees { Guarantees { idempotency: Idempotency::Name, .. } }
 
     fn observe(_: &Project, FilestoreSnapshot(native): FilestoreSnapshot, (): &()) -> Result<Observation<Self>, ProviderError> {
         let missing = || ProviderError::incomplete(PROVIDER, &native.name);
@@ -260,7 +244,7 @@ impl Kind<Project> for Snapshot {
         Ok(Some(format!("{}/snapshots/{}", filesystem.identity.id, snapshot_id(owner))))
     }
 
-    async fn create(project: &Project, filesystem: &Observation<SharedFilesystem>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(project: &Project, filesystem: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let (parent, id) = (&filesystem.identity.id, snapshot_id(owner));
         let native = model::Snapshot::new().set_labels([(Owner::KEY, owner.to_string())]);
         let operation = CreateSnapshotRequest::new().set_parent(parent).set_snapshot_id(&id).set_snapshot(native).submit(project).await?;

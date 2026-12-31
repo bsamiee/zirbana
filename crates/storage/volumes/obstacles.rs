@@ -9,7 +9,6 @@ use uuid::Uuid;
 use zirbana_machine::facts::Distribution;
 use zirbana_machine::packages::PackageManager;
 use zirbana_machine::{Machine, MachineError};
-use zirbana_terminal::process::ExitStatus;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -53,7 +52,7 @@ pub enum Obstacle {
 
 pub(crate) async fn unmet<const CHECKS: usize>(root: &Machine, checks: [(&str, Obstacle); CHECKS]) -> Result<Vec<Obstacle>, MachineError> {
     let outputs = root.batch(checks.each_ref().map(|(command, _)| *command)).await?;
-    Ok(iter::zip(checks, outputs).filter(|(_, output)| output.status != ExitStatus::Exited(0)).map(|((_, obstacle), _)| obstacle).collect())
+    Ok(iter::zip(checks, outputs).filter(|(_, output)| output.is_err()).map(|((_, obstacle), _)| obstacle).collect())
 }
 
 pub(crate) async fn offered(machine: &Machine, name: fn(PackageManager) -> &'static str) -> Result<Result<(String, String), Obstacle>, MachineError> {

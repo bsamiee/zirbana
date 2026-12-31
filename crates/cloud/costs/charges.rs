@@ -1,9 +1,9 @@
 use core::fmt::{self, Debug};
-use core::{iter::Sum, ops::Range};
+use core::ops::Range;
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
-use futures::{StreamExt, future::join_all, stream::BoxStream};
+use futures::{StreamExt, future::join4, stream::BoxStream};
 use itertools::Itertools;
 use jiff::{Timestamp, civil::Date};
 use rust_decimal::Decimal;
@@ -29,14 +29,27 @@ mod hostinger;
 
 #[async_trait]
 pub trait Billing: Debug + Send + Sync {
-    fn parts(&self, period: Range<Date>, at: Timestamp) -> Vec<BoxStream<'_, Result<Statement, ProviderError>>>;
+    fn charges(&self, period: Range<Date>, at: Timestamp) -> BoxStream<'_, Result<Charge, ProviderError>>;
+
+    async fn billing_account_id(&self) -> Result<Option<String>, ProviderError> { Ok(None) }
+
+    async fn balances(&self) -> Result<Vec<Balance>, ProviderError> { Ok(Vec::new()) }
+
+    async fn subscriptions(&self) -> Result<Vec<Subscription>, ProviderError> { Ok(Vec::new()) }
 
     async fn statement(&self, period: Range<Date>, at: Timestamp) -> Statement {
-        let reads = Some(period.clone()).filter(|period| !period.is_empty()).map_or_default(|period| self.parts(period, at));
-        let parts = join_all(reads.into_iter().map(StreamExt::collect::<Vec<_>>)).await.into_iter().flatten();
-        let whole = parts.map(|part| part.unwrap_or_else(|failure| Statement { gaps: [Gap::from(&failure)].into(), .. })).sum::<Statement>();
-        let charges = whole.charges.into_iter().filter(|charge| period.contains(&charge.period_start)).sorted_by_key(|charge| charge.period_start);
-        Statement { charges: charges.collect(), ..whole }
+        let charges = self.charges(period, at).collect::<Vec<_>>();
+        let (account, balances, subscriptions, charges) = join4(self.billing_account_id(), self.balances(), self.subscriptions(), charges).await;
+        let (charges, missing): (Vec<_>, Vec<_>) = charges.into_iter().partition_result();
+        let unread = [account.as_ref().err(), balances.as_ref().err(), subscriptions.as_ref().err()].into_iter().flatten();
+        let gaps = unread.chain(&missing).map(Gap::from).collect();
+        Statement {
+            billing_account_ids: charges.iter().filter_map(|charge| charge.billing_account_id.clone()).chain(account.ok().flatten()).collect(),
+            charges: charges.into_iter().sorted_by_key(|charge| charge.period_start).collect(),
+            balances: balances.unwrap_or_default(),
+            subscriptions: subscriptions.unwrap_or_default(),
+            gaps,
+        }
     }
 }
 
@@ -47,39 +60,19 @@ pub trait Billing: Debug + Send + Sync {
 pub struct Statement {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     #[schemars(description = "Accounts that pay the charges. A Google Cloud project has several after it moved between them.")]
-    pub billing_account_ids: BTreeSet<String> = BTreeSet::new(),
-    pub charges: Vec<Charge> = Vec::new(),
+    pub billing_account_ids: BTreeSet<String>,
+    pub charges: Vec<Charge>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub balances: Vec<Balance> = Vec::new(),
+    pub balances: Vec<Balance>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub subscriptions: Vec<Subscription> = Vec::new(),
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub project_billing: Option<ProjectBilling> = None,
+    pub subscriptions: Vec<Subscription>,
     #[schemars(description = "Charges that nobody reports, and reads that failed.")]
-    pub gaps: BTreeSet<Gap> = BTreeSet::new(),
-}
-
-impl From<Charge> for Statement {
-    fn from(charge: Charge) -> Self { Self { charges: vec![charge], .. } }
-}
-
-impl Sum for Statement {
-    fn sum<I: Iterator<Item = Self>>(parts: I) -> Self {
-        parts.fold(Self { .. }, |mut whole, part| {
-            whole.billing_account_ids.extend(part.billing_account_ids);
-            whole.charges.extend(part.charges);
-            whole.balances.extend(part.balances);
-            whole.subscriptions.extend(part.subscriptions);
-            whole.gaps.extend(part.gaps);
-            Self { project_billing: whole.project_billing.or(part.project_billing), ..whole }
-        })
-    }
+    pub gaps: BTreeSet<Gap>,
 }
 
 impl fmt::Display for Statement {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let accounts = self.billing_account_ids.iter().map(|account| format!("account {account}"));
-        writeln!(out, "{}", accounts.chain(self.project_billing.iter().map(ToString::to_string)).format(" · "))?;
+        writeln!(out, "{}", self.billing_account_ids.iter().format_with(" · ", |account, write| write(&format_args!("account {account}"))))?;
         self.balances.iter().try_for_each(|balance| writeln!(out, "    {balance}"))?;
         self.subscriptions.iter().try_for_each(|subscription| writeln!(out, "    subscription · {subscription}"))?;
         self.charges.iter().try_for_each(|charge| writeln!(out, "    {charge}"))?;
@@ -109,6 +102,8 @@ pub struct Charge {
     #[schemars(with = "String")]
     pub billed_cost: Decimal,
     pub billing_currency: Currency,
+    #[schemars(description = "Account that pays, where the charge itself names one.")]
+    pub billing_account_id: Option<String> = None,
     #[serde(rename = "consumedQuantity")]
     #[schemars(with = "Option<String>")]
     pub quantity: Option<Decimal> = None,
@@ -149,14 +144,6 @@ pub struct Balance {
     pub billing_currency: Currency,
     #[schemars(with = "String")]
     pub reported: Timestamp,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
-#[display("project {project_id} · billing {}", if *billing_enabled { "enabled" } else { "disabled" })]
-pub struct ProjectBilling {
-    pub project_id: String,
-    pub billing_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

@@ -1,10 +1,7 @@
-use core::mem;
-use std::sync::Arc;
-
 use itertools::Itertools;
 use rmcp::handler::server::tool::{ToolCallContext, ToolRoute, ToolRouter};
 use rmcp::model::{JsonObject, Tool, ToolAnnotations};
-use schemars::{JsonSchema, Schema};
+use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use zirbana_deployment::host::{Host, Run};
 use zirbana_deployment::requests::{self, Effect, Invocation, Kind, Operation, OperationResult, Request, Visitor};
@@ -67,12 +64,7 @@ fn tool<O: Operation>() -> Tool {
         .destructive(matches!(O::EFFECT, Effect::Replace | Effect::Run))
         .idempotent(!matches!(O::EFFECT, Effect::Create | Effect::Run))
         .open_world(true);
-    let mut tool =
-        Tool::new_with_raw(O::ID, Some(O::ABOUT.into()), JsonObject::new()).with_input_schema::<Request<O>>().with_output_schema::<OperationResult<O::Output>>().with_annotations(annotations);
-    let mut schema = Schema::from(Arc::unwrap_or_clone(tool.input_schema));
-    Request::<O>::describe(&mut schema);
-    tool.input_schema = Arc::new(mem::take(schema.ensure_object()));
-    tool
+    Tool::new_with_raw(O::ID, Some(O::ABOUT.into()), JsonObject::new()).with_input_schema::<Request<O>>().with_output_schema::<OperationResult<O::Output>>().with_annotations(annotations)
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------

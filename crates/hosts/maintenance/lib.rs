@@ -1,4 +1,4 @@
-#![feature(array_try_map)]
+#![feature(array_try_map, default_field_values)]
 
 // --- [MODULES] -------------------------------------------------------------------------
 

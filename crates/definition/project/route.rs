@@ -1,6 +1,7 @@
 use core::{fmt, iter, net::IpAddr, num::NonZero};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use http::uri::Scheme;
 use ipnet::IpNet;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
@@ -9,12 +10,14 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use serde_untagged::UntaggedEnumVisitor;
 
 use crate::decoding::{Either, OneOrMore};
-use crate::errors::prefixed;
+use crate::errors::{Site, grouped, prefixed};
+use crate::machine::Reach;
 use crate::names::{Email, Hostname, HttpsEndpoint, Name, RoutePath, VariableName, domain, text};
 use crate::provider::{DnsZone, ProviderName, cloudflare};
 use crate::quantities::Duration;
 use crate::reference::{Address, Id, Kind, ResourceOptions};
 use crate::schema::{Annotation, builder, record, words};
+use crate::values::View;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -45,7 +48,7 @@ pub struct Route {
 }
 
 impl Route {
-    pub(crate) const fn is_direct(&self) -> bool { matches!(self, Self { target: Target::Declared(_), visibility: Visibility::Public, edge: None, .. }) }
+    pub const fn is_direct(&self) -> bool { matches!(self, Self { target: Target::Declared(_), visibility: Visibility::Public, edge: None, .. }) }
 
     pub(crate) fn is_wildcard(&self) -> bool { self.subdomain.as_ref().is_some_and(|subdomain| subdomain.as_ref().starts_with('*')) }
 }
@@ -62,6 +65,8 @@ impl Addressed {
         let named = routes.into_iter().filter(|routed| routed.is_published()).map(|routed| (&routed.hostname, routed.route.visibility));
         named.into_grouping_map().min().into_iter().collect()
     }
+
+    pub fn publishes(&self, workload: &Address) -> bool { self.route.visibility == Visibility::Public && self.route.target.declared() == Some(workload) && self.hostname.wildcard_domain().is_none() }
 
     pub fn is_published(&self) -> bool { self.route.visibility == Visibility::Public || self.zone.managed().is_some() }
 
@@ -113,8 +118,6 @@ where Address: From<T>
 text! {
     Subdomain(named "a subdomain such as `api`, or `*` or `*.api` for every name one level below", &format!(r"\*|(?:\*\.)?{}", domain()), 253);
 }
-
-crate::Rewrite! { Subdomain }
 
 // --- [EDGE]
 
@@ -302,11 +305,66 @@ pub enum Issuance<'definition> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, thiserror::Error)]
-pub enum Unprovable {
+pub(crate) enum Unprovable {
     #[error("the authority asks one of the entrances over HTTP, and another one may hold the answer. State `dns`, or leave out `challenge`")]
     Entrances,
     #[error("an answer over HTTP proves one name and no wildcard. State `dns`, or leave out `challenge`")]
     Wildcard,
     #[error("the engine writes into no zone that could hold the proof. State one at its provider as `challenge`, and point `_acme-challenge` of the hostname to it")]
     Zone,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl<'document> View<'document> {
+    pub fn public_ingress(&self) -> Option<&'document Ingress> { self.environment.ingress.as_ref().filter(|_| self.routes().any(|routed| routed.route.is_direct())) }
+
+    pub fn reserved_ports(&self) -> impl Iterator<Item = ((Id<{ Kind::Machine }>, NonZero<u16>), Site)> {
+        let entrance = self.site().key("ingress");
+        let entered = self.public_ingress().into_iter().flat_map(|ingress| ingress.machines().cloned().cartesian_product(ingress.ports().filter_map(NonZero::new)));
+        let logins = self.environment.machines.iter().filter_map(|machine| {
+            let (field, login): (&[&str], _) = match machine.reach() {
+                Reach::Direct(_, login) => (&["capacity", "ssh", "port"], login),
+                Reach::Created(login) | Reach::Found(login) => (&["connection", "port"], login),
+                Reach::Priced => return None,
+            };
+            Some(((machine.id.clone(), login.port), Site::from(machine.declaration()).keys(field)))
+        });
+        entered.map(move |claim| (claim, entrance.clone())).chain(logins)
+    }
+
+    pub fn served_zones(&self) -> BTreeSet<&'document DnsZone> {
+        let answering = grouped::<_, _, BTreeSet<_>>(self.routes().map(|routed| (routed.zone.id(), [routed.is_published()])));
+        self.environment.zones().map(|(_, zone)| zone).filter(|zone| answering.get(zone.id()).is_none_or(|published| published.contains(&true))).collect()
+    }
+
+    pub fn issuance(&self, hostname: &Hostname) -> Option<Issuance<'_>> {
+        let mut public_first = self.routes().filter(|routed| routed.hostname == *hostname).sorted_by_key(|routed| routed.route.visibility);
+        public_first.find_map(|routed| self.environment.issuance(routed))?.ok()
+    }
+
+    pub fn scheme(&self, Addressed { hostname, route, .. }: &Addressed) -> Option<Scheme> {
+        match (route, self.issuance(hostname)) {
+            (Route { visibility: Visibility::Private, .. } | Route { edge: Some(_), .. }, _) | (_, Some(Issuance::Http(_) | Issuance::Dns(..))) => Some(Scheme::HTTPS),
+            (_, Some(Issuance::Private) | None) => self.environment.ingress.as_ref().is_none_or(|ingress| !ingress.is_clustered()).then_some(Scheme::HTTP),
+        }
+    }
+
+    pub fn url(&self, routed: &Addressed) -> Result<String, String> {
+        let Addressed { hostname, route, .. } = routed;
+        let port = prefixed(":", (route.visibility == Visibility::Private).then_some(Ingress::PRIVATE_HTTPS_PORT));
+        let scheme = self.scheme(routed).ok_or_else(|| {
+            format!("needs the URL of `{hostname}`, where only gateways of a cluster answer. Their listeners alone say whether that is HTTPS, and the `host` of its route has the name alone")
+        })?;
+        Ok(format!("{scheme}://{hostname}{port}"))
+    }
+
+    pub fn public_url(&self, workload: &Address) -> Result<String, String> {
+        let urls = self.routes().filter(|routed| routed.publishes(workload)).map(|routed| Ok(format!("{}{}", self.url(routed)?, prefixed("", routed.route.path.as_ref()))));
+        match urls.collect::<Result<Vec<_>, String>>()?.as_slice() {
+            [url] => Ok(url.clone()),
+            [] => Err(format!("needs the public URL of `{workload}`, which no public route with a name of its own reaches")),
+            several => Err(format!("needs one public URL of `{workload}`, which answers at {}. Each route has one of its own", several.join(" and "))),
+        }
+    }
 }

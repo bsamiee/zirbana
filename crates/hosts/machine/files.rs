@@ -8,6 +8,7 @@ use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
 
 use itertools::Itertools;
+use nix::errno::Errno;
 use rustix::process::geteuid;
 use secrecy::ExposeSecret;
 use sha2::{Digest, Sha256};
@@ -62,13 +63,12 @@ impl FileContent for [u8; 32] {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct File<T> {
     pub owner: Ownership,
-    pub is_own: bool,
     pub mode: u32,
     pub content: T,
 }
 
-impl<T> File<T> {
-    pub fn belongs_to(&self, owner: Option<&Owner>) -> bool { owner.map_or(self.is_own, |owner| self.owner.is(owner)) }
+impl File<[u8; 32]> {
+    pub fn is(&self, content: [u8; 32], mode: u32, owner: Option<&Owner>) -> bool { self.content == content && self.mode == mode && self.owner.is(owner) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,7 +80,7 @@ pub enum Node<T> {
 }
 
 impl<T> Node<T> {
-    fn into_file(self) -> io::Result<Option<File<T>>> {
+    pub(crate) fn into_file(self) -> io::Result<Option<File<T>>> {
         match self {
             Self::File(file) => Ok(Some(file)),
             Self::Folder => Err(ErrorKind::IsADirectory.into()),
@@ -98,7 +98,7 @@ impl<T: FileContent> Node<T> {
         let node = match target {
             None => None,
             Some(metadata) if metadata.is_file() || is_null_device(&metadata)? =>
-                Some(Self::File(File { owner: Ownership::read(&metadata)?, is_own: metadata.uid() == own, mode: metadata.mode() & 0o7777, content: T::read(path)? })),
+                Some(Self::File(File { owner: Ownership::read(&metadata, own)?, mode: metadata.mode() & 0o7777, content: T::read(path)? })),
             Some(metadata) if metadata.is_dir() => Some(Self::Folder),
             Some(_) => Some(Self::Other),
         };
@@ -113,8 +113,8 @@ impl<T: FileContent> Node<T> {
             b"file" => {
                 let [mode, user, user_name, group, group_name, login_group, own] = str::from_utf8(status)?.split(':').collect_array().ok_or("expected mode, user and group")?;
                 let (user_name, group_name) = (user_name.to_owned(), group_name.to_owned());
-                let owner = Ownership { user: user.parse()?, user_name, group: group.parse()?, group_name, login_group: login_group.parse()? };
-                Ok(Some(Self::File(File { owner, is_own: user == own, mode: u32::from_str_radix(mode, 8)? & 0o7777, content: T::decode(content)? })))
+                let owner = Ownership { user: user.parse()?, user_name, group: group.parse()?, group_name, login_group: login_group.parse()?, is_own: user == own };
+                Ok(Some(Self::File(File { owner, mode: u32::from_str_radix(mode, 8)? & 0o7777, content: T::decode(content)? })))
             }
             b"folder" => Ok(Some(Self::Folder)),
             b"other" => Ok(Some(Self::Other)),
@@ -127,11 +127,9 @@ impl<T: FileContent> Node<T> {
 impl Node<Vec<u8>> {
     fn into_content(self) -> io::Result<Content> {
         match self {
+            Self::File(File { owner, mode, content }) => Ok(Content::File { source: Source::Bytes(content.into()), mode, owner: Some(owner.into()) }),
             Self::Link { target, .. } => Ok(Content::Link(target)),
-            node => {
-                let content = |File { owner, mode, content, .. }: File<Vec<u8>>| Content::File { source: Source::Bytes(content.into()), mode, owner: Some(owner.into()) };
-                Ok(node.into_file()?.map_or(Content::Absent, content))
-            }
+            unplaceable @ (Self::Folder | Self::Other) => unplaceable.into_file().map(|_| Content::Absent),
         }
     }
 }
@@ -139,69 +137,10 @@ impl Node<Vec<u8>> {
 impl Node<[u8; 32]> {
     pub fn matches(&self, content: &Content) -> bool {
         match (self, content) {
-            (Self::File(file), Content::File { source: Source::Bytes(bytes), mode, owner }) =>
-                file.mode == *mode && file.belongs_to(owner.as_ref()) && file.content == Sha256::digest(bytes.expose_secret()).0,
+            (Self::File(file), Content::File { source: Source::Bytes(bytes), mode, owner }) => file.is(Sha256::digest(bytes.expose_secret()).0, *mode, owner.as_ref()),
             (Self::Link { target, .. }, Content::Link(desired)) => target == desired,
             (Self::File(_) | Self::Folder | Self::Link { .. } | Self::Other, Content::Absent | Content::File { .. } | Content::Link(_) | Content::Copy(_)) => false,
         }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Entry {
-    File(Vec<u8>),
-    Link(PathBuf),
-}
-
-#[derive(Debug, Clone)]
-struct Selection {
-    paths: Vec<PathBuf>,
-    prefix: Option<String>,
-}
-
-impl Selection {
-    fn read<T: FileContent>(&self, own: u32) -> io::Result<BTreeMap<PathBuf, Node<T>>> {
-        let paths = match &self.prefix {
-            None => self.paths.clone(),
-            Some(prefix) => {
-                let entries = self.paths.iter().map(|folder| existing(fs_err::read_dir(folder))).flatten_ok().flatten_ok().map(Result::flatten);
-                let is_selected = |entry: &fs_err::DirEntry| entry.file_name().as_encoded_bytes().starts_with(prefix.as_bytes());
-                entries.filter_ok(is_selected).map_ok(|entry| entry.path()).collect::<io::Result<Vec<_>>>()?
-            }
-        };
-        paths.into_iter().map(|path| existing(Node::read(&path, own)).map(|node| node.flatten().map(|node| (path, node)))).filter_map(Result::transpose).collect()
-    }
-}
-
-struct Order<'batch> {
-    kind: &'static str,
-    path: &'batch Path,
-    outer: Option<&'batch Path> = None,
-    mode: u32 = 0,
-    owner: Option<&'batch Owner> = None,
-    detail: OsString = OsString::new(),
-    source: Option<(&'batch Source, u64)> = None,
-}
-
-impl<'batch> Order<'batch> {
-    fn new(Step { path, outer, content, .. }: &'batch Step) -> io::Result<Self> {
-        let outer = outer.as_deref();
-        Ok(match content {
-            Content::Absent => Self { kind: "absent", path, outer, .. },
-            Content::File { source, mode, owner } => {
-                let length = source.length()?;
-                Self { kind: "file", path, outer, mode: *mode, owner: owner.as_ref(), detail: length.to_string().into(), source: Some((source, length)) }
-            }
-            Content::Link(target) => Self { kind: "link", path, outer, detail: target.into(), .. },
-            Content::Copy(source) => Self { kind: "copy", path, outer, detail: source.into(), .. },
-        })
-    }
-
-    fn words(&self) -> io::Result<Vec<u8>> {
-        let outer = self.outer.map_or(OsStr::new(""), Path::as_os_str);
-        let mode = format!("{:o}", self.mode & 0o7777);
-        let owner = self.owner.map_or_default(Owner::to_string);
-        quoted([OsStr::new(self.kind), self.path.as_os_str(), outer, OsStr::new(&mode), OsStr::new(&owner), self.detail.as_os_str()])
     }
 }
 
@@ -222,56 +161,50 @@ pub fn assignments(bytes: &[u8]) -> io::Result<BTreeMap<String, String>> {
 }
 
 impl Machine {
-    pub async fn read(&self, path: &Path) -> Result<Option<Vec<u8>>, MachineError> { Ok(self.contents([path]).await?.remove(path)) }
+    pub async fn read(&self, path: impl AsRef<Path>) -> Result<Option<Vec<u8>>, MachineError> { Ok(self.contents([path]).await?.into_values().next()) }
 
-    pub async fn contents<T: FileContent>(&self, paths: impl IntoIterator<Item = &Path>) -> Result<BTreeMap<PathBuf, T>, MachineError> {
-        let files = self.observe(paths).await?.into_iter().map(|(path, node)| match node.into_file() {
-            Ok(file) => Ok(file.map(|file| (path, file.content))),
-            Err(source) => Err(self.failed(format!("read `{}`", path.display()), Some(source.into()))),
-        });
+    pub async fn contents<T: FileContent>(&self, paths: impl IntoIterator<Item: AsRef<Path>>) -> Result<BTreeMap<PathBuf, T>, MachineError> {
+        let files = self.observe(paths).await?.into_iter().map(|(path, node)| Ok(self.content(&path, node)?.map(|content| (path, content))));
         files.filter_map(Result::transpose).collect()
     }
 
-    pub async fn read_folders(&self, folders: impl IntoIterator<Item = &Path>, prefix: &str) -> Result<BTreeMap<PathBuf, Entry>, MachineError> {
-        let nodes = self.nodes(Selection { paths: folders.into_iter().map(Path::to_owned).collect(), prefix: Some(prefix.to_owned()) }).await?;
-        let entries = nodes.into_iter().filter_map(|(path, node)| match node {
-            Node::File(file) => Some((path, Entry::File(file.content))),
-            Node::Link { target, .. } => Some((path, Entry::Link(target))),
-            Node::Folder | Node::Other => None,
-        });
-        Ok(entries.collect())
+    pub(crate) fn content<T>(&self, path: &Path, node: Node<T>) -> Result<Option<T>, MachineError> {
+        let file = node.into_file().map_err(|source| self.failed(format!("read `{}`", path.display()), Some(source.into())))?;
+        Ok(file.map(|file| file.content))
     }
 
-    pub async fn observe<T: FileContent>(&self, paths: impl IntoIterator<Item = &Path>) -> Result<BTreeMap<PathBuf, Node<T>>, MachineError> {
-        match paths.into_iter().map(Path::to_owned).collect::<Vec<_>>() {
-            paths if paths.is_empty() => Ok(BTreeMap::new()),
-            paths => self.nodes(Selection { paths, prefix: None }).await,
-        }
+    pub async fn read_folders(&self, folders: impl IntoIterator<Item: AsRef<Path>>, prefix: &str) -> Result<BTreeMap<PathBuf, Content>, MachineError> {
+        Ok(self.nodes(folders, Some(prefix)).await?.into_iter().filter_map(|(path, node)| Some((path, node.into_content().ok()?))).collect())
     }
+
+    pub async fn observe<T: FileContent>(&self, paths: impl IntoIterator<Item: AsRef<Path>>) -> Result<BTreeMap<PathBuf, Node<T>>, MachineError> { self.nodes(paths, None).await }
 
     pub async fn are_placed(&self, files: impl IntoIterator<Item = &(PathBuf, Content)>) -> Result<bool, MachineError> {
         let files = files.into_iter().collect::<Vec<_>>();
-        let nodes = self.observe::<[u8; 32]>(files.iter().map(|(path, _)| path.as_path())).await?;
+        let nodes = self.observe::<[u8; 32]>(files.iter().map(|(path, _)| path)).await?;
         Ok(files.iter().all(|(path, content)| nodes.get(path).map_or(matches!(content, Content::Absent), |node| node.matches(content))))
     }
 
-    async fn nodes<T: FileContent>(&self, selection: Selection) -> Result<BTreeMap<PathBuf, Node<T>>, MachineError> {
-        let own = (self.privilege == Privilege::Root).then_some(0);
+    pub(crate) async fn nodes<T: FileContent>(&self, paths: impl IntoIterator<Item: AsRef<Path>>, prefix: Option<&str>) -> Result<BTreeMap<PathBuf, Node<T>>, MachineError> {
+        let (paths, own) = (paths.into_iter().map(|path| path.as_ref().to_owned()).collect::<Vec<_>>(), (self.privilege == Privilege::Root).then_some(0));
+        if paths.is_empty() {
+            return Ok(BTreeMap::new());
+        }
         let observed = if self.is_local() {
-            let selection = selection.clone();
-            spawn_blocking(move || selection.read(own.unwrap_or_else(|| geteuid().as_raw()))).await.map_err(io::Error::from)?.map_err(MachineError::from)
+            let (paths, prefix) = (paths.clone(), prefix.map(str::to_owned));
+            spawn_blocking(move || read_nodes(paths, prefix.as_deref(), own.unwrap_or_else(|| geteuid().as_raw()))).await.map_err(io::Error::from)?.map_err(MachineError::from)
         } else {
-            self.with_privilege(Privilege::User).nodes_via_shell(&selection, own).await
+            self.with_privilege(Privilege::User).nodes_via_shell(&paths, prefix, own).await
         };
         match observed {
-            Err(denied) if self.privilege == Privilege::Root && denied.kind() == ErrorKind::PermissionDenied => self.nodes_via_shell(&selection, own).await,
+            Err(denied) if self.privilege == Privilege::Root && denied.kind() == ErrorKind::PermissionDenied => self.nodes_via_shell(&paths, prefix, own).await,
             observed => observed,
         }
     }
 
-    async fn nodes_via_shell<T: FileContent>(&self, Selection { paths, prefix }: &Selection, own: Option<u32>) -> Result<BTreeMap<PathBuf, Node<T>>, MachineError> {
+    async fn nodes_via_shell<T: FileContent>(&self, paths: &[PathBuf], prefix: Option<&str>, own: Option<u32>) -> Result<BTreeMap<PathBuf, Node<T>>, MachineError> {
         let own = own.map_or_default(|own| own.to_string());
-        let (list, prefix) = prefix.as_deref().map_or(("paths", ""), |prefix| ("folders", prefix));
+        let (list, prefix) = prefix.map_or(("paths", ""), |prefix| ("folders", prefix));
         let input = arguments(iter::chain([T::READER, &own, list, prefix].map(OsStr::new), paths.iter().map(|path| path.as_os_str())))?;
         let output = self.open(shell(concat!(include_str!("files/access.sh"), include_str!("files/observe.sh")))).await?.output(input.as_slice()).await?;
         let reply = self.answered("read files", output)?;
@@ -288,6 +221,18 @@ impl Machine {
     }
 }
 
+fn read_nodes<T: FileContent>(paths: Vec<PathBuf>, prefix: Option<&str>, own: u32) -> io::Result<BTreeMap<PathBuf, Node<T>>> {
+    let paths = match prefix {
+        None => paths,
+        Some(prefix) => {
+            let entries = paths.iter().map(|folder| existing(fs_err::read_dir(folder))).flatten_ok().flatten_ok().map(Result::flatten);
+            let is_selected = |entry: &fs_err::DirEntry| entry.file_name().as_encoded_bytes().starts_with(prefix.as_bytes());
+            entries.filter_ok(is_selected).map_ok(|entry| entry.path()).collect::<io::Result<Vec<_>>>()?
+        }
+    };
+    paths.into_iter().map(|path| existing(Node::read(&path, own)).map(|node| node.flatten().map(|node| (path, node)))).filter_map(Result::transpose).collect()
+}
+
 fn is_null_device(metadata: &Metadata) -> io::Result<bool> {
     let null = fs_err::metadata("/dev/null")?;
     Ok((metadata.dev(), metadata.ino()) == (null.dev(), null.ino()))
@@ -296,26 +241,44 @@ fn is_null_device(metadata: &Metadata) -> io::Result<bool> {
 // --- [WRITING]
 
 impl Machine {
-    pub async fn place(&self, placements: impl IntoIterator<Item: Into<Placement>>) -> Result<BTreeSet<PathBuf>, MachineError> {
+    pub async fn place(&self, files: impl IntoIterator<Item = (impl Into<PathBuf>, Content)>) -> Result<BTreeSet<PathBuf>, MachineError> {
         if self.is_this_process() {
-            let placements = placements.into_iter().map(Into::into).collect::<Vec<Placement>>();
-            return Ok(spawn_blocking(|| replacement::place(placements)).await.map_err(io::Error::from)??);
+            let files = files.into_iter().map(|(path, content)| (path.into(), content)).collect::<Vec<(PathBuf, Content)>>();
+            return Ok(spawn_blocking(|| replacement::place(files)).await.map_err(io::Error::from)??);
         }
-        let batch = Batch::new(placements, |relative| Ok(Path::new(".").join(relative)))?;
-        let changed = self.place_via_shell(&batch.steps.iter().map(Order::new).collect::<io::Result<Vec<_>>>()?).await?;
+        let batch = Batch::new(files)?;
+        let orders = batch.steps.iter().map(|Step { path, outer, content, .. }| {
+            let (kind, details, upload) = match content {
+                Content::Absent => ("absent", Vec::new(), None),
+                Content::Link(target) => ("link", vec![target.clone().into()], None),
+                Content::Copy(source) => ("copy", vec![source.clone().into()], None),
+                Content::File { source, mode, owner } => {
+                    let length = source.length()?;
+                    let details = [length.to_string(), format!("{:o}", mode & 0o7777), owner.as_ref().map_or_default(Owner::to_string)];
+                    ("file", details.map(OsString::from).into(), Some((path.as_path(), source, length)))
+                }
+            };
+            Ok::<_, io::Error>((order(kind, path, outer.as_deref(), &details)?, upload))
+        });
+        let (orders, uploads): (Vec<_>, Vec<_>) = orders.collect::<io::Result<Vec<_>>>()?.into_iter().unzip();
+        let changed = self.place_via_shell(&orders, uploads.into_iter().flatten()).await?;
         Ok(batch.placements(&changed))
     }
 
-    pub async fn configure<T>(&self, placements: impl IntoIterator<Item: Into<Placement>>, adoption: impl Future<Output = Result<T, MachineError>>) -> Result<(BTreeSet<PathBuf>, T), MachineError> {
-        let placements = placements.into_iter().map(Into::into).collect::<Vec<Placement>>();
-        let paths = placements.iter().map(|placement| placement.path.clone()).collect::<BTreeSet<_>>();
-        let mut nodes = self.observe::<Vec<u8>>(paths.iter().map(PathBuf::as_path)).await?;
+    pub async fn configure<T>(
+        &self,
+        files: impl IntoIterator<Item = (impl Into<PathBuf>, Content)>,
+        adoption: impl Future<Output = Result<T, MachineError>>,
+    ) -> Result<(BTreeSet<PathBuf>, T), MachineError> {
+        let files = files.into_iter().map(|(path, content)| (path.into(), content)).collect::<Vec<(PathBuf, Content)>>();
+        let paths = files.iter().map(|(path, _)| path.clone()).collect::<BTreeSet<_>>();
+        let mut nodes = self.observe::<Vec<u8>>(paths.iter()).await?;
         let former = paths.into_iter().map(|path| match nodes.remove(&path).map_or(Ok(Content::Absent), Node::into_content) {
             Ok(content) => Ok((path, content)),
             Err(source) => Err(self.failed(format!("replace `{}`", path.display()), Some(source.into()))),
         });
         let former = former.collect::<Result<Vec<_>, _>>()?;
-        let changed = self.place(placements).await?;
+        let changed = self.place(files).await?;
         match adoption.await {
             Ok(adopted) => Ok((changed, adopted)),
             Err(lost) if lost.is_connection_lost() => Err(lost),
@@ -333,12 +296,16 @@ impl Machine {
                 failure => self.failed(format!("install `{}`", path.display()), Some(failure.into())),
             });
         }
-        let path = Path::new(".").join(path).components().collect::<PathBuf>();
-        let source = format!("{} {}", hex::encode(download.sha256), download.url).into();
-        self.place_via_shell(&[Order { kind: "fetch", path: &path, mode: 0o755, detail: source, .. }]).await.map(drop)
+        let current = self.observe::<[u8; 32]>([path]).await?.remove(path);
+        if current.is_some_and(|node| matches!(node, Node::File(File { mode: 0o755, content, .. }) if content == download.sha256)) {
+            return Ok(());
+        }
+        let source = format!("{} {}", hex::encode(download.sha256), download.url);
+        let fetching = order("fetch", &Path::new(".").join(path).components().collect::<PathBuf>(), None, &[source.into(), "755".into()])?;
+        self.place_via_shell(&[fetching], []).await.map(drop)
     }
 
-    pub async fn remove_empty(&self, folders: impl IntoIterator<Item = &Path>) -> Result<(), MachineError> {
+    pub async fn remove_empty(&self, folders: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<(), MachineError> {
         const REMOVE: &str = r#"
             for folder do
                 reason=$(rmdir -- "$folder" 2>&1) && continue
@@ -350,20 +317,19 @@ impl Machine {
         self.answered("remove empty folders", output).map(drop)
     }
 
-    async fn place_via_shell(&self, orders: &[Order<'_>]) -> Result<BTreeSet<PathBuf>, MachineError> {
+    async fn place_via_shell<'source>(&self, orders: &[Vec<u8>], uploads: impl IntoIterator<Item = (&'source Path, &'source Source, u64)>) -> Result<BTreeSet<PathBuf>, MachineError> {
         const PLACE: &str = concat!(include_str!("files/access.sh"), include_str!("files/place.sh"));
         if orders.is_empty() {
             return Ok(BTreeSet::new());
         }
         let script = if self.is_local() { detached(PLACE) } else { shell(PLACE) };
         let batch = format!(".{:016x}", RandomState::new().hash_one(()));
-        let steps = orders.iter().map(Order::words).collect::<io::Result<Vec<_>>>()?;
-        let words = arguments(iter::chain([OsStr::new(&batch)], steps.iter().map(|words| OsStr::from_bytes(words))))?;
+        let words = arguments(iter::chain([OsStr::new(&batch)], orders.iter().map(|order| OsStr::from_bytes(order))))?;
         let process = self.open(script.args([words.len().to_string()])).await?;
         let (mut input, received) = duplex(1 << 16);
         let sending = async move {
             input.write_all(&words).await?;
-            for (path, (source, length)) in orders.iter().filter_map(|order| Some((order.path, order.source?))) {
+            for (path, source, length) in uploads {
                 let mut content: Box<dyn AsyncRead + Send + Unpin + '_> = match source {
                     Source::Bytes(bytes) => Box::new(bytes.expose_secret()),
                     Source::File(file) => Box::new(fs_err::tokio::File::open(file).await?),
@@ -386,20 +352,12 @@ impl Machine {
 
 impl Machine {
     fn answered(&self, operation: &str, output: CommandOutput) -> Result<Vec<u8>, MachineError> {
-        const FILE_ERRORS: [(&str, ErrorKind); 8] = [
-            ("Device or resource busy", ErrorKind::ResourceBusy),
-            ("Is a directory", ErrorKind::IsADirectory),
-            ("No space left on device", ErrorKind::StorageFull),
-            ("No such file or directory", ErrorKind::NotFound),
-            ("Not a directory", ErrorKind::NotADirectory),
-            ("Operation not permitted", ErrorKind::PermissionDenied),
-            ("Permission denied", ErrorKind::PermissionDenied),
-            ("Read-only file system", ErrorKind::ReadOnlyFilesystem),
-        ];
+        use Errno::{EACCES, EBUSY, EEXIST, EFBIG, EISDIR, EMLINK, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, EPERM, EROFS, ETXTBSY};
+        const OF_FILES: [Errno; 14] = [EACCES, EBUSY, EEXIST, EFBIG, EISDIR, EMLINK, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY, EPERM, EROFS, ETXTBSY];
         output.success(operation).map_err(|source| {
             let host = self.host().into_owned();
-            match source.diagnostic.lines().find_map(|line| FILE_ERRORS.into_iter().find(|(reason, _)| line.ends_with(reason))) {
-                Some((_, kind)) => io::Error::new(kind, format!("`{host}` could not {operation}: {}", source.diagnostic)).into(),
+            match source.diagnostic.lines().find_map(|line| OF_FILES.into_iter().find(|errno| line.ends_with(errno.desc()))) {
+                Some(errno) => io::Error::new(io::Error::from(errno).kind(), format!("`{host}` could not {operation}: {}", source.diagnostic)).into(),
                 None => MachineError::Command { host, source },
             }
         })
@@ -410,7 +368,12 @@ impl Machine {
 
 fn arguments<'word>(words: impl IntoIterator<Item = &'word OsStr>) -> io::Result<Vec<u8>> { Ok([b"{ set -- ".as_slice(), &quoted(words)?, b"\n}"].concat()) }
 
+fn order(kind: &str, path: &Path, outer: Option<&Path>, details: &[OsString]) -> io::Result<Vec<u8>> {
+    let outer = outer.map_or(OsStr::new(""), Path::as_os_str);
+    quoted(iter::chain([OsStr::new(kind), path.as_os_str(), outer], details.iter().map(OsString::as_os_str)))
+}
+
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use zirbana_filesystem::replacement::{Content, Placement, Source};
+pub use zirbana_filesystem::replacement::{Content, Source};
 pub use zirbana_filesystem::{Owner, Ownership};

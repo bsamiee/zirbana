@@ -1,12 +1,12 @@
 use core::iter;
 
-use http::{StatusCode, header::AUTHORIZATION};
+use http::StatusCode;
 use itertools::Itertools;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Call, Objects, array, at, json_reply, merged, page, text};
-use crate::proxy::{Reply, reply};
+use super::{Answered, Call, Objects, array, at, found, json_reply, merged, page, text};
+use crate::proxy::reply;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -19,120 +19,93 @@ impl Objects {
         let attributes = attributes.iter().map(|(attribute, value)| json!({ "name": attribute, "value": value })).collect_vec();
         let price = json!({ "currency": "USD", "unit": unit, "rate": rate, "monthly_cap": cap });
         let number = self.next_id();
-        self.insert(format!("catalog/{group}/{number:08}"), json!({ "sku": name, "display_name": name, "attributes": attributes, "prices": [price] }));
+        self.insert(&format!("catalog/{group}/{number:08}"), json!({ "sku": name, "display_name": name, "attributes": attributes, "prices": [price] }));
     }
 }
 
-pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
+pub(super) fn answer(objects: &mut Objects, call: &Call) -> Answered {
     let (method, path) = call.route();
     let path = path.get(1..).unwrap_or_default();
     let place = path.join("/");
-    let missing = || failed(StatusCode::NOT_FOUND, "The resource you were accessing could not be found.");
-    let team = call.headers.get(AUTHORIZATION).and_then(|login| login.to_str().ok()?.strip_prefix("Bearer ")).unwrap_or_default();
     match (method, path) {
-        ("GET", ["account"]) => json_reply(StatusCode::OK, &json!({ "account": { "status": "active", "team": { "uuid": team } } })),
-        _ if team != "token" => missing(),
-        ("GET", ["databases", kind @ "options"] | ["account", kind @ "resource_limits"]) if let Some(limits) = objects.template(kind) => json_reply(StatusCode::OK, limits),
+        ("GET", ["account"]) => Ok(found(&json!({ "account": { "status": "active", "team": { "uuid": call.token() } } }))),
+        _ if call.token() != "token" => Err(StatusCode::NOT_FOUND),
+        ("GET", ["databases", kind @ "options"] | ["account", kind @ "resource_limits"]) => objects.template(kind).map(found).ok_or(StatusCode::NOT_FOUND),
         ("GET", ["catalog", "product-groups", group, "skus"]) => {
-            let listed = objects.values(&format!("catalog/{group}")).chain(objects.template(group)).collect_vec();
-            let (shown, next) = page(call.parameter("page_token"), objects.page_size(100), listed.iter());
-            let following = next.map_or_else(|| json!({}), |next| json!({ "next_page_token": next.to_string() }));
-            let answer = merged(following, &json!({ "skus": shown }));
-            if listed.is_empty() { missing() } else { json_reply(StatusCode::OK, &answer) }
+            let listed = objects.values(&format!("catalog/{group}")).chain(objects.template(group).filter(|price| price["sku"].is_string())).collect_vec();
+            (!listed.is_empty()).ok_or(StatusCode::NOT_FOUND)?;
+            let (shown, next) = page(call.parameter("page_token"), objects.page_size(100), &listed);
+            Ok(found(&json!({ "skus": shown, "next_page_token": next })))
         }
-        ("POST", ["tags"]) => json_reply(StatusCode::CREATED, &json!({ "tag": call.body })),
-        ("POST", ["tags", tag, "resources"]) => {
-            array(&call.body, "/resources").iter().for_each(|named| tags_of(objects, named).into_iter().for_each(|tags| tags.push((*tag).into())));
-            reply(StatusCode::NO_CONTENT, "")
-        }
-        ("DELETE", ["tags", tag, "resources"]) => {
-            array(&call.body, "/resources").iter().for_each(|named| tags_of(objects, named).into_iter().for_each(|tags| tags.retain(|held| held.as_str() != Some(tag))));
-            reply(StatusCode::NO_CONTENT, "")
+        ("POST", ["tags"]) => Ok(json_reply(StatusCode::CREATED, &json!({ "tag": call.body }))),
+        ("POST" | "DELETE", ["tags", tag, "resources"]) => {
+            for named in array(&call.body, "/resources") {
+                let tags = tags_of(objects, named).ok_or(StatusCode::NOT_FOUND)?;
+                tags.retain(|held| *held != **tag);
+                tags.extend((method == "POST").then(|| json!(tag)));
+            }
+            Ok(reply(StatusCode::NO_CONTENT, ""))
         }
         ("DELETE", ["tags", tag]) => {
-            objects.resources.values_mut().filter_map(|held| held.get_mut("tags")?.as_array_mut()).for_each(|tags| tags.retain(|held| held.as_str() != Some(tag)));
-            reply(StatusCode::NO_CONTENT, "")
+            objects.resources.values_mut().filter_map(|held| held.get_mut("tags")?.as_array_mut()).for_each(|tags| tags.retain(|held| *held != **tag));
+            Ok(reply(StatusCode::NO_CONTENT, ""))
         }
-        ("POST", ["droplets", id, "actions"]) if text(&call.body, "/type") == "snapshot" => {
-            drop(create(objects, "snapshots", &json!({ "name": at(&call.body, "/name"), "resource_id": id, "resource_type": "droplet" })));
-            json_reply(StatusCode::CREATED, &json!({ "action": complete_action(objects) }))
-        }
-        ("POST", ["droplets", id, "actions"]) if let Some(status) = power(text(&call.body, "/type")) => {
-            let place = format!("droplets/{id}");
-            match objects.resources.get(&place).map(|droplet| droplet["locked"] == true) {
-                None => missing(),
-                Some(true) => failed(StatusCode::UNPROCESSABLE_ENTITY, "Droplet already has a pending event."),
-                Some(false) => {
-                    objects.edit(&place, &json!({ "status": status }));
-                    json_reply(StatusCode::CREATED, &json!({ "action": complete_action(objects) }))
-                }
-            }
-        }
-        ("POST", ["volumes", id, "actions"]) if text(&call.body, "/type") == "resize" => {
-            let is_grown = objects.edit(&format!("volumes/{id}"), &json!({ "size_gigabytes": at(&call.body, "/size_gigabytes") })).is_some();
-            is_grown.then(|| complete_action(objects)).map_or_else(missing, |action| json_reply(StatusCode::ACCEPTED, &json!({ "action": action })))
+        ("POST", [kind, id, "actions"]) => {
+            act(objects, kind, id, &call.body)?;
+            Ok(json_reply(StatusCode::CREATED, &json!({ "action": complete_action(objects) })))
         }
         ("POST", ["volumes", id, "snapshots"]) => {
+            objects.get(&format!("volumes/{id}")).ok_or(StatusCode::NOT_FOUND)?;
             let taken = merged(json!({ "resource_id": id, "resource_type": "volume" }), &call.body);
-            json_reply(StatusCode::CREATED, &json!({ "snapshot": create(objects, "snapshots", &taken) }))
+            Ok(json_reply(StatusCode::CREATED, &json!({ "snapshot": create(objects, "snapshots", &taken)? })))
         }
-        ("POST" | "DELETE", ["firewalls", id, "rules"]) => {
-            let held = objects.resources.get_mut(&format!("firewalls/{id}")).and_then(|firewall| firewall["inbound_rules"].as_array_mut());
-            let changed = array(&call.body, "/inbound_rules");
-            held.into_iter().for_each(|rules| if method == "POST" { rules.extend(changed.iter().cloned()) } else { remove_sources(rules, changed) });
-            reply(StatusCode::NO_CONTENT, "")
+        ("PUT", ["firewalls", _]) => {
+            objects.get(&place).ok_or(StatusCode::NOT_FOUND)?;
+            Ok(found(&json!({ "firewall": objects.create(&place, &call.body) })))
         }
         ("GET", ["databases", id, "ca"]) => {
-            let authority = objects.resources.get(&format!("databases/{id}")).and_then(|_| objects.template("ca"));
-            authority.map_or_else(missing, |authority| json_reply(StatusCode::OK, &json!({ "ca": authority })))
+            let authority = objects.get(&format!("databases/{id}")).and_then(|_| objects.get(&place).or_else(|| objects.template("ca")));
+            authority.map(|authority| found(&json!({ "ca": authority }))).ok_or(StatusCode::NOT_FOUND)
         }
-        ("PUT", ["databases", id, change @ ("resize" | "firewall")]) => {
-            let status = if *change == "resize" { StatusCode::ACCEPTED } else { StatusCode::NO_CONTENT };
-            objects.edit(&format!("databases/{id}"), &call.body).map_or_else(missing, |_| reply(status, ""))
+        ("POST", ["databases", id, "users", user, "reset_auth"]) => {
+            let (cluster, password) = (format!("databases/{id}"), format!("{user}-{}", objects.next_id()));
+            (*at(objects.get(&cluster).ok_or(StatusCode::NOT_FOUND)?, "/connection/user") == **user).ok_or(StatusCode::NOT_FOUND)?;
+            let login = json!({ "password": password });
+            objects.edit(&cluster, &json!({ "connection": login, "private_connection": login }));
+            Ok(found(&json!({ "user": { "name": user, "role": "primary", "password": password } })))
         }
-        ("POST", ["databases"]) if call.body.get("backup_restore").is_some_and(|copy| objects.values("databases").all(|held| held["name"] != copy["database_name"])) => missing(),
+        ("PUT", ["databases", id, "resize" | "firewall"]) => objects.edit(&format!("databases/{id}"), &call.body).map(|_| reply(StatusCode::NO_CONTENT, "")).ok_or(StatusCode::NOT_FOUND),
+        ("POST", ["databases"]) if call.body.get("backup_restore").is_some_and(|copy| objects.values("databases").all(|held| held["name"] != copy["database_name"])) => Err(StatusCode::NOT_FOUND),
         ("GET", ["databases", cluster, "pools"]) => {
             let pools = objects.values(&place).map(|pool| connected(objects, cluster, pool)).collect_vec();
-            json_reply(StatusCode::OK, &json!({ "pools": pools }))
+            Ok(found(&json!({ "pools": pools })))
         }
-        ("GET", ["databases", cluster, "pools", _]) => objects.get(&place).map_or_else(missing, |pool| json_reply(StatusCode::OK, &json!({ "pool": connected(objects, cluster, pool) }))),
+        ("GET", ["databases", cluster, "pools", _]) => objects.get(&place).map(|pool| found(&json!({ "pool": connected(objects, cluster, pool) }))).ok_or(StatusCode::NOT_FOUND),
         ("POST" | "PUT", ["databases", cluster, "pools", named @ ..]) => {
             let pool = format!("databases/{cluster}/pools/{}", named.first().copied().unwrap_or_else(|| text(&call.body, "/name")));
             let size = |pool: &Value| at(pool, "/size").as_u64().unwrap_or_default();
             let others = objects.rows(&format!("databases/{cluster}/pools")).filter(|(other, _)| **other != pool).map(|(_, other)| size(other)).sum::<u64>();
-            let connections = objects.template("pooledConnections").and_then(Value::as_u64).unwrap_or_default();
-            match (named.is_empty(), objects.get(&pool).is_some()) {
-                _ if others + size(&call.body) > connections => failed(StatusCode::UNPROCESSABLE_ENTITY, "the pools of a cluster share its connections"),
-                (true, true) => failed(StatusCode::UNPROCESSABLE_ENTITY, "it is already in use"),
-                (false, false) => missing(),
-                (true, false) => {
-                    objects.stock("pools", &pool, &call.body);
-                    let created = objects.get(&pool).map(|pool| connected(objects, cluster, pool));
-                    json_reply(StatusCode::CREATED, &json!({ "pool": created }))
-                }
-                (false, true) => {
-                    objects.edit(&pool, &call.body);
-                    reply(StatusCode::NO_CONTENT, "")
-                }
+            (Some(others + size(&call.body)) <= objects.template("pooledConnections").and_then(Value::as_u64)).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+            if !named.is_empty() {
+                return objects.edit(&pool, &call.body).map(|_| reply(StatusCode::NO_CONTENT, "")).ok_or(StatusCode::NOT_FOUND);
             }
+            objects.get(&pool).is_none().ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+            let created = objects.create(&pool, &call.body);
+            Ok(json_reply(StatusCode::CREATED, &json!({ "pool": connected(objects, cluster, &created) })))
         }
         ("POST", [.., collection]) => {
-            let is_taken = |(kind, field): &(&str, &str)| kind == collection && objects.values(&place).any(|held| Some(&held[*field]) == call.body.get(*field));
-            if UNIQUE.iter().any(is_taken) {
-                return failed(StatusCode::UNPROCESSABLE_ENTITY, "it is already in use");
-            }
-            let copied = objects.resources.get(&format!("snapshots/{}", text(&call.body, "/snapshot_id"))).map(|snapshot| json!({ "size_gigabytes": snapshot["min_disk_size"] }));
-            let inherited = match path {
-                ["vpcs", vpc, "subnets"] => json!({ "region": objects.get(&format!("vpcs/{vpc}")).map(|vpc| &vpc["region"]) }),
-                _ => json!({}),
-            };
-            let made = create(objects, &place, &merged(merged(inherited, &normalize_dns_target(path, &call.body)), &copied.unwrap_or_else(|| json!({}))));
+            let parent = place.rsplit_once('/').map(|(parent, _)| objects.get(parent).ok_or(StatusCode::NOT_FOUND)).transpose()?;
+            let inherited = parent.filter(|_| *collection == "subnets").map_or_else(|| json!({}), |vpc| json!({ "region": vpc["region"] }));
+            let copied = objects.get(&format!("snapshots/{}", text(&call.body, "/snapshot_id"))).map(|snapshot| json!({ "size_gigabytes": snapshot["min_disk_size"] }));
+            let assign = |droplet: &Value| objects.get(&format!("droplets/{droplet}")).map(|server| json!({ "droplet": { "id": droplet }, "region": server["region"] }));
+            let assigned = call.body.get("droplet_id").map(|droplet| assign(droplet).ok_or(StatusCode::UNPROCESSABLE_ENTITY)).transpose()?;
+            let made = create(objects, &place, &copied.iter().chain(&assigned).fold(merged(inherited, &normalize_dns_target(path, &call.body)), merged))?;
             let started = (*collection == "droplets").then(|| complete_action(objects));
-            json_reply(StatusCode::CREATED, &json!({ (singular(collection)): made, "links": { "actions": started.as_slice() } }))
+            Ok(json_reply(StatusCode::CREATED, &json!({ (singular(collection)): made, "links": { "actions": started.as_slice() } })))
         }
         ("GET" | "PUT" | "PATCH", [.., collection, _]) if path.len() % 2 == 0 => {
-            let found = if method == "GET" { objects.resources.get(&place) } else { objects.edit(&place, &normalize_dns_target(path, &call.body)) };
-            found.map_or_else(missing, |held| json_reply(StatusCode::OK, &json!({ (singular(collection)): held })))
+            let held = if method == "GET" { objects.get(&place) } else { objects.edit(&place, &normalize_dns_target(path, &call.body)) };
+            held.map(|held| found(&json!({ (singular(collection)): held }))).ok_or(StatusCode::NOT_FOUND)
         }
         ("GET", [.., collection]) => {
             let is_asked = |held: &&Value| match *collection {
@@ -148,12 +121,13 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             let listed = objects.values(&place).filter(is_asked).collect_vec();
             let [page, size] = call.pagination(20);
             let kept = call.query.iter().filter(|(field, _)| *field != "page").format_with("", |(field, value), line| line(&format_args!("&{field}={value}")));
-            let links = if page * size < listed.len() { json!({ "pages": { "next": format!("https://api.digitalocean.com/v2/{place}?page={}{kept}", page + 1) } }) } else { json!({}) };
+            let next = (page * size < listed.len()).then(|| ("next".to_owned(), format!("https://api.digitalocean.com/v2/{place}?page={}{kept}", page + 1)));
+            let pages = next.into_iter().collect::<Value>();
             let rows = Some(listed.iter().skip((page - 1) * size).take(size).collect_vec()).filter(|rows| *collection != "databases" || !rows.is_empty());
-            json_reply(StatusCode::OK, &json!({ (*collection): rows, "links": links, "meta": { "total": listed.len() } }))
+            Ok(found(&json!({ (*collection): rows, "links": { "pages": pages }, "meta": { "total": listed.len() } })))
         }
-        ("DELETE", _) if objects.remove(&place).is_some() => reply(StatusCode::NO_CONTENT, ""),
-        _ => missing(),
+        ("DELETE", _) => objects.remove(&place).map(|_| reply(StatusCode::NO_CONTENT, "")).ok_or(StatusCode::NOT_FOUND),
+        _ => Err(StatusCode::NOT_FOUND),
     }
 }
 
@@ -163,21 +137,30 @@ fn connected(objects: &Objects, cluster: &str, pool: &Value) -> Value {
     merged(pool.clone(), &json!({ "connection": connection }))
 }
 
-fn power(action: &str) -> Option<&'static str> {
-    match action {
-        "power_on" => Some("active"),
-        "power_off" | "shutdown" => Some("off"),
+fn act(objects: &mut Objects, kind: &str, id: &str, action: &Value) -> Answered<()> {
+    let (place, droplet) = (format!("{kind}/{id}"), at(action, "/droplet_id"));
+    let (held, server) = (objects.get(&place).ok_or(StatusCode::NOT_FOUND)?, format!("droplets/{droplet}"));
+    let (is_off, is_reached, size) = (held["status"] == "off", objects.get(&server).is_some(), at(action, "/size"));
+    let next = match (kind, text(action, "/type")) {
+        _ if held["locked"] == true => None,
+        ("droplets", "power_on") => Some(json!({ "status": "active" })),
+        ("droplets", "power_off" | "shutdown") => Some(json!({ "status": "off" })),
+        ("droplets", "resize") if is_off && size.is_string() => Some(json!({ "size_slug": size, "size": { "slug": size } })),
+        ("droplets", "snapshot") => Some(json!({})),
+        ("volumes", "resize") if action["size_gigabytes"].as_u64() >= held["size_gigabytes"].as_u64() => Some(json!({ "size_gigabytes": action["size_gigabytes"] })),
+        ("volumes", "attach") if is_reached && array(held, "/droplet_ids").is_empty() => Some(json!({ "droplet_ids": [droplet] })),
+        ("volumes", "detach") if array(held, "/droplet_ids").contains(droplet) => Some(json!({ "droplet_ids": [] })),
+        ("reserved_ips" | "reserved_ipv6", "assign") if is_reached => Some(json!({ "droplet": { "id": droplet } })),
+        ("reserved_ips" | "reserved_ipv6", "unassign") if !held["droplet"].is_null() => Some(json!({ "droplet": null })),
         _ => None,
+    };
+    objects.edit(&place, &next.ok_or(StatusCode::UNPROCESSABLE_ENTITY)?);
+    if text(action, "/type") == "snapshot" {
+        create(objects, "snapshots", &json!({ "name": at(action, "/name"), "resource_id": id, "resource_type": "droplet" }))?;
     }
-}
-
-fn remove_sources(rules: &mut Vec<Value>, closed: &[Value]) {
-    for rule in &mut *rules {
-        let matching = closed.iter().filter(|other| other["protocol"] == rule["protocol"] && other["ports"] == rule["ports"]);
-        let sources = matching.flat_map(|other| array(other, "/sources/addresses")).collect_vec();
-        rule.pointer_mut("/sources/addresses").and_then(Value::as_array_mut).into_iter().for_each(|held| held.retain(|source| !sources.contains(&source)));
-    }
-    rules.retain(|rule| at(rule, "/sources/addresses").as_array().is_none_or(|sources| !sources.is_empty()));
+    let attached = objects.values("volumes").filter(|volume| array(volume, "/droplet_ids").contains(droplet)).map(|volume| volume["id"].clone()).collect::<Value>();
+    objects.edit(&server, &json!({ "volume_ids": attached }));
+    Ok(())
 }
 
 fn normalize_dns_target(path: &[&str], stated: &Value) -> Value {
@@ -188,42 +171,40 @@ fn normalize_dns_target(path: &[&str], stated: &Value) -> Value {
 
 fn singular(collection: &str) -> &str { collection.strip_suffix('s').unwrap_or(collection) }
 
-fn failed(status: StatusCode, message: &str) -> Reply { json_reply(status, &json!({ "id": status.canonical_reason(), "message": message })) }
-
 fn complete_action(objects: &mut Objects) -> Value {
     let id = objects.next_id();
-    let action = json!({ "id": id, "status": "completed" });
-    objects.insert(format!("actions/{id}"), action.clone());
-    action
+    objects.create(&format!("actions/{id}"), &json!({}))
 }
 
-fn create(objects: &mut Objects, collection: &str, stated: &Value) -> Value {
+fn create(objects: &mut Objects, collection: &str, stated: &Value) -> Answered<Value> {
     let kind = collection.rsplit('/').next().unwrap_or_default();
+    let is_taken = |(unique, field): &(&str, &str)| *unique == kind && objects.values(collection).any(|held| Some(&held[*field]) == stated.get(*field));
+    (!UNIQUE.iter().any(is_taken)).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
     let (number, published) = (objects.next_id(), objects.template(kind).cloned().unwrap_or_default());
     let named = |(field, value): (&String, &Value)| {
         let is_slug = |place: &str| value.is_string() && at(&published, place).is_string();
         let (stated, repeated) = (if is_slug(&format!("/{field}/slug")) { json!({ "slug": value }) } else { value.clone() }, format!("{field}_slug"));
         iter::once((field.clone(), stated)).chain(is_slug(&format!("/{repeated}")).then(|| (repeated, value.clone())))
     };
-    let stated = stated.as_object().into_iter().flatten().flat_map(named).collect::<Map<_, _>>();
-    let (field, id) = match kind {
-        "domains" => ("name", stated.get("name").cloned().unwrap_or_default()),
-        "reserved_ips" => ("ip", json!(format!("203.0.113.{number}"))),
-        _ if at(&published, "/id").is_number() => ("id", json!(number)),
-        _ => ("id", json!(Uuid::from_u128(number.into()).to_string())),
+    let stated = stated.as_object().into_iter().flatten().flat_map(named).collect::<Value>();
+    let name = match kind {
+        "domains" => text(&stated, "/name").to_owned(),
+        "reserved_ips" => format!("203.0.113.{number}"),
+        "reserved_ipv6" => format!("2409:40d0:f7:1017::{number:x}"),
+        _ if at(&published, "/id").is_number() => number.to_string(),
+        _ => Uuid::from_u128(number.into()).to_string(),
     };
-    let object = merged(merged(published, &stated.into()), &json!({ (field): id }));
-    let place = format!("{collection}/{}", id.as_str().map_or_else(|| id.to_string(), str::to_owned));
-    objects.insert(&place, object.clone());
+    let place = format!("{collection}/{name}");
+    let object = objects.create(&place, &stated);
     match kind {
         "domains" => {
             let servers = ["ns1", "ns2", "ns3"].map(|server| json!({ "data": format!("{server}.digitalocean.com") }));
-            servers.into_iter().chain([json!({ "type": "SOA", "data": null })]).for_each(|record| drop(create(objects, &format!("{place}/records"), &record)));
+            servers.into_iter().chain([json!({ "type": "SOA", "data": null })]).try_for_each(|record| create(objects, &format!("{place}/records"), &record).map(drop))?;
         }
-        "vpcs" => drop(create(objects, &format!("{place}/subnets"), &json!({ "name": "default", "ip_range": at(&object, "/ip_range"), "region": at(&object, "/region"), "default": true }))),
+        "vpcs" => drop(create(objects, &format!("{place}/subnets"), &json!({ "name": "default", "ip_range": at(&object, "/ip_range"), "region": at(&object, "/region"), "default": true }))?),
         _ => (),
     }
-    object
+    Ok(object)
 }
 
 fn tags_of<'held>(objects: &'held mut Objects, named: &Value) -> Option<&'held mut Vec<Value>> {

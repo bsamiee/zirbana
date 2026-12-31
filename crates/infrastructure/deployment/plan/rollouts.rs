@@ -1,7 +1,6 @@
 use core::fmt;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
 
 use itertools::{AllEqualValueError, EitherOrBoth, Itertools};
 use serde::{Deserialize, Serialize};
@@ -10,14 +9,14 @@ use zirbana::errors::{Refusal, Site, prefixed};
 use zirbana::names::Name;
 use zirbana::quantities::Duration;
 use zirbana::reference::{Address, ComputeTarget, Id, Kind, Segment};
-use zirbana_placement::{inventory::Evidence, resources::Run};
+use zirbana_placement::resources::Run;
 use zirbana_postgres::schema::catalog::Compatibility;
 use zirbana_provisioning::graph::Action;
-use zirbana_rollouts::copies::{Members, Place, Split, Version, Versions, Weight, Workload};
+use zirbana_rollouts::copies::{Member, Place, Split, Version, Versions, Weight, Workload};
 use zirbana_rollouts::rollout::{Bake, Limits, Strategy};
 
 use super::graph::Assignment;
-use super::inventory::{Findings, Inventory, demand};
+use super::inventory::{Findings, Inventory};
 use super::notes::Note;
 use crate::DeploymentError;
 use crate::host::each;
@@ -47,10 +46,9 @@ impl Rollout {
             Err(AllEqualValueError(None)) | Ok(Some(Version::Stable)) => Self::Unchanged,
             Ok(Some(Version::Candidate)) => Self::First { copies: programs.iter().map(|program| (program.name.clone(), program.workload.desired)).collect() },
             Ok(None) | Err(AllEqualValueError(Some(_))) => {
-                let fleet = programs.iter().map(|program| program.workload.clone()).collect_vec();
-                let steps = strategy.weights(&fleet).map(|weight| Step {
+                let steps = strategy.weights(programs.iter().map(|program| &program.workload)).into_iter().map(|weight| Step {
                     weight,
-                    copies: programs.iter().map(|program| (program.name.clone(), program.workload.outlook(Split::Both(weight)).0.into())).collect(),
+                    copies: programs.iter().map(|program| (program.name.clone(), program.workload.outlook(Split::Both(weight)).copies)).collect(),
                     undecided: undecided.get(&weight).copied(),
                 });
                 let interrupted = programs.iter().filter(|program| !program.contentions.is_empty()).map(|program| (program.name.clone(), program.contentions.clone()));
@@ -120,7 +118,7 @@ impl fmt::Display for Replacement {
 #[serde(rename_all = "camelCase")]
 pub struct Step {
     pub weight: Weight,
-    pub copies: BTreeMap<Name, VersionCopies>,
+    pub copies: BTreeMap<Name, Versions<usize>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub undecided: Option<Undecided>,
 }
@@ -128,19 +126,9 @@ pub struct Step {
 impl fmt::Display for Step {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { weight, copies, undecided } = self;
-        let copies = copies.iter().format_with(", ", |(process, VersionCopies { candidate, stable }), out| out(&format_args!("{process} {candidate} new and {stable} former")));
+        let copies = copies.iter().format_with(", ", |(process, Versions { candidate, stable }), out| out(&format_args!("{process} {candidate} new and {stable} former")));
         write!(out, "{weight}: {copies}{}", prefixed("\n    ", undecided.as_ref()))
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct VersionCopies {
-    pub candidate: usize,
-    pub stable: usize,
-}
-
-impl From<Versions<usize>> for VersionCopies {
-    fn from(Versions { candidate, stable }: Versions<usize>) -> Self { Self { candidate, stable } }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
@@ -201,7 +189,6 @@ struct Forecast<'plan> {
     assignment: &'plan Assignment<'plan>,
     inventory: &'plan Inventory,
     state: &'plan Snapshot,
-    evidence: Evidence,
 }
 
 impl<'plan> Forecast<'plan> {
@@ -212,11 +199,11 @@ impl<'plan> Forecast<'plan> {
         let programs = self.programs(app, &strategy)?;
         let (undecided, unread) = match self.undecided(app, &programs, &strategy).await {
             Ok(undecided) => (undecided, None),
-            Err(error) => (BTreeMap::new(), Some(Note::UnreadTraffic { app: app.into(), reason: Report::new(&error).to_string() })),
+            Err(error) => (BTreeMap::new(), Some(Note::UnreadTraffic { app: app.into(), reason: error.to_string() })),
         };
-        let compared = released.map_or_default(|released| released.schemas.as_slice()).iter().filter_map(|schema| {
-            let Some(Observed::Database(database)) = &self.inventory.observations.get(&schema.owner)?.observed else { return None };
-            Some((&schema.owner, database.compatibility.get(&schema.digest)?))
+        let compared = released.into_iter().flat_map(|released| &released.schemas).filter_map(|(owner, digest)| {
+            let Some(Observed::Database(database)) = &self.inventory.observations.get(owner)?.observed else { return None };
+            Some((owner, database.compatibility.get(digest)?))
         });
         let compared = compared.collect_vec();
         let conflicts = compared.iter().filter_map(|&(owner, compatibility)| Some((owner.clone(), SchemaConflict::of(compatibility)?)));
@@ -264,7 +251,7 @@ impl<'plan> Forecast<'plan> {
         let exclusive = replaced.filter(is_beside).map_or_default(|former| self.exclusive(&address, serving, former));
         let is_observed = |target: &ComputeTarget| target.try_as_machine_ref().is_none_or(|machine| self.inventory.machines.get(machine.name()).is_some_and(|machine| machine.host.is_some()));
         let is_placeable = replaced.is_some() && surge > 0 && exclusive.is_empty() && serving.on.0.keys().all(is_observed);
-        let beside = is_placeable.then(|| self.assignment.placement.surge(&address, surge, &self.evidence)).transpose()?.map(Option::unwrap_or_default);
+        let beside = is_placeable.then(|| self.assignment.placement.surge(&address, surge, None)).transpose()?.map(Option::unwrap_or_default);
         let standing = former.map_or_default(|former| {
             let replicas = self.state.replicas.get(&address);
             replicas.map_or_else(|| former.on.clone(), |replicas| replicas.present().map(|member| (member.on.clone(), member.copies.count())).collect())
@@ -272,12 +259,12 @@ impl<'plan> Forecast<'plan> {
         let places = serving.on.0.keys().chain(standing.0.keys()).collect::<BTreeSet<_>>().into_iter().map(|target| {
             let [desired, present] = [&serving.on, &standing].map(|copies| copies.on(target).map_or(0, NonZero::get));
             let room = if desired > 0 && exclusive.is_empty() { beside.as_ref().map(|beside| beside.on(target).map_or(0, NonZero::get)) } else { Some(0) };
-            (target.clone(), Place { desired, room, is_exclusive: !exclusive.is_empty(), members: Versions { candidate: Members::Count(0), stable: Members::Count(present) } })
+            (target.clone(), Place { desired, room, is_exclusive: !exclusive.is_empty(), members: Versions { candidate: Vec::new(), stable: vec![Member { id: (), .. }; present] } })
         });
         let workload = Workload { desired, surge, only, places: places.collect() };
         let is_full = beside.is_some_and(|beside| beside.copies() == 0).then_some(Contention::Capacity);
         let is_alone = replaced.filter(|_| surge == 0).map(|_| Contention::Surge);
-        let release = self.state.record(&address).and_then(|record| record.current.as_ref()?.release);
+        let release = self.state.current(&address).and_then(|request| request.release);
         Ok(Some(Program { name, address, release, contentions: exclusive.into_iter().map(Contention::Exclusive).chain(is_full).chain(is_alone).collect(), workload }))
     }
 
@@ -293,10 +280,10 @@ impl<'plan> Forecast<'plan> {
         let judged = programs.iter().filter(|program| is_compared && program.workload.only.is_none() && placement.is_routed(&program.address)).collect_vec();
         let releases = judged.iter().filter_map(|program| program.release).unique();
         let read = each(releases, planner.run.parallel, async |release| Ok((release, planner.serving(app, release).await?))).await;
-        let read = DeploymentError::collected(read)?.into_iter().collect::<BTreeMap<_, _>>();
-        let samples = judged.iter().map(|program| program.release.and_then(|release| read.get(&release)?.get(&program.address)).cloned().unwrap_or_default());
-        let (samples, fleet) = (samples.collect_vec(), judged.iter().map(|program| program.workload.clone()).collect_vec());
-        Ok(strategy.undecidable(&fleet, &samples, collection::period(planner.environment)).map(|(weight, needed)| (weight, needed.into())).collect())
+        let read = DeploymentError::collected::<_, BTreeMap<_, _>>(read)?;
+        let samples = judged.iter().map(|program| program.release.and_then(|release| read.get(&release)?.get(&program.address)).cloned().unwrap_or_default()).collect_vec();
+        let undecidable = strategy.undecidable(judged.iter().map(|program| &program.workload), &samples, collection::period(planner.environment));
+        Ok(undecidable.into_iter().map(|(weight, needed)| (weight, needed.into())).collect())
     }
 }
 
@@ -305,15 +292,13 @@ impl<'plan> Forecast<'plan> {
 // --- [COPIES]
 
 pub(super) async fn forecast(assignment: &Assignment<'_>, inventory: &Inventory, state: &Snapshot) -> Result<(BTreeMap<Name, Rollout>, Findings), DeploymentError> {
-    let read = inventory.machines.iter().filter_map(|(name, machine)| Some((name, machine.host.as_ref()?, None)));
-    let (observed, _) = demand::evidence(&assignment.project, read, Some(state));
-    let hosts = assignment.reported_hosts(inventory.into(), Some(state));
-    let forecast = Forecast { assignment, inventory, state, evidence: Evidence { hosts: hosts.into_values().collect(), ..observed } };
+    let forecast = Forecast { assignment, inventory, state };
     let forecasts = each(&assignment.contents, assignment.run.parallel, async |(name, contents)| {
         let (rollout, findings) = forecast.app(contents).await?;
         Ok((rollout.map(|rollout| (name.clone(), rollout)), findings))
     });
-    Ok(Findings::gathered(DeploymentError::collected(forecasts.await)?))
+    let (rollouts, findings): (Vec<_>, Findings) = DeploymentError::collected(forecasts.await)?;
+    Ok((rollouts.into_iter().flatten().collect(), findings))
 }
 
 fn processes<'plan>(works: impl Iterator<Item = (&'plan Address, &'plan Work)>, app: &Name) -> BTreeMap<&'plan Name, &'plan Process> {

@@ -1,15 +1,14 @@
 use core::net::IpAddr;
 
-use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::digitalocean::{Endpoint, Team};
-use zirbana_accounts::{Guarantees, Idempotency, Kind, Location, Observation, Operation, Ownership, ProviderError, Scope, Submission};
+use zirbana_accounts::digitalocean::{Endpoint, PROVIDER, Team};
+use zirbana_accounts::{Guarantees, Kind, Location, Observation, Operation, Ownership, ProviderError, Scope, Submission};
 
 use super::{Address, AddressFamily, Request};
 use crate::attachments::{Attachment, Change};
-use crate::machines::digitalocean::{PROVIDER, RegionSlug, droplet_id};
+use crate::machines::digitalocean::{RegionSlug, droplet_id};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -31,13 +30,12 @@ struct Droplet {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait]
 impl Kind<Team> for Address {
     type Native = ReservedIp;
 
-    const ENDPOINT: Endpoint =
-        Endpoint { collection: |id| if id.contains(':') { "reserved_ipv6" } else { "reserved_ips" }, listings: &[("reserved_ips", &[]), ("reserved_ipv6", &[])], tagged_as: None };
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Unrecorded, idempotency: Idempotency::None };
+    const ENDPOINT: Endpoint = Endpoint { collections: &["reserved_ips", "reserved_ipv6"], .. };
+
+    fn guarantees() -> Guarantees { Guarantees { ownership: Ownership::Unrecorded, .. } }
 
     fn observe(_: &Team, address: ReservedIp, (): &()) -> Result<Observation<Self>, ProviderError> {
         let id = address.ip.to_string();
@@ -50,7 +48,7 @@ impl Kind<Team> for Address {
 
     fn check(_: &Team, request: &Request<'_>) -> Result<(), ProviderError> { request.check_regional(PROVIDER) }
 
-    async fn create(team: &Team, request: Request<'_>, _: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(team: &Team, request: Self::Request<'_>, _: Uuid) -> Result<Submission, ProviderError> {
         let (path, body) = match (request.family, request.machine) {
             (AddressFamily::Ipv4, Some(machine)) => ("reserved_ips", json!({ "droplet_id": droplet_id(&machine.identity.id)? })),
             (AddressFamily::Ipv4, None) => ("reserved_ips", json!({ "region": team.region()? })),
@@ -59,10 +57,10 @@ impl Kind<Team> for Address {
         team.post(&[path], body).await
     }
 
-    async fn apply(team: &Team, address: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
+    async fn apply(team: &Team, address: &Observation<Self>, change: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
         let body = match change {
             Change::Attach { to, .. } => json!({ "type": "assign", "droplet_id": droplet_id(&to.machine.identity.id)? }),
-            Change::Detach(_) | Change::Release(_) => json!({ "type": "unassign" }),
+            Change::Detach { .. } => json!({ "type": "unassign" }),
         };
         team.act::<Self>(&address.identity.id, body).await
     }

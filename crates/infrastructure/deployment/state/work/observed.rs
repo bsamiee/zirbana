@@ -3,12 +3,11 @@ use core::net::IpAddr;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use zirbana::names::Hostname;
 use zirbana::reference::Address;
 use zirbana::resource::postgres::Structure;
-use zirbana_jobs::postgres::moves::{LiveLease, Preview};
+use zirbana_jobs::postgres::moves::{Losses, Preview};
 use zirbana_managed_databases::servers::Source;
 use zirbana_postgres::hazards::HazardKind;
 use zirbana_postgres::schema::catalog::{Compatibility, Work};
@@ -16,12 +15,11 @@ use zirbana_postgres::schema::changes::{Blocks, Effect};
 use zirbana_postgres::schema::execution::Proposal;
 use zirbana_provisioning::graph::{DataEffect, Interruption};
 
-use super::{Infrastructure, Rewrite, continuity};
+use super::{Infrastructure, continuity, stored};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[stored(strum::EnumTryAs)]
 pub enum Observed {
     Unread { unresolved: String },
     Database(Database),
@@ -41,13 +39,7 @@ impl From<Schema> for Observed {
 impl Observed {
     pub(crate) fn unread(reason: impl Into<String>) -> Self { Self::Unread { unresolved: reason.into() } }
 
-    pub(crate) fn native_fields(&self) -> Value {
-        match self {
-            Self::HostedServer { sources } => json!({ "sources": sources }),
-            Self::Unread { .. } | Self::Database(_) | Self::Entrance { .. } | Self::Program(_) | Self::Queue(_) | Self::Route { .. } | Self::Serving { .. } | Self::Undeclared(_) =>
-                Value::Object(Map::new()),
-        }
-    }
+    pub(crate) fn native_fields(&self) -> Value { json!(if let Self::HostedServer { sources } = self { BTreeMap::from([("sources", sources)]) } else { BTreeMap::new() }) }
 
     pub(crate) const fn schema(&self) -> Option<&Schema> { if let Self::Database(database) = self { database.schema.as_ref() } else { None } }
 
@@ -58,14 +50,11 @@ impl Observed {
             _ => self == reviewed,
         }
     }
-
-    pub(crate) const fn queue(&self) -> Option<&QueueMove> { if let Self::Queue(moving) = self { Some(moving) } else { None } }
 }
 
 // --- [DATABASES]
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored(Default)]
 pub struct Database {
     pub schema: Option<Schema>,
     pub compatibility: BTreeMap<String, Compatibility>,
@@ -90,8 +79,7 @@ impl Database {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[stored]
 pub enum Schema {
     Unresolved { reason: String, first: Option<Vec<PathBuf>> },
     Follows(Address),
@@ -120,8 +108,6 @@ impl Schema {
         }
     }
 
-    pub(crate) const fn is_unresolved(&self) -> bool { matches!(self, Self::Unresolved { .. }) }
-
     fn first(&self) -> Option<&[PathBuf]> {
         match self {
             Self::First(files) => Some(files),
@@ -141,12 +127,11 @@ impl Schema {
     }
 }
 
-zirbana::Rewrite! { Infrastructure: Compatibility, LiveLease, Proposal }
+zirbana::Rewrite! { Infrastructure: Compatibility, Preview, Proposal }
 
 // --- [QUEUES]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct QueueMove {
     pub from: continuity::Database,
     pub to: continuity::Database,
@@ -154,31 +139,20 @@ pub struct QueueMove {
     pub contents: Option<QueueContents>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[stored]
 pub enum QueueContents {
     Unread(String),
-    Counted { holds: BTreeMap<String, u64>, deletes: BTreeMap<String, u64>, handlers: Vec<LiveLease> },
-}
-
-impl From<Preview> for QueueContents {
-    fn from(Preview { holdings, losses, leases }: Preview) -> Self {
-        let counted = |counts: Value| {
-            let counts = if let Value::Object(counts) = counts { Some(counts) } else { None };
-            counts.into_iter().flatten().filter_map(|(subject, count)| Some((subject, count.as_u64().filter(|count| *count > 0)?))).collect()
-        };
-        Self::Counted { holds: counted(json!(holdings)), deletes: counted(json!(losses)), handlers: leases }
-    }
+    Counted(Preview),
 }
 
 impl QueueMove {
     pub(crate) fn participants(&self) -> impl Iterator<Item = &continuity::Database> { iter::chain([&self.from, &self.to], &self.senders) }
 
-    pub(crate) const fn data_effect(&self) -> DataEffect {
+    pub(crate) fn data_effect(&self) -> DataEffect {
         match &self.contents {
             None | Some(QueueContents::Unread(_)) => DataEffect::Unknown,
-            Some(QueueContents::Counted { deletes, .. }) if deletes.is_empty() => DataEffect::Retained,
-            Some(QueueContents::Counted { .. }) => DataEffect::Deleted,
+            Some(QueueContents::Counted(Preview { losses, .. })) if *losses == Losses::default() => DataEffect::Retained,
+            Some(QueueContents::Counted(_)) => DataEffect::Deleted,
         }
     }
 
@@ -190,8 +164,7 @@ impl QueueMove {
 
 // --- [HOSTS]
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored(Default)]
 pub struct Program {
     pub installed: Option<String>,
     pub process: Option<String>,
@@ -199,8 +172,7 @@ pub struct Program {
     pub readers: BTreeMap<String, Vec<String>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[stored]
 pub struct Storage {
     pub kept: BTreeSet<String>,
     pub removed: BTreeSet<String>,

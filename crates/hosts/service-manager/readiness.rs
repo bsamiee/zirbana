@@ -1,11 +1,10 @@
 use core::future::pending;
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::{num::NonZero, time::Duration};
 #[cfg(target_os = "linux")]
 use std::io;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
-use futures::future;
 use nonempty_collections::NEVec;
 #[cfg(target_os = "linux")]
 use rustix::io::Errno;
@@ -16,7 +15,7 @@ use tokio::net::unix::pipe::Receiver;
 use tokio::time::{self, Instant};
 use zirbana_machine::{Machine, MachineError};
 
-use crate::checks::{CheckError, HealthError};
+use crate::checks::{CheckError, first_good_answer};
 use crate::errors::ServiceError;
 use crate::service::Readiness;
 use crate::supervision::{Check, Scope};
@@ -24,8 +23,6 @@ use crate::supervision::{Check, Scope};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 impl CheckError<MachineError> {
-    const fn is_answer(&self) -> bool { matches!(self, Self::Answered { .. } | Self::Health(HealthError::NotServing(_) | HealthError::Refused(_)) | Self::Reach(MachineError::Command { .. })) }
-
     fn is_final(&self, machine: &Machine) -> bool {
         match self {
             Self::Request(_) => true,
@@ -46,16 +43,11 @@ pub async fn wait(machine: &Machine, scope: Scope, name: &str, readiness: &Readi
 pub(crate) async fn wait_until_ready_or_exit(ended: impl Future<Output = ()>, machine: &Machine, scope: Scope, name: &str, readiness: &Readiness) -> Result<(), ServiceError> {
     let Readiness::Check { check, within, .. } = readiness else { return Ok(()) };
     let within = *within;
-    let probing = async {
-        match check {
-            Check::Tcp(_) | Check::Http { .. } | Check::Grpc { .. } => ask_loopback(machine, scope, check, within).await,
-            Check::Command(_) => retry(machine, within, async |left| ask(machine, scope, check, Ipv4Addr::LOCALHOST.into(), left).await).await,
-        }
-    };
+    let limit = |left| check.address().map_or_else(|| probe_timeout(within), |_| left);
     let outcome = tokio::select! {
         biased;
         () = ended => Err(CheckError::ProcessEnded),
-        outcome = probing => outcome,
+        outcome = first_good_answer(check.address(), async |address| retry(machine, within, async |left| ask(machine, scope, check, address, limit(left)).await).await) => outcome,
     };
     outcome.map_err(not_ready(name, check, within))
 }
@@ -86,7 +78,7 @@ async fn retry(machine: &Machine, within: Duration, attempt: impl AsyncFn(Durati
         let mut pauses = ExponentialBuilder::default().with_min_delay(SHORTEST).with_max_delay(Duration::from_secs(1)).without_max_times().build();
         loop {
             match attempt(left()).await {
-                Err(CheckError::Stalled) if last.is_answer() => (),
+                Err(CheckError::Stalled) if last.is_answer() || matches!(last, CheckError::Reach(MachineError::Command { .. })) => (),
                 Err(error) if !error.is_final(machine) => last = error,
                 outcome => break outcome,
             }
@@ -123,13 +115,4 @@ async fn ask(machine: &Machine, scope: Scope, check: &Check, address: IpAddr, le
         machine.with_privilege(scope.into()).exec(reaper.into_iter().flatten().chain(words.iter().cloned())).await.map(drop)
     };
     check.ask(Instant::now() + left, connect, run).await
-}
-
-async fn ask_loopback(machine: &Machine, scope: Scope, check: &Check, within: Duration) -> Result<(), CheckError<MachineError>> {
-    let looking = |address: IpAddr| Box::pin(retry(machine, within, async move |_| ask(machine, scope, check, address, probe_timeout(within)).await));
-    match future::select(looking(Ipv6Addr::LOCALHOST.into()), looking(Ipv4Addr::LOCALHOST.into())).await {
-        future::Either::Left((Err(first), other)) | future::Either::Right((Err(first), other)) =>
-            other.await.map_err(|last| if last.is_answer() || matches!(first, CheckError::Reach(_)) { last } else { first }),
-        ready => ready.factor_first().0,
-    }
 }

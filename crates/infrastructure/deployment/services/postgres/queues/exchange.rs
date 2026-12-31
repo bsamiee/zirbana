@@ -1,7 +1,5 @@
 use core::future::ready;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
-use std::sync::Arc;
 
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
@@ -16,13 +14,12 @@ use zirbana_jobs::PositiveDuration;
 use zirbana_jobs::postgres::OutboxRelay;
 use zirbana_jobs::postgres::homes::{Databases, Transfer};
 use zirbana_jobs::postgres::moves::Obstacle;
-use zirbana_jobs::postgres::schema::{Installation, Installed, QueueDefinition, QueueLocation, QueueStorage, Schema, StoredQueue, StreamStorage};
-use zirbana_placement::catalog::Generated;
+use zirbana_jobs::postgres::schema::{Installation, Installed, QueueDefinition, QueueLocation, QueueStorage, StoredQueue, StreamStorage};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{Delivery, Instance, ServicePlacement, Share};
+use zirbana_postgres::PostgresError;
 use zirbana_postgres::installation::RoleNames;
-use zirbana_postgres::{PostgresError, Server};
 use zirbana_provisioning::desired::ObservedState;
 use zirbana_provisioning::graph::Interruption;
 
@@ -30,7 +27,7 @@ use super::{QueueWork, SCHEMA, session};
 use crate::DeploymentError;
 use crate::changes::comparison::{Field, Reading, fields};
 use crate::changes::observation::ResourceObservation;
-use crate::errors::{refused, unsupported_by};
+use crate::errors::refused;
 use crate::operator::Context;
 use crate::services::postgres::recorded_databases;
 use crate::services::{Administration, RecordSource};
@@ -48,7 +45,7 @@ pub(crate) struct MessageExchange {
     instances: BTreeSet<Name> = BTreeSet::new(),
     stores: BTreeMap<Database, BTreeSet<String>> = BTreeMap::new(),
     relays: BTreeMap<Database, usize> = BTreeMap::new(),
-    installed: BTreeMap<Database, Result<Installed, Arc<DeploymentError>>> = BTreeMap::new(),
+    installed: BTreeMap<Database, Result<Installed, DeploymentError>> = BTreeMap::new(),
     contents: BTreeMap<String, QueueContents> = BTreeMap::new(),
     unfollowed: BTreeSet<Name> = BTreeSet::new(),
 }
@@ -61,7 +58,7 @@ impl MessageExchange {
         let hosted = exchanging(instances.clone()).filter(|(database, _)| state.is_hosted(&database.instance));
         let relays = hosted.map(|(database, share)| {
             let copies = state.copies().filter(|(process, ..)| process.parent() == share.owner.parent());
-            (database, copies.filter_map(|(_, on, _)| on.try_as_machine_ref()).unique().count())
+            (database, copies.filter_map(|(.., member)| member.on.try_as_machine_ref()).unique().count())
         });
         let declared = exchanging(instances.clone()).map(|(database, share)| {
             let queues = share.kind.messages().map(|message| (message.name.clone(), definition(&database.name, &message.name, &message.native_name, &message.delivery))).collect();
@@ -89,12 +86,16 @@ impl MessageExchange {
         let recorded = grouped::<_, _, Vec<_>>(messaging(&state.services).map(|database| (database.instance, [database.name])));
         let reading = stream::iter(recorded).map(async |(instance, names)| {
             let asking = async |server: Administration<'_>| {
-                let answers = stream::iter(&names).map(async |name| installed(&server, name).await.map_err(Arc::new));
+                let answers = stream::iter(&names).map(async |name| {
+                    let mover = engine_role(name, EngineRole::Mover);
+                    let installed = Box::pin(session(&server, name, async |connection, schema| schema.installed(connection, Some(&mover)).await)).await;
+                    if installed.as_ref().is_err_and(is_gone) { Ok(Installed::Absent) } else { installed }
+                });
                 Ok(answers.buffered(server.concurrency.get()).collect::<Vec<_>>().await)
             };
             let asked = OptionFuture::from(is_reached(&instance).then(|| Box::pin(context.administer(records, &instance, asking)))).await;
-            let answers = asked.unwrap_or_else(|| Err(unsupported_by(&instance, "its server does not run")));
-            let answers = answers.unwrap_or_else(|failure| vec![Err(Arc::new(failure)); names.len()]);
+            let answers = asked.unwrap_or_else(|| Err(DeploymentError::refused(&instance, "its server does not run")));
+            let answers = answers.unwrap_or_else(|failure| vec![Err(failure); names.len()]);
             names.into_iter().zip(answers).map(|(name, answer)| (Database { instance: instance.clone(), name }, answer)).collect::<Vec<_>>()
         });
         let installed = reading.buffer_unordered(context.run.parallel.get()).flat_map(stream::iter).collect::<BTreeMap<_, _>>().await;
@@ -105,21 +106,20 @@ impl MessageExchange {
     }
 
     pub(crate) async fn reviewed(self, context: &Context<'_>, records: RecordSource<'_>) -> Self {
-        let (contents, unfollowed) = self.review(context, records).await;
-        Self { contents, unfollowed, ..self }
-    }
-
-    async fn review(&self, context: &Context<'_>, records: RecordSource<'_>) -> (BTreeMap<String, QueueContents>, BTreeSet<Name>) {
         let (databases, parallel) = (self.databases(None), context.run.parallel.get());
         let moving = databases.transfers().filter_map(|(queue, home, transfer)| if let Transfer::Move { from, holder, .. } = transfer { Some((queue, [home, from], holder)) } else { None });
         let moving = moving.collect::<Vec<_>>();
         let servers = moving.iter().flat_map(|(_, ends, _)| ends).map(|database| &database.instance.0).collect::<BTreeSet<_>>();
-        let following = stream::iter(servers).map(async |server| context.follows_standbys(records, server).await.is_ok_and(|follows| !follows).then(|| server.clone()));
-        let reviewing = stream::iter(moving.iter().filter_map(|(queue, _, holder)| Some((stored(queue)?, *holder)))).map(async |(queue, holder)| {
-            let preview = context.preview_move(records, holder, &queue).await;
-            (queue.name, preview.map_or_else(|failure| QueueContents::Unread(Report::new(failure).to_string()), QueueContents::from))
+        let following = stream::iter(servers).map(async |instance| {
+            let asking = async |server: Administration<'_>| session(&server, server.administrator.database, async |connection, schema| schema.follows_standbys(connection).await).await;
+            Box::pin(context.administer(records, instance, asking)).await.is_ok_and(|follows| !follows).then(|| instance.clone())
         });
-        tokio::join!(reviewing.buffered(parallel).collect::<BTreeMap<_, _>>(), following.buffer_unordered(parallel).filter_map(ready).collect::<BTreeSet<_>>())
+        let reviewing = stream::iter(moving.iter().filter_map(|(queue, _, holder)| Some((stored(queue)?, *holder)))).map(async |(queue, holder)| {
+            let preview = context.with_queues(records, holder, async |connection, schema| schema.preview_move(connection, &queue).await).await;
+            (queue.name, preview.map_or_else(|failure| QueueContents::Unread(failure.to_string()), QueueContents::Counted))
+        });
+        let (contents, unfollowed) = tokio::join!(reviewing.buffered(parallel).collect::<BTreeMap<_, _>>(), following.buffer_unordered(parallel).filter_map(ready).collect::<BTreeSet<_>>());
+        Self { contents, unfollowed, ..self }
     }
 
     // --- [DATABASES]
@@ -149,14 +149,14 @@ impl MessageExchange {
         let text = queue.to_string();
         let mut holders = self.installed.keys().filter_map(|database| {
             let held = self.installation(database)?.queues.values().find(|stored| stored.definition.address.as_ref() == Some(&text))?;
-            Some((database, held.definition.name.clone()))
+            Some((database, &held.definition))
         });
-        let (holder, name) = holders.next().ok_or_else(|| refused(queue, "is in no database that answers"))?;
+        let (holder, definition) = holders.next().ok_or_else(|| refused(queue, "is in no database that answers"))?;
         let serving = gone.filter(|gone| self.installation(gone).is_some());
         serving.map_or(Ok(()), |serving| Err(refused(queue, format!("can still go to {serving}, which answers"))))?;
         let home = home.or_else(|| gone.cloned()).unwrap_or_else(|| holder.clone());
-        let observed = |database: &Database| Some((database.clone(), self.installation(database)?.queues.get(&name)?.route));
-        let abandoned = match self.databases(gone).transfer(&name, &home) {
+        let observed = |database: &Database| Some((database.clone(), self.installation(database)?.queues.get(&definition.name)?.route));
+        let abandoned = match self.databases(gone).transfer(&definition.name, definition.is_stream(), &home) {
             Transfer::Lost { senders } => senders.into_iter().filter_map(observed).collect(),
             Transfer::Orphaned { database } => observed(database).into_iter().collect(),
             Transfer::Withheld { unread } => {
@@ -165,7 +165,7 @@ impl MessageExchange {
             }
             Transfer::New | Transfer::Settled | Transfer::Move { .. } | Transfer::Divided { .. } => return Err(refused(queue, "waits for no database that is gone")),
         };
-        Ok((name, abandoned))
+        Ok((definition.name.clone(), abandoned))
     }
 
     // --- [INSTALLATION]
@@ -174,7 +174,7 @@ impl MessageExchange {
         let Some(relay) = roles.additional.first() else { return Ok(None) };
         let declared = self.declared.get(database);
         let is_drained = match self.installed.get(database) {
-            Some(Err(failure)) => return Err(Arc::clone(failure).into()),
+            Some(Err(failure)) => return Err(failure.clone()),
             Some(Ok(Installed::Foreign)) if declared.is_some() => return Err(PostgresError::UnmanagedSchema { schema: SCHEMA.to_owned() }.into()),
             Some(Ok(Installed::Absent | Installed::Foreign)) | None if declared.is_none() => return Ok(None),
             Some(Ok(Installed::Absent | Installed::Foreign | Installed::Behind(_))) | None => false,
@@ -206,7 +206,7 @@ impl MessageExchange {
         let is_served = |database: &Database| is_here(database) && !restoring.contains(database) && (self.is_declared(database) || awaited.contains::<Name>(&database.instance));
         let here = self.declared.keys().chain(self.installed.keys()).filter(|database| is_served(database)).collect::<BTreeSet<_>>();
         let unread = here.iter().filter(|database| self.is_declared(database)).filter_map(|database| Some((database, self.installed.get(*database)?.as_ref().err()?)));
-        DeploymentError::all(unread.map(|(database, failure)| DeploymentError::from(Arc::clone(failure)).during(format!("read what {database} still has to send"))))?;
+        DeploymentError::all(unread.map(|(database, failure)| failure.clone().during(format!("read what {database} still has to send"))))?;
         let reached = |source: &Database| databases.destinations(source).into_iter().filter(|destination| !restoring.contains(*destination)).collect::<BTreeSet<_>>();
         Ok(here.into_iter().filter(|database| databases.needs_relay(database)).map(|database| (database, reached(database))).collect())
     }
@@ -278,7 +278,7 @@ impl MessageExchange {
 pub(crate) fn messaging(record: &Record) -> impl Iterator<Item = Database> {
     let servers = record.instances.iter().filter(|(_, instance)| matches!(instance.engine(), Some(Engine::Postgres(_)) | None));
     servers.flat_map(|(name, instance)| {
-        let relayed = recorded_databases(instance).filter(move |database| instance.share_secret(&engine_role(database, EngineRole::Mover), Generated::Password).is_some());
+        let relayed = recorded_databases(instance).filter(move |database| instance.logins.contains_key(&engine_role(database, EngineRole::Mover)));
         relayed.map(move |database| Database { instance: name.clone(), name: database.to_owned() })
     })
 }
@@ -345,12 +345,4 @@ pub(super) fn stored(QueueDefinition { name, address, senders, location }: &Queu
     Some(QueueDefinition { name: name.clone(), address: address.clone(), senders: senders.clone(), location })
 }
 
-async fn installed(server: &Server<'_>, database: &str) -> Result<Installed, DeploymentError> {
-    let mover = engine_role(database, EngineRole::Mover);
-    match Box::pin(session(server, database, async |connection| Schema::default().installed(connection, Some(&mover)).await)).await {
-        Err(failure) if is_gone(&failure) => Ok(Installed::Absent),
-        answer => answer,
-    }
-}
-
-pub(crate) fn is_gone(failure: &DeploymentError) -> bool { matches!(failure, DeploymentError::Postgres(source) if source.code() == Some("3D000")) }
+pub(crate) fn is_gone(failure: &DeploymentError) -> bool { failure.only::<PostgresError>().is_some_and(|source| source.code() == Some("3D000")) }

@@ -1,4 +1,4 @@
-use core::{future::ready, iter, net::IpAddr, num::NonZero};
+use core::{future::ready, net::IpAddr, num::NonZero};
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
@@ -7,15 +7,17 @@ use futures::TryStreamExt;
 use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use strum::VariantArray;
 use url::Host;
 use zirbana_accounts::{Comparison, Condition, Difference, Observation, Provider, ProviderError, Refusal, Resource, Supplier, SyncStatus};
 
 use crate::export::{Export, Locality};
+use crate::throughput::Throughput;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 #[cfg(feature = "aws")]
-#[expect(unnameable_types, reason = "only the contract of the suppliers names a native object")]
 pub(crate) mod aws;
 #[cfg(feature = "azure")]
 #[expect(unnameable_types, reason = "only the contract of the suppliers names a native object")]
@@ -31,9 +33,22 @@ pub(crate) mod google;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Capabilities {
     pub mount_targets: MountTargets = MountTargets::PerZone,
-    pub needed: &'static [SettingName] = &[],
-    pub fixed: &'static [SettingName] = &[SettingName::Redundancy],
-    pub changeable: &'static [SettingName] = &[],
+    pub needed: &'static [Setting] = &[],
+    pub fixed: &'static [Setting] = &[Setting::Redundancy],
+    pub changeable: &'static [Setting] = &[],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray, strum::VariantNames)]
+#[strum(serialize_all = "camelCase", const_into_str)]
+pub enum Setting {
+    Redundancy,
+    Tier,
+    Network,
+    Capacity,
+    Iops,
+    Throughput,
+    AutomaticBackups,
+    Tls,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,15 +79,15 @@ pub struct SharedFilesystem {
 }
 
 impl SharedFilesystem {
-    fn changes<'input>(&'input self, desired: Request<'input>, capabilities: Capabilities) -> impl Iterator<Item = (Setting<'input>, Option<Setting<'input>>)> {
-        let tls = capabilities.changeable.contains(&SettingName::Tls).then_some((Setting::Tls(Tls::Required), Some(Setting::Tls(self.tls))));
-        iter::chain(tls, desired.settings(Some(self))).filter(|(desired, current)| *current != Some(*desired))
-    }
-
-    pub fn export_at(&self, target: &Observation<MountTarget>) -> Option<Export> {
-        let MountTarget { address, network, .. } = &target.observed;
-        let address = address.filter(|_| target.is_ready())?;
-        Some(Export { host: host(address), locality: Locality { network: network.clone(), zone: target.location.zone.clone() }, ..self.export.clone()? })
+    pub fn exports<'target>(&self, targets: impl IntoIterator<Item = &'target Observation<MountTarget>>) -> impl Iterator<Item = Export> {
+        let targets = targets.into_iter().filter(|target| target.is_ready()).filter_map(move |target| {
+            let host = match target.observed.address? {
+                IpAddr::V4(address) => Host::Ipv4(address),
+                IpAddr::V6(address) => Host::Ipv6(address),
+            };
+            Some(Export { host, locality: Locality { network: target.observed.network.clone(), zone: target.location.zone.clone() }, ..self.export.clone()? })
+        });
+        self.export.clone().filter(|export| export.address().is_some()).into_iter().chain(targets)
     }
 }
 
@@ -82,16 +97,31 @@ impl Resource for SharedFilesystem {
     type Capabilities = Capabilities;
 
     const KIND: &'static str = "shared filesystem";
-    const MANAGED: &'static [&'static str] = <SettingName as strum::VariantNames>::VARIANTS;
+    const MANAGED: &'static [&'static str] = <Setting as strum::VariantNames>::VARIANTS;
+
+    fn review(request: &Request<'_>, provider: Provider, Capabilities { needed, fixed, changeable, .. }: Capabilities) -> Result<(), ProviderError> {
+        let stated = json!(request);
+        let refusal = Setting::VARIANTS.iter().find_map(|setting| match stated.get(setting.into_str()) {
+            None | Some(Value::Null) => needed.contains(setting).then_some((setting, Refusal::Invalid("an order has to state it"))),
+            Some(_) => (![needed, fixed, changeable].concat().contains(setting)).then_some((setting, Refusal::Unsupported("the supplier has no such setting"))),
+        });
+        refusal.map_or(Ok(()), |(setting, refusal)| Err(provider.refuse(format_args!("the setting `{}` of a shared filesystem", setting.into_str()), refusal)))
+    }
+
+    fn completion<'input>(request: &Self::Request<'input>) -> Option<Self::Change<'input>> { Some(*request) }
 
     fn compare(filesystem: &Observation<Self>, desired: &Request<'_>, capabilities: Capabilities) -> Comparison {
-        let changes = filesystem.observed.changes(*desired, capabilities).collect::<Vec<_>>();
-        let is_fixed = |(setting, _): &(Setting<'_>, _)| !capabilities.changeable.contains(&setting.into());
+        let filesystems = [&desired.filesystem(Some(&filesystem.observed)), &filesystem.observed].map(|filesystem| json!(filesystem));
+        let changes = Setting::VARIANTS.iter().filter_map(|setting| {
+            let [desired, observed] = filesystems.each_ref().map(|filesystem| filesystem.get(setting.into_str()));
+            (desired != observed).then(|| (setting, Difference::new(setting.into_str(), desired, observed)))
+        });
+        let (changes, differences): (Vec<_>, Vec<_>) = changes.unzip();
         let refusal = match filesystem.condition {
             Condition::Leaving => Some(Refusal::State("it is being deleted")),
-            Condition::Ready | Condition::Pending | Condition::Failed(_) => changes.iter().any(is_fixed).then_some(Refusal::Unsupported("the supplier has no call that changes it")),
+            Condition::Ready | Condition::Pending | Condition::Failed(_) =>
+                changes.iter().any(|setting| !capabilities.changeable.contains(setting)).then_some(Refusal::Unsupported("the supplier has no call that changes it")),
         };
-        let differences = changes.into_iter().map(|(desired, current)| Difference::new(SettingName::from(desired).into_str(), desired, current)).collect();
         Comparison { refusal, is_changing: filesystem.is_pending(), differences }
     }
 
@@ -111,45 +141,12 @@ pub enum Redundancy {
     Zonal,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum Throughput {
-    Bursting,
-    Elastic,
-    Provisioned(NonZero<u32>),
-}
-
-impl Throughput {
-    pub const fn provisioned(self) -> Option<NonZero<u32>> {
-        match self {
-            Self::Provisioned(rate) => Some(rate),
-            Self::Bursting | Self::Elastic => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Tls {
     Accepted,
     Required,
     Unsupported,
-}
-
-// --- [SETTINGS]
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, strum::EnumDiscriminants)]
-#[serde(untagged)]
-#[strum_discriminants(name(SettingName), vis(pub), derive(strum::IntoStaticStr, strum::VariantNames), strum(serialize_all = "camelCase", const_into_str))]
-enum Setting<'input> {
-    Redundancy(Redundancy),
-    Tier(&'input str),
-    Network(&'input str),
-    Capacity(NonZero<u64>),
-    Iops(NonZero<u32>),
-    Throughput(Throughput),
-    AutomaticBackups(bool),
-    Tls(Tls),
 }
 
 // --- [REQUESTS]
@@ -159,6 +156,7 @@ enum Setting<'input> {
 pub struct Request<'input> {
     pub redundancy: Redundancy,
     pub tier: Option<&'input str> = None,
+    #[serde(flatten)]
     pub connection: Option<Connection<'input>> = None,
     pub capacity: Option<NonZero<u64>> = None,
     pub iops: Option<NonZero<u32>> = None,
@@ -166,29 +164,23 @@ pub struct Request<'input> {
     pub automatic_backups: Option<bool> = None,
 }
 
-impl<'input> Request<'input> {
-    fn settings(self, filesystem: Option<&'input SharedFilesystem>) -> impl Iterator<Item = (Setting<'input>, Option<Setting<'input>>)> {
+impl Request<'_> {
+    pub(crate) fn filesystem(self, current: Option<&SharedFilesystem>) -> SharedFilesystem {
         const GIBIBYTE: NonZero<u64> = NonZero::new(GIB).unwrap();
-        let settings = [
-            [Some(self.redundancy), filesystem.and_then(|current| current.redundancy)].map(|redundancy| redundancy.map(Setting::Redundancy)),
-            [self.tier, filesystem.and_then(|current| current.tier.as_deref())].map(|tier| tier.map(Setting::Tier)),
-            [self.connection.map(|connection| connection.network), filesystem.and_then(|current| current.network.as_deref())]
-                .map(|network| network.map(|path| Setting::Network(path.rsplit_once('/').map_or(path, |(_, name)| name)))),
-            [self.capacity, filesystem.and_then(|current| current.capacity)].map(|capacity| capacity.map(|bytes| Setting::Capacity(bytes.div_ceil(GIBIBYTE).saturating_mul(GIBIBYTE)))),
-            [self.iops, filesystem.and_then(|current| current.iops)].map(|iops| iops.map(Setting::Iops)),
-            [self.throughput, filesystem.and_then(|current| current.throughput)].map(|throughput| throughput.map(Setting::Throughput)),
-            [self.automatic_backups, filesystem.and_then(|current| current.automatic_backups)].map(|backups| backups.map(Setting::AutomaticBackups)),
-        ];
-        settings.into_iter().filter_map(|[desired, current]| Some((desired?, current)))
-    }
-
-    #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-    fn check(self, provider: Provider, Capabilities { needed, fixed, changeable, .. }: Capabilities) -> Result<(), ProviderError> {
-        let (stated, offered) = (self.settings(None).map(|(setting, _)| SettingName::from(setting)).collect::<Vec<_>>(), [needed, fixed, changeable].concat());
-        let missing = needed.iter().filter(|name| !stated.contains(name)).map(|name| (name, Refusal::Invalid("an order has to state it")));
-        let foreign = stated.iter().filter(|name| !offered.contains(name)).map(|name| (name, Refusal::Unsupported("the supplier has no such setting")));
-        let refusal = missing.chain(foreign).next();
-        refusal.map_or(Ok(()), |(name, refusal)| Err(provider.refuse(format_args!("the setting `{}` of a shared filesystem", name.into_str()), refusal)))
+        let name = |network: &str| network.rsplit('/').next().map(str::to_owned);
+        let current = current.cloned().unwrap_or(SharedFilesystem { redundancy: None, tls: Tls::Required, export: None, created_at: None, .. });
+        let network = self.connection.map(|connection| connection.network).filter(|network| current.network.as_deref().and_then(name) != name(network));
+        SharedFilesystem {
+            redundancy: Some(self.redundancy),
+            tier: self.tier.map(str::to_owned).or(current.tier),
+            network: network.map(str::to_owned).or(current.network),
+            capacity: self.capacity.map(|bytes| bytes.div_ceil(GIBIBYTE).saturating_mul(GIBIBYTE)).or(current.capacity),
+            iops: self.iops.or(current.iops),
+            throughput: self.throughput.or(current.throughput),
+            automatic_backups: self.automatic_backups.or(current.automatic_backups),
+            tls: current.tls.max(Tls::Required),
+            ..current
+        }
     }
 }
 
@@ -274,22 +266,12 @@ pub trait Files: Supplier<SharedFilesystem> + Supplier<MountTarget> + Supplier<S
     }
 
     async fn export(&self, filesystem: &Observation<SharedFilesystem>, client: &Locality) -> Result<Export, ProviderError> {
-        let refuse = |refusal: Refusal| self.provider().refuse(&filesystem.identity.id, refusal);
-        let unserved = if filesystem.is_pending() { Refusal::State("it is still being created") } else { Refusal::Unsupported("it serves no NFS 4") };
-        let export = filesystem.observed.export.clone().ok_or_else(|| refuse(unserved))?;
-        let exports = match Supplier::<SharedFilesystem>::capabilities(self).mount_targets {
-            MountTargets::Included => vec![export],
-            MountTargets::PerNetwork | MountTargets::PerZone => self.mount_targets(filesystem).await?.iter().filter_map(|target| filesystem.observed.export_at(target)).collect(),
+        let refusal = match &filesystem.observed.export {
+            None if filesystem.is_pending() => Refusal::State("it is still being created"),
+            None => Refusal::Unsupported("it serves no NFS 4"),
+            Some(_) => Refusal::State("no mount target of it is ready in the network of the machine"),
         };
-        Export::nearest(exports, client).ok_or_else(|| refuse(Refusal::State("no mount target of it is ready in the network of the machine")))
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-const fn host(address: IpAddr) -> Host {
-    match address {
-        IpAddr::V4(address) => Host::Ipv4(address),
-        IpAddr::V6(address) => Host::Ipv6(address),
+        let exports = filesystem.observed.exports(&self.mount_targets(filesystem).await?).collect::<Vec<_>>();
+        Export::nearest(exports, client).ok_or_else(|| self.provider().refuse(&filesystem.identity.id, refusal))
     }
 }

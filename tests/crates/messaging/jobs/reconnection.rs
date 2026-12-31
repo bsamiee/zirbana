@@ -1,11 +1,12 @@
-use core::time::Duration;
+use core::cell::{Cell, RefCell};
+use core::{pin::pin, time::Duration};
 use std::io;
 
+use futures::future::{Either, select};
 use jiff::Timestamp;
-use proptest::{prop_assert, prop_assert_eq, property_test};
-use tokio::time::Instant;
+use tokio::time::{Instant, sleep};
 use zirbana_jobs::JobsError;
-use zirbana_jobs::postgres::{Clocks, Reconnection};
+use zirbana_jobs::postgres::Reconnection;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -14,54 +15,57 @@ const REQUEST: Duration = Duration::from_secs(30);
 
 fn unreachable() -> JobsError { sqlx::Error::from(io::Error::from(io::ErrorKind::ConnectionRefused)).into() }
 
-fn start() -> Clocks { Clocks { monotonic: Instant::now(), wall: Timestamp::UNIX_EPOCH } }
+fn refused() -> JobsError { sqlx::Error::Configuration("no such role".into()).into() }
 
-fn after(Clocks { monotonic, wall }: Clocks, passed: Duration) -> Clocks { Clocks { monotonic: monotonic + passed, wall: wall + passed } }
-
-fn attempts(seed: u64, error: &JobsError) -> impl Iterator<Item = Duration> {
-    let begin = start();
-    (0..).scan((Reconnection::new(seed), Duration::ZERO), move |(reconnection, at), _| {
-        let now = after(begin, *at);
-        *reconnection = reconnection.interrupted(error, now);
-        *at += reconnection.remaining(now).unwrap_or_default();
-        Some(*at)
-    })
+async fn waits(reconnection: Reconnection, lasting: Duration, failure: fn() -> JobsError) -> Vec<Duration> {
+    let attempts = RefCell::new(Vec::new());
+    let connect = async || {
+        attempts.borrow_mut().push(Instant::now());
+        sleep(lasting).await;
+        if attempts.borrow().len() < 30 { Err(failure()) } else { Ok(()) }
+    };
+    reconnection.run(connect, drop).await;
+    attempts.into_inner().array_windows().map(|[earlier, later]| later.duration_since(*earlier + lasting)).collect()
 }
-
-fn interrupted(seed: u64, now: Clocks) -> Reconnection { (0..11).fold(Reconnection::new(seed), |reconnection, _| reconnection.interrupted(&unreachable(), now)) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[property_test]
-fn a_destination_is_reached_within_half_a_minute_of_the_end_of_an_outage(seed: u64, #[strategy = 1_u64..7_200] outage: u64) {
-    let returned = Duration::from_secs(outage);
-    let reached = attempts(seed, &unreachable()).find(|&at| at >= returned).unwrap_or(Duration::MAX);
-    prop_assert!(reached <= returned + REQUEST, "reached {:?} after an outage of {:?}", reached, returned);
+#[tokio::test(start_paused = true)]
+async fn a_destination_is_tried_at_least_every_half_minute_of_an_outage() {
+    let waits = waits(Reconnection { .. }, Duration::ZERO, unreachable).await;
+    assert!(waits.iter().all(|wait| *wait <= REQUEST) && waits.last() >= Some(&(REQUEST / 2)), "{waits:?}");
 }
 
-#[property_test]
-fn a_refused_login_is_tried_ever_less_often_and_at_least_each_hour(seed: u64) {
-    let refused = sqlx::Error::Configuration("no such role".into()).into();
-    let tried = attempts(seed, &refused).take(30).collect::<Vec<_>>();
-    let longest = tried.array_windows().map(|[earlier, later]| later.saturating_sub(*earlier)).max().unwrap_or_default();
-    prop_assert!((HOUR / 2..=HOUR).contains(&longest), "{:?}", longest);
+#[tokio::test(start_paused = true)]
+async fn a_refused_login_is_tried_ever_less_often_up_to_a_limit_of_the_caller() {
+    for (reconnection, limit) in [(Reconnection { .. }, HOUR), (Reconnection { refusal_limit: REQUEST, .. }, REQUEST)] {
+        let longest = waits(reconnection, Duration::ZERO, refused).await.into_iter().max().unwrap_or_default();
+        assert!((limit / 2..=limit).contains(&longest), "{longest:?} with a limit of {limit:?}");
+    }
 }
 
-#[property_test]
-fn a_suspended_machine_tries_again_as_soon_as_it_wakes(seed: u64) {
-    let now = start();
-    let waiting = interrupted(seed, now);
-    let woken = Clocks { wall: after(now, HOUR).wall, ..now };
-    prop_assert_eq!((waiting.remaining(now).is_some(), waiting.remaining(woken)), (true, None));
+#[tokio::test(start_paused = true)]
+async fn a_suspended_machine_tries_again_as_it_wakes() {
+    thread_local!(static WALL: Cell<Timestamp> = const { Cell::new(Timestamp::UNIX_EPOCH) });
+    let last = Cell::new(Instant::now());
+    let connect = async || {
+        last.set(Instant::now());
+        Err::<!, _>(refused())
+    };
+    let waking = async {
+        sleep(HOUR * 5).await;
+        let suspended = (last.get(), Instant::now());
+        WALL.set(WALL.get() + HOUR);
+        sleep(Duration::from_secs(11)).await;
+        suspended
+    };
+    let trying = Reconnection { wall_clock: || WALL.get(), .. }.run(connect, drop);
+    let Either::Right(((before, woken), _)) = select(pin!(trying), pin!(waking)).await;
+    assert!(last.get() >= woken, "tried {:?} before it was suspended, and not again {:?} after it woke", woken - before, woken.elapsed());
 }
 
-#[property_test]
-fn only_a_connection_that_held_starts_the_waits_over(seed: u64) {
-    let now = start();
-    let reconnection = interrupted(seed, now);
-    let [held, dropped] = [REQUEST + Duration::from_secs(1), Duration::ZERO].map(|lasted| {
-        let ended = after(now, lasted);
-        reconnection.connected(now).interrupted(&unreachable(), ended).remaining(ended).unwrap_or_default()
-    });
-    prop_assert!(held < Duration::from_secs(2) && dropped >= REQUEST / 2, "{:?} after a connection that held, {:?} after one that dropped at once", held, dropped);
+#[tokio::test(start_paused = true)]
+async fn only_a_connection_that_held_starts_the_waits_over() {
+    let waits = waits(Reconnection { .. }, REQUEST + Duration::from_secs(1), unreachable).await;
+    assert!(waits.iter().all(|wait| *wait < Duration::from_secs(3)), "{waits:?}");
 }

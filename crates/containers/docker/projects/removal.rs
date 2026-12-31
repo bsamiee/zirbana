@@ -3,21 +3,22 @@ use core::{num::NonZero, time::Duration};
 use std::collections::{BTreeSet, HashMap};
 use std::{error::Report, io};
 
+use backon::Retryable;
 use bollard::container::{AttachContainerResults, LogOutput};
 use bollard::errors::Error;
 use bollard::models::{ContainerCreateBody, Network};
 use bollard::query_parameters::{AttachContainerOptions, CreateContainerOptions, ListNetworksOptions};
 use futures::{Stream, StreamExt, future};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, Lines};
-use tokio::time::sleep;
+use tokio::{sync::OnceCell, time::sleep};
 use tokio_util::{io::StreamReader, task::AbortOnDropHandle};
 use zirbana_registry::sha256;
 
-use crate::client::{Docker, ProjectClient, filters, joined, pauses, run_bounded, within};
-use crate::containers::{Container, attachment::Attached, summary_id};
-use crate::errors::{DockerError, NotReady};
+use crate::client::{Docker, ProjectClient, filters, joined, repeats, run_bounded, within};
+use crate::containers::{Container, attachment::Attached, summary_id, temporary::reached};
+use crate::errors::DockerError;
 use crate::ownership::{Conflict, ConflictReason, Label, Namespace, Resource};
-use crate::projects::{plan::Removal, replacement::outside};
+use crate::projects::replacement::outside;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -51,18 +52,17 @@ impl Scope<'_> {
 #[must_use]
 pub struct Reaper {
     heartbeat: AbortOnDropHandle<Result<!, DockerError>>,
-    loss: Option<DockerError>,
+    loss: OnceCell<DockerError>,
 }
 
 impl Reaper {
     pub async fn lost(&mut self) -> &DockerError {
-        match &mut self.loss {
-            Some(loss) => loss,
-            unknown => {
-                let Err(loss) = joined((&mut self.heartbeat).await).flatten();
-                unknown.insert(loss)
-            }
-        }
+        let Self { heartbeat, loss } = self;
+        let losing = async || {
+            let Err(loss) = joined(heartbeat.await).flatten();
+            loss
+        };
+        loss.get_or_init(losing).await
     }
 }
 
@@ -78,58 +78,45 @@ impl Connection {
         Self { input, answers: answers.lines() }
     }
 
-    async fn send(&mut self, line: &str) -> Result<Option<u32>, DockerError> {
+    async fn send(&mut self, line: &str) -> io::Result<Option<String>> {
         self.input.write_all(format!("{line}\n").as_bytes()).await?;
         self.input.flush().await?;
-        let answer = self.answers.next_line().await?;
-        answer.map(|status| status.parse()).transpose().map_err(|source| DockerError::malformed("answer of a reaper", source))
+        self.answers.next_line().await
     }
 
     async fn register(mut self, name: &str, filters: [HashMap<String, Vec<String>>; 2]) -> Result<Self, DockerError> {
         for filter in filters {
-            let reason = match self.send(&serde_json::to_string(&filter)?).await? {
-                Some(0) => continue,
-                Some(status) => NotReady::Failed { command: "curl".to_owned(), status, output: None },
-                None => NotReady::Exited { exit: None, output: None },
-            };
-            return Err(DockerError::NotReady { name: name.to_owned(), reason });
+            reached(name, self.send(&serde_json::to_string(&filter)?).await?.as_deref())?;
         }
         Ok(self)
     }
 
     async fn renew(mut self) -> Result<Self, DockerError> {
-        match self.send("").await? {
-            Some(0) => Ok(self),
+        match self.send("").await?.as_deref() {
+            Some("0") => Ok(self),
             Some(_) => Err(DockerError::OwnerTimeout),
             None => Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
         }
     }
 
-    async fn keep(self, docker: Docker, container: String, interval: Duration) -> Result<!, DockerError> {
-        let (mut held, mut retry) = (Some(self), Box::pin(pauses(interval)));
-        loop {
-            let renewing = async {
-                let connection = match held.take() {
-                    Some(connection) => connection,
-                    None => {
-                        docker.container(&container).await?.filter(Container::is_active).ok_or_else(|| DockerError::missing(&container))?;
-                        let AttachContainerResults { input, output } = docker.attach(&container, AttachContainerOptions { stdin: true, ..AttachContainerOptions::default() }).await?;
-                        Self::new(input, output)
-                    }
-                };
-                connection.renew().await
+    async fn keep(mut self, docker: Docker, container: String, interval: Duration) -> Result<!, DockerError> {
+        let connecting = || {
+            let connecting = async {
+                docker.container(&container).await?.filter(Container::is_active).ok_or_else(|| DockerError::missing(&container))?;
+                let AttachContainerResults { input, output } = docker.attach(&container, AttachContainerOptions { stdin: true, ..AttachContainerOptions::default() }).await?;
+                Self::new(input, output).renew().await
             };
-            match within(interval, &container, renewing).await {
+            within(interval, &container, connecting)
+        };
+        loop {
+            self = match within(interval, &container, self.renew()).await {
                 Err(failure) if failure.is_disconnected() => {
                     tracing::debug!(error = %Report::new(failure), "lost the connection to a reaper, connecting again");
-                    retry.next().await;
+                    connecting.retry(repeats(interval)).when(DockerError::is_disconnected).await?
                 }
-                renewed => {
-                    held = Some(renewed?);
-                    retry.set(pauses(interval));
-                    sleep(interval).await;
-                }
-            }
+                renewed => renewed?,
+            };
+            sleep(interval).await;
         }
     }
 }
@@ -148,11 +135,11 @@ impl Docker {
             labels: Some(labels),
             ..ContainerCreateBody::default()
         };
-        let registered = |Attached { input, output, .. }: Attached| Connection::new(input, output).register(&name, scope.dependents_first());
+        let registered = |Attached { input, output, .. }: Attached| within(self.response_limit(), &name, Connection::new(input, output).register(&name, scope.dependents_first()));
         let options = CreateContainerOptions { name: Some(name.clone()), ..CreateContainerOptions::default() };
         let (container, connection) = self.start_with_engine(options, program, registered).await?;
         let heartbeat = connection.keep(self.unfenced(), container, reconnection_timeout / 5);
-        Ok(Reaper { heartbeat: AbortOnDropHandle::new(tokio::spawn(heartbeat)), loss: None })
+        Ok(Reaper { heartbeat: AbortOnDropHandle::new(tokio::spawn(heartbeat)), loss: OnceCell::new() })
     }
 }
 
@@ -214,12 +201,15 @@ fn unless_used(name: &str, removed: Result<(), DockerError>) -> Result<(), Docke
 
 impl ProjectClient {
     pub async fn remove_owned<'id>(&self, containers: impl IntoIterator<Item = &'id str>) -> Result<(), DockerError> {
-        let removing = containers.into_iter().map(async |id| match self.container(id).await? {
+        run_bounded(containers.into_iter().map(|id| self.remove_held(id, |labels| self.is_durable(labels))).collect(), self.concurrency).await.map(drop)
+    }
+
+    pub(super) async fn remove_held(&self, id: &str, is_ours: impl Fn(Option<&HashMap<String, String>>) -> bool) -> Result<(), DockerError> {
+        match self.container(id).await? {
             None => Ok(()),
-            Some(held) if self.is_durable(held.labels()) => self.stop_and_remove(&held.id).await,
+            Some(held) if is_ours(held.labels()) => self.stop_and_remove(&held.id).await,
             Some(foreign) => Err(outside(id, foreign)),
-        });
-        run_bounded(removing.collect(), self.concurrency).await.map(drop)
+        }
     }
 
     pub async fn remove_owned_network(&self, id: &str) -> Result<(), DockerError> {
@@ -231,15 +221,4 @@ impl ProjectClient {
     }
 
     fn is_durable(&self, labels: Option<&HashMap<String, String>>) -> bool { self.project.owner.is_none() && self.project.matches(labels) }
-
-    pub(super) async fn remove_object(&self, removal: Removal) -> Result<String, DockerError> {
-        match removal {
-            Removal::Container(container) => {
-                self.drain_and_stop(&container.id, Duration::MAX).await?;
-                self.stop_and_remove(&container.id).await.map(|()| container.id)
-            }
-            Removal::Network { name, id } => self.remove_network(&name, &id).await.map(|()| id),
-            Removal::Volume(volume) => self.remove_observed_volume(&volume).await.map(|()| volume.name),
-        }
-    }
 }

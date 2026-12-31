@@ -1,26 +1,41 @@
-use core::num::NonZero;
+use core::{num::NonZero, str::FromStr};
 
+use schemars::JsonSchema;
+use serde_with::{DeserializeFromStr, SerializeDisplay};
+
+use crate::errors::InvalidValue;
 use crate::names::VariableName;
-use crate::provider::{Admission, AssetOption, Login, Offering, ProviderLocation, ProviderName, ProviderScope};
+use crate::provider::{Admission, AssetOption, Attachment, BootDiskOption, LaunchTerms, Login, Offering, ProviderAccount, ProviderName, ProviderScope};
 use crate::quantities::Size;
 use crate::reference::Origin;
 use crate::schema::{record, words};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Deref, derive_more::Display, crate::Rewrite)]
+#[deref(forward)]
+#[schemars(with = "ProviderName", inline)]
+pub struct Name(ProviderName);
+
+impl FromStr for Name {
+    type Err = InvalidValue;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> { text.to_ascii_lowercase().parse().map(Self) }
+}
+
 #[record(PartialOrd, Ord)]
 #[schemars(rename = "azure.VirtualMachine", description = "An Azure virtual machine in a subscription and location. Without `launch`, the plan prices the offering and creates nothing.")]
 pub struct VirtualMachine {
     #[schemars(description = "The Azure subscription ID.")]
-    pub subscription: ProviderName,
+    pub subscription: Name,
     #[schemars(description = "The Azure location name.")]
-    pub region: ProviderName,
+    pub region: Name,
     #[schemars(description = "The virtual machine SKU name.")]
     pub size: ProviderName,
     #[schemars(description = "A logical Availability Zone within the location. Omit it to discover the regional and zonal offerings.")]
     pub zone: Option<ProviderName> = None,
     #[schemars(description = "Resource group for the machine and the objects created with it. Required with `launch`.")]
-    pub resource_group: Option<ProviderName> = None,
+    pub resource_group: Option<Name> = None,
     #[schemars(description = "Image and network of the virtual machine to create.")]
     pub launch: Option<Launch> = None,
     #[schemars(description = "Credential variable prefix for Azure.")]
@@ -29,16 +44,18 @@ pub struct VirtualMachine {
 
 impl VirtualMachine {
     pub(crate) fn offering(&self) -> Offering<'_> {
-        Offering {
-            scope: ProviderScope {
-                credential: self.credential.as_ref(),
-                location: ProviderLocation::Azure { subscription: &self.subscription, region: Some(&self.region), zone: self.zone.as_deref() },
-                placement: self.resource_group.as_deref(),
-            },
-            launches: self.launch.is_some(),
+        let account = ProviderAccount::Azure { subscription: &self.subscription };
+        let launch = self.launch.as_ref().map(|launch| LaunchTerms {
             lacks: self.resource_group.is_none().then_some("an Azure resource group"),
             login: Login::Unprivileged,
-            unattached: self.launch.as_ref().is_some_and(|launch| launch.network_interface.is_none()),
+            attachment: launch.network_interface.as_ref().map_or(Attachment::Missing, |_| Attachment::Interface),
+            private: launch.network_interface.is_none().then_some(false),
+            ..
+        });
+        Offering {
+            scope: ProviderScope { zone: self.zone.as_deref(), placement: self.resource_group.as_deref(), ..account.scope(self.credential.as_ref(), Some(&self.region)) },
+            launch,
+            boot: BootDiskOption::Kind,
             options: &[AssetOption::ResourceGroup, AssetOption::DiskKind, AssetOption::Lun, AssetOption::Interface, AssetOption::Ipv6],
             ..
         }
@@ -76,11 +93,11 @@ pub enum Image {
 )]
 pub struct FlexibleServer {
     #[schemars(description = "The Azure subscription ID.")]
-    pub subscription: ProviderName,
+    pub subscription: Name,
     #[schemars(description = "The Azure location name.")]
-    pub region: ProviderName,
+    pub region: Name,
     #[schemars(description = "Resource group of the server.")]
-    pub resource_group: ProviderName,
+    pub resource_group: Name,
     #[schemars(description = "The Flexible Server SKU tier.")]
     pub tier: ProviderName,
     #[schemars(description = "The Flexible Server SKU name.")]
@@ -95,11 +112,11 @@ pub struct FlexibleServer {
 #[schemars(rename = "azure.Files", description = "Azure Files share with NFS in a subscription and location.")]
 pub struct Files {
     #[schemars(description = "The Azure subscription ID.")]
-    pub subscription: ProviderName,
+    pub subscription: Name,
     #[schemars(description = "The Azure location name.")]
-    pub region: ProviderName,
+    pub region: Name,
     #[schemars(description = "Resource group of the share.")]
-    pub resource_group: ProviderName,
+    pub resource_group: Name,
     #[schemars(description = "Capacity. Required for a new share. A larger size grows it.")]
     pub size: Option<Size> = None,
     #[schemars(description = "Where Azure keeps copies of the files. Defaults to `zone`.")]
@@ -116,16 +133,6 @@ pub struct Files {
     pub origin: Origin = Origin::Create,
 }
 
-impl Files {
-    pub(crate) fn scope(&self) -> ProviderScope<'_> {
-        ProviderScope {
-            credential: self.credential.as_ref(),
-            location: ProviderLocation::Azure { subscription: &self.subscription, region: Some(&self.region), zone: None },
-            placement: Some(&self.resource_group),
-        }
-    }
-}
-
 #[words]
 #[schemars(rename = "azure.Redundancy", description = "Copies of an Azure share within its region.")]
 pub enum Redundancy {
@@ -138,15 +145,15 @@ pub enum Redundancy {
 #[record(PartialOrd, Ord)]
 #[schemars(rename = "azure.Zone")]
 pub struct Zone {
-    pub subscription: ProviderName,
-    pub resource_group: ProviderName,
+    pub subscription: Name,
+    pub resource_group: Name,
 }
 
 #[record]
 #[schemars(rename = "azure.Blob", description = "Existing Azure Blob Storage container. A token stated in `AZURE_ACCESS_TOKEN` must be issued for `https://storage.azure.com`.")]
 pub struct Blob {
     #[schemars(description = "Storage account name.")]
-    pub account: ProviderName,
+    pub account: Name,
     pub container: ProviderName,
     #[schemars(description = "Credential variable prefix for Azure.")]
     pub credential: Option<VariableName> = None,

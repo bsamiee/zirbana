@@ -5,12 +5,11 @@ use zirbana_ssh_tests::Container;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+mod changes;
 mod cloud_init;
-mod debian;
+mod connections;
 mod facts;
 mod files;
-mod locks;
-mod systems;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 

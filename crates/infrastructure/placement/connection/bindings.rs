@@ -43,17 +43,6 @@ impl<P> Clone for ServiceBinding<'_, P> {
 
 impl<P> Copy for ServiceBinding<'_, P> {}
 
-impl<'definition, P> ServiceBinding<'definition, P> {
-    fn all(instance: &'definition Instance<P>, share: &'definition Share) -> impl Iterator<Item = Self> {
-        let own = Self { instance, share, message: None, principal: &share.owner, login: &share.native_name };
-        let messages = share.kind.messages().flat_map(move |message| {
-            let owned = Self { message: Some(message), ..own };
-            iter::chain([owned], message.delivery.senders().map(move |(principal, sender)| Self { principal, login: &sender.role, ..owned }))
-        });
-        iter::chain([own], messages)
-    }
-}
-
 #[derive(Debug)]
 pub struct Bindings<'definition, P> {
     logins: HashMap<(&'definition Address, Option<&'definition Address>), ServiceBinding<'definition, P>>,
@@ -61,7 +50,15 @@ pub struct Bindings<'definition, P> {
 
 impl<'definition, P> Bindings<'definition, P> {
     pub fn new(instances: impl IntoIterator<Item = &'definition Instance<P>>) -> Self {
-        let logins = instances.into_iter().flat_map(|instance| instance.shares.iter().flat_map(move |share| ServiceBinding::all(instance, share)));
+        let shares = instances.into_iter().flat_map(|instance| instance.shares.iter().map(move |share| (instance, share)));
+        let logins = shares.flat_map(|(instance, share)| {
+            let own = ServiceBinding { instance, share, message: None, principal: &share.owner, login: &share.native_name };
+            let messages = share.kind.messages().flat_map(move |message| {
+                let owned = ServiceBinding { message: Some(message), ..own };
+                iter::chain([owned], message.delivery.senders().map(move |(principal, sender)| ServiceBinding { principal, login: &sender.role, ..owned }))
+            });
+            iter::chain([own], messages)
+        });
         Self { logins: logins.map(|binding| ((binding.principal, binding.message.map(|message| &message.name)), binding)).collect() }
     }
 
@@ -70,18 +67,18 @@ impl<'definition, P> Bindings<'definition, P> {
         self.logins.values().find(|binding| binding.message.is_some_and(is_stored)).map(|binding| (binding.instance, binding.share))
     }
 
-    pub fn resolve(&self, view: View<'definition>, app: &'definition App) -> impl ExactSizeIterator<Item = (&'definition Key, Connection<'definition>, Result<Binding<'definition, P>, PlanError>)> {
+    pub fn resolve(&self, view: &View<'definition>, app: &'definition App) -> impl ExactSizeIterator<Item = (&'definition Key, Connection<'definition>, Result<Binding<'definition, P>, PlanError>)> {
         app.connections().map(move |(key, connection)| {
             let binding = self.bind(view, ResourceRequest { app, key, request: connection.request });
             (key, connection, binding)
         })
     }
 
-    pub fn get(&self, view: View<'definition>, app: &'definition App, key: &Key) -> Result<Option<Binding<'definition, P>>, PlanError> {
+    pub fn get(&self, view: &View<'definition>, app: &'definition App, key: &Key) -> Result<Option<Binding<'definition, P>>, PlanError> {
         app.resources.get_key_value(key).map(|(key, request)| self.bind(view, ResourceRequest { app, key, request })).transpose()
     }
 
-    fn bind(&self, view: View<'definition>, request: ResourceRequest<'definition>) -> Result<Binding<'definition, P>, PlanError> {
+    fn bind(&self, view: &View<'definition>, request: ResourceRequest<'definition>) -> Result<Binding<'definition, P>, PlanError> {
         match (view.binding(request.app, request.key), request.request) {
             (Some((_, overrides::Binding::Endpoint(endpoint))), _) => Ok(Binding::Endpoint(endpoint)),
             (Some((_, overrides::Binding::Granted(contract))), _) => Ok(Binding::Granted(contract)),
@@ -98,7 +95,7 @@ impl<'definition, P> Bindings<'definition, P> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<'definition, P: ServicePlacement> Bindings<'definition, P> {
-    pub fn connect(&self, view: View<'definition>, app: &'definition App, servers: &Servers<'_>) -> Result<Vec<(VariableName, SecretString)>, NEVec<PlanError>> {
+    pub fn connect(&self, view: &View<'definition>, app: &'definition App, servers: &Servers<'_>) -> Result<Vec<(VariableName, SecretString)>, NEVec<PlanError>> {
         let connections = self.resolve(view, app).map(|(_, connection, binding)| -> Result<Vec<_>, PlanError> {
             let binding = binding?;
             let values = connection.fields.into_iter().filter_map(|field| servers.value(app, &binding, field.property).transpose().map(|value| Ok((field.variable, value?))));
@@ -113,7 +110,7 @@ impl<'definition, P: ServicePlacement> Bindings<'definition, P> {
         NEVec::try_from_vec(others.into_iter().chain(unissued).collect()).map_or_else(|| Ok(values.into_iter().flatten().collect()), Err)
     }
 
-    pub fn field(&self, view: View<'definition>, app: &'definition App, (key, property): (&Key, Property), servers: &Servers<'_>) -> Result<Option<SecretString>, PlanError> {
+    pub fn field(&self, view: &View<'definition>, app: &'definition App, (key, property): (&Key, Property), servers: &Servers<'_>) -> Result<Option<SecretString>, PlanError> {
         let has_property = app.connection(key).is_some_and(|connection| connection.fields.iter().any(|field| field.property == property));
         let binding = self.get(view, app, key)?.filter(|_| has_property).ok_or_else(|| {
             let resource = app.address(key).unwrap_or_else(|| (&app.id).into());

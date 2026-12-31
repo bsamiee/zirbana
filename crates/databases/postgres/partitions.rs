@@ -8,11 +8,8 @@ use serde::{Deserialize, Serialize};
 
 cfg_select! {
     feature = "client" => {
-        mod retirement;
         mod tables;
 
-        pub(crate) use self::retirement::{Retirement, drop_retired};
-        pub use self::retirement::{retire, retiring};
         pub use self::tables::Refusal;
         pub(crate) use self::tables::Table;
     }

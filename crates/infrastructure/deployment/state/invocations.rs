@@ -5,6 +5,7 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use tokio::time::sleep;
 use uuid::Uuid;
 use zirbana::daemon::HostDuty;
 use zirbana::reference::{Address, ComputeTarget, Kind, Renames, Renaming};
@@ -99,12 +100,14 @@ impl Status {
 
     pub(crate) const fn has_run(&self) -> bool { matches!(self, Self::Exited { .. } | Self::Unknown { .. }) }
 
+    const fn output(&self) -> Option<&String> { if let Self::Exited { output, .. } | Self::Unknown { output, .. } = self { output.as_ref() } else { None } }
+
     pub(crate) fn without_output(&self) -> Self {
-        match self {
-            Self::Exited { ended, code, signal, timed_out, reason, .. } => Self::Exited { ended: *ended, code: *code, signal: *signal, timed_out: *timed_out, output: None, reason: reason.clone() },
-            Self::Unknown { reason, .. } => Self::Unknown { reason: reason.clone(), output: None },
-            Self::Queued | Self::Starting { .. } | Self::Running { .. } | Self::Stopping { .. } | Self::Skipped { .. } => self.clone(),
+        let mut status = self.clone();
+        if let Self::Exited { output, .. } | Self::Unknown { output, .. } = &mut status {
+            *output = None;
         }
+        status
     }
 }
 
@@ -117,23 +120,23 @@ impl fmt::Display for WorkloadRun {
         write!(out, "{} {} at {}", self.workload, self.id, self.due.unwrap_or(self.requested))?;
         self.target.iter().try_for_each(|target| write!(out, " on {target}"))?;
         write!(out, " · ")?;
-        let captured = match &self.status {
-            Status::Queued => write!(out, "queued").map(|()| None),
-            Status::Starting { sent } => write!(out, "awaiting confirmation of start at {sent}").map(|()| None),
-            Status::Running { began } => write!(out, "running since {began}").map(|()| None),
-            Status::Stopping { reason, .. } => write!(out, "stopping ({reason})").map(|()| None),
-            Status::Skipped { reason } => write!(out, "skipped ({reason})").map(|()| None),
-            Status::Unknown { reason, output } => write!(out, "outcome unknown ({reason})").map(|()| output.as_deref()),
-            Status::Exited { ended, code, signal, timed_out, output, reason } => {
+        match &self.status {
+            Status::Queued => write!(out, "queued"),
+            Status::Starting { sent } => write!(out, "awaiting confirmation of start at {sent}"),
+            Status::Running { began } => write!(out, "running since {began}"),
+            Status::Stopping { reason, .. } => write!(out, "stopping ({reason})"),
+            Status::Skipped { reason } => write!(out, "skipped ({reason})"),
+            Status::Unknown { reason, .. } => write!(out, "outcome unknown ({reason})"),
+            Status::Exited { ended, code, signal, timed_out, reason, .. } => {
                 write!(out, "ended at {ended}")?;
                 code.iter().try_for_each(|code| write!(out, " · exit {code}"))?;
                 signal.iter().try_for_each(|signal| write!(out, " · signal {signal}"))?;
                 timed_out.then(|| write!(out, " · timed out")).transpose()?;
-                reason.iter().try_for_each(|reason| write!(out, " · {reason}")).map(|()| output.as_deref())
+                reason.iter().try_for_each(|reason| write!(out, " · {reason}"))
             }
         }?;
         writeln!(out)?;
-        captured.filter(|output| !output.is_empty()).map_or(Ok(()), |output| writeln!(out, "{}", output.strip_suffix('\n').unwrap_or(output)))
+        self.status.output().filter(|output| !output.is_empty()).map_or(Ok(()), |output| writeln!(out, "{}", output.strip_suffix('\n').unwrap_or(output)))
     }
 }
 
@@ -244,12 +247,11 @@ impl Ledger {
     }
 
     pub(super) async fn rename(&self, renames: &Renames, holder: &Holder, prepare: impl AsyncFnOnce() -> Result<(), StateFailure>) -> Result<(), StateFailure> {
-        let claim = self.claim(Scope::everything(), holder).await?;
-        let moving = claim.during(async |claim| {
+        let moving = self.0.claim::<Key, Entry>(Scope::everything(), holder).until(sleep(self.0.lease)).during(async |claim| {
             let (next, _) = renames.apply(|renaming| renamed(claim.found(), renames, renaming)).map_err(conflict)?;
             let next = next?;
             prepare().await?;
-            claim.update(|draft| draft.replace(&next)).await
+            claim.update(|entries| *entries = next).await
         });
         moving.await
     }

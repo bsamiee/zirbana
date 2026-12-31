@@ -17,18 +17,16 @@ use serde_with::serde_as;
 use tokio::time::{Instant, MissedTickBehavior, interval};
 use url::Url;
 use zirbana::app::source;
-use zirbana::environment::Environment;
 use zirbana::errors::{Site, Subject};
-use zirbana::names::{self, Endpoint, VariableName};
+use zirbana::names::{self, Endpoint, Name, VariableName};
 use zirbana::quantities::Size;
 use zirbana::reference::{Id, Kind, LOCAL};
 use zirbana::telemetry::Telemetry;
-use zirbana::values::View;
 use zirbana_docker::Project;
 use zirbana_provisioning::outputs::Exposed;
 use zirbana_telemetry::export::{Destination, Destinations};
 use zirbana_telemetry::signals::{log_record, resource_attributes, unix_nanos};
-use zirbana_telemetry::storage::{Export, RefusedBatch};
+use zirbana_telemetry::storage::{Export, Forwarding, RefusedBatch};
 use zirbana_telemetry::{Batch, OtlpExporter, Protocol, ServiceIdentity, Signal, TelemetryStore};
 
 use crate::accounts::Secrets;
@@ -52,17 +50,17 @@ pub(crate) mod comparison;
 mod contact;
 pub mod cost;
 pub(crate) mod duties;
+pub(crate) mod history;
 pub(crate) mod load;
 pub mod metrics;
 pub mod monitoring;
 mod monitors;
+mod probes;
 pub mod release;
-pub(crate) mod service;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const RESOURCE_ATTRIBUTES: &str = "OTEL_RESOURCE_ATTRIBUTES";
-const FRESH_PERIODS: u32 = 3;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -113,7 +111,7 @@ impl Recorder<'_> {
 }
 
 #[serde_as]
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct Supplied<Declaration> {
     declaration: Declaration,
     #[serde_as(serialize_as = "BTreeMap<_, Exposed>")]
@@ -130,10 +128,15 @@ impl<Declaration> Supplied<Declaration> {
 
 // --- [CADENCE]
 
-fn ticks(period: Duration) -> impl Stream<Item = Instant> {
+pub(crate) fn ticks(period: Duration) -> impl Stream<Item = Instant> {
     let mut clock = interval(period);
     clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
     stream::poll_fn(move |context| clock.poll_tick(context).map(Some))
+}
+
+fn freshness(period: Duration) -> Duration {
+    let failed_delivery = Forwarding::INTERVAL.saturating_mul(2).saturating_add(Destinations::default().timeout);
+    period.saturating_mul(3).max(period.saturating_mul(2).saturating_add(failed_delivery))
 }
 
 fn before(at: Timestamp, period: Duration, count: u32) -> Timestamp { at.saturating_sub(period.saturating_mul(count)).unwrap_or(Timestamp::MIN) }
@@ -166,7 +169,7 @@ impl Context<'_> {
 
     async fn export<T>(&self, store: &TelemetryStore, otlp: bool, write: impl AsyncFnOnce(Recorder<'_>) -> Result<T, DeploymentError>) -> Result<(T, BTreeMap<String, Export>), DeploymentError> {
         let subject = format!("{}/{}", self.document.backend, self.name());
-        let stores = self.environment.into_iter().flat_map(collection::stores).map(|store| (format!("{subject}/{}", store.on.name()), Some(&store.on))).collect::<Vec<_>>();
+        let stores = collection::stores(self.environment).map(|store| (format!("{subject}/{}", store.on.name()), Some(&store.on))).collect::<Vec<_>>();
         let declared = if stores.is_empty() { vec![(subject, None)] } else { stores };
         let receivers = declared.into_iter().filter(|_| otlp).collect::<BTreeMap<_, _>>();
         let names = receivers.keys().map(String::as_str).collect::<Vec<_>>();
@@ -175,7 +178,7 @@ impl Context<'_> {
 
     async fn deliver(&self, store: &TelemetryStore, receivers: &BTreeMap<String, Option<&Id<{ Kind::Machine }>>>) -> Result<BTreeMap<String, Export>, DeploymentError> {
         let needs_secrets = receivers.values().any(Option::is_none) && self.telemetry().is_some_and(|telemetry| !telemetry.headers.is_empty());
-        let secrets = Secrets::application_if(self.document, self.environment, self.host, needs_secrets).await?;
+        let secrets = Secrets::application_if(self, self.run, self.host, needs_secrets).await?;
         let values = Values { secrets: &secrets.names, ..self.values() };
         let exports = stream::iter(receivers).then(async |(name, on)| {
             let exporter = OtlpExporter::new(&values.destinations(*on)?, env::vars_os())?;
@@ -191,12 +194,10 @@ impl Context<'_> {
 
 impl Values<'_> {
     pub(crate) fn destinations(&self, on: Option<&Id<{ Kind::Machine }>>) -> Result<Destinations, DeploymentError> {
-        let shared = self.environment.and_then(|environment| {
-            let own = collection::stores(environment).find(|store| on == Some(&store.on));
-            own.or_else(|| collection::stores(environment).next())
-        });
-        match (shared, View { document: self.document, environment: self.environment }.telemetry()) {
-            (Some(store), _) => Ok(collection::receiver(store.endpoint.as_ref().clone())),
+        let own = collection::stores(self.environment).find(|store| on == Some(&store.on));
+        let shared = own.or_else(|| collection::stores(self.environment).next());
+        match (shared, self.telemetry()) {
+            (Some(store), _) => Ok(Destinations::of_store(store.endpoint.as_ref().clone())),
             (None, Some(telemetry)) => external(telemetry, self.secrets),
             (None, None) => Ok(Destinations::default()),
         }
@@ -246,13 +247,13 @@ pub(crate) fn session_exporter<'name>(declared: Vec<(String, String)>, receiver:
 // --- [ORIGINS]
 
 impl Context<'_> {
-    pub(crate) fn origin(&self) -> ServiceIdentity { origin(&self.project, self.environment) }
+    pub(crate) fn origin(&self) -> ServiceIdentity { origin(&self.project, self.name()) }
 }
 
-pub(crate) fn origin(project: &Project, environment: Option<&Environment>) -> ServiceIdentity {
+pub(crate) fn origin(project: &Project, environment: &Name) -> ServiceIdentity {
     let backend = project.name.split_once('.').map_or(project.name.as_str(), |(backend, _)| backend);
-    let (environment, checkout) = environment.map_or_else(|| (LOCAL, Some(checkout_name(project))), |named| (named.id.name().as_ref(), None));
-    ServiceIdentity { namespace: Some(backend.to_owned()), environment: Some(environment.to_owned()), checkout: checkout.map(str::to_owned), ..ServiceIdentity::default() }
+    let checkout = (environment.as_ref() == LOCAL).then(|| checkout_name(project).to_owned());
+    ServiceIdentity { namespace: Some(backend.to_owned()), environment: Some(environment.to_string()), checkout, ..ServiceIdentity::default() }
 }
 
 pub(crate) fn container_name<'name>(component: Option<&Component>, label: Option<&'name str>, own: Option<&'name str>) -> Option<&'name str> {

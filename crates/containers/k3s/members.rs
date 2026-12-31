@@ -8,20 +8,21 @@ use std::path::Path;
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use nonempty_collections::NEVec;
+use prost::encoding::decode_varint;
 use serde::Deserialize;
 use strum::VariantArray;
-use tokio::time::{Instant, sleep};
+use tokio::time::timeout;
 use zirbana_firewall::Manager;
 use zirbana_machine::commands::shell;
 use zirbana_machine::facts::{Distribution, Platform, network::Interface};
 use zirbana_machine::files::{Content, Node};
 use zirbana_machine::packages::PackageManager;
 use zirbana_machine::{Machine, MachineError};
+use zirbana_service_manager::ServiceError;
 use zirbana_service_manager::supervision::{Restart, Scope};
 use zirbana_service_manager::units::{EnvironmentFile, Exec, KillMode, Limit, ServiceType, ServiceUnit, Unit, UnitName, UnitOptions, UnitType, Units};
 
 use crate::configuration::{self, Configuration, ENTRY, FOLDER, NodeName, Phase, REVISION, Role, TOKEN, Token, TokenHash, Traffic};
-use crate::convergence::PAUSE;
 use crate::errors::{K3sError, Unsuitable};
 use crate::release::{InvalidVersion, Release, Version};
 
@@ -37,6 +38,7 @@ const DATABASE: &str = "/var/lib/rancher/k3s/server/db/etcd";
 const LOG: &str = "/var/lib/rancher/k3s/server/db/etcd/member/wal";
 const CONTENTS: &str = "/var/lib/rancher/k3s/server/db/etcd/member/snap/db";
 const RESET: &str = "/var/lib/rancher/k3s/server/db/reset-flag";
+pub(crate) const TOMBSTONE: &str = "/var/lib/rancher/k3s/server/db/etcd/tombstone";
 
 pub(crate) const RECORDS: &str = r#"records() { grep -zaoE -e '/bootstrap/[0-9a-f]{12}.{1,24}' -e '[{]"id":[0-9]+,"peerURLs":[[][^]]*[]][^}]*[}]' -e '[0-9a-f]{1,16}removed' "$@"; }"#;
 
@@ -53,39 +55,20 @@ const REPOSITORY: &str = "/etc/yum.repos.d/rancher-k3s-common.repo";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Activity {
     Stopped,
-    Starting,
+    Changing,
     Running,
-    Stopping,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Database {
-    None,
-    Initialized(Store),
-    Tombstone,
-    Reset(Store),
-}
-
-impl Database {
-    pub const fn store(&self) -> Option<&Store> {
-        match self {
-            Self::Initialized(store) | Self::Reset(store) => Some(store),
-            Self::None | Self::Tombstone => None,
-        }
-    }
-
-    pub fn holds(&self, name: &str) -> bool { self.store().is_some_and(|store| store.member.as_deref() == Some(name)) }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Store {
+pub struct Database {
     pub member: Option<String>,
     pub key: Option<BootstrapKey>,
     pub members: BTreeSet<NodeName>,
+    pub is_reset: bool,
 }
 
-impl Store {
-    pub(crate) async fn read(machine: &Machine, member: Option<String>) -> Result<Self, MachineError> {
+impl Database {
+    pub(crate) async fn read(machine: &Machine) -> Result<Self, MachineError> {
         #[derive(Deserialize)]
         struct Member {
             id: u64,
@@ -100,7 +83,7 @@ impl Store {
         let removed = records_of().filter_map(|record| u64::from_str_radix(str::from_utf8(record.strip_suffix(b"removed")?).ok()?, 16).ok()).collect::<BTreeSet<_>>();
         let members = records_of().filter_map(|record| machine.decode::<Member>("member of etcd", record).ok()).filter(|member| !removed.contains(&member.id));
         let members = members.filter_map(|member| NodeName::of_member(&member.name)).collect();
-        Ok(Self { member, key: BootstrapKey::newest(&records), members })
+        Ok(Self { key: BootstrapKey::newest(&records), members, ..Self::default() })
     }
 }
 
@@ -117,16 +100,11 @@ impl BootstrapKey {
         const CREATE_REVISION: u8 = 0x10;
         const MOD_REVISION: u8 = 0x18;
         let (token, fields) = record.strip_prefix(b"/bootstrap/")?.split_first_chunk::<12>()?;
-        let (_, fields) = varint(fields.strip_prefix(&[CREATE_REVISION])?)?;
-        let (revision, _) = varint(fields.strip_prefix(&[MOD_REVISION])?)?;
+        let mut fields = fields.strip_prefix(&[CREATE_REVISION])?;
+        decode_varint(&mut fields).ok()?;
+        let revision = decode_varint(&mut fields.strip_prefix(&[MOD_REVISION])?).ok()?;
         Some(Self { revision, token: str::from_utf8(token).ok()?.to_owned().into() })
     }
-}
-
-fn varint(bytes: &[u8]) -> Option<(u64, &[u8])> {
-    let (digits, rest) = bytes.split_at(bytes.iter().position(|byte| byte & 0x80 == 0)? + 1);
-    let value = digits.iter().rev().try_fold(0_u64, |value, digit| value.checked_mul(0x80)?.checked_add((digit & 0x7F).into()))?;
-    Some((value, rest))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,11 +141,10 @@ impl Expiration {
         #[derive(Deserialize)]
         #[serde(rename_all = "UPPERCASE")]
         enum Status {
-            Ok,
             Warning,
             Expired,
-            #[serde(rename = "NOT YET VALID")]
-            NotYetValid,
+            #[serde(other)]
+            Valid,
         }
         let Listing { certificates } = machine.json("list of its certificates", [BINARY, "certificate", "check", "--output", "json"]).await?;
         let renewable = certificates.into_iter().flatten().filter(|certificate| !certificate.usages.iter().any(|usage| usage == "CertSign"));
@@ -177,7 +154,7 @@ impl Expiration {
             match status {
                 Status::Warning if is_renewable => Some(Self::Near(end)),
                 Status::Expired if is_renewable => Some(Self::Passed(end)),
-                Status::Ok | Status::Warning | Status::Expired | Status::NotYetValid => None,
+                Status::Warning | Status::Expired | Status::Valid => None,
             }
         });
         Ok(expirations.min())
@@ -193,7 +170,7 @@ pub struct Host {
     pub started: Option<Started>,
     pub expiration: Option<Expiration>,
     pub token: Option<Token>,
-    pub database: Database,
+    pub database: Option<Database>,
     pub failure: Option<String>,
 }
 
@@ -201,24 +178,16 @@ impl Host {
     pub async fn observe(machine: &Machine) -> Result<Option<Self>, K3sError> {
         const PRESENT: &str = "/var/lib/rancher/k3s/server/token";
         const MEMBER: &str = "/var/lib/rancher/k3s/server/db/etcd/name";
-        const TOMBSTONE: &str = "/var/lib/rancher/k3s/server/db/etcd/tombstone";
         let machine = machine.root();
         let Some(role) = installed(&machine).await? else { return Ok(None) };
-        let paths = [ENTRY, TOKEN, STARTED, PRESENT, MEMBER, TOMBSTONE, LOG, RESET].map(Path::new);
-        let (nodes, state) = tokio::join!(machine.observe::<Vec<u8>>(paths), State::read(&machine, role));
+        let (nodes, state) = tokio::join!(machine.observe::<Vec<u8>>([ENTRY, TOKEN, STARTED, PRESENT, MEMBER, TOMBSTONE, LOG, RESET]), State::read(&machine, role));
         let (nodes, state) = (nodes?, state?);
         let exists = |path: &str| nodes.contains_key(Path::new(path));
         let text = |path: &str| match nodes.get(Path::new(path)) {
             Some(Node::File(file)) => Some(String::from_utf8_lossy(file.content.trim_ascii())),
             Some(Node::Folder | Node::Link { .. } | Node::Other) | None => None,
         };
-        let store = async || Store::read(&machine, text(MEMBER).map(Cow::into_owned)).await;
-        let database = match (exists(TOMBSTONE), exists(LOG), exists(RESET)) {
-            (true, ..) => Database::Tombstone,
-            (false, false, _) => Database::None,
-            (false, true, false) => Database::Initialized(store().await?),
-            (false, true, true) => Database::Reset(store().await?),
-        };
+        let database = if exists(LOG) && !exists(TOMBSTONE) { Some(Database { member: text(MEMBER).map(Cow::into_owned), is_reset: exists(RESET), ..Database::read(&machine).await? }) } else { None };
         let started = text(STARTED).and_then(|started| {
             let (facts, token) = started.split_at(started.find('{')?);
             let [revision, at, _, _, release] = facts.split_ascii_whitespace().next_array()?;
@@ -226,7 +195,7 @@ impl Host {
         });
         let expiration = match (state.activity, &started) {
             (Activity::Running, Some(started)) => Expiration::read(&machine, started.at).await?,
-            (Activity::Running | Activity::Stopped | Activity::Starting | Activity::Stopping, _) => None,
+            (Activity::Running | Activity::Changing | Activity::Stopped, _) => None,
         };
         let phase = text(ENTRY).map_or(Ok(Phase::Voting), |entry| Phase::read(&machine, &entry))?;
         Ok(Some(Self {
@@ -244,23 +213,32 @@ impl Host {
 
     pub(crate) const fn has_expired(&self) -> bool { matches!(self.expiration, Some(Expiration::Passed(_))) }
 
+    pub(crate) fn release(&self) -> Result<Option<Version>, InvalidVersion> { self.started.as_ref().map(|started| started.release.clone()).transpose() }
+
+    pub(crate) fn is_idle(&self) -> bool { self.activity == Activity::Stopped || self.has_expired() }
+
+    pub(crate) fn is_reset(&self) -> bool { self.database.as_ref().is_some_and(|database| database.is_reset) }
+
     pub(crate) fn tokens(&self) -> impl Iterator<Item = &Token> { self.configured.iter().chain(self.started.as_ref().map(|started| &started.token)).chain(&self.token) }
 
-    pub(crate) fn accepts(&self, token: &Token) -> bool { self.started.as_ref().is_some_and(|started| started.token.hash() == token.hash()) }
+    pub(crate) fn authority(&self) -> Option<&String> { self.token.as_ref()?.authority.as_ref() }
+
+    pub(crate) fn accepts(&self, token: &Token) -> bool { self.started.as_ref().is_some_and(|started| started.token == *token) }
+
+    pub fn holds(&self, member: &str) -> bool { self.database.as_ref().is_some_and(|database| database.member.as_deref() == Some(member)) }
+
+    pub(crate) fn key(&self) -> Option<&TokenHash> { Some(&self.database.as_ref()?.key.as_ref()?.token) }
+
+    pub(crate) fn opens_with(&self, token: &Token) -> bool { self.key().is_none_or(|key| token.hash == *key) }
 
     pub(crate) fn sealed(&self) -> Option<&TokenHash> {
-        let BootstrapKey { token: key, .. } = self.database.store()?.key.as_ref()?;
-        let opens = |token: &Token| token.hash() == *key;
-        let is_opening = self.configured.as_ref().is_some_and(opens) && (self.activity == Activity::Stopped || self.started.as_ref().is_some_and(|started| opens(&started.token)));
         let is_open = self.activity == Activity::Running && !self.has_expired();
-        (!is_open && !is_opening).then_some(key)
+        self.key().filter(|key| !is_open && self.configured.as_ref().is_none_or(|token| token.hash != **key))
     }
 }
 
 struct State {
     activity: Activity,
-    invocation: Option<String>,
-    process: Option<String>,
     fatal: Option<String>,
     last: Option<String>,
 }
@@ -268,7 +246,7 @@ struct State {
 impl State {
     async fn read(machine: &Machine, role: Role) -> Result<Self, MachineError> {
         const READ: &str = r#"
-            state=$(systemctl show --property ActiveState,Job,InvocationID,ExecMainStartTimestampMonotonic -- "$1") || exit
+            state=$(systemctl show --property ActiveState,Job,InvocationID -- "$1") || exit
             printf '%s\n' "$state"
             invocation=$(printf '%s\n' "$state" | sed -n 's/^InvocationID=//p')
             test -n "$invocation" || exit 0
@@ -279,13 +257,11 @@ impl State {
         let fields = printed.lines().filter_map(|line| line.split_once('=')).filter(|(_, value)| !matches!(*value, "" | "0")).collect::<BTreeMap<_, _>>();
         let activity = match (fields.get("ActiveState").copied(), fields.contains_key("Job")) {
             (Some("active"), false) => Activity::Running,
-            (Some("deactivating"), _) => Activity::Stopping,
             (Some("inactive" | "failed") | None, false) => Activity::Stopped,
-            (Some(_), _) | (None, true) => Activity::Starting,
+            (Some(_), _) | (None, true) => Activity::Changing,
         };
         let logged = |field: &str| fields.get(field).map(|line| message(line));
-        let [invocation, process] = ["InvocationID", "ExecMainStartTimestampMonotonic"].map(|field| fields.get(field).map(|&value| value.to_owned()));
-        Ok(Self { activity, invocation, process, fatal: logged("Fatal"), last: logged("Last") })
+        Ok(Self { activity, fatal: logged("Fatal"), last: logged("Last") })
     }
 }
 
@@ -323,7 +299,7 @@ impl Member {
             Role::Agent => Some(agent_options(machine).await?),
         };
         let files = self.configuration.files(|option| known.as_ref().is_none_or(|known| known.contains(option)));
-        Ok(machine.place(files.into_iter().chain([token.file(), phase.entry(token)])).await.map(drop)?)
+        Ok(machine.place(files.into_iter().chain(phase.files(token))).await.map(drop)?)
     }
 }
 
@@ -341,6 +317,7 @@ fn unit(role: Role, interface: &str, is_enforcing: bool) -> Unit {
         exec_condition: vec![script(HAS_CLUSTER, &[ENTRY, LOG])],
         exec_start_pre: vec![script(RECORD, &[STARTED, REVISION, BINARY, TOKEN])],
         exec_start: vec![Exec::from(NEVec::from((BINARY.to_owned(), options.collect::<Vec<_>>())))],
+        exec_start_post: (role == Role::Server).then(|| script(r#"rm -f -- "$0""#, &[ENTRY])).into_iter().collect(),
         restart: Some(Restart::Always),
         restart_delay: Some(Duration::from_secs(5)),
         timeout_start: Some(Limit::Infinity),
@@ -358,22 +335,7 @@ fn unit(role: Role, interface: &str, is_enforcing: bool) -> Unit {
     Unit { definition: service.into(), options, wanted_by: [UnitName::new("multi-user", UnitType::Target)].into() }
 }
 
-// --- [START]
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Milestone {
-    Process,
-    Readiness,
-}
-
-// --- [END]
-
-#[must_use]
-#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
-#[display("K3s and all of its containers on `{host}` have ended, and nothing starts them again")]
-pub struct Halted {
-    host: String,
-}
+// --- [REMOVAL]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Data {
@@ -420,7 +382,7 @@ async fn load_modules(machine: &Machine, traffic: Traffic, platform: &Platform, 
 }
 
 async fn install_policy(machine: &Machine, distribution: &Distribution, within: Duration) -> Result<bool, K3sError> {
-    let enforcing = machine.read(Path::new("/sys/fs/selinux/enforce")).await?;
+    let enforcing = machine.read("/sys/fs/selinux/enforce").await?;
     if enforcing.is_none_or(|enforcing| enforcing.trim_ascii() != b"1") {
         return Ok(false);
     }
@@ -444,42 +406,34 @@ async fn agent_options(machine: &Machine) -> Result<BTreeSet<String>, MachineErr
 
 // --- [ACTIVATION]
 
-pub(crate) async fn start(machine: &Machine, role: Role, milestone: Milestone, within: Duration) -> Result<(), K3sError> {
-    let (machine, unit, deadline) = (machine.root(), role.unit(), Instant::now() + within);
-    let (host, former) = (|| machine.host().into_owned(), State::read(&machine, role).await?);
+pub(crate) async fn start(machine: &Machine, role: Role, within: Duration) -> Result<(), K3sError> {
+    let (machine, unit) = (machine.root(), role.unit());
     let units = Units::connect(&machine, Scope::System).await?;
-    units.enable([unit.clone()]).await?;
-    units.begin_restart(&unit).await?;
-    loop {
-        let State { activity, invocation, process, fatal, last } = State::read(&machine, role).await?;
-        let has_begun = activity == Activity::Stopped || process.is_some() && process != former.process;
-        match (activity, fatal.filter(|_| invocation != former.invocation)) {
-            _ if milestone == Milestone::Process && has_begun => break Ok(()),
-            (Activity::Running, _) => break Ok(()),
-            (_, Some(reason)) => break Err(K3sError::Failed { host: host(), role, reason: Some(reason) }),
-            (Activity::Stopped, None) => break Err(K3sError::Failed { host: host(), role, reason: last }),
-            (Activity::Starting | Activity::Stopping, None) if Instant::now() < deadline => sleep(PAUSE).await,
-            (Activity::Starting | Activity::Stopping, None) => break Err(K3sError::NotReady { host: host(), role, reason: last }),
-        }
+    units.enable([&unit]).await?;
+    let restarted = timeout(within, units.restart([&unit])).await;
+    let State { activity, fatal, last } = State::read(&machine, role).await?;
+    let host = machine.host().into_owned();
+    match (activity, restarted) {
+        (Activity::Running, _) => Ok(()),
+        (_, Err(_)) => Err(K3sError::NotReady { host, role, reason: last }),
+        (_, Ok(Err(failure))) if !matches!(failure, ServiceError::Job { .. }) => Err(failure.into()),
+        (_, Ok(_)) => Err(K3sError::Failed { host, role, reason: fatal.or(last) }),
     }
 }
 
-pub(crate) async fn resume(machine: &Machine, Host { role, activity, .. }: &Host, within: Duration) -> Result<(), K3sError> {
-    match activity {
-        Activity::Stopped | Activity::Stopping => start(machine, *role, Milestone::Process, within).await,
-        Activity::Starting | Activity::Running => Ok(Units::connect(&machine.root(), Scope::System).await?.enable([role.unit()]).await?),
+pub(crate) async fn begin(machine: &Machine, within: Duration) -> Result<(), K3sError> {
+    let Some(role) = installed(&machine.root()).await? else { return Ok(()) };
+    match start(machine, role, within).await {
+        Err(K3sError::NotReady { .. } | K3sError::Failed { .. }) => Ok(()),
+        started => started,
     }
 }
 
-// --- [MEMBERSHIP]
-
-pub(crate) async fn confirm(machine: &Machine) -> Result<(), K3sError> { Ok(machine.root().place([(ENTRY, Content::Absent)]).await.map(drop)?) }
-
-pub(crate) async fn configure(machine: &Machine, token: &Token, phase: &Phase) -> Result<(), K3sError> { Ok(machine.root().place([token.file(), phase.entry(token)]).await.map(drop)?) }
+pub(crate) async fn configure(machine: &Machine, token: &Token) -> Result<(), K3sError> { Ok(machine.root().place(Phase::Voting.files(token)).await.map(drop)?) }
 
 // --- [END]
 
-pub async fn halt(machine: &Machine, grace: Duration) -> Result<Halted, K3sError> {
+pub async fn halt(machine: &Machine, grace: Duration) -> Result<(), K3sError> {
     const END: &str = r#"
         test "$(cat /proc/1/cgroup)" = 0::/init.scope || { echo 'the control groups of this host do not say which processes belong to K3s' >&2; exit 1; }
         cd /sys/fs/cgroup || exit
@@ -509,11 +463,7 @@ pub async fn halt(machine: &Machine, grace: Duration) -> Result<Halted, K3sError
         units.stop([role.unit()]).await?;
     }
     let printed = machine.text(shell(END).args([grace.as_secs().max(1).to_string()])).await?;
-    let host = machine.host().into_owned();
-    match NEVec::try_from_vec(printed.lines().map(str::to_owned).collect()) {
-        Some(left) => Err(K3sError::StillRunning { host, left }),
-        None => Ok(Halted { host }),
-    }
+    NEVec::try_from_vec(printed.lines().map(str::to_owned).collect()).map_or(Ok(()), |left| Err(K3sError::StillRunning { host: machine.host().into_owned(), left }))
 }
 
 // --- [REMOVAL]
@@ -521,7 +471,7 @@ pub async fn halt(machine: &Machine, grace: Duration) -> Result<Halted, K3sError
 pub(crate) async fn clear(machine: &Machine) -> Result<(), K3sError> {
     let machine = machine.root();
     Units::connect(&machine, Scope::System).await?.stop([Role::Server.unit()]).await?;
-    Ok(machine.place([DATABASE, RESET].map(|path| (path, Content::Absent))).await.map(drop)?)
+    Ok(machine.place([ENTRY, DATABASE, RESET].map(|path| (path, Content::Absent))).await.map(drop)?)
 }
 
 pub(crate) async fn remove(machine: &Machine, retained: &BTreeSet<Data>, grace: Duration, within: Duration) -> Result<(), K3sError> {
@@ -556,14 +506,14 @@ pub(crate) async fn remove(machine: &Machine, retained: &BTreeSet<Data>, grace: 
     const PATHS: [&str; 10] = [DATA, FOLDER, "/etc/rancher/node", "/run/k3s", "/run/flannel", KUBELET, "/var/lib/cni", "/var/log/pods", "/var/log/containers", BINARY];
     let machine = machine.root();
     let Some(role) = installed(&machine).await? else { return Ok(()) };
-    halt(&machine, grace).await.map(drop)?;
+    halt(&machine, grace).await?;
     machine.exec(shell(DISCONNECT).args([DATA, KUBELET, &role.unit().to_string()])).await?;
     let retained = retained.iter().flat_map(|data| [data.path().to_owned(), format!("{}/*", data.path())]).flat_map(|path| ["!".to_owned(), "-path".to_owned(), path]).collect::<Vec<_>>();
     for path in PATHS {
         machine.exec(shell(DELETE).args([path]).args(&retained)).await?;
     }
     machine.exec(shell(PARENTS).args(["/var/lib/rancher", "/etc/rancher"])).await?;
-    if machine.read(Path::new(REPOSITORY)).await?.is_some() {
+    if machine.read(REPOSITORY).await?.is_some() {
         machine.remove_packages(&[POLICY], within).await?;
         machine.place([(REPOSITORY, Content::Absent)]).await?;
     }

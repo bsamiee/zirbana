@@ -11,13 +11,13 @@ use uuid::Uuid;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::reference::{Address, ComputeTarget, Segment};
-use zirbana::resource::{self, queue::Role};
+use zirbana::resource::{self, connection::Capability};
 use zirbana_jobs::WorkerOrigin;
 use zirbana_jobs::postgres::OpenWork;
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::Request;
 
-use super::release::{Contents, ReleaseVersion};
+use super::release::{Contents, ReleaseVersion, release_id};
 use super::replicas::{Member, Service};
 use super::work::continuity::Restoration;
 use super::work::workloads::Container;
@@ -119,7 +119,7 @@ impl<'state> Retained<'state> {
 impl Snapshot {
     pub fn retained(&self, jobs: &OpenJobs) -> Vec<Retained<'_>> {
         let programs = self.programs().collect::<Vec<_>>();
-        let version = |owner: &Segment, release: Uuid| programs.iter().find(|(root, request)| *root == owner && request.release.unwrap_or(request.id) == release).map(|(_, request)| request.id);
+        let version = |owner: &Segment, release: Uuid| programs.iter().find(|(root, request)| *root == owner && release_id(request) == release).map(|(_, request)| request.id);
         let recorded = self.records.values().flat_map(|record| [(record.current.as_ref(), Consumer::Current), (record.open().filter(|request| request.action != Action::Remove), Consumer::Rollout)]);
         let recorded = recorded.filter_map(|(request, consumer)| Some((request?.id, consumer))).collect::<Vec<_>>();
         let source = |owner: &Segment, member: &Member| {
@@ -127,8 +127,7 @@ impl Snapshot {
             let fitting = member.fits.iter().filter_map(|release| version(owner, *release)).chain(made).collect::<Vec<_>>();
             fitting.iter().copied().find(|id| recorded.iter().any(|(staying, _)| staying == id)).or(made).or_else(|| fitting.first().copied())
         };
-        let members = self.replicas.iter().flat_map(|(process, replicas)| replicas.members.iter().filter_map(move |(name, member)| Some((source(process.root(), member)?, (name.as_str(), member)))));
-        let members = members.collect::<Vec<_>>();
+        let members = self.copies().filter_map(|(process, name, member)| Some((source(process.root(), member)?, (name.as_str(), member)))).collect::<Vec<_>>();
         let copies = members.iter().filter_map(|(id, (_, member))| Some((*id, Consumer::of(member.service)?)));
         let restored = self.restoring().flat_map(|owner| self.records.iter().filter(move |(address, _)| address.root() == owner)).filter_map(|(_, record)| Some((record.basis()?, Consumer::Recovery)));
         let returning = self.returnable().map(|id| (id, Consumer::Rollback));
@@ -156,15 +155,10 @@ impl Snapshot {
         retained.collect()
     }
 
-    pub fn retired(&self, jobs: &OpenJobs) -> Vec<(Address, &Request<Infrastructure>)> {
-        let retained = self.retained(jobs).iter().map(|entry| entry.request.id).collect::<BTreeSet<_>>();
-        self.archived().filter(|(_, request)| !retained.contains(&request.id)).collect()
-    }
-
     pub fn without_jobs(&self, jobs: &OpenJobs) -> BTreeSet<Uuid> {
         let needed = self.retained(jobs).iter().filter(|release| release.runs()).map(|release| release.request.id).collect::<BTreeSet<_>>();
-        let copied = self.replicas.iter().flat_map(|(process, replicas)| replicas.members.values().map(move |member| (process.root(), member.release))).collect::<BTreeSet<_>>();
-        let is_copied = |app: &Address, request: &Request<Infrastructure>| copied.contains(&(app.root(), request.release.unwrap_or(request.id)));
+        let copied = self.copies().map(|(process, _, member)| (process.root(), member.release)).collect::<BTreeSet<_>>();
+        let is_copied = |app: &Address, request: &Request<Infrastructure>| copied.contains(&(app.root(), release_id(request)));
         let settled = self.archived().filter(|(app, request)| receives_jobs(&request.work) && !needed.contains(&request.id) && !is_copied(app, request));
         settled.map(|(_, request)| request.id).collect()
     }
@@ -208,12 +202,12 @@ fn images(request: &Request<Infrastructure>) -> impl Iterator<Item = (&ComputeTa
 
 fn makers(programs: &[(&Segment, &Request<Infrastructure>)], WorkerOrigin { process, release }: &WorkerOrigin) -> Vec<Uuid> {
     let (process, release) = (process.parse::<Address>().ok(), release.parse::<Uuid>().ok());
-    let made = programs.iter().filter(|(_, request)| release == Some(request.release.unwrap_or(request.id)));
+    let made = programs.iter().filter(|(_, request)| release == Some(release_id(request)));
     let (own, others) = made.map(|(root, request)| (*root, request.id)).partition::<Vec<_>, _>(|(root, _)| process.as_ref().is_some_and(|process| process.root() == *root));
     if own.is_empty() { others } else { own }.into_iter().map(|(_, id)| id).collect()
 }
 
 fn receives_jobs(work: &Work) -> bool {
-    let is_received = |request: &resource::Request| matches!(request, resource::Request::Stream(_)) || matches!(request.queue_role(), Some(Role::Private | Role::Receiver));
+    let is_received = |request: &resource::Request| request.capabilities().iter().any(|capability| *capability != Capability::Sender);
     work.of::<Contents>().is_some_and(|contents| contents.app.resources.values().any(is_received))
 }

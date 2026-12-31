@@ -1,9 +1,8 @@
-use std::error::Report;
-
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use url::Url;
 use zirbana_code_hosts::github::{CommitState, DeploymentState, GitHub};
+use zirbana_provisioning::errors::StepError;
 
 use crate::releases::{Outcome, Unfinished};
 
@@ -30,13 +29,13 @@ pub enum Phase {
 impl Phase {
     pub fn of(outcome: &Outcome, endpoint: Option<Url>) -> Self {
         let unfinished = outcome.unfinished.iter().map(|(address, unfinished)| match unfinished {
-            Unfinished::Failed(error) => (0, Self::Failed(format!("{address}: {}", Report::new(error)))),
+            Unfinished::Failed(error) if error.awaited().is_some() || error.is_cancelled() => (3, Self::Waiting(format!("{address}: {error}"))),
+            Unfinished::Failed(error) => (0, Self::Failed(format!("{address}: {error}"))),
             Unfinished::Withheld(needs) if needs.is_empty() => (2, Self::Failed(format!("the run stopped before {address}"))),
-            Unfinished::Pending(error) => (3, Self::Waiting(format!("{address}: {}", Report::new(error)))),
             Unfinished::Rolling(rollout) => (3, Self::Waiting(format!("{address}: {rollout}"))),
             Unfinished::Withheld(needs) => (4, Self::Waiting(format!("{address} needs {}", needs.keys().format(", ")))),
         });
-        let failures = outcome.failures.iter().map(|error| (1, Self::Failed(Report::new(error).to_string())));
+        let failures = outcome.failures.iter().map(|error| (1, Self::Failed(error.to_string())));
         unfinished.chain(failures).min_by_key(|(rank, _)| *rank).map_or(Self::Succeeded(endpoint), |(_, phase)| phase)
     }
 
@@ -53,32 +52,17 @@ impl Phase {
         }
     }
 
-    pub(super) const fn overrides(&self, recorded: &Self) -> bool {
-        match recorded {
-            Self::Interrupted => matches!(self, Self::Waiting(_) | Self::Failed(_) | Self::Succeeded(_) | Self::Retired),
-            Self::Waiting(_) | Self::Failed(_) => matches!(self, Self::Succeeded(_) | Self::Retired),
-            Self::Planned | Self::Applying | Self::Succeeded(_) | Self::Retired => false,
-        }
-    }
-
     // --- [STATUSES]
 
-    pub(super) const fn deployment(&self) -> DeploymentState {
+    pub(super) const fn states(&self) -> (Option<DeploymentState>, Option<CommitState>) {
         match self {
-            Self::Planned | Self::Applying | Self::Waiting(_) => DeploymentState::InProgress,
-            Self::Interrupted => DeploymentState::Error,
-            Self::Failed(_) => DeploymentState::Failure,
-            Self::Succeeded(_) => DeploymentState::Success,
-            Self::Retired => DeploymentState::Inactive,
-        }
-    }
-
-    pub(super) const fn commit(&self) -> CommitState {
-        match self {
-            Self::Planned | Self::Applying | Self::Waiting(_) => CommitState::Pending,
-            Self::Interrupted => CommitState::Error,
-            Self::Failed(_) => CommitState::Failure,
-            Self::Succeeded(_) | Self::Retired => CommitState::Success,
+            Self::Planned => (None, Some(CommitState::Pending)),
+            Self::Applying => (Some(DeploymentState::InProgress), None),
+            Self::Waiting(_) => (Some(DeploymentState::InProgress), Some(CommitState::Pending)),
+            Self::Interrupted => (Some(DeploymentState::Error), Some(CommitState::Error)),
+            Self::Failed(_) => (Some(DeploymentState::Failure), Some(CommitState::Failure)),
+            Self::Succeeded(_) => (Some(DeploymentState::Success), Some(CommitState::Success)),
+            Self::Retired => (Some(DeploymentState::Inactive), Some(CommitState::Success)),
         }
     }
 

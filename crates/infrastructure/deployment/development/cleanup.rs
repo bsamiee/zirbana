@@ -1,5 +1,5 @@
 use core::time::Duration;
-use core::{fmt, future::pending, iter};
+use core::{fmt, future::pending};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::io;
@@ -13,7 +13,6 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use oci_spec::distribution::Reference;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::task;
 use tokio::time::Instant;
 use zirbana::names::Name;
@@ -25,9 +24,9 @@ use zirbana_docker::{Docker, DockerError, Project, ProjectClient};
 use zirbana_filesystem::Cache;
 use zirbana_filesystem::locks::{Access, LockFile};
 use zirbana_filesystem::replacement::{Content, place};
-use zirbana_service_manager::ServiceId;
+use zirbana_service_manager::{ServiceGroup, ServiceId};
 
-use super::checkouts::CheckoutError;
+use super::checkouts::unlisted;
 use super::sessions::{SessionScope, members};
 use crate::DeploymentError;
 use crate::application::workloads::revisions;
@@ -39,7 +38,6 @@ use crate::host::processors;
 use crate::machines::bootstrap::{cleanup_name, prune};
 use crate::machines::daemons::service_prefix;
 use crate::state::checkouts::{Records, recorded};
-use crate::state::copies::DataCopy;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -61,60 +59,53 @@ impl fmt::Display for Removed {
 }
 
 impl Removed {
-    fn and(mut self, Self { engines, checkouts, readings, failures }: Self) -> Self {
-        self.engines.extend(engines);
-        self.checkouts.extend(checkouts);
-        self.failures.extend(failures);
-        Self { readings: self.readings + readings, ..self }
-    }
+    pub(crate) fn into_failures(self) -> Vec<DeploymentError> { self.failures }
 }
 
 struct Collection<'home> {
     home: EngineHome<'home>,
     now: Timestamp,
     deadline: Instant,
-    removals: UnboundedSender<Removed>,
+    removed: Mutex<Removed>,
 }
 
 impl Collection<'_> {
-    fn record(&self, removed: Removed) { drop(self.removals.send(removed)); }
-
     fn settle<T: Default>(&self, outcome: Result<T, impl Into<DeploymentError>>) -> T {
         outcome.unwrap_or_else(|failure| {
-            self.record(Removed { failures: vec![failure.into()], ..Removed::default() });
+            self.removed.lock().failures.push(failure.into());
             T::default()
         })
     }
 
     async fn while_reconnecting<T>(&self, work: impl AsyncFn() -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let has_lost_docker = |failure: &DeploymentError| failure.leaves(None).any(|(_, leaf)| leaf.find::<DockerError>().is_some_and(DockerError::is_disconnected));
+        let has_lost_docker = |failure: &DeploymentError| failure.causes().any(|cause| cause.find().is_some_and(DockerError::is_disconnected));
         let pauses = ConstantBuilder::default().with_delay(Duration::from_secs(2)).without_max_times();
         (|| work()).retry(pauses).when(|failure| has_lost_docker(failure) && Instant::now() < self.deadline).await
     }
 
-    async fn engines(&self) { self.record(self.settle(prune(self.home).await.map(|(engines, failures)| Removed { engines, failures, ..Removed::default() }))); }
+    async fn engines(&self) {
+        let (engines, failures) = self.settle(prune(self.home).await);
+        let mut removed = self.removed.lock();
+        removed.engines = engines;
+        removed.failures.extend(failures);
+    }
 
     async fn readings(&self) {
         for location in [Location::Readings, Location::Descriptions] {
-            self.record(Removed { readings: self.settle(Cache::prune(self.home.path(location)).await), ..Removed::default() });
+            let readings = self.settle(Cache::prune(self.home.path(location)).await);
+            self.removed.lock().readings += readings;
         }
     }
 
     async fn objects(&self) {
         let (&Self { home, now, .. }, bound) = (self, processors());
-        let selecting = async || {
-            let answering = async {
-                let docker = LocalEngine::find(home)?.host().answer(Duration::ZERO).await?;
-                Ok::<_, DockerError>((docker.daemon_id().await?, docker))
-            };
-            match answering.await {
-                Err(failure) if failure.is_stopped() => Ok(None),
-                answered => Ok::<_, DeploymentError>(Some(answered?)),
-            }
-        };
-        let selected = self.settle(self.while_reconnecting(selecting).await);
-        let (records, failures) = Records::read(home).await.unwrap_or_else(|failure| (Records::default(), vec![failure]));
-        self.record(Removed { failures, ..Removed::default() });
+        let selected = self.while_reconnecting(async || {
+            let asking = LocalEngine::find(home)?.running().await?.map(async |docker| Ok::<_, DockerError>((docker.daemon_id().await?, docker)));
+            Ok(OptionFuture::from(asking).await.transpose()?)
+        });
+        let selected = self.settle(selected.await);
+        let (records, unread) = self.settle(Records::read(home).await);
+        self.removed.lock().failures.extend(unread);
         let (engines, _) = self.settle(reach(home, &records, selected).await);
         let expiring = self.while_reconnecting(async || {
             let (identity, deadlines, engines) = (home_identity(home)?, home.path(Location::Deadlines), engines.values().cloned().collect::<Vec<_>>());
@@ -127,7 +118,7 @@ impl Collection<'_> {
         let retiring = stream::iter(records.projects).for_each_concurrent(bound.get(), async |(project, _)| {
             let project = Project::new(NAMESPACE, project);
             let retired = self.settle(self.while_reconnecting(async || self.retire(&engines, &project).await).await);
-            self.record(Removed { checkouts: retired.into_iter().collect(), ..Removed::default() });
+            self.removed.lock().checkouts.extend(retired);
         });
         tokio::join!(discarding, retiring);
     }
@@ -139,7 +130,7 @@ impl Collection<'_> {
         let Some(checkout) = &state.checkout else { return Ok(None) };
         let root = Path::new(&checkout.folder);
         let engine = checkout.docker.as_ref().and_then(|docker| engines.get(&docker.daemon)).map(|docker| docker.project(project, bound));
-        let is_expired = state.copy.as_ref().and_then(DataCopy::published).and_then(|copy| copy.expires).is_some_and(|expires| expires <= now);
+        let is_expired = state.copy.as_ref().and_then(|copy| copy.expires).is_some_and(|expires| expires <= now);
         if !is_expired && !checkout.is_gone().await? {
             let discarding = engine.as_ref().map(|docker| discard_builds(docker, home));
             return OptionFuture::from(discarding).await.transpose().map(|_| None);
@@ -150,7 +141,7 @@ impl Collection<'_> {
             None => checkout.require(None).map(|()| None)?,
             Some(docker) => Some((docker, docker.observe().await.map_err(|failures| incomplete(failures.into()))?)),
         };
-        home.services().reconcile(&service_prefix(project), &[], |_| true, bound).await?;
+        ServiceGroup { bound, ..home.services().group(&service_prefix(project)) }.reconcile(&[]).await?;
         let records = home.path(Location::Checkout { project: &project.name });
         if let Some((docker, inventory)) = observed {
             let expired = inventory.volumes.iter().filter(|volume| is_expired && project.owns(Some(&volume.labels)));
@@ -160,7 +151,7 @@ impl Collection<'_> {
                 discard_builds(docker, home).await
             };
             removing.await.map_err(incomplete)?;
-            inventory.volumes_complete.ok_or_else(|| CheckoutError::Volumes { root: root.to_owned(), records: records.clone() })?;
+            inventory.volumes_complete.ok_or_else(|| unlisted(root, &records))?;
             match inventory.volumes.iter().map(|volume| &volume.name).join(" ") {
                 _ if is_expired => tracing::warn!(folder = %root.display(), "the copy in this checkout reached its expiry, so its data is removed"),
                 volumes if volumes.is_empty() => (),
@@ -170,7 +161,7 @@ impl Collection<'_> {
                 }
             }
         }
-        let receipts = state.volumes.named.values().map(|volume| home.path(Location::Volumes).join(&volume.volume));
+        let receipts = state.volumes.iter().filter(|volume| volume.id().is_some()).map(|volume| home.path(Location::Volumes).join(volume.name()));
         let forgotten = receipts.chain([records]).map(|path| (path, Content::Absent)).collect::<Vec<_>>();
         let forgetting = task::spawn_blocking(move || {
             let _holding = holding;
@@ -194,31 +185,30 @@ pub(crate) async fn collect_if_due(folder: &Path) {
     match timer {
         Some(timer) if timer.is_active() && timer.enabled != Some(false) => (),
         Some(_) | None => {
-            let collected = Box::pin(collect(home, pending::<()>())).await.and_then(|(removed, _)| DeploymentError::all(removed.failures));
-            collected.unwrap_or_else(|failure| tracing::warn!(error = %Report::new(failure), "cleanup could not finish"));
+            let collected = Box::pin(collect(home, pending())).await.and_then(|removed| DeploymentError::all(removed.failures));
+            collected.unwrap_or_else(|failure| tracing::warn!(error = %failure, "cleanup could not finish"));
         }
     }
 }
 
-pub async fn collect<Stop>(home: EngineHome<'_>, stop: impl Future<Output = Stop>) -> Result<(Removed, Option<Stop>), DeploymentError> {
+pub async fn collect(home: EngineHome<'_>, stop: impl Future<Output = DeploymentError>) -> Result<Removed, DeploymentError> {
     let lock = home.path(Location::MaintenanceLock);
     let Some(_holding) = LockFile::new(&lock).try_lock(Access::Exclusive)? else {
         tracing::info!(lock = %lock.display(), "cleanup is running");
-        return Ok((Removed::default(), None));
+        return Ok(Removed::default());
     };
     let patience = match home {
         EngineHome::System => Duration::from_mins(1),
         EngineHome::User(_) => Duration::ZERO,
     };
-    let (removals, mut removed) = unbounded_channel();
-    let collection = Collection { home, now: Timestamp::now(), deadline: Instant::now() + patience, removals };
+    let collection = Collection { home, now: Timestamp::now(), deadline: Instant::now() + patience, removed: Mutex::default() };
     let collecting = async { tokio::join!(collection.engines(), collection.readings(), Box::pin(collection.objects())) };
-    let stopped = tokio::select! {
+    tokio::select! {
         biased;
-        stopped = stop => Some(stopped),
-        ((), (), ()) = collecting => None,
-    };
-    Ok((iter::from_fn(|| removed.try_recv().ok()).fold(Removed::default(), Removed::and), stopped))
+        stopped = stop => collection.settle(Err(stopped)),
+        ((), (), ()) = collecting => (),
+    }
+    Ok(collection.removed.into_inner())
 }
 
 // --- [ENGINES]

@@ -8,12 +8,12 @@ use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt, stream};
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::aws::ec2::{self, Native, filter, made, owner_tags, tag};
-use zirbana_accounts::aws::{Account, AvailabilityZone, write_error};
+use zirbana_accounts::aws::{Account, PROVIDER, write_error};
 use zirbana_accounts::{
     Condition, Discovery, Guarantees, Idempotency, Location, Lookup, Mutations, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Scope, Submission, Supplier, gone,
 };
 
-use super::{PROVIDER, missing};
+use super::missing;
 use crate::resources::{Integrity, NatGateway, NatGatewayRequest, Placement, TimeoutSeconds};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -100,8 +100,8 @@ fn gateways(account: &Account) -> Discovery<'_, NatGateway> {
     account.discover(|config| {
         let read = async move {
             let (client, (key, purpose)) = (Client::new(&config), RESERVED);
-            let reserved = Address::list(&client, Some(vec![filter(&format!("tag:{key}"), purpose)])).try_collect::<Vec<_>>().await?;
-            let natives = types::NatGateway::list(&client, None).try_collect::<Vec<_>>().await?;
+            let reserved = Address::list(&client, &[filter(&format!("tag:{key}"), purpose)]).try_collect::<Vec<_>>().await?;
+            let natives = types::NatGateway::list(&client, &[]).try_collect::<Vec<_>>().await?;
             let last = |address: &Address| natives.iter().filter(|native| holds(native, address)).max_by_key(|native| (!is_ended(native), native.create_time().map(DateTime::secs)));
             let held = reserved.iter().map(|address| last(address).map_or_else(|| observed(address, None, Some(address)), |native| observed(native, Some(native), Some(address))));
             let is_other = |native: &&types::NatGateway| native.state() != Some(&NatGatewayState::Deleted) && !reserved.iter().any(|address| holds(native, address));
@@ -158,8 +158,7 @@ async fn create_gateway(account: &Account, location: &Location, wanted: &NatGate
             creation.set_secondary_allocation_ids(Some(allocations.collect::<Vec<_>>()).filter(|others| !others.is_empty()))
         }
         None => {
-            let AvailabilityZone { id, name } = account.zone_reference(wanted.zone);
-            let address = AvailabilityZoneAddress::builder().set_availability_zone(name).set_availability_zone_id(id).set_allocation_ids(Some(allocations)).build();
+            let address = AvailabilityZoneAddress::builder().set_availability_zone(account.zone_name(wanted.zone).await?).set_allocation_ids(Some(allocations)).build();
             creation.availability_mode(AvailabilityMode::Regional).vpc_id(wanted.network).availability_zone_addresses(address)
         }
     };
@@ -169,7 +168,7 @@ async fn create_gateway(account: &Account, location: &Location, wanted: &NatGate
 
 async fn allocation_ids(account: &Account, addresses: &BTreeSet<Ipv4Addr>) -> Result<Vec<String>, ProviderError> {
     let stated = Filter::builder().name("public-ip").set_values(Some(addresses.iter().map(ToString::to_string).collect())).build();
-    let held = Address::list(&Client::new(account.config()), Some(vec![stated])).try_filter_map(|address| ready(Ok(address.allocation_id))).try_collect::<BTreeSet<_>>().await?;
+    let held = Address::list(&Client::new(account.config()), &[stated]).try_filter_map(|address| ready(Ok(address.allocation_id))).try_collect::<BTreeSet<_>>().await?;
     (held.len() == addresses.len()).ok_or_else(|| PROVIDER.refuse(format_args!("the Elastic IPs {}", addresses.iter().format(", ")), Refusal::Absent))?;
     Ok(held.into_iter().collect())
 }

@@ -11,9 +11,9 @@ use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
 use tokio::time::timeout;
 use uuid::Uuid;
-use zirbana::machine::{Capacity, Machine};
+use zirbana::machine::Machine;
 use zirbana::names::Name;
-use zirbana::reference::{Address, ComputeTarget, Id, Kind, Segment};
+use zirbana::reference::{Address, ComputeTarget, Id, Kind};
 use zirbana_accounts::ObjectReference;
 use zirbana_compute::fencing::{self, Ending, Halted};
 use zirbana_compute::machines::Lifecycle;
@@ -25,15 +25,12 @@ use zirbana_state::Holder;
 use crate::DeploymentError;
 use crate::accounts::providers::Account;
 use crate::containers::volumes::shared;
-use crate::errors::unsupported_by;
 use crate::host::ownership::{Component, ServiceRole};
 use crate::machines::aliases::Aliases;
 use crate::machines::daemons::{UnitName, service_prefix, services_on};
 use crate::machines::servers::is_ordered;
 use crate::operator::Claimed;
 use crate::state::availability::{Availability, Confirmation, Evidence, Fenced};
-use crate::state::volumes::VolumeEntry;
-use crate::state::work::machines::MachineOrder;
 use crate::state::work::steps::StepKind;
 use crate::state::{Claim, Snapshot};
 
@@ -46,12 +43,11 @@ pub(crate) struct Fence<'claim> {
     claim: PhantomData<&'claim Claim>,
 }
 
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum FenceError {
-    #[error("nothing proves that `{machine}` writes no more: {}", reasons.iter().format("; "))]
-    Unproven { machine: Name, reasons: NEVec<String> },
-    #[error(transparent)]
-    Failed(#[from] DeploymentError),
+#[derive(Debug, derive_more::Display)]
+#[display("nothing proves that `{machine}` writes no more: {}", reasons.iter().format("; "))]
+pub(crate) struct Unproven {
+    machine: Name,
+    reasons: NEVec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,30 +71,23 @@ impl Target<'_> {
         let Self { claimed, state, machine } = *self;
         let client = claimed.open(machine, state.into()).await?;
         let host = zirbana_machine::Machine::from(client.clone());
-        let volumes = writers.iter().filter_map(|writer| state.volumes.named_at(writer)).map(VolumeEntry::from);
-        let (linked, own): (Vec<_>, Vec<_>) = volumes.partition(|volume| volume.shared_filesystem().is_some());
-        let programs = writers.iter().filter(|writer| !matches!(writer.root(), Segment::Volume(_))).collect::<BTreeSet<_>>();
-        if programs.is_empty() && linked.is_empty() && own.is_empty() {
-            return Ok(());
-        }
-        shared::disconnect(&host, linked.iter().filter_map(|volume| Some(volume.directory()?.1))).await?;
+        let volumes = writers.iter().filter_map(|writer| state.volumes.at(writer)).collect::<Vec<_>>();
+        let instances = writers.iter().filter_map(|writer| writer.root().try_as_instance_ref()).collect::<BTreeSet<_>>();
+        shared::disconnect(&host, volumes.iter().filter_map(|volume| Some(volume.directory()?.1))).await?;
         let docker = claimed.claim.fenced(claimed.engine(&client)?);
         let services = services_on(host.clone()).await?;
-        let units = programs.iter().copied().filter_map(unit).map(|unit| unit.service_name(&claimed.project)).collect::<BTreeSet<_>>();
-        let installed = services.observe(&service_prefix(&claimed.project), &[]).await?.services.into_keys().filter(|id| units.contains(&id.name)).collect::<Vec<_>>();
+        let units = instances.iter().map(|instance| UnitName::Member(instance.to_string()).service_name(&claimed.project)).collect::<BTreeSet<_>>();
+        let installed = services.services(&service_prefix(&claimed.project)).await?.into_keys().filter(|id| units.contains(&id.name)).collect::<Vec<_>>();
         let ending = stream::iter(&installed).map(Ok).try_for_each(async |id: &ServiceId| {
             services.control_with(id, Control::Disable, async || Ok::<_, DeploymentError>(claimed.claim.admit().await?)).await?;
             services.stop(id).await?;
             Ok::<_, DeploymentError>(())
         });
         ending.await?;
-        let mounts = |container: &ContainerSummary, volumes: &[VolumeEntry<'_>]| {
-            let mut names = container.mounts.iter().flatten().filter_map(|mount| mount.name.as_deref());
-            names.any(|name| volumes.iter().any(|volume| volume.name() == name))
-        };
         let restart = |_: &Snapshot, container: &ContainerSummary, component: &Component| {
-            let is_writer = mounts(container, &own) || programs.iter().any(|writer| runs(writer, component));
-            is_writer.then_some(Restart::Withdrawn).or_else(|| mounts(container, &linked).then_some(Restart::Kept))
+            let is_member = matches!(component, Component::Service { instance, role: ServiceRole::Server } if instances.contains(instance));
+            let mut mounted = container.mounts.iter().flatten().filter_map(|mount| mount.name.as_deref());
+            is_member.then_some(Restart::Withdrawn).or_else(|| mounted.any(|name| volumes.iter().any(|volume| volume.name() == name)).then_some(Restart::Kept))
         };
         self.end(&docker, restart).await
     }
@@ -112,7 +101,7 @@ impl Target<'_> {
                 Some((container.id?, restart))
             });
             let halted = stream::iter(ending).map(async |(id, restart)| {
-                let Some(container) = docker.container(&id).await? else { return Ok(false) };
+                let Some(container) = docker.container(&id).await? else { return Ok(true) };
                 let policy = container.inspection.host_config.as_ref().and_then(|host| host.restart_policy.as_ref()?.name);
                 let restarts = matches!(policy, Some(RestartPolicyNameEnum::ALWAYS | RestartPolicyNameEnum::UNLESS_STOPPED | RestartPolicyNameEnum::ON_FAILURE));
                 if restarts && restart == Restart::Withdrawn {
@@ -127,7 +116,6 @@ impl Target<'_> {
             });
             halted.buffer_unordered(self.claimed.run.parallel.get()).try_fold(false, async |has_halted, is_halted| Ok(has_halted || is_halted)).await
         };
-        halting().await?;
         while halting().await? {}
         Ok(())
     }
@@ -142,21 +130,20 @@ impl Target<'_> {
             let read = Halted::read(account.machines(), server).await?;
             Ok::<_, DeploymentError>((account, read))
         };
-        let (account, (current, halted)) = match (reading.await, attested) {
+        let (account, running) = match (reading.await, attested) {
             (Err(failure), Some(attested)) => {
-                tracing::warn!(machine = %self.machine.id, error = %Report::new(failure), "its supplier does not say how its server is, so the word of its operator counts");
+                tracing::warn!(machine = %self.machine.id, error = %failure, "its supplier does not say how its server is, so the word of its operator counts");
                 return Ok(Ok(attested));
             }
-            (read, _) => read?,
+            (read, _) => match read? {
+                (_, Ok(halted)) => return Ok(Ok(halted.into())),
+                (account, Err(running)) => (account, running),
+            },
         };
-        if let Some(halted) = halted {
-            return Ok(Ok(proof(&halted)));
-        }
         let local = self.state.volumes.owners_on(self.name());
-        let lifecycle = current.map(|current| current.observed.lifecycle);
-        let ending = match lifecycle {
-            Some(Lifecycle::Ephemeral) if self.is_replaced() => Ending::Deletion,
-            Some(Lifecycle::Ephemeral) =>
+        let ending = match running.observed.lifecycle {
+            Lifecycle::Ephemeral if self.is_replaced() => Ending::Deletion,
+            Lifecycle::Ephemeral =>
                 return Ok(Err(format!(
                     "only its deletion ends server {}, as `zirbana machine replace {} {}` does{}",
                     server.identity.id,
@@ -164,87 +151,80 @@ impl Target<'_> {
                     self.machine.id,
                     if local.is_empty() { String::new() } else { format!(". That erases {}", local.iter().format(", ")) }
                 ))),
-            Some(Lifecycle::Persistent { .. } | Lifecycle::Prepaid) | None => Ending::Cut,
+            Lifecycle::Persistent { .. } | Lifecycle::Prepaid => Ending::Cut,
         };
-        if let Some(objection) = self.objection(lifecycle.filter(|_| ending == Ending::Cut)).await? {
+        if let Some(objection) = self.objection(ending).await? {
             return Ok(Err(objection));
         }
         match fencing::fence(account.machines(), server, ending, Uuid::new_v4(), within).await {
-            Ok(halted) => Ok(Ok(proof(&halted))),
-            Err(fencing::FenceError::Unproven(source)) => Ok(Err(Report::new(source).to_string())),
-            Err(fencing::FenceError::Failed(source)) => Err(source.into()),
+            Ok(halted) => Ok(Ok(halted.into())),
+            Err(refused) if refused.is_final() => Err(refused.into()),
+            Err(unproven) => Ok(Err(Report::new(unproven).to_string())),
         }
     }
 
-    async fn objection(&self, lifecycle: Option<Lifecycle>) -> Result<Option<String>, DeploymentError> {
+    async fn objection(&self, ending: Ending) -> Result<Option<String>, DeploymentError> {
         let Some(server) = self.state.server(&self.machine.id) else { return Ok(None) };
         let (id, local) = (&server.identity.id, self.state.volumes.owners_on(self.name()));
         if server.owner.is_none() {
             return Ok(Some(format!("server {id} belongs to somebody else, who alone may end it")));
         }
-        if !local.is_empty() && lifecycle.is_some_and(Lifecycle::loses_data_when_stopped) {
+        let reading = (ending == Ending::Cut && !local.is_empty()).then(async || Ok::<_, DeploymentError>(self.account(server).await?.machines().recorded(server).await?));
+        if OptionFuture::from(reading).await.transpose()?.flatten().is_some_and(|current| current.observed.lifecycle.loses_data_when_stopped()) {
             return Ok(Some(format!("switching server {id} off erases the disk with {}", local.iter().format(", "))));
         }
         let aliases = Aliases::read(&self.claimed, self.state).await?;
-        Ok(aliases.exclusive(self.name(), self.capacity(), server).err().map(|error| Report::new(error).to_string()))
+        Ok(aliases.exclusive(self.name(), self.state.capacity(self.machine), server).err().map(|error| error.to_string()))
     }
-
-    fn capacity(&self) -> &Capacity { self.state.work_of::<MachineOrder>(&Address::from(&self.machine.id)).map_or(&self.machine.capacity, |order| &order.capacity) }
 
     fn is_replaced(&self) -> bool {
         let is_automatic = self.claimed.environment.recovery.automatic().is_some_and(|recovery| recovery.replace);
         is_automatic && is_ordered(self.machine) && self.state.volumes.local_to(self.name()).next().is_none()
     }
 
-    async fn account(&self, server: &ObjectReference) -> Result<Account, DeploymentError> { Ok(self.claimed.accounts.compute(self.capacity(), Some(&server.identity.id)).await?) }
+    async fn account(&self, server: &ObjectReference) -> Result<Account, DeploymentError> { Ok(self.claimed.accounts.compute(self.state.capacity(self.machine), Some(&server.identity.id)).await?) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<'claim> Claimed<'claim> {
-    pub(crate) async fn fence(&self, holding: &'claim Claim, machine: &Name, writers: &BTreeSet<Address>, within: Duration) -> Result<Fence<'claim>, FenceError> {
-        let state = self.claim.current().await.map_err(DeploymentError::from)?;
-        let declared = self.declared_machine(machine, &state).ok_or_else(|| DeploymentError::Unplanned { name: machine.clone() })?;
+    pub(crate) async fn fence(&self, holding: &'claim Claim, machine: &Name, writers: &BTreeSet<Address>, within: Duration) -> Result<Result<Fence<'claim>, Unproven>, DeploymentError> {
+        let state = self.claim.current().await?;
+        let declared = self.declared_machine(machine, &state).ok_or_else(|| DeploymentError::unplanned(machine))?;
         let target = Target { claimed: *self, state: &state, machine: declared };
-        let unproven = |reasons| FenceError::Unproven { machine: machine.clone(), reasons };
-        let availability = state.availability(declared);
-        let is_whole = writers.is_empty() && matches!(availability, Availability::Lost { .. });
-        let (located, astray): (BTreeSet<_>, Vec<_>) = writers.iter().map(|writer| located(writer, machine).ok_or_else(|| format!("{writer} names no program there"))).partition_result();
-        let unclaimed = writers.iter().filter(|writer| !holding.writes(&writer.operation())).map(|writer| format!("another holder may start {writer} again"));
-        let unnamed = (writers.is_empty() && !is_whole).then(|| "no writer is named, and it is not recorded as lost".to_owned());
-        NEVec::try_from_vec(astray.into_iter().chain(unclaimed).chain(unnamed).collect()).map_or(Ok(()), |reasons| Err(unproven(reasons)))?;
+        let (availability, is_whole) = (state.target(declared).availability, writers.is_empty());
         let halted = if is_whole {
             Err("its server has to be off, as no single program is named".to_owned())
         } else {
-            let halting = timeout(within, target.halt(&located)).await.map_err(|_| unsupported_by(machine, format!("its writers did not end within {within:?}")));
-            halting.flatten().map_err(|failure| Report::new(failure).to_string())
+            let halting = timeout(within, target.halt(writers)).await.map_err(|_| DeploymentError::refused(machine, format!("its writers did not end within {within:?}")));
+            halting.flatten().map_err(|failure| failure.to_string())
         };
         let evidence = match (halted, availability) {
-            (Ok(()), _) => Evidence::Halted,
-            (Err(silence), down @ (Availability::Off { .. } | Availability::Lost { .. })) => {
+            (Ok(()), _) => Ok(Evidence::Halted),
+            (Err(silence), down @ (Availability::Off { .. } | Availability::Lost { .. })) if down.is_lost() || !is_whole => {
                 let attested = if let Availability::Lost { confirmation: Confirmation::Operator { holder, is_off: true }, .. } = &down { Some(holder) } else { None };
                 match OptionFuture::from(shared_by(&state, writers).map(|filesystem| self.exclude(&state, machine, filesystem, within))).await {
-                    Some(Ok(excluded)) => excluded,
+                    Some(Ok(excluded)) => Ok(excluded),
                     excluded => {
-                        let answer = target.cut(within, attested).await?;
-                        let refused = excluded.and_then(Result::err).map(|failure| Report::new(failure).to_string());
-                        answer.map_err(|reason| unproven(NEVec::from((silence, refused.into_iter().chain([reason]).collect()))))?
+                        let refused = excluded.and_then(Result::err).map(|failure| failure.to_string());
+                        target.cut(within, attested).await?.map_err(|reason| NEVec::from((silence, refused.into_iter().chain([reason]).collect())))
                     }
                 }
             }
-            (Err(failure), Availability::Absent | Availability::Ordered { .. } | Availability::Active | Availability::Cordoned { .. }) =>
-                return Err(unproven(nev![failure, "it is not recorded as lost".to_owned()])),
+            (Err(failure), _) => Err(nev![failure, "it is not recorded as lost".to_owned()]),
         };
-        let fenced = Fenced { evidence, at: Timestamp::now() };
+        let fenced = match evidence {
+            Ok(evidence) => Fenced { evidence, at: Timestamp::now() },
+            Err(reasons) => return Ok(Err(Unproven { machine: machine.clone(), reasons })),
+        };
         let recording = self.claim.update(|draft| {
             let condition = draft.conditions.entry(declared.id.clone()).or_default();
             let subjects = writers.iter().cloned().chain((is_whole || fenced.evidence.is_of_machine()).then(|| Address::from(&declared.id)));
             condition.fences.extend(subjects.into_iter().map(|subject| (subject, fenced.clone())));
-            Ok::<_, DeploymentError>(())
         });
         recording.await?;
-        holding.admit().await.map_err(DeploymentError::from)?;
-        Ok(Fence { evidence: fenced.evidence, claim: PhantomData })
+        holding.admit().await?;
+        Ok(Ok(Fence { evidence: fenced.evidence, claim: PhantomData }))
     }
 
     pub(crate) async fn end_unrecorded(&self, machine: &Machine, within: Duration) -> Result<(), DeploymentError> {
@@ -255,65 +235,26 @@ impl<'claim> Claimed<'claim> {
         let (target, on) = (Target { claimed: *self, state: &state, machine }, ComputeTarget::from(machine.id.clone()));
         let unrecorded = |state: &Snapshot, container: &ContainerSummary, component: &Component| {
             let Component::Process { process, replica: Some(_) } = component else { return None };
-            let is_unrecorded = state.lacks_copy(process, &on, |known, member| names(container).any(|name| name == known) || container.id.is_some() && member.id == container.id);
+            let mut here = state.replicas_of(Address::from(process)).members.iter().filter(|(_, member)| member.on == on);
+            let is_unrecorded = !here.any(|(known, member)| names(container).any(|name| name == known) || container.id.is_some() && member.id == container.id);
             is_unrecorded.then_some(Restart::Withdrawn)
         };
         let ending = async {
             let client = self.open(machine, (&*state).into()).await?;
             target.end(&self.claim.fenced(self.engine(&client)?), unrecorded).await
         };
-        timeout(within, ending).await.map_err(|_| unsupported_by(name, format!("its former copies did not end within {within:?}")))?
+        timeout(within, ending).await.map_err(|_| DeploymentError::refused(name, format!("its former copies did not end within {within:?}")))?
     }
 
     pub(crate) async fn lift_fences(&self, machine: &Name, writers: &BTreeSet<Address>) -> Result<(), DeploymentError> {
-        let lifting = self.claim.update(|draft| {
-            draft.conditions.get_mut(machine).into_iter().for_each(|condition| condition.fences.retain(|writer, _| !writers.contains(writer)));
-            Ok(())
-        });
-        lifting.await
+        Ok(self.claim.update(|draft| draft.conditions.get_mut(machine).into_iter().for_each(|condition| condition.fences.retain(|writer, _| !writers.contains(writer)))).await?)
     }
 
     pub(crate) async fn objection(&self, machine: &Machine, ending: Ending) -> Result<Option<String>, DeploymentError> {
-        let state = self.state();
-        let target = Target { claimed: *self, state: &state, machine };
-        let server = state.server(&machine.id).filter(|server| ending == Ending::Cut && server.owner.is_some() && state.volumes.local_to(machine.id.name()).next().is_some());
-        let reading = server.map(async |server| target.account(server).await?.machines().recorded(server).await.map_err(DeploymentError::from));
-        let current = OptionFuture::from(reading).await.transpose()?.flatten();
-        target.objection(current.map(|current| current.observed.lifecycle)).await
+        Target { claimed: *self, state: &self.state(), machine }.objection(ending).await
     }
-}
-
-fn located(writer: &Address, machine: &Name) -> Option<Address> {
-    let is_elsewhere = writer.segments().iter().any(|segment| matches!(segment, Segment::Machine(on) if on != machine));
-    let mut segments = writer.segments().iter().filter(|segment| !matches!(segment, Segment::Machine(_))).cloned();
-    let root = segments.next().filter(|root| !is_elsewhere && matches!(root, Segment::App(_) | Segment::Container(_) | Segment::Daemon(_) | Segment::Instance(_) | Segment::Volume(_)))?;
-    Some(segments.fold(root.into(), |address: Address, segment| address.child(segment)))
 }
 
 fn shared_by<'state>(state: &'state Snapshot, writers: &BTreeSet<Address>) -> Option<&'state Id<{ Kind::SharedFilesystem }>> {
-    writers.iter().map(|writer| Some(state.volumes.named_at(writer)?.1.shared()?.0)).collect::<Option<BTreeSet<_>>>()?.into_iter().exactly_one().ok()
-}
-
-fn unit(writer: &Address) -> Option<UnitName> {
-    match writer.segments() {
-        [Segment::Daemon(_)] => Id::try_from(writer).map(UnitName::Daemon).ok(),
-        [Segment::Instance(instance), ..] => Some(UnitName::Member(instance.to_string())),
-        _ => None,
-    }
-}
-
-fn runs(writer: &Address, component: &Component) -> bool {
-    match (writer.segments(), component) {
-        ([Segment::Instance(written), ..], Component::Service { instance, role: ServiceRole::Server }) => written == instance,
-        _ => writer.contains(&component.into()),
-    }
-}
-
-fn proof(halted: &Halted) -> Evidence {
-    let server = halted.server.id.clone();
-    match halted.evidence {
-        fencing::Evidence::Off => Evidence::Off { server },
-        fencing::Evidence::Suspended => Evidence::Suspended { server },
-        fencing::Evidence::Gone => Evidence::Gone { server },
-    }
+    writers.iter().map(|writer| state.volumes.at(writer)?.shared_filesystem()).collect::<Option<BTreeSet<_>>>()?.into_iter().exactly_one().ok()
 }

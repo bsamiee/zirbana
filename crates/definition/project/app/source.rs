@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
-use crate::decoding::variables;
+use crate::decoding::entries;
 use crate::errors::{InvalidValue, Refusal, Site};
 use crate::file::MountPath;
 use crate::names::{Folder, text};
@@ -94,12 +94,9 @@ impl Source {
         }
     }
 
-    pub fn context_apps(&self) -> impl Iterator<Item = (&ContextName, &Id<{ Kind::App }>)> {
+    pub(crate) fn context_apps(&self) -> impl Iterator<Item = (&ContextName, &Id<{ Kind::App }>)> {
         let contexts = if let Self::Dockerfile(source) = self { Some(&source.contexts) } else { None };
-        contexts.into_iter().flatten().filter_map(|(name, context)| match context {
-            BuildContext::App(app) => Some((name, app)),
-            BuildContext::Folder(_) | BuildContext::Image(_) => None,
-        })
+        contexts.into_iter().flatten().filter_map(|(name, context)| Some((name, context.try_as_app_ref()?)))
     }
 
     fn project(&self, at: &Site) -> Option<(Site, &Base)> {
@@ -217,11 +214,11 @@ package! {
     #[schemars(transform = Annotation::Public)]
     #[schemars(description = "Build arguments, read by every step after the dependencies. They take what is known before anything starts, such as settings and public URLs. Environments whose \
         arguments are equal share an image. Everyone who can read the image can read them, so mount a private value in `secrets`.")]
-    env: ProgramEnvironment = BTreeMap::new() => "variables",
+    env: ProgramEnvironment = BTreeMap::new() => "entries",
     #[schemars(transform = Annotation::Unnamed)]
     #[schemars(description = "Private values that every build step reads, by variable, such as the token of a package registry. The image keeps none of them. A `secret` without a name reads the \
         entry with the name of the variable.")]
-    secrets: ProgramEnvironment = BTreeMap::new() => "variables",
+    secrets: ProgramEnvironment = BTreeMap::new() => "entries",
     #[schemars(description = "Builder and runtime base images pinned by digest. The builder provides the project's tools.")]
     images: Option<BuildImages> = None,
     #[schemars(description = "Debian packages installed in the builder or runtime image.")]
@@ -266,8 +263,6 @@ text! {
     BinaryName(named "a Cargo binary, such as `worker`: ASCII letters, digits, `_` and `-`, with no `-` first", "[A-Za-z0-9_][A-Za-z0-9_-]*");
 }
 
-crate::Rewrite! { BinaryName }
-
 #[record]
 #[schemars(description = "Static files served from the repository or from a build output directory.")]
 pub struct Files {
@@ -305,11 +300,11 @@ pub struct Dockerfile {
     #[schemars(transform = Annotation::Public)]
     #[schemars(description = "Build arguments read by `ARG` instructions. They take what is known before anything starts, such as settings and public URLs. Everyone who can read the image can \
         read them, so mount a private value in `secrets`.")]
-    #[serde(deserialize_with = "variables")]
+    #[serde(deserialize_with = "entries")]
     pub env: ProgramEnvironment = BTreeMap::new(),
     #[schemars(transform = Annotation::Unnamed)]
     #[schemars(description = "Private values by the ID that `RUN --mount=type=secret` reads. The image keeps none of them. A `secret` without a name reads the entry with the name of the ID.")]
-    #[serde(deserialize_with = "variables")]
+    #[serde(deserialize_with = "entries")]
     pub secrets: ProgramEnvironment = BTreeMap::new(),
     #[schemars(description = "What `up` builds and which source it keeps outside the image. By default each edit builds the image.")]
     pub develop: Option<Development> = None,
@@ -322,9 +317,7 @@ text! {
     );
 }
 
-crate::Rewrite! { ContextName }
-
-#[record]
+#[record(strum::EnumTryAs)]
 #[schemars(description = "Input of a Dockerfile beside its context.")]
 pub enum BuildContext {
     #[schemars(description = "Image that another app of this backend builds or names, for the same platform.")]

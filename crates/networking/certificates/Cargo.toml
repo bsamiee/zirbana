@@ -64,10 +64,9 @@ x509-cert = { workspace = true, features = ["pem", "std"] }
 
 [dev-dependencies]
 axum.workspace = true
-hex-literal.workspace = true
 rstest.workspace = true
 rustls-webpki.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
 zirbana-docker-tests.workspace = true
 zirbana-faults.workspace = true
 

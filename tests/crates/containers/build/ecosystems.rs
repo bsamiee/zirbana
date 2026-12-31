@@ -11,8 +11,9 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::{Arch, Digest, Os};
 use rstest::rstest;
 use tempfile::TempDir;
-use zirbana_build::ecosystems::PackageManager;
-use zirbana_build::{Application, BaseImages, BuildError, Candidate, Content, Dockerfile, Ecosystem, EcosystemError, Evaluation, Inputs, Purpose, Reaction, Recipe, VariableName, WorkingTree};
+use zirbana_build::{
+    Application, BaseImages, BuildError, Candidate, Content, Dockerfile, Ecosystem, EcosystemError, Evaluation, Inputs, PackageManager, Purpose, Reaction, Recipe, Variable, VariableName, WorkingTree,
+};
 use zirbana_registry::{PinnedImage, platforms};
 
 use crate::shell;
@@ -21,7 +22,7 @@ use crate::shell;
 
 type Files<'text> = &'text [(&'text str, &'text str)];
 
-type Offered = [semver::Version; 2];
+type Offered = [Version; 2];
 
 #[derive(Debug, thiserror::Error)]
 enum Read {
@@ -136,14 +137,14 @@ fn dotnet() -> Ecosystem { Ecosystem::Dotnet { project: "Api.csproj".into() } }
 
 fn selecting(sdk: &str) -> BTreeMap<String, Vec<u8>> { tree(&[("Api.csproj", ""), ("global.json", &format!(r#"{{ "sdk": {{ {sdk} }} }} // .NET reads comments here"#))]) }
 
-fn requested(version: &semver::Version, patches: i64, roll: &str) -> String {
-    let patch = version.patch.saturating_add_signed(patches);
-    format!(r#""version": "{}.{}.{patch}", "rollForward": "{roll}""#, version.major, version.minor)
+fn requested(version: &Version, patches: i64, roll: &str) -> String {
+    let patch = version.patch().saturating_add_signed(patches);
+    format!(r#""version": "{}.{}.{patch}", "rollForward": "{roll}""#, version.major(), version.minor())
 }
 
 async fn offered() -> Result<Offered, Box<dyn Error>> {
     match &read(dotnet(), &selecting(r#""version": "1.0.100", "rollForward": "disable""#)).await {
-        Err(Read::Ecosystem(EcosystemError::Unrolled { offered, .. })) if let [oldest, .., newest] = offered.as_slice() => Ok([oldest.clone(), newest.clone()]),
+        Err(Read::Ecosystem(EcosystemError::Unsatisfied { offered, .. })) if let [oldest, .., newest] = offered.as_slice() => Ok([oldest.clone(), newest.clone()]),
         other => Err(format!("{other:?}").into()),
     }
 }
@@ -462,7 +463,7 @@ async fn an_index_that_only_pip_reads_is_refused_by_the_name_of_its_setting(
     #[case] refused: Option<&str>,
     #[values(("pylock.toml", "packages = []"), ("requirements.txt", ""))] lock: (&str, &str),
 ) -> Result<(), Read> {
-    let application = Application { project: "shop".to_owned(), ecosystem: python("shop"), secrets: [secret].into(), .. };
+    let application = Application { project: "shop".to_owned(), ecosystem: python("shop"), variables: [(secret, Variable::Secret)].into(), .. };
     let setting = match recipe(&application, Purpose::Release, &tree(&[("pip.conf", settings), lock])).await {
         Ok(_) => None,
         Err(Read::Ecosystem(EcosystemError::PipSetting { setting })) => Some(setting),
@@ -524,10 +525,11 @@ codes = { path = "../../tools/codes" }
     let manifests = [
         ("libs/common/Cargo.toml", package("common", "[lib]\npath = \"common.rs\"\n[[bin]]\nname = \"inspect\"\n")),
         ("shop/.cargo/config.toml", "[build]\ntarget-dir = \"out\"\n".to_owned()),
-        ("shop/Cargo.toml", package("site", "[workspace]\nmembers = [\"apps/*\", \"crates/*\"]\n[workspace.dependencies]\ngeo = { path = \"crates/geo\" }\n")),
+        ("shop/Cargo.toml", package("site", "[workspace]\nmembers = [\"./apps/*\", \"crates/*\"]\nexclude = [\"crates/template\"]\n[workspace.dependencies]\ngeo = { path = \"crates/geo\" }\n")),
         ("shop/apps/tiler/Cargo.toml", package("tiler", "[dependencies]\ngeo.workspace = true\n[dev-dependencies]\ncodes = { path = \"../../tools/codes\" }\n")),
         ("shop/crates/geo/Cargo.toml", package("geo", geo)),
         ("shop/crates/other/Cargo.toml", package("other", "[lib]\npath = \"lib/other.rs\"\n[[test]]\nname = \"it\"\n[dependencies]\ngeo.workspace = true\n")),
+        ("shop/crates/template/Cargo.toml", "[package]\nname = {{ name }}\n".to_owned()),
         ("shop/tools/codes/Cargo.toml", package("codes", "")),
         ("shop/tools/testkit/Cargo.toml", package("testkit", "")),
     ];
@@ -545,24 +547,18 @@ codes = { path = "../../tools/codes" }
         "tools/testkit/src/lib.rs",
     ];
     let home = TempDir::new()?;
-    let [whole, asked, part] = ["whole", "asked", "part"].map(|name| home.path().join(name));
+    let [whole, part] = ["whole", "part"].map(|name| home.path().join(name));
     wrote(&whole, manifests).await?;
     wrote(&whole, common.into_iter().chain(shop.map(|file| format!("shop/{file}"))).map(|file| (file, ""))).await?;
     let resolved = async |folder: &Path, options: &[&str]| {
         let printed = shell(&folder.join("shop"), r#"cargo metadata --format-version 1 "$@""#, options).await?;
         Ok::<_, io::Error>(printed.replace(&folder.display().to_string(), "/app"))
     };
-    let run = async |Evaluation { files, folder, command, .. }: Evaluation<'_>| {
-        wrote(&asked, files).await?;
-        let printed = shell(&asked.join(folder.trim_start_matches("/app/")), r#"exec "$@""#, &command.iter().map(String::as_str).collect::<Vec<_>>()).await?;
-        Ok::<_, BuildError>(printed.replace(&asked.display().to_string(), "/app").into_bytes())
-    };
-    let recipe = async |folder: &str, files: &BTreeMap<String, Vec<u8>>| Application { project: String::new(), ecosystem: rust(folder), .. }.recipe(Purpose::Release, files, &run).await;
     let want = resolved(&whole, &[]).await?;
     let working = WorkingTree::read(&whole, None).await?;
     let held = working.manifests().await?;
 
-    let Recipe { dependencies, build, .. } = recipe("./shop/apps/tiler", held).await?;
+    let Recipe { dependencies, build, .. } = read(rust("./shop/apps/tiler"), held).await?;
     let folders = build.inputs.paths.iter().filter(|path| Path::new(path).extension().is_none()).collect::<Vec<_>>();
     assert_eq!(folders, ["libs/common", "shop/apps/tiler", "shop/crates/geo", "shop/tools/codes"], "through workspace and build tables, without what tests alone use");
     let (sources, Inputs { paths, texts, .. }) = (build.inputs.select(working.paths()), dependencies.inputs);
@@ -570,24 +566,53 @@ codes = { path = "../../tools/codes" }
     wrote(&part, texts.iter().chain(held.iter().filter(|(path, _)| is_captured(path)))).await?;
     assert_eq!(resolved(&part, &["--locked"]).await?, want, "the reduced tree keeps its configuration, each member and its targets under the same lockfile");
 
-    let root = recipe("shop", held).await?.build.inputs.select(working.paths());
+    let root = read(rust("shop"), held).await?.build.inputs.select(working.paths());
     let included = |path: &str| root.iter().any(|source| Path::new(path).starts_with(source));
     assert!(included("shop/src/lib.rs") && !included("shop/crates/other/asset.txt"), "the root crate excludes a nested member it does not build");
     Ok(())
 }
 
 #[rstest]
-#[case::module_of_a_crate(rust("."), "<Project/>", "src/tiles.rs", false)]
-#[case::program_of_a_crate(rust("."), "<Project/>", "src/bin/tiles.rs", true)]
-#[case::build_script(rust("."), "<Project/>", "build.rs", true)]
-#[case::file_of_a_dotnet_project(dotnet(), "<Project/>", "Pages/Home.cs", false)]
-#[case::lockfile_named_after_its_project(dotnet(), "<Project/>", "packages.Api.lock.json", true)]
-#[case::file_a_condition_names(dotnet(), r#"<Project><PropertyGroup Condition="Exists('local.txt')"/></Project>"#, "local.txt", true)]
-#[case::file_a_pattern_finds_outside_the_project(dotnet(), r#"<Project><ItemGroup><Compile Include="../shared/**/*.cs"/></ItemGroup></Project>"#, "shared/Word.cs", true)]
+#[case::in_the_workspace("tiler/Cargo.toml", "../vendor/pad")]
+#[case::in_a_configuration_above_it(".cargo/config.toml", "vendor/pad")]
 #[tokio::test]
-async fn a_new_file_asks_a_container_again_only_where_it_can_change_the_answer(#[case] ecosystem: Ecosystem, #[case] project: &str, #[case] added: &str, #[case] is_asked: bool) -> Result<(), String> {
-    let files = [("Api.csproj", project), ("Cargo.toml", ""), ("Cargo.lock", LOCK), ("src/main.rs", "")];
-    let key = async |added: Files<'_>| match read(ecosystem.clone(), &tree(&[files.as_slice(), added].concat())).await {
+async fn a_crate_that_a_patch_puts_below_a_registry_package_is_built_with_the_app(#[case] patching: &str, #[case] place: &str) -> Result<(), Read> {
+    let lock = r#"version = 4
+[[package]]
+name = "kit"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = ["pad"]
+[[package]]
+name = "pad"
+version = "1.2.0"
+[[package]]
+name = "tiler"
+version = "0.1.0"
+dependencies = ["kit"]
+"#;
+    let mut files = tree(&[
+        ("tiler/Cargo.lock", lock),
+        ("tiler/Cargo.toml", "[package]\nname = 'tiler'\nversion = '0.1.0'\n[dependencies]\nkit = '1'\n"),
+        ("vendor/pad/Cargo.toml", "[package]\nname = 'pad'\nversion = '1.2.0'\n"),
+    ]);
+    let unpatched = read(rust("tiler"), &files).await;
+    assert_matches!(unpatched, Err(Read::Ecosystem(EcosystemError::Malformed { input, .. })) if input == "tiler/Cargo.lock", "a local package that no manifest leads to");
+    files.entry(patching.to_owned()).or_default().extend(format!("[patch.crates-io]\npad = {{ path = '{place}' }}\n").into_bytes());
+    assert_eq!(read(rust("tiler"), &files).await?.build.inputs.paths, ["tiler", "vendor/pad"].map(str::to_owned).into());
+    Ok(())
+}
+
+// --- [DOTNET]
+
+#[rstest]
+#[case::file_of_a_project("<Project/>", "Pages/Home.cs", false)]
+#[case::lockfile_named_after_its_project("<Project/>", "packages.Api.lock.json", true)]
+#[case::file_a_condition_names(r#"<Project><PropertyGroup Condition="Exists('local.txt')"/></Project>"#, "local.txt", true)]
+#[case::file_a_pattern_finds_outside_the_project(r#"<Project><ItemGroup><Compile Include="../shared/**/*.cs"/></ItemGroup></Project>"#, "shared/Word.cs", true)]
+#[tokio::test]
+async fn a_new_file_asks_msbuild_again_only_where_it_can_change_the_answer(#[case] project: &str, #[case] added: &str, #[case] is_asked: bool) -> Result<(), String> {
+    let key = async |added: Files<'_>| match read(dotnet(), &tree(&[[("Api.csproj", project)].as_slice(), added].concat())).await {
         Err(Read::Asked { key, .. }) => Ok(key),
         other => Err(format!("{other:?}")),
     };
@@ -595,11 +620,9 @@ async fn a_new_file_asks_a_container_again_only_where_it_can_change_the_answer(#
     Ok(())
 }
 
-// --- [DOTNET]
-
 #[rstest]
 #[case::no_version(|[_, newest]: &Offered| (String::new(), Some(newest.clone())))]
-#[case::patch_by_default_within_its_band(|[oldest, _]: &Offered| (format!(r#""version": "{}.{}.{}""#, oldest.major, oldest.minor, oldest.patch / 100 * 100), Some(oldest.clone())))]
+#[case::patch_by_default_within_its_band(|[oldest, _]: &Offered| (format!(r#""version": "{}.{}.{}""#, oldest.major(), oldest.minor(), oldest.patch() / 100 * 100), Some(oldest.clone())))]
 #[case::patch_past_its_band(|[oldest, _]: &Offered| (requested(oldest, -100, "patch"), None))]
 #[case::disable_at_a_version_no_image_holds(|[oldest, _]: &Offered| (requested(oldest, -1, "disable"), None))]
 #[case::latest_feature_past_its_band(|[oldest, _]: &Offered| (requested(oldest, -100, "latestFeature"), Some(oldest.clone())))]
@@ -607,11 +630,11 @@ async fn a_new_file_asks_a_container_again_only_where_it_can_change_the_answer(#
 #[case::major_to_the_nearest_band_first(|[oldest, _]: &Offered| (requested(oldest, -100, "major"), Some(oldest.clone())))]
 #[case::major_past_its_major(|[oldest, newest]: &Offered| (requested(oldest, 100, "major"), Some(newest.clone())))]
 #[tokio::test]
-async fn dotnet_sdk_is_the_offered_release_global_json_rolls_forward_to(#[case] row: fn(&Offered) -> (String, Option<semver::Version>)) -> Result<(), Box<dyn Error>> {
+async fn dotnet_sdk_is_the_offered_release_global_json_rolls_forward_to(#[case] row: fn(&Offered) -> (String, Option<Version>)) -> Result<(), Box<dyn Error>> {
     let (sdk, want) = row(&offered().await?);
     let found = match read(dotnet(), &selecting(&sdk)).await {
-        Err(Read::Asked { image, .. }) => Some(semver::Version::parse(image.parse::<Reference>()?.tag().ok_or("the SDK image's version")?)?),
-        Err(Read::Ecosystem(EcosystemError::Unrolled { .. })) => None,
+        Err(Read::Asked { image, .. }) => Some(Version::parse(image.parse::<Reference>()?.tag().ok_or("the SDK image's version")?)?),
+        Err(Read::Ecosystem(EcosystemError::Unsatisfied { .. })) => None,
         other => return Err(format!("{other:?}").into()),
     };
     assert_eq!(found, want, "{sdk}");
@@ -619,10 +642,10 @@ async fn dotnet_sdk_is_the_offered_release_global_json_rolls_forward_to(#[case] 
 }
 
 #[rstest]
-#[case::no_requirement(|[oldest, _]: &Offered| (String::new(), oldest.major, oldest.major))]
-#[case::newest_major_allowed(|[oldest, _]: &Offered| (requested(oldest, -100, "latestMajor"), oldest.major, oldest.major))]
-#[case::newer_sdk_required(|[oldest, newest]: &Offered| (requested(newest, 0, "patch"), oldest.major, newest.major))]
-#[case::framework_without_an_sdk_of_its_own(|[oldest, newest]: &Offered| (String::new(), oldest.major - 1, newest.major))]
+#[case::no_requirement(|[oldest, _]: &Offered| (String::new(), oldest.major(), oldest.major()))]
+#[case::newest_major_allowed(|[oldest, _]: &Offered| (requested(oldest, -100, "latestMajor"), oldest.major(), oldest.major()))]
+#[case::newer_sdk_required(|[oldest, newest]: &Offered| (requested(newest, 0, "patch"), oldest.major(), newest.major()))]
+#[case::framework_without_an_sdk_of_its_own(|[oldest, newest]: &Offered| (String::new(), oldest.major() - 1, newest.major()))]
 #[tokio::test]
 async fn an_app_is_built_by_the_sdk_of_its_target_framework_where_global_json_allows_it(#[case] row: fn(&Offered) -> (String, u64, u64)) -> Result<(), Box<dyn Error>> {
     let (sdk, framework, want) = row(&offered().await?);
@@ -632,7 +655,7 @@ async fn an_app_is_built_by_the_sdk_of_its_target_framework_where_global_json_al
     });
     let api = Application { project: String::new(), ecosystem: dotnet(), .. };
     let recipe = api.recipe(Purpose::Release, &selecting(&sdk), async |_: Evaluation<'_>| serde_json::to_vec(&graph).map_err(|failure| BuildError::Io(failure.into()))).await?;
-    let major = |image: &PinnedImage| semver::Version::parse(image.reference.tag()?).ok().map(|version| version.major);
+    let major = |image: &PinnedImage| Version::parse(image.reference.tag()?).ok().map(|version| version.major());
     let BaseImages { builder, runtime } = &recipe.toolchain.images;
     assert_eq!([major(builder), major(runtime)], [Some(want); 2], "{sdk}");
     Ok(())

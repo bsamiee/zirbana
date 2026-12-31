@@ -82,7 +82,7 @@ Cancellation can take time while a step finishes. [Resuming a run](../docs/desig
 | [INDEX] | [COMMAND]                                           | [EFFECT]                                                          |
 | :-----: | :-------------------------------------------------- | :---------------------------------------------------------------- |
 |  [01]   | `logs app:shop production`                          | Prints every copy of every process, and the last run of each task |
-|  [02]   | `logs instance:main/container:pgbouncer production` | Prints the pooler beside a PostgreSQL server                      |
+|  [02]   | `logs instance:main/container:pgbouncer production` | Prints the poolers of a PostgreSQL server                         |
 |  [03]   | `connect machine:web production`                    | Opens an SSH shell                                                |
 |  [04]   | `connect app:shop/process:web production`           | Opens a shell in the container                                    |
 |  [05]   | `connect app:shop/database:db production`           | Opens `psql` with the login of the app                            |

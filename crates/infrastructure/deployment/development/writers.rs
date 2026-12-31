@@ -7,17 +7,15 @@ use futures::future::{join, join_all};
 use itertools::Itertools;
 use jiff::SignedDuration;
 use sqlx::Transaction;
-use tokio::net::UnixStream;
 use tokio::time::Instant;
 use zirbana::daemon::HostDuty;
 use zirbana_docker::containers::pause::Paused;
 use zirbana_docker::{Docker, Label, ProjectClient};
-use zirbana_leases::{Held, LeaseError};
 use zirbana_postgres::Server;
 use zirbana_service_manager::{Control, ProcessState, ServiceError, ServiceId, ServiceManager};
 
-use super::environment::Reached;
-use super::sessions::LeaseRequest;
+use super::environment::Lease;
+use super::sessions::SessionAction;
 use crate::errors::both;
 use crate::host::ownership::{Component, NAMESPACE};
 use crate::host::paths::EngineHome;
@@ -25,6 +23,7 @@ use crate::machines::daemons::{UnitName, service_prefix};
 use crate::operator::{Claimed, Context};
 use crate::services::postgres::queues::hold_deliveries;
 use crate::state::checkouts::{Checkout, Writers};
+use crate::state::work::registration::Executable;
 use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -33,7 +32,7 @@ use crate::{DeploymentError, FailureClass};
 
 pub(super) struct Pause<'claim> {
     claimed: Claimed<'claim, Context<'claim>>,
-    lease: Held<UnixStream>,
+    lease: &'claim Lease,
     pub(super) writers: Writers,
     deliveries: Vec<Transaction<'static, sqlx::Postgres>>,
     since: Instant,
@@ -43,7 +42,7 @@ impl Pause<'_> {
     pub(super) async fn end(self) -> Result<SignedDuration, DeploymentError> {
         let Self { claimed, lease, deliveries, since, .. } = self;
         drop(join_all(deliveries.into_iter().map(Transaction::rollback)).await);
-        lease.release().await.map_err(failed)?;
+        lease.perform(SessionAction::Restore).await?;
         let waited = since.elapsed().as_millis().try_into().map_or(SignedDuration::MAX, SignedDuration::from_millis);
         claimed.record_pause(Writers::default()).await.map(|()| waited)
     }
@@ -68,15 +67,13 @@ impl Halted {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<'claim> Claimed<'claim, Context<'claim>> {
-    pub(super) async fn pause(&self, Reached { docker, daemon, .. }: &Reached, databases: &[(Server<'_>, &str)]) -> Result<Pause<'claim>, DeploymentError> {
-        let session = self.host.sessions(docker, daemon)?.client().await?;
-        let writers = self.writers(docker).await?;
+    pub(super) async fn pause(&self, lease: &'claim Lease, databases: &[(Server<'_>, &str)]) -> Result<Pause<'claim>, DeploymentError> {
+        let writers = self.writers(&lease.docker).await?;
         self.record_pause(writers.clone()).await?;
         let since = Instant::now();
-        let (lease, ()) = match session.lease(&LeaseRequest::Pause(writers.clone())).await {
-            Ok(paused) => paused,
-            Err(failure) => return DeploymentError::cleaned(Err(failed(failure)), self.wake(docker).await),
-        };
+        if let Err(failure) = lease.perform(SessionAction::Halt(writers.clone())).await {
+            return DeploymentError::cleaned(Err(failure), self.wake(&lease.docker).await);
+        }
         let pause = Pause { claimed: *self, lease, writers, deliveries: Vec::new(), since };
         let holding = join_all(databases.iter().map(|(server, name)| hold_deliveries(server, name))).await;
         match holding.into_iter().collect::<Result<_, DeploymentError>>() {
@@ -96,8 +93,12 @@ impl Claimed<'_, Context<'_>> {
         };
         let daemons = async {
             let (services, prefix) = (self.home().services(), service_prefix(&self.project));
-            let (observed, scheduled) = join(services.observe(&prefix, &[]), self.running_daemons()).await;
-            let installed = observed?.services.into_keys().filter(|id| UnitName::read(&self.project, &id.name) != Some(HostDuty::Workloads.into()));
+            let scheduled = self.pending_workloads(|invocation| match &invocation.registration.executable {
+                Executable::Daemon(daemon) => Some(ServiceId::new(invocation.name(), daemon.service.id.scope)),
+                Executable::Container(_) => None,
+            });
+            let (known, scheduled) = join(services.services(&prefix), scheduled).await;
+            let installed = known?.into_keys().filter(|id| UnitName::read(&self.project, &id.name) != Some(HostDuty::Workloads.into()));
             let reading = installed.chain(scheduled?).map(async |id| Ok::<_, DeploymentError>(is_running(&services, &id).await?.then_some(id)));
             join_all(reading).await.into_iter().filter_map(Result::transpose).collect()
         };
@@ -106,11 +107,7 @@ impl Claimed<'_, Context<'_>> {
     }
 
     async fn record_pause(&self, paused: Writers) -> Result<(), DeploymentError> {
-        let recording = self.claim.update(|state| {
-            state.checkout = state.checkout.take().map(|checkout| Checkout { paused, ..checkout });
-            Ok(())
-        });
-        recording.await
+        Ok(self.claim.update(|state| state.checkout = state.checkout.take().map(|checkout| Checkout { paused, ..checkout })).await?)
     }
 
     pub(super) async fn wake(&self, docker: &Docker) -> Result<(), DeploymentError> {
@@ -127,8 +124,7 @@ impl Writers {
         const LONGEST: Duration = Duration::from_hours(1);
         let services = EngineHome::User(home).services();
         let halted = Halted { containers: docker.pause(self.containers, Some(LONGEST)).await?, daemons: self.daemons };
-        let frozen = join_all(halted.daemons.iter().map(|id| services.control(id, Control::Freeze))).await;
-        match DeploymentError::all(frozen.into_iter().filter_map(Result::err).map(DeploymentError::from)) {
+        match DeploymentError::settled(halted.daemons.iter().map(async |id| Ok(services.control(id, Control::Freeze).await?))).await {
             Ok(()) => Ok(halted),
             Err(failure) => DeploymentError::cleaned(Err(failure), halted.resume(home).await),
         }
@@ -142,8 +138,6 @@ async fn is_running(services: &ServiceManager, id: &ServiceId) -> Result<bool, S
 
 async fn thaw(home: &Path, daemons: &BTreeSet<ServiceId>) -> Result<(), DeploymentError> {
     let services = EngineHome::User(home).services();
-    let thawing = daemons.iter().map(async |id| if is_running(&services, id).await? { services.control(id, Control::Thaw).await } else { Ok(()) });
-    DeploymentError::all(join_all(thawing).await.into_iter().filter_map(Result::err).map(DeploymentError::from))
+    let thawing = daemons.iter().map(async |id| if is_running(&services, id).await? { Ok(services.control(id, Control::Thaw).await?) } else { Ok(()) });
+    DeploymentError::settled(thawing).await
 }
-
-fn failed(source: LeaseError) -> DeploymentError { DeploymentError::from(source).during("hold the pause of the checkout") }

@@ -1,4 +1,4 @@
-use core::{iter, ptr};
+use core::{iter, ptr, slice};
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{EitherOrBoth, Itertools};
@@ -18,7 +18,7 @@ pub(super) struct Alternatives {
 }
 
 impl Alternatives {
-    pub(super) fn annotation(&self, value: Type) -> Type { if self.is_nullable { value.nullable() } else { value } }
+    pub(super) fn annotation<Name>(&self, value: Type<Name>) -> Type<Name> { if self.is_nullable { value.nullable() } else { value } }
 
     pub(super) fn is_json(&self, reference: &Reference) -> bool {
         let has = |form: &dyn Fn(&Form) -> bool| self.schemas.iter().any(|schema| form(&schema.form));
@@ -33,11 +33,14 @@ impl Alternatives {
 #[derive(Default)]
 pub(super) struct Facts {
     pub(super) types: JsonTypeSet,
-    constants: BTreeMap<String, Vec<Value>>,
-    kinds: BTreeMap<String, JsonTypeSet>,
-    properties: BTreeSet<String>,
-    pub(super) required: BTreeSet<String>,
+    properties: BTreeMap<String, Property>,
     is_closed: bool,
+}
+
+struct Property {
+    types: JsonTypeSet,
+    constants: Option<Vec<Value>>,
+    is_required: bool,
 }
 
 impl Facts {
@@ -47,23 +50,23 @@ impl Facts {
     }
 
     fn or(self, other: Self) -> Self {
-        Self {
-            types: self.types.union(other.types),
-            constants: common(self.constants, other.constants, |values, others| [values, others].concat()),
-            kinds: common(self.kinds, other.kinds, JsonTypeSet::union),
-            properties: &self.properties | &other.properties,
-            required: &self.required & &other.required,
-            is_closed: self.is_closed && other.is_closed,
-        }
+        let both = self.properties.into_iter().merge_join_by(other.properties, |(key, _), (name, _)| key.cmp(name)).filter_map(EitherOrBoth::both);
+        let properties = both.map(|((key, one), (_, other))| {
+            let constants = one.constants.zip(other.constants).map(|constants| <[Vec<Value>; 2]>::from(constants).concat());
+            (key, Property { types: one.types.union(other.types), constants, is_required: one.is_required && other.is_required })
+        });
+        Self { types: self.types.union(other.types), properties: properties.collect(), is_closed: self.is_closed && other.is_closed }
     }
+
+    pub(super) fn required(&self) -> impl Iterator<Item = &String> { self.properties.iter().filter(|(_, property)| property.is_required).map(|(key, _)| key) }
 
     fn is_object(&self) -> bool { self.types == JsonType::Object.into() }
 
-    pub(super) fn is_wrapper(&self) -> bool { self.is_closed && self.properties.len() == 1 && self.properties == self.required }
+    pub(super) fn is_wrapper(&self) -> bool { self.is_closed && self.properties.values().exactly_one().is_ok_and(|property| property.is_required) }
 
     pub(super) fn label(&self, mark: Option<&Mark>) -> Option<String> {
         let tag = mark.and_then(|mark| if let Mark::Constant { key, values } = mark { Some((key, values.as_slice())) } else { None });
-        let words = || self.constants.values().find_map(|values| if let [Value::String(word)] = values.as_slice() { Some(word.clone()) } else { None });
+        let words = || self.properties.values().filter_map(|property| property.constants.as_deref()).find_map(|values| if let [Value::String(word)] = values { Some(word.clone()) } else { None });
         match tag {
             Some((_, [Value::String(word)])) => Some(word.clone()),
             Some((key, [value])) => Some(format!("{key} {value}")),
@@ -102,29 +105,33 @@ impl Contract<'_> {
         own.schemas.iter().all(|schema| matches!(schema.form, Form::Scalar(_))).then_some(own)
     }
 
-    pub(super) fn facts(self, schema: &Subschema, tag: Option<&str>, passed: &[Reference]) -> Facts {
-        match self.normal(schema, passed).form {
-            Form::Reference(reference) if passed.contains(&reference) => Facts::default(),
-            Form::Reference(reference) => match self.schemas.get(&reference) {
-                Some(target) => self.facts(target, tag, &[passed, &[reference]].concat()),
-                None => Facts::new(JsonTypeSet::all()),
-            },
-            Form::AnyOf { members, .. } => members.iter().map(|member| self.facts(member, tag, passed)).reduce(Facts::or).unwrap_or_default(),
+    pub fn forms(self, schema: &Subschema) -> Vec<Subschema> { self.followed(schema, &[]) }
+
+    fn followed(self, schema: &Subschema, passed: &[Reference]) -> Vec<Subschema> {
+        let forms = self.alternatives(schema).schemas.into_iter().flat_map(|form| {
+            let forms = match form.reference().and_then(|reference| self.schemas.get_key_value(reference)) {
+                Some((reference, _)) if passed.contains(reference) => Vec::new(),
+                Some((reference, target)) => self.followed(target, &[passed, slice::from_ref(reference)].concat()),
+                None => vec![form.clone()],
+            };
+            forms.into_iter().map(move |own| own.annotated_by(form.clone()))
+        });
+        forms.map(|form| form.annotated_by(schema.clone())).collect()
+    }
+
+    pub(super) fn facts(self, schema: &Subschema, tag: Option<&str>) -> Facts {
+        let facts = self.forms(schema).into_iter().map(|schema| match schema.form {
             Form::Object(Object { properties, required, others, .. }) => {
-                let written = properties.iter().filter(|(key, _)| required.contains(*key) || tag == Some(key.as_str()));
-                let constants = written.filter_map(|(key, property)| Some((key.clone(), self.constants(property)?))).collect();
-                let kinds = required.iter().filter_map(|key| Some((key.clone(), self.kinds(properties.get(key)?))));
-                Facts {
-                    types: JsonType::Object.into(),
-                    constants,
-                    kinds: kinds.collect(),
-                    properties: properties.into_keys().collect(),
-                    required: required.into_iter().collect(),
-                    is_closed: others.form == Form::Never,
-                }
+                let properties = properties.iter().map(|(key, property)| {
+                    let is_required = required.contains(key);
+                    let constants = if is_required || tag == Some(key.as_str()) { self.constants(property) } else { None };
+                    (key.clone(), Property { types: self.kinds(property), constants, is_required })
+                });
+                Facts { types: JsonType::Object.into(), properties: properties.collect(), is_closed: others.form == Form::Never }
             }
             form => Facts::new(form.types()),
-        }
+        });
+        facts.reduce(Facts::or).unwrap_or_default()
     }
 
     fn constants(self, schema: &Subschema) -> Option<Vec<Value>> {
@@ -194,20 +201,22 @@ impl Contract<'_> {
 
 pub(super) fn marks(facts: &[Facts], tag: Option<&str>) -> Vec<Option<Mark>> {
     let objects = facts.iter().filter(|facts| facts.types.contains(JsonType::Object)).collect_vec();
+    let shared = |key: &String| objects.iter().map(|object| object.properties.get(key)).collect::<Option<Vec<_>>>().unwrap_or_default();
     let is_apart = |key: &String| {
-        let constants = objects.iter().map(|object| object.constants.get(key)).collect::<Option<Vec<_>>>();
-        objects.len() > 1 && constants.is_some_and(|constants| constants.into_iter().flatten().all_unique())
+        let constants = shared(key).into_iter().map(|property| property.constants.as_ref()).collect::<Option<Vec<_>>>();
+        objects.len() > 1 && constants.is_some_and(|constants| !constants.is_empty() && constants.into_iter().flatten().all_unique())
     };
-    let tag = objects.first().and_then(|first| first.constants.keys().sorted_by_key(|key| tag != Some(key.as_str())).find(|key| is_apart(key)));
     let is_typed_apart = |key: &String| {
-        let kinds = objects.iter().map(|object| object.kinds.get(key).copied()).collect::<Option<Vec<_>>>();
-        kinds.is_some_and(|kinds| kinds.into_iter().array_combinations().all(|[one, other]| one.intersect(other).is_empty()))
+        let properties = shared(key);
+        !properties.is_empty() && properties.iter().all(|property| property.is_required) && properties.iter().array_combinations().all(|[one, other]| one.types.intersect(other.types).is_empty())
     };
-    let kind = objects.first().and_then(|first| first.kinds.keys().find(|key| is_typed_apart(key)));
+    let keys = || objects.first().into_iter().flat_map(|first| first.properties.keys());
+    let (tag, kind) = (keys().sorted_by_key(|key| tag != Some(key.as_str())).find(|key| is_apart(key)), keys().find(|key| is_typed_apart(key)));
     let distinct = |own: &Facts| {
-        let others = objects.iter().filter(|other| !ptr::eq(**other, own)).flat_map(|other| &other.properties).collect::<BTreeSet<_>>();
-        let keys = own.properties.iter().filter(|key| !others.contains(key)).cloned().collect::<BTreeSet<_>>();
-        Some(&keys & &own.required).filter(|required| !required.is_empty()).unwrap_or(keys)
+        let others = objects.iter().filter(|other| !ptr::eq(**other, own)).flat_map(|other| other.properties.keys()).collect::<BTreeSet<_>>();
+        let keys = own.properties.iter().filter(|(key, _)| !others.contains(key)).map(|(key, property)| (key.clone(), property.is_required)).collect_vec();
+        let is_required = keys.iter().any(|(_, is_required)| *is_required);
+        keys.into_iter().filter(|(_, own)| *own == is_required).map(|(key, _)| key).collect::<BTreeSet<_>>()
     };
     let has_default = objects.iter().all(|object| object.is_object()) && objects.iter().filter(|object| distinct(object).is_empty()).count() == 1;
 
@@ -215,18 +224,13 @@ pub(super) fn marks(facts: &[Facts], tag: Option<&str>) -> Vec<Option<Mark>> {
         let is_alone = facts.iter().filter(|other| !ptr::eq(*other, own)).all(|other| other.types.intersect(own.types).is_empty());
         let keys = distinct(own);
         match tag {
-            Some(key) if own.is_object() => Some(Mark::Constant { key: key.clone(), values: own.constants.get(key)?.clone() }),
+            Some(key) if own.is_object() => Some(Mark::Constant { key: key.clone(), values: own.properties.get(key)?.constants.clone()? }),
             _ if own.is_object() && !keys.is_empty() && (!is_alone || own.is_wrapper()) => Some(Mark::Property(keys)),
-            _ if is_alone || own.is_object() && has_default => Some(Mark::Types(own.types)),
-            _ => kind.filter(|_| own.is_object()).and_then(|key| Some(Mark::Kind { key: key.clone(), types: *own.kinds.get(key)? })),
+            _ if is_alone || own.is_object() && has_default => Some(Mark::Types { key: None, types: own.types }),
+            _ => kind.filter(|_| own.is_object()).and_then(|key| Some(Mark::Types { key: Some(key.clone()), types: own.properties.get(key)?.types })),
         }
     };
     facts.iter().map(mark).collect()
-}
-
-fn common<Fact>(one: BTreeMap<String, Fact>, other: BTreeMap<String, Fact>, join: impl Fn(Fact, Fact) -> Fact) -> BTreeMap<String, Fact> {
-    let both = one.into_iter().merge_join_by(other, |(key, _), (name, _)| key.cmp(name)).filter_map(EitherOrBoth::both);
-    both.map(|((key, fact), (_, met))| (key, join(fact, met))).collect()
 }
 
 fn merged(one: &Object, other: &Object) -> Object {

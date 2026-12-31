@@ -8,12 +8,12 @@ use reqwest::Method;
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::digitalocean::Team;
+use zirbana_accounts::digitalocean::{PROVIDER, Team};
 use zirbana_accounts::{
     Condition, Discovery, Guarantees, Idempotency, Mutations, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Resource, Scope, Submission, Supplier, SyncStatus, present,
 };
 
-use super::{PROVIDER, next_hop_from_urn};
+use super::next_hop_from_urn;
 use crate::resources::{IpForwarding, IpForwardingRequest, NextHop, Route, RouteChange, RouteTable, RouteTableRequest, Subnet};
 
 // --- [TYPES] ---------------------------------------------------------------------------

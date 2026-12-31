@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::ErrorKind;
 
+use futures::TryFutureExt;
 use futures::future::join_all;
 use gateway_api::httproutes::HttpRoute;
 use itertools::Itertools;
@@ -13,6 +13,7 @@ use tokio::time::Instant;
 
 use crate::client::Namespace;
 use crate::errors::{KubernetesError, ObjectName};
+use crate::objects::each;
 use crate::routes::Route;
 use crate::services::{Backend, Origin, SERVICE, StableService, sockets};
 
@@ -36,7 +37,7 @@ impl Traffic {
     pub const fn is_empty(&self) -> bool { self.routes.is_empty() && self.services.is_empty() }
 
     fn versions(&self) -> BTreeSet<&str> {
-        let routed = self.routes.values().flat_map(|route| route.split.0.values()).map(|share| &share.backend);
+        let routed = self.routes.values().flat_map(|route| route.split.values()).map(|share| &share.backend);
         routed.chain(self.services.values().map(|service| &service.backend)).filter_map(Backend::service).collect()
     }
 
@@ -50,34 +51,20 @@ impl Traffic {
 
 impl Namespace {
     pub async fn publish(&self, former: &Traffic, next: &Traffic, deadline: Instant) -> Result<(), KubernetesError> {
-        let services = next.services();
-        let left = former.services().into_iter().filter(|(name, _)| !services.contains_key(name));
-        let (adopted, created) = left.partition::<Vec<_>, _>(|(_, service)| matches!(service.origin, Origin::Adopted(_)));
-        let answering = (&next.versions() - &former.versions()).into_iter().map(|version| self.answering(version, deadline));
-        join_all(answering).await.into_iter().collect::<Result<(), _>>()?;
-        for (name, service) in &services {
-            self.require_ports(name, service).await?;
-        }
-        for (name, service) in &services {
-            self.point(name, service).await?;
-        }
-        for (name, service) in &adopted {
-            self.withdraw(name, &service.origin, deadline).await?;
-        }
-        for (name, route) in &next.routes {
-            self.apply(route.object(name)).await?;
-        }
-        join_all(next.routes.keys().map(|name| self.accepted(name, deadline))).await.into_iter().collect::<Result<(), _>>()?;
-        for name in former.routes.keys().filter(|name| !next.routes.contains_key(*name)) {
-            self.remove::<HttpRoute>(name).await?;
-        }
-        for (name, service) in &created {
-            self.withdraw(name, &service.origin, deadline).await?;
-        }
-        for (name, service) in &services {
-            self.detach(name, &service.backend, deadline).await?;
-        }
-        Ok(())
+        let (services, mut left) = (next.services(), former.services());
+        each(&next.versions() - &former.versions(), |version| self.answering(version, deadline)).await?;
+
+        let present = self.objects::<Service>().list(&ListParams::default()).await?.into_iter().map(|service| (service.name_any(), service)).collect::<BTreeMap<_, _>>();
+        let changes = join_all(services.iter().map(|(name, service)| self.change(&present, name, service))).await;
+        each(changes.into_iter().collect::<Result<Vec<_>, _>>()?, |change| self.point(change).map_ok(drop)).await?;
+
+        left.retain(|name, _| !services.contains_key(name));
+        each(&left, |(name, service)| self.give_back(&present, name, &service.origin, deadline)).await?;
+        each(&next.routes, |(name, route)| self.lead(name, route, deadline)).await?;
+        each(former.routes.keys().filter(|name| !next.routes.contains_key(*name)), |name| self.remove::<HttpRoute>(name)).await?;
+        each(left.iter().filter(|(_, service)| matches!(service.origin, Origin::Created { .. })), |(name, _)| self.remove::<Service>(name)).await?;
+        each(services.iter().filter(|(_, service)| service.backend.service().is_some()), |(name, _)| self.answering(name, deadline)).await?;
+        self.detach(&left, &services).await
     }
 
     pub async fn leading(&self, backend: &Backend) -> Result<BTreeSet<ObjectName>, KubernetesError> {
@@ -85,16 +72,10 @@ impl Namespace {
         let endpoints = slices.iter().filter_map(|slice| Some((slice.labels().get(SERVICE)?.as_str(), slice))).flat_map(|(service, slice)| sockets(slice).map(move |socket| (service, socket)));
         let endpoints = endpoints.into_grouping_map().collect::<BTreeSet<_>>();
         let version = backend.service();
-        let reached = match backend {
-            Backend::Service { name, .. } => endpoints.get(name.as_str()),
-            Backend::External { sockets, .. } => Some(sockets),
-        };
+        let reached = version.map_or(Some(backend.sockets()), |version| endpoints.get(version));
         let services = endpoints.iter().filter(|&(&service, sockets)| Some(service) != version && reached.is_some_and(|reached| !reached.is_disjoint(sockets)));
         let services = services.map(|(&service, _)| service).collect::<BTreeSet<_>>();
-        let routes = match self.objects::<HttpRoute>().list(&ListParams::default()).await.map_err(KubernetesError::from) {
-            Err(failure) if matches!(failure.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => Vec::new(),
-            routes => routes?.items,
-        };
+        let routes = self.visible::<HttpRoute>(&ListParams::default()).await?;
         let is_leading = |route: &&HttpRoute| {
             let mut backends = route.spec.rules.iter().flatten().flat_map(|rule| rule.backend_refs.iter().flatten()).map(|backend| backend.name.as_str());
             backends.any(|service| Some(service) == version || services.contains(service))

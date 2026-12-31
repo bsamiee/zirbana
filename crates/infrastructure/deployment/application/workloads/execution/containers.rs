@@ -1,26 +1,21 @@
 use core::num::NonZero;
-use core::ops::ControlFlow;
 use core::time::Duration;
-use std::io::Seek;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::ExitStatus;
 
 use async_trait::async_trait;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use tokio::process;
 use zirbana::app::process::Ready;
 use zirbana_docker::containers::runs::{self, Stage};
-use zirbana_docker::containers::supervision::{Dispatch, Outcome};
 use zirbana_docker::containers::{Container, State};
 use zirbana_docker::{ContainerSpec, Docker};
 use zirbana_machine::{Machine, Privilege};
+use zirbana_service_manager::runs::{Dispatch, ExitCause, Outcome};
 use zirbana_service_manager::supervision::{Restart, Scope};
-use zirbana_service_manager::{Activation, Control, Service, ServiceId, ServiceManager, Trigger};
+use zirbana_service_manager::{Activation, Control, Service, ServiceId, Trigger};
 
 use super::super::journal::Runs;
-use super::super::timeline::Observed;
 use super::{Execution, Hosts, OUTPUT_BYTES, explained, uninstall};
 use crate::DeploymentError;
 use crate::errors::refused;
@@ -52,32 +47,6 @@ impl Duty for Command {
     }
 }
 
-enum Worker {
-    Process(process::Command),
-    Unit(ServiceManager, ServiceId),
-}
-
-impl Worker {
-    async fn start(self, sending: impl AsyncFnOnce() -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
-        match self {
-            Self::Unit(manager, id) => manager.control_with(&id, Control::Start, sending).await,
-            Self::Process(mut command) => {
-                sending().await?;
-                let mut child = command.spawn()?;
-                let worker = child.id();
-                drop(tokio::spawn(async move {
-                    match child.wait().await {
-                        Ok(status) if status.success() => (),
-                        Ok(status) => tracing::warn!(?worker, %status, "local workload worker exited unsuccessfully"),
-                        Err(error) => tracing::warn!(?worker, %error, "could not reap the local workload worker"),
-                    }
-                }));
-                Ok(())
-            }
-        }
-    }
-}
-
 // --- [EXECUTIONS]
 
 pub(super) struct ContainerExecution<'held> {
@@ -105,19 +74,21 @@ impl ContainerExecution<'_> {
         match stage {
             Stage::Absent | Stage::Ready | Stage::Started => None,
             Stage::Withdrawn => Some(self.invocation.withdrawn().unwrap_or(Status::Skipped { reason: Skip::Withdrawn(Withdrawal::Removed) })),
-            Stage::Ended(Outcome::Exited { exit, at, timed_out, output }) => {
-                let (output, reason) = explained(output, exit.cause.map(|cause| cause.to_string()));
+            Stage::Ended(Outcome::Exited { exit, at, output }) => {
+                let timed_out = exit.cause == Some(ExitCause::TimeLimit);
+                let (output, reason) = explained(output, exit.cause.filter(|_| !timed_out).map(|cause| cause.to_string()));
                 Some(Status::Exited { ended: at, code: Some(exit.status), signal: None, timed_out, output, reason })
             }
-            Stage::Ended(Outcome::Refused { reason }) => Some(unstarted(reason)),
+            Stage::Ended(Outcome::Refused(reason)) => Some(unstarted(reason)),
             Stage::Ended(Outcome::Retired) => Some(self.invocation.withdrawn().unwrap_or_else(|| unstarted("it did not start in time, and its container was removed".to_owned()))),
-            Stage::Ended(Outcome::Missing) => Some(Status::Unknown { reason: "Docker no longer holds the command's exit status".to_owned(), output: None }),
+            Stage::Ended(Outcome::Unknown) => Some(Status::Unknown { reason: "Docker no longer holds the command's exit status".to_owned(), output: None }),
         }
     }
 
-    async fn observed(&self, machine: &Machine, run: &runs::Run, stage: Stage) -> Result<Observed, DeploymentError> {
-        if let Some(status) = self.status(stage) {
-            return Ok(Observed::Ended(status));
+    async fn observed(&self, machine: &Machine, run: &runs::Run, stage: Stage) -> Result<Option<Status>, DeploymentError> {
+        let ended = self.status(stage);
+        if ended.is_some() {
+            return Ok(ended);
         }
         let is_supervised = match machine.client() {
             None => run.is_supervised().await?,
@@ -127,23 +98,23 @@ impl ContainerExecution<'_> {
             }
         };
         if !is_supervised {
-            return Ok(Observed::Unsupervised);
+            return Ok(None);
         }
-        let container = self.hosts.docker(machine).await?.container(&run.container).await?;
-        Ok(container.filter(Container::is_active).map_or(Observed::Awaiting, |container| Observed::Running(container.started)))
+        let container = self.hosts.docker(machine).await?.container(&run.container).await?.filter(Container::is_active);
+        Ok(Some(container.map_or_else(|| self.invocation.run.status.clone(), |container| self.invocation.running(container.started, None))))
     }
 
     // --- [STARTUP]
 
-    async fn create(&self, docker: &Docker, runs: &Runs<'_>) -> Result<ControlFlow<Status, String>, DeploymentError> {
+    async fn create(&self, docker: &Docker, runs: &Runs<'_>) -> Result<Result<String, Status>, DeploymentError> {
         let (project, name) = (&self.hosts.context.project, self.invocation.name());
         let occupied = || refused(&runs.workload, "its command name is occupied by another or previously started container");
         let is_own = |held: &Container| held.state == State::Created && project.owns_invocation(held.labels(), &name);
         if let Some(recorded) = &self.invocation.container {
             return match docker.container(recorded).await? {
-                Some(held) if is_own(&held) => Ok(ControlFlow::Continue(held.id)),
+                Some(held) if is_own(&held) => Ok(Ok(held.id)),
                 Some(_) => Err(occupied()),
-                None => Ok(ControlFlow::Break(Status::Unknown { reason: "its prepared command container is no longer present".to_owned(), output: None })),
+                None => Ok(Err(Status::Unknown { reason: "its prepared command container is no longer present".to_owned(), output: None })),
             };
         }
         if let Some(held) = docker.container(&name).await? {
@@ -154,47 +125,47 @@ impl ContainerExecution<'_> {
         let spec = self.spec.clone().invocation(project, name, [Component::try_from(&runs.workload)?.label()]);
         runs.admit().await?;
         let container = docker.project(project, NonZero::<usize>::MIN).create(&spec).await?;
-        runs.revise(|timeline| timeline.created(self.invocation.run.id, container.clone())).await?;
-        Ok(ControlFlow::Continue(container))
+        runs.revise(|timeline| timeline.runs.get_mut(&self.invocation.run.id).map(|invocation| invocation.container.replace(container.clone()))).await?;
+        Ok(Ok(container))
     }
 
-    async fn worker(&self, machine: Machine, docker: &Docker, run: runs::Run) -> Result<Worker, DeploymentError> {
+    async fn work(&self, machine: Machine, docker: &Docker, run: runs::Run, sending: impl AsyncFnOnce() -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
         let socket = docker.host().local_socket().unwrap_or_else(|| docker.host().engine_socket()).to_owned();
         let command = Command { run, socket, limit: self.invocation.registration.timeout.map(Into::into) };
-        match machine.client() {
-            None => {
-                let mut settings = tempfile::tempfile()?;
-                serde_json::to_writer(&settings, &command)?;
-                settings.rewind()?;
-                let mut worker = process::Command::new(&self.hosts.context.host.engine.path);
-                worker.as_std_mut().setsid(true);
-                worker.args(Command::arguments(Path::new("/dev/stdin"))).stdin(settings).stdout(Stdio::null()).stderr(Stdio::null());
-                Ok(Worker::Process(worker))
-            }
-            Some(_) => {
-                let name = self.invocation.name();
-                let settings = settings_path(&self.hosts.context.project, &name);
-                let unit = command.unit((ServiceId::new(name, Scope::System), settings), &engine_path(EngineHome::System))?;
-                let unit = Service { start: Activation::OnRequest, trigger: Trigger::Continuous { restart: Restart::OnFailure, .. }, ..unit };
-                let manager = services_on(machine).await?;
-                manager.install(&unit).await?;
-                Ok(Worker::Unit(manager, unit.id))
-            }
+        if machine.client().is_some() {
+            let name = self.invocation.name();
+            let settings = settings_path(&self.hosts.context.project, &name);
+            let unit = command.unit((ServiceId::new(name, Scope::System), settings), &engine_path(EngineHome::System))?;
+            let unit = Service { start: Activation::OnRequest, trigger: Trigger::Continuous { restart: Restart::OnFailure, .. }, ..unit };
+            let manager = services_on(machine).await?;
+            manager.install(&unit).await?;
+            return manager.control_with(&unit.id, Control::Start, sending).await;
         }
+        let mut worker = self.hosts.context.host.engine.detached(&serde_json::to_vec(&command)?)?;
+        worker.args(Command::arguments(Path::new("/dev/stdin")));
+        sending().await?;
+        let mut child = worker.spawn()?;
+        drop(tokio::spawn(async move {
+            let ended = child.wait().await;
+            if !ended.as_ref().is_ok_and(ExitStatus::success) {
+                tracing::warn!(?ended, "the worker of a local command did not end well");
+            }
+        }));
+        Ok(())
     }
 }
 
 #[async_trait(?Send)]
 impl Execution for ContainerExecution<'_> {
-    async fn start(&self, runs: &Runs<'_>) -> Result<ControlFlow<Status>, DeploymentError> {
+    async fn start(&self, runs: &Runs<'_>) -> Result<Option<Status>, DeploymentError> {
         let machine = self.machine().await?;
         let docker = match machine.client() {
             None => Box::pin(self.hosts.engine()?.start(self.hosts.context.run, None)).await?.0,
             Some(_) => self.hosts.docker(&machine).await?,
         };
         let container = match self.create(&docker, runs).await? {
-            ControlFlow::Continue(container) => container,
-            ControlFlow::Break(status) => return Ok(ControlFlow::Break(status)),
+            Ok(container) => container,
+            Err(lost) => return Ok(Some(lost)),
         };
         let prepared = self.recorded(container);
         runs.admit().await?;
@@ -203,10 +174,10 @@ impl Execution for ContainerExecution<'_> {
             runs.revise(|timeline| timeline.record(self.invocation.run.id, Status::Starting { sent: Timestamp::now() })).await?;
             runs.admit().await
         };
-        self.worker(machine, &docker, prepared).await?.start(sending).await.map(ControlFlow::Continue)
+        self.work(machine, &docker, prepared, sending).await.map(|()| None)
     }
 
-    async fn observe(&self) -> Result<Observed, DeploymentError> {
+    async fn observe(&self) -> Result<Option<Status>, DeploymentError> {
         let (machine, run) = (self.machine().await?, self.created()?);
         let stage = run.stage(&machine, self.privilege()).await?;
         self.observed(&machine, &run, stage).await
@@ -219,17 +190,17 @@ impl Execution for ContainerExecution<'_> {
             Stage::Ended(_) | Stage::Withdrawn => Ok(()),
             Stage::Absent | Stage::Ready | Stage::Started => {
                 let docker = self.hosts.docker(&machine).await?;
-                self.worker(machine, &docker, run).await?.start(async || runs.admit().await).await
+                self.work(machine, &docker, run, async || runs.admit().await).await
             }
         }
     }
 
-    async fn stop(&self, runs: &Runs<'_>) -> Result<Observed, DeploymentError> {
+    async fn stop(&self, runs: &Runs<'_>) -> Result<Option<Status>, DeploymentError> {
         let (machine, run) = (self.machine().await?, self.created()?);
         runs.admit().await?;
         let stage = run.withdraw(&machine, self.privilege()).await?;
         let observed = self.observed(&machine, &run, stage).await?;
-        if let Observed::Running(_) = observed {
+        if observed.as_ref().is_some_and(Status::is_pending) {
             runs.admit().await?;
             self.hosts.docker(&machine).await?.stop(&run.container).await?;
         }
@@ -239,7 +210,7 @@ impl Execution for ContainerExecution<'_> {
     async fn remove(&self) -> Result<(), DeploymentError> {
         let (machine, name) = (self.machine().await?, self.invocation.name());
         if machine.client().is_some() {
-            uninstall(&services_on(machine.clone()).await?, &ServiceId::new(name.clone(), Scope::System)).await?;
+            uninstall(&services_on(machine.clone()).await?, &ServiceId::new(name.clone(), Scope::System), None).await?;
         }
         let docker = self.hosts.docker(&machine).await?;
         match self.invocation.container.clone() {

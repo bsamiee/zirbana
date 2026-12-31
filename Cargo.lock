@@ -1653,7 +1653,6 @@ version = "11.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "50524592e6bfbb1bf6f94e8184a786f637faeaf1cf37bbe65502b9a2c5c48939"
 dependencies = [
- "petgraph",
  "semver",
  "serde",
  "toml 1.2.3+spec-1.1.0",
@@ -1682,6 +1681,17 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.28",
+]
+
+[[package]]
+name = "cargo_toml"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82f4b26e751e711a5302649417f2da046dce6391b2ea30a4820f37462314f0b9"
+dependencies = [
+ "semver",
+ "serde",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
@@ -5407,6 +5417,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "jdx-tar"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3354210952f17f200ccbd42ff8524096bc9781819997c8e0188d3d99d4095f3e"
+
+[[package]]
 name = "jiff"
 version = "0.2.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6934,6 +6950,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "parse-display"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e78deb158fb1d73b29efb4b7e9b9860b78059c670de06bd28df8d0b458ded0eb"
+dependencies = [
+ "parse-display-derive",
+ "regex",
+ "regex-syntax",
+]
+
+[[package]]
+name = "parse-display-derive"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e95a50d1084dab562913062c4c34bb204b68fc6ec38a1395909ff5aaaf4f10a"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "regex",
+ "regex-syntax",
+ "structmeta",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "parse-dockerfile"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7066,7 +7107,6 @@ dependencies = [
  "fixedbitset",
  "hashbrown 0.15.5",
  "indexmap 2.15.0",
- "serde",
 ]
 
 [[package]]
@@ -7527,7 +7567,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7"
 dependencies = [
  "memchr",
- "serde",
 ]
 
 [[package]]
@@ -7987,6 +8026,15 @@ dependencies = [
  "quote",
  "serde_json",
  "syn 3.0.14",
+]
+
+[[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
@@ -9167,6 +9215,29 @@ name = "strsim"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
+
+[[package]]
+name = "structmeta"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e1575d8d40908d70f6fd05537266b90ae71b15dbbe7a8b7dffa2b759306d329"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "structmeta-derive",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "structmeta-derive"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "152a0b65a590ff6c3da95cabe2353ee04e6167c896b28e3b14478c2636c922fc"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "strum"
@@ -10773,7 +10844,6 @@ dependencies = [
  "zirbana-bindings",
  "zirbana-configuration",
  "zirbana-deployment",
- "zirbana-filesystem",
  "zirbana-jobs",
 ]
 
@@ -10967,6 +11037,7 @@ dependencies = [
  "zirbana-service-manager",
  "zirbana-telemetry",
  "zirbana-valkey",
+ "zirbana-volumes",
 ]
 
 [[package]]
@@ -11026,6 +11097,7 @@ dependencies = [
  "tokio",
  "uuid",
  "zirbana-accounts-tests",
+ "zirbana-faults",
 ]
 
 [[package]]
@@ -11063,6 +11135,7 @@ dependencies = [
  "aws-smithy-types-convert",
  "azure_core",
  "azure_storage_blob",
+ "backon",
  "base64 0.23.1",
  "derive_more",
  "flate2",
@@ -11072,17 +11145,16 @@ dependencies = [
  "google-cloud-storage",
  "google-cloud-wkt",
  "hex",
- "http",
  "itertools 0.16.0",
  "jiff 1.1.1",
  "object_store",
+ "parse-display",
  "percent-encoding",
  "schemars 1.2.3",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "serde_with",
- "strum 0.28.0",
  "tempfile",
  "thiserror 2.0.28",
  "tokio",
@@ -11100,7 +11172,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "aws-sdk-s3",
- "aws-smithy-http-client",
+ "derive_more",
  "fs-err",
  "futures",
  "google-cloud-gax",
@@ -11116,6 +11188,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-util",
  "url",
  "uuid",
  "zirbana-accounts",
@@ -11123,6 +11196,7 @@ dependencies = [
  "zirbana-backup",
  "zirbana-docker-tests",
  "zirbana-faults",
+ "zirbana-object-storage",
 ]
 
 [[package]]
@@ -11158,7 +11232,7 @@ dependencies = [
  "bollard-buildkit-proto",
  "bytes",
  "cargo-lock",
- "cargo_metadata",
+ "cargo_toml",
  "derive_more",
  "flate2",
  "fs-err",
@@ -11176,18 +11250,16 @@ dependencies = [
  "nutype",
  "oci-spec",
  "parse-dockerfile",
- "petgraph",
  "prost",
- "quick-xml 0.43.0",
  "rcgen",
  "regex",
  "regex-automata",
  "reqwest",
+ "roxmltree",
  "rpds",
  "rstest",
  "rustix",
  "secrecy",
- "semver",
  "serde",
  "serde-saphyr 3.2.0",
  "serde_jcs",
@@ -11225,7 +11297,6 @@ dependencies = [
  "bytes",
  "derive_more",
  "hex",
- "hex-literal",
  "http",
  "http-body-util",
  "instant-acme",
@@ -11275,7 +11346,6 @@ dependencies = [
  "idna_adapter",
  "itertools 0.16.0",
  "jiff 1.1.1",
- "object_store",
  "rand 0.10.5",
  "rcgen",
  "redis",
@@ -11296,9 +11366,7 @@ dependencies = [
  "tar",
  "temp-env",
  "tempfile",
- "thiserror 2.0.28",
  "tokio",
- "tokio-tungstenite",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
@@ -11330,13 +11398,13 @@ dependencies = [
  "zirbana-monitoring",
  "zirbana-object-storage",
  "zirbana-placement",
+ "zirbana-placement-tests",
  "zirbana-postgres",
  "zirbana-postgres-tests",
  "zirbana-project-tests",
  "zirbana-provisioning",
  "zirbana-reachability",
  "zirbana-resources",
- "zirbana-rollouts",
  "zirbana-service-manager",
  "zirbana-ssh",
  "zirbana-state",
@@ -11361,6 +11429,7 @@ dependencies = [
  "nonempty-collections",
  "parse-net",
  "rstest",
+ "schemars 1.2.3",
  "secrecy",
  "serde",
  "serde_json",
@@ -11389,8 +11458,6 @@ dependencies = [
  "percent-encoding",
  "serde_json",
  "tokio",
- "url",
- "zirbana-accounts",
  "zirbana-accounts-tests",
 ]
 
@@ -11423,7 +11490,6 @@ dependencies = [
  "serde_json",
  "serde_with",
  "sha2 0.11.3",
- "thiserror 2.0.28",
  "uuid",
  "zirbana-accounts",
  "zirbana-accounts-tests",
@@ -11446,7 +11512,6 @@ dependencies = [
  "itertools 0.16.0",
  "nonempty-collections",
  "percent-encoding",
- "petgraph",
  "prost",
  "prost-build",
  "prost-types",
@@ -11467,12 +11532,15 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "tonic-prost-build",
  "url",
+ "validated",
  "walkdir 3.1.1",
  "zirbana",
  "zirbana-bindings",
+ "zirbana-declarations",
  "zirbana-filesystem",
  "zirbana-postgres",
  "zirbana-postgres-tests",
+ "zirbana-project-tests",
  "zirbana-resources",
  "zirbana-terminal",
 ]
@@ -11492,6 +11560,7 @@ dependencies = [
  "iso_currency",
  "itertools 0.16.0",
  "jiff 1.1.1",
+ "proptest",
  "reqwest",
  "rstest",
  "rust_decimal",
@@ -11542,7 +11611,6 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry-semantic-conventions",
- "pastey",
  "proptest",
  "rand 0.10.5",
  "rcgen",
@@ -11676,10 +11744,12 @@ dependencies = [
  "axum",
  "backon",
  "bollard",
+ "bstr",
  "bytesize",
  "derive_more",
  "fs-err",
  "futures",
+ "hex-literal",
  "http",
  "hyper-util",
  "ipnet",
@@ -11699,6 +11769,7 @@ dependencies = [
  "rustix",
  "schemars 1.2.3",
  "secrecy",
+ "semver",
  "serde",
  "serde_jcs",
  "serde_json",
@@ -11722,6 +11793,7 @@ dependencies = [
  "zirbana-registry",
  "zirbana-service-manager",
  "zirbana-ssh",
+ "zirbana-ssh-tests",
  "zirbana-telemetry",
  "zirbana-terminal",
 ]
@@ -11731,11 +11803,15 @@ name = "zirbana-docker-tests"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "bollard",
+ "derive_more",
  "fs-err",
+ "futures",
  "hex",
  "http",
  "ipnet",
  "itertools 0.16.0",
+ "jiff 1.1.1",
  "object_store",
  "serde_json",
  "sha2 0.11.3",
@@ -11743,8 +11819,11 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml 1.2.3+spec-1.1.0",
+ "url",
  "uuid",
+ "zirbana-docker",
  "zirbana-faults",
+ "zirbana-filesystem",
 ]
 
 [[package]]
@@ -11832,6 +11911,7 @@ dependencies = [
  "uuid",
  "zirbana-docker-tests",
  "zirbana-machine",
+ "zirbana-reachability",
  "zirbana-service-manager",
  "zirbana-ssh",
  "zirbana-ssh-tests",
@@ -11936,6 +12016,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "nonempty-collections",
+ "prost",
  "secrecy",
  "serde",
  "serde_json",
@@ -11995,6 +12076,7 @@ dependencies = [
  "kube",
  "nonempty-collections",
  "oci-spec",
+ "schemars 1.2.3",
  "secrecy",
  "serde",
  "serde_json",
@@ -12058,6 +12140,7 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tracing",
+ "zirbana-faults",
  "zirbana-filesystem",
 ]
 
@@ -12101,6 +12184,7 @@ dependencies = [
  "ipnet",
  "itertools 0.16.0",
  "jiff 1.1.1",
+ "nix 0.32.0",
  "oci-spec",
  "opentelemetry",
  "opentelemetry-proto",
@@ -12111,7 +12195,6 @@ dependencies = [
  "rustix",
  "schemars 1.2.3",
  "secrecy",
- "semver",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -12178,6 +12261,7 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
+ "strum 0.28.0",
  "tokio",
  "tokio-util",
  "tracing",
@@ -12201,7 +12285,6 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
- "thiserror 2.0.28",
  "tokio",
  "tokio-util",
  "tracing",
@@ -12300,7 +12383,6 @@ dependencies = [
  "aws-s3-transfer",
  "aws-sdk-iam",
  "aws-sdk-s3",
- "aws-smithy-checksums",
  "aws-smithy-http-client",
  "aws-smithy-runtime-api",
  "aws-smithy-types-convert",
@@ -12308,6 +12390,7 @@ dependencies = [
  "base64 0.23.1",
  "bollard",
  "bytesize",
+ "crc-fast",
  "fs-err",
  "futures",
  "http",
@@ -12342,7 +12425,6 @@ dependencies = [
  "zirbana-docker",
  "zirbana-docker-tests",
  "zirbana-faults",
- "zirbana-filesystem",
  "zirbana-registry",
 ]
 
@@ -12451,6 +12533,7 @@ dependencies = [
  "zirbana-docker",
  "zirbana-docker-tests",
  "zirbana-faults",
+ "zirbana-machine",
  "zirbana-postgres-tests",
  "zirbana-registry",
  "zirbana-telemetry",
@@ -12465,6 +12548,7 @@ dependencies = [
  "secrecy",
  "sqlx",
  "tokio",
+ "url",
  "uuid",
  "zirbana-docker",
  "zirbana-docker-tests",
@@ -12501,17 +12585,18 @@ dependencies = [
  "jiff 1.1.1",
  "nonempty-collections",
  "petgraph",
- "rust_decimal",
  "schemars 1.2.3",
  "secrecy",
  "serde",
  "serde_json",
  "serde_with",
+ "strum 0.28.0",
  "thiserror 2.0.28",
  "tokio",
  "tokio-util",
  "uuid",
  "zirbana-accounts",
+ "zirbana-costs",
  "zirbana-state",
 ]
 
@@ -12530,11 +12615,11 @@ dependencies = [
  "serde",
  "serde_json",
  "strum 0.28.0",
- "thiserror 2.0.28",
  "tokio",
  "tokio-util",
  "uuid",
  "zirbana-accounts",
+ "zirbana-costs",
  "zirbana-faults",
  "zirbana-provisioning",
  "zirbana-state",
@@ -12549,10 +12634,10 @@ dependencies = [
  "ipnet",
  "itertools 0.16.0",
  "nonempty-collections",
- "proptest",
  "rstest",
  "schemars 1.2.3",
  "serde",
+ "serde_with",
  "thiserror 2.0.28",
  "url",
 ]
@@ -12597,6 +12682,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tower",
+ "tracing",
  "url",
  "uuid",
  "zirbana-docker-tests",
@@ -12784,6 +12870,7 @@ dependencies = [
  "itertools 0.16.0",
  "jiff 1.1.1",
  "jiff-sqlx",
+ "nix 0.32.0",
  "notify",
  "object_store",
  "percent-encoding",
@@ -12871,6 +12958,7 @@ dependencies = [
  "thiserror 2.0.28",
  "tokio",
  "tokio-rustls",
+ "tokio-stream",
  "tonic",
  "tonic-types",
  "tracing",
@@ -12908,6 +12996,7 @@ dependencies = [
  "unicode-width 0.2.3",
  "vt100",
  "vte",
+ "zirbana-faults",
 ]
 
 [[package]]
@@ -12978,6 +13067,7 @@ dependencies = [
  "zirbana-docker-tests",
  "zirbana-faults",
  "zirbana-provisioning",
+ "zirbana-reachability",
 ]
 
 [[package]]
@@ -12998,6 +13088,7 @@ dependencies = [
  "google-cloud-wkt",
  "hex",
  "itertools 0.16.0",
+ "jdx-tar",
  "jiff 1.1.1",
  "nonempty-collections",
  "reqwest",
@@ -13012,12 +13103,12 @@ dependencies = [
  "serde_with",
  "sha2 0.11.3",
  "strum 0.28.0",
- "tar",
  "tempfile",
  "thiserror 2.0.28",
  "tokio",
  "url",
  "uuid",
+ "walkdir 3.1.1",
  "zirbana-accounts",
  "zirbana-accounts-tests",
  "zirbana-certificates",

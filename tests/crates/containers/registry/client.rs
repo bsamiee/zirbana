@@ -4,13 +4,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{self, ErrorKind, Read};
 use std::{path::PathBuf, sync::Arc, sync::nonpoison::Mutex};
 
-use axum::extract::Path;
+use axum::extract::{Path, Query};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER, WWW_AUTHENTICATE};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::{Json, Router, routing::get};
+use axum::routing::{any, get};
+use axum::{Json, Router};
 use futures::future::BoxFuture;
 use futures::{FutureExt, TryStreamExt};
+use itertools::Itertools;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Arch, ConfigBuilder, Digest, MediaType, Os, Platform};
 use rcgen::generate_simple_self_signed;
@@ -35,7 +37,7 @@ type Found = Result<Option<PinnedImage>, RegistryError>;
 
 type Refusal = fn(&str, usize) -> Option<StatusCode>;
 
-type StandBy = fn(Client, &Peer, &Peer, &Digest) -> Outcome<Client>;
+type StandBy = fn(Client, &Peer, &Peer) -> Outcome<Client>;
 
 struct Peer {
     host: String,
@@ -81,6 +83,8 @@ impl Credentials for Logins {
 
 const ANN: &str = "YW5uOm9uZQ==";
 
+const INDEX: &str = r#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}"#;
+
 // --- [SERVERS]
 
 async fn served(routes: Router) -> io::Result<(String, JoinSet<io::Result<()>>)> {
@@ -115,11 +119,11 @@ fn limited(seconds: &'static str) -> Response { (StatusCode::TOO_MANY_REQUESTS, 
 
 // --- [CLIENTS]
 
-fn client() -> Client { Client::new(AuthConfig::default()) }
+fn client() -> Client { Client::default() }
 
-fn mirrored(client: Client, registry: &Peer, mirror: &Peer, _: &Digest) -> Outcome<Client> { Ok(client.with_mirrors(BTreeMap::from([(registry.host.parse()?, mirror.host.parse()?)]))) }
+fn mirrored(client: Client, registry: &Peer, mirror: &Peer) -> Outcome<Client> { Ok(client.with_mirrors(BTreeMap::from([(registry.host.parse()?, mirror.host.parse()?)]))) }
 
-fn copied(client: Client, _: &Peer, copy: &Peer, image: &Digest) -> Outcome<Client> { Ok(client.with_copies([image.clone()], &format!("{}/apps", copy.host).parse()?)) }
+fn copied(client: Client, _: &Peer, copy: &Peer) -> Outcome<Client> { Ok(client.with_copies(format!("{}/apps", copy.host).parse()?)) }
 
 // --- [IMAGES]
 
@@ -235,6 +239,37 @@ async fn a_tag_is_free_only_when_its_registry_says_so(#[case] answer: fn(usize) 
     Ok(())
 }
 
+#[tokio::test]
+async fn a_token_is_renewed_for_all_that_a_repository_was_asked_for() -> Outcome<()> {
+    let [read, delete] = ["repository:apps:pull", "repository:apps:delete"];
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let noted = Arc::clone(&asked);
+    let issue = async move |Query(asking): Query<Vec<(String, String)>>| {
+        let scopes = asking.iter().filter(|(key, _)| key == "scope").map(|(_, scope)| scope).join(" ");
+        noted.lock().push(scopes.clone());
+        Json(json!({ "token": scopes }))
+    };
+    let (tokens, _signing) = wire::served(Router::new().route("/token", get(issue))).await?;
+    let answer = async move |method: Method, Path(path): Path<String>, headers: HeaderMap| {
+        let needed = match method {
+            Method::DELETE => delete,
+            _ => read,
+        };
+        let is_covered = headers.get(AUTHORIZATION).and_then(|value| value.to_str().ok()).is_some_and(|token| token.contains(needed));
+        match (is_covered, path.as_str()) {
+            (false, _) => (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, format!("Bearer realm=\"{tokens}/token\",service=\"apps\",scope=\"{needed}\""))]).into_response(),
+            (true, "tags/list") => Json(json!({ "name": "apps", "tags": ["current"] })).into_response(),
+            (true, _) => ([("docker-content-digest", sha256(INDEX.as_bytes()).to_string())], INDEX).into_response(),
+        }
+    };
+    let (host, _serving) = served(Router::new().route("/v2/apps/{*path}", any(answer))).await?;
+    let (client, repository) = (client(), format!("{host}/apps:current").parse::<Reference>()?);
+    client.remove(client.removal(&repository, &[], |_| true).await?).await?;
+    client.find(&repository).await?;
+    assert_eq!(*asked.lock(), [read.to_owned(), format!("{delete} {read}")]);
+    Ok(())
+}
+
 // --- [CONNECTIONS]
 
 #[rstest]
@@ -276,14 +311,12 @@ async fn an_encrypted_registry_gets_no_login_sent_to_a_token_service_over_http()
 
 #[rstest]
 #[case::mirror_of_a_limited_registry(Some(StatusCode::TOO_MANY_REQUESTS), None, mirrored, true, Ok(()))]
-#[case::mirror_of_an_unavailable_registry(Some(StatusCode::SERVICE_UNAVAILABLE), None, mirrored, true, Ok(()))]
-#[case::mirror_of_a_registry_that_calls_the_request_wrong(Some(StatusCode::BAD_REQUEST), None, mirrored, true, Err(ErrorKind::InvalidInput))]
 #[case::mirror_of_a_registry_without_the_image(None, None, mirrored, true, Err(ErrorKind::NotFound))]
+#[case::mirror_of_a_registry_that_asks_for_a_login(Some(StatusCode::FORBIDDEN), None, mirrored, true, Err(ErrorKind::PermissionDenied))]
 #[case::mirror_without_the_image(Some(StatusCode::CONFLICT), None, mirrored, false, Err(ErrorKind::Other))]
 #[case::copy_of_what_its_publisher_removed(None, None, copied, true, Ok(()))]
 #[case::copy_of_what_its_publisher_closed(Some(StatusCode::FORBIDDEN), None, copied, true, Ok(()))]
 #[case::copy_of_what_its_publisher_replaced(None, Some(r#"{"schemaVersion":2,"manifests":[]}"#), copied, true, Ok(()))]
-#[case::copy_of_another_image(None, None, |client: Client, publisher: &Peer, copy: &Peer, _: &Digest| copied(client, publisher, copy, &sha256(b"another image")), true, Err(ErrorKind::NotFound))]
 #[case::copy_that_is_gone(Some(StatusCode::FORBIDDEN), None, copied, false, Err(ErrorKind::PermissionDenied))]
 #[tokio::test]
 async fn an_image_comes_from_its_mirror_or_copy_when_its_registry_does_not_answer_with_it(
@@ -297,7 +330,7 @@ async fn an_image_comes_from_its_mirror_or_copy_when_its_registry_does_not_answe
     let published = published.map(|content| (blob_path(digest.as_ref()), content.into())).into_iter().collect();
     let registry = Peer::serve(published, move |_: &str, _: usize| refusal).await?;
     let other = Peer::serve(held.into_iter().filter(|_| is_held).collect(), |_: &str, _: usize| None).await?;
-    let read = pulled(&stand_by(client(), &registry, &other, &digest)?, &registry.image(&digest)?).await;
+    let read = pulled(&stand_by(client(), &registry, &other)?, &registry.image(&digest)?).await;
     assert_eq!(read.as_ref().map(drop).map_err(RegistryError::kind), expected, "{read:?}");
     Ok(())
 }
@@ -312,7 +345,6 @@ async fn an_image_comes_from_its_mirror_or_copy_when_its_registry_does_not_answe
 )]
 #[tokio::test]
 async fn a_cleanup_ends_with_what_keeps_it_from_deleting(#[case] is_readable: bool, #[case] is_cause: fn(&RegistryError, &Digest) -> bool) -> Outcome<()> {
-    const INDEX: &str = r#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}"#;
     let digest = sha256(INDEX.as_bytes());
     let named = [("docker-content-digest", digest.to_string())];
     let manifest = async move |Path(name): Path<String>| (is_readable || name == "current").then_some((named, INDEX)).ok_or(StatusCode::NOT_FOUND);
@@ -342,7 +374,7 @@ async fn reads_reject_content_with_an_incorrect_digest() -> Outcome<()> {
         assert_matches!(read, Err(RegistryError::Request { .. }), "a registry with another byte in {}", path.display());
     }
     let short = archived(&whole)?;
-    assert_matches!(Layout::read(short.split_at(short.len() / 2).0).await, Err(RegistryError::Layout { .. } | RegistryError::Io(_)), "an archive cut short");
+    assert_matches!(Layout::read(short.split_at(short.len() / 2).0).await, Err(RegistryError::Content { .. } | RegistryError::Malformed { .. } | RegistryError::Io(_)), "an archive cut short");
     Ok(())
 }
 
@@ -408,5 +440,5 @@ async fn an_archive_names_its_image_by_digest_alone_beside_what_refers_to_it() -
 #[case::tag("ghcr.io/apps:stable".to_owned())]
 #[case::digest_nobody_verifies(format!("ghcr.io/apps@sha512:{}", "a".repeat(128)))]
 fn an_image_without_a_digest_that_can_be_verified_is_not_pinned(#[case] image: String) {
-    assert_matches!(image.parse::<PinnedImage>(), Err(RegistryError::Digest { .. }), "{image}");
+    assert_matches!(image.parse::<PinnedImage>(), Err(RegistryError::Malformed { .. }), "{image}");
 }

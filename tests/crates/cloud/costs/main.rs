@@ -5,4 +5,5 @@
 #[cfg(target_os = "linux")]
 mod charges;
 mod prices;
+mod quotas;
 mod rates;

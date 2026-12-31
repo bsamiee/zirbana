@@ -1,17 +1,16 @@
 use core::assert_matches;
 use core::cell::{Cell, RefCell};
-use core::{error::Error, future::ready, time::Duration};
+use core::{error::Error, time::Duration};
 
 use rstest::rstest;
-use tokio::select;
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep};
 use uuid::Uuid;
 use zirbana_faults::cancel_after;
-use zirbana_jobs::{CancellationReason, DeadLetterCause, Delivery, EffectOutcome, JobStatus, JobsError, Outcome, Pause, Settlement, Steps, WorkerConfig};
+use zirbana_jobs::{CancellationReason, DeadLetterCause, Delivery, EffectOutcome, JobStatus, JobsError, Outcome, Steps, WorkerConfig};
 use zirbana_jobs_tests::work;
 
-use crate::{GRACE, ONE_SLOT, queued_job, seconds, settle, worker_config};
+use crate::{ONE_SLOT, queued_job, seconds, settle, worker_config};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -97,27 +96,6 @@ async fn skipping_a_step_recorded_inside_another_causes_divergence() -> Result<(
 
 // --- [SUSPENSION]
 
-#[rstest]
-#[case::right_after_its_sleep(false, Duration::ZERO)]
-#[case::after_its_grace_period(true, GRACE)]
-#[tokio::test(start_paused = true)]
-async fn a_draining_worker_lets_a_job_sleep_and_drops_the_handler_that_goes_on(#[case] observes: bool, #[case] after: Duration) -> Result<(), Box<dyn Error>> {
-    let ((queue, id), opened, was_told) = (queued_job()?, Instant::now(), Cell::new(false));
-    let worker = queue.worker(worker_config());
-    let delivery = work(&worker).await?;
-    worker.shutdown();
-    let handling = delivery.handle(async |delivery| {
-        let _cancellation = observes.then(|| delivery.cancellation());
-        let suspended = delivery.sleep(Duration::from_hours(1)).await;
-        was_told.set(matches!(suspended, Err(Pause::Suspended)));
-        sleep(Duration::from_mins(5)).await;
-    });
-    assert_eq!((handling.await?, was_told.get()), (Settlement::Suspended, true), "how the delivery ended, and whether its handler learned of it");
-    worker.close().await?;
-    assert_eq!((opened.elapsed(), queue.status(id)), (after, Some(JobStatus::Pending { leased: false })), "how long the handler kept its worker, and the job it left");
-    Ok(())
-}
-
 #[tokio::test(start_paused = true)]
 async fn a_sleep_dropped_before_its_answer_is_found_again_in_the_same_attempt() -> Result<(), Box<dyn Error>> {
     const NIGHT: Duration = Duration::from_hours(1);
@@ -135,33 +113,6 @@ async fn a_sleep_dropped_before_its_answer_is_found_again_in_the_same_attempt() 
             break;
         }
     }
-    Ok(())
-}
-
-#[rstest]
-#[case::nobody_answered(false, 1)]
-#[case::the_answer_was_there(true, 2)]
-#[tokio::test(start_paused = true)]
-async fn the_store_decides_how_a_dropped_wait_ends(#[case] is_signalled: bool, #[case] attempt: u32) -> Result<(), Box<dyn Error>> {
-    let (queue, _) = queued_job()?;
-    let worker = queue.worker(worker_config());
-    let delivery = work(&worker).await?;
-    let pay = || queue.signal("paid".to_owned(), &41);
-    is_signalled.then(pay).transpose()?;
-    let handled = delivery.handle(async |delivery| {
-        select! {
-            biased;
-            waited = delivery.wait("paid", seconds(3_600)) => waited.map(drop),
-            () = ready(()) => Ok(()),
-        }
-    });
-    match handled.await {
-        Ok(ended) => assert_eq!((ended, is_signalled), (Settlement::Suspended, false)),
-        Err(refused) => assert_matches!(refused, JobsError::UnfinishedStep { step, .. } if is_signalled && step == "paid"),
-    }
-    (!is_signalled).then(pay).transpose()?;
-    let (resumed, _paid) = work(&worker).await?.wait("paid", seconds(3_600)).await?;
-    assert_eq!(resumed.envelope().lease.attempt.get(), attempt, "the attempt that reads the answer");
     Ok(())
 }
 
@@ -187,7 +138,7 @@ async fn a_retry_looks_a_failed_charge_up_and_sends_it_again_only_where_the_supp
         let is_retry = delivery.envelope().lease.attempt.get() > 1;
         let lookup = async |key: Uuid, _: Option<&str>| {
             lookups.update(|count| count + 1);
-            Ok(if charges.borrow().contains(&key) { EffectOutcome::Applied { result: 41, receipt: None } } else { EffectOutcome::Absent })
+            Ok(charges.borrow().contains(&key).then_some(EffectOutcome::Applied { result: 41, receipt: None }))
         };
         let dispatch = async |key| {
             (is_accepted || is_retry).then(|| charges.borrow_mut().push(key));
@@ -216,7 +167,7 @@ async fn an_attempt_that_ends_during_a_lookup_sends_no_other_charge(
             (ending == CancellationReason::Lost).then(|| assert!(queue.cancel(id), "the job of the lookup is open"));
             observed.set(Some(cancellation.cancelled().await));
             stop.notify_one();
-            Ok(EffectOutcome::<()>::Absent)
+            Ok(None::<EffectOutcome<()>>)
         };
         let dispatch = async |_| {
             dispatched.update(|count| count + 1);
@@ -238,11 +189,7 @@ async fn an_attempt_whose_step_failed_cannot_sleep() -> Result<(), Box<dyn Error
     let worker = queue.worker(worker_config());
     let mut delivery = work(&worker).await?;
     drop(delivery.step("mail", async |_| Err::<(), _>(unreachable())).await);
-    assert_matches!(
-        delivery.sleep(Duration::from_secs(1)).await,
-        Err(Pause::Failed(JobsError::UnfinishedStep { .. })),
-        "a sleep behind a failed step, which would repeat it without counting an attempt"
-    );
+    assert_matches!(delivery.sleep(Duration::from_secs(1)).await, Err(JobsError::UnfinishedStep { .. }), "a sleep behind a failed step, which would repeat it without counting an attempt");
     Ok(())
 }
 

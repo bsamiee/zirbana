@@ -29,13 +29,13 @@ use std::process::Command;
 use secrecy::ExposeSecret;
 use url::Url;
 use uuid::Uuid;
-use zirbana_accounts::cloudflare::{Account, Client};
+use zirbana_accounts::cloudflare::Account;
 use zirbana_accounts::Supplier;
 use zirbana_edge::{Routes, RunParameters, Tunnel, Tunnels};
 
 pub async fn publish(token: &str, owner: Uuid, origin: Url) -> Result<(String, Uuid), Box<dyn Error>> {
     let within = Duration::from_mins(2);
-    let tunnels = Tunnels::open(Account { client: Client::connect(token)?, id: None }).await?;
+    let tunnels = Tunnels::open(Account::connect(token)?).await?;
     let supplier: &dyn Supplier<Tunnel> = &tunnels;
     let routes = Routes::new([("www.example.com", Some(origin))])?;
     let (tunnel, _) = supplier.order(&(), owner, None, &[routes], within).await?;
@@ -145,15 +145,15 @@ Set up the proxy behind the connector like this:
 
 ## [05]-[ZONES]
 
-`Zone` is the Cloudflare zone of your hostnames, stated by a client, its ID and its domain:
+`Zone` is the Cloudflare zone of your hostnames, stated by its account, its ID and its domain:
 
 ```rust
 use uuid::Uuid;
-use zirbana_accounts::{ProviderError, cloudflare::Client};
+use zirbana_accounts::{ProviderError, cloudflare::Account};
 use zirbana_edge::Zone;
 
-pub async fn cache(client: Client, zone: String, owner: Uuid) -> Result<(), ProviderError> {
-    let zone = Zone { client, id: zone, apex: "example.com".to_owned() };
+pub async fn cache(account: Account, zone: String, owner: Uuid) -> Result<(), ProviderError> {
+    let zone = Zone { account, id: zone, apex: "example.com".to_owned() };
     zone.check_certificate("v1.api.example.com").await?;
     zone.respect_origin("v1.api.example.com", owner).await
 }

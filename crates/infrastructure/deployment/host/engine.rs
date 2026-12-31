@@ -1,7 +1,10 @@
-use core::fmt::Display;
+use core::{fmt::Display, iter};
 use std::collections::BTreeMap;
-use std::io::{self, Seek};
+use std::ffi::OsString;
+use std::io::{self, Seek, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::{env, sync::Arc, sync::OnceLock};
 
 use bytes::Bytes;
@@ -14,13 +17,14 @@ use object::{elf::ELF_NOTE_GNU, elf::FileHeader64, elf::NT_GNU_BUILD_ID, read::e
 #[cfg(target_vendor = "apple")]
 use object::{macho::MachHeader64, read::macho::MachHeader};
 use oci_spec::image::Arch;
+use tokio::process::Command;
 use tokio::sync::OnceCell;
 use tokio::task::spawn_blocking;
 use zirbana::names::Name;
 use zirbana::project::Version;
 use zirbana_filesystem::{Download, fetch};
 use zirbana_machine::facts::architecture;
-use zirbana_machine::files::{Content, File, Node};
+use zirbana_machine::files::{Content, File, Node, Source};
 use zirbana_machine::{Machine, MachineError};
 
 use super::paths::{EngineHome, Location};
@@ -44,7 +48,7 @@ impl Platform {
     const LINUX: [Self; 2] = [Self { machine: "x86_64", asset: "zirbana-linux-x64" }, Self { machine: "aarch64", asset: "zirbana-linux-arm64" }];
 
     pub(crate) fn linux(target: &Name, wanted: &Arch) -> Result<Self, DeploymentError> {
-        Self::LINUX.into_iter().find(|platform| architecture(platform.machine) == *wanted).ok_or_else(|| unsupported(target, format!("no engine release for {wanted}")))
+        Self::LINUX.into_iter().find(|platform| architecture(platform.machine) == *wanted).ok_or_else(|| DeploymentError::refused(target, format!("no engine release for {wanted}")))
     }
 }
 
@@ -64,6 +68,24 @@ impl Engine {
         let build = (Version::VERSION == SOURCE_BUILD).then(|| build_id(&executable)).transpose()?;
         let version = build.as_ref().map_or_else(|| Version::VERSION.to_owned(), versioned);
         Ok(Self { path, version, build, executable: Arc::new(executable), digest: Arc::default(), checksums: Arc::default() })
+    }
+
+    pub(crate) fn detached(&self, input: &[u8]) -> io::Result<Command> {
+        let mut standard_input = tempfile::tempfile()?;
+        standard_input.write_all(input)?;
+        standard_input.rewind()?;
+        let mut command = Command::new(&self.path);
+        command.as_std_mut().setsid(true);
+        command.stdin(standard_input).stdout(Stdio::null()).stderr(Stdio::null());
+        Ok(command)
+    }
+
+    pub(super) fn search_path(&self) -> OsString {
+        let path = env::var_os("PATH").unwrap_or_default();
+        let is_active = env::var_os("VIRTUAL_ENV").is_some_and(|environment| !environment.is_empty());
+        let installed = (!is_active).then(|| fs_err::canonicalize(&self.path).ok()).flatten();
+        let virtualenv = installed.as_deref().and_then(Path::parent).filter(|programs| fs_err::exists(programs.with_file_name("pyvenv.cfg")).unwrap_or_default());
+        virtualenv.and_then(|programs| env::join_paths(iter::chain([programs.to_path_buf()], env::split_paths(&path))).ok()).unwrap_or(path)
     }
 
     async fn digest(&self) -> io::Result<[u8; 32]> {
@@ -104,7 +126,7 @@ impl Engine {
             _ => env::consts::FAMILY,
         };
         let identity = self.identity().await?;
-        Ok(Release::new(format_args!("{}-{}-{abi}", env::consts::ARCH, env::consts::OS), &identity, Source::Own(self.clone())))
+        Ok(Release::new(format_args!("{}-{}-{abi}", env::consts::ARCH, env::consts::OS), &identity, Asset::File(self.path.clone()), Checksum::Measured(self.clone())))
     }
 
     pub(crate) async fn release(&self, target: &Name, architecture: &Arch) -> Result<Release, DeploymentError> {
@@ -115,22 +137,21 @@ impl Engine {
         if is_portable && !has_assets {
             return Ok(self.own_release().await?);
         }
-        let (checksums, source) = if has_assets || fs_err::tokio::try_exists(&staged).await? {
+        let (checksums, file) = if has_assets || fs_err::tokio::try_exists(&staged).await? {
             fs_err::tokio::metadata(&staged).await?;
             (Bytes::from(fs_err::tokio::read(staged.with_file_name(CHECKSUMS)).await?), Asset::File(staged))
         } else {
             let version = Some(Version::VERSION).filter(|version| *version != SOURCE_BUILD);
-            let version = version.ok_or_else(|| unsupported(target, format!("stage {asset} and {CHECKSUMS} in {ASSETS}, or use a static build for {arch}-unknown-linux-musl")))?;
+            let version = version.ok_or_else(|| DeploymentError::refused(target, format!("stage {asset} and {CHECKSUMS} in {ASSETS}, or use a static build for {arch}-unknown-linux-musl")))?;
             let release = format!("{}/releases/download/v{version}", env!("CARGO_PKG_REPOSITORY"));
-            (self.published_checksums(&format!("{release}/{CHECKSUMS}")).await?, Asset::Download(format!("{release}/{asset}")))
+            let published = self.checksums.get_or_try_init(async || fetch(&format!("{release}/{CHECKSUMS}")).await.map(Bytes::from));
+            (published.await?.clone(), Asset::Download(format!("{release}/{asset}")))
         };
         let listed = str::from_utf8(&checksums).unwrap_or_default().lines().filter_map(|line| line.strip_suffix(asset)?.strip_suffix("  "));
         let sha256 = listed.exactly_one().ok().and_then(|digest| <[u8; 32]>::from_hex(digest).ok());
-        let sha256 = sha256.ok_or_else(|| unsupported(target, format!("{CHECKSUMS} lists no SHA-256 digest for {asset}")))?;
-        Ok(Release::new(format_args!("{arch}-linux-musl"), &hex::encode(sha256), Source::Listed { asset: source, sha256 }))
+        let sha256 = sha256.ok_or_else(|| DeploymentError::refused(target, format!("{CHECKSUMS} lists no SHA-256 digest for {asset}")))?;
+        Ok(Release::new(format_args!("{arch}-linux-musl"), &hex::encode(sha256), file, Checksum::Listed(sha256)))
     }
-
-    async fn published_checksums(&self, url: &str) -> Result<Bytes, DeploymentError> { Ok(self.checksums.get_or_try_init(async || fetch(url).await.map(Bytes::from)).await?.clone()) }
 
     pub(crate) async fn releases(&self, target: &Name, is_required: impl Fn(&str) -> bool) -> Result<BTreeMap<String, Release>, DeploymentError> {
         let reading = Platform::LINUX.into_iter().map(async |platform| {
@@ -147,12 +168,13 @@ impl Engine {
 
 pub(crate) struct Release {
     pub(crate) version: String,
-    source: Source,
+    asset: Asset,
+    checksum: Checksum,
 }
 
-enum Source {
-    Own(Engine),
-    Listed { asset: Asset, sha256: [u8; 32] },
+enum Checksum {
+    Measured(Engine),
+    Listed([u8; 32]),
 }
 
 enum Asset {
@@ -167,20 +189,20 @@ enum Installed {
 }
 
 impl Release {
-    fn new(platform: impl Display, identity: &str, source: Source) -> Self { Self { version: versioned(format_args!("{platform}.{identity}")), source } }
+    fn new(platform: impl Display, identity: &str, asset: Asset, checksum: Checksum) -> Self { Self { version: versioned(format_args!("{platform}.{identity}")), asset, checksum } }
 
     pub(crate) async fn sha256(&self) -> io::Result<[u8; 32]> {
-        match &self.source {
-            Source::Own(engine) => engine.digest().await,
-            Source::Listed { sha256, .. } => Ok(*sha256),
+        match &self.checksum {
+            Checksum::Measured(engine) => engine.digest().await,
+            Checksum::Listed(sha256) => Ok(*sha256),
         }
     }
 
     pub(crate) async fn read(&self) -> Result<Vec<u8>, DeploymentError> {
         let sha256 = self.sha256().await?;
-        let path = match &self.source {
-            Source::Listed { asset: Asset::Download(url), .. } => return Ok(Download { url, sha256 }.read().await?),
-            Source::Listed { asset: Asset::File(path), .. } | Source::Own(Engine { path, .. }) => path.clone(),
+        let path = match &self.asset {
+            Asset::Download(url) => return Ok(Download { url, sha256 }.read().await?),
+            Asset::File(path) => path.clone(),
         };
         let reading = spawn_blocking(move || {
             let contents = fs_err::read(&path)?;
@@ -193,7 +215,7 @@ impl Release {
 
     async fn installed(&self, machine: &Machine, home: EngineHome<'_>) -> Result<Installed, MachineError> {
         let (current, engine) = (home.path(Location::CurrentVersion), home.path(Location::Engine { version: &self.version }));
-        let nodes = machine.observe::<()>([current.as_path(), engine.as_path()]).await?;
+        let nodes = machine.observe::<()>([&current, &engine]).await?;
         Ok(match (nodes.get(&engine), nodes.get(&current)) {
             (Some(Node::File(File { mode, .. })), Some(Node::Link { target, .. })) if is_executable(*mode) && target.as_os_str() == self.version.as_str() => Installed::Current,
             (Some(Node::File(File { mode, .. })), _) if is_executable(*mode) => Installed::Present,
@@ -214,22 +236,23 @@ impl Release {
 
     pub(crate) async fn place(&self, machine: &Machine, path: &Path) -> Result<(), MachineError> {
         let sha256 = self.sha256().await?;
+        let source = match &self.asset {
+            Asset::Download(url) => return machine.install(&Download { url, sha256 }, path).await,
+            Asset::File(source) => source,
+        };
         let is_placed = async || {
             let nodes = machine.observe::<[u8; 32]>([path]).await?;
             Ok::<_, MachineError>(matches!(nodes.get(path), Some(Node::File(File { mode, content, .. })) if is_executable(*mode) && *content == sha256))
         };
-        match &self.source {
-            _ if is_placed().await? => Ok(()),
-            Source::Listed { asset: Asset::Download(url), .. } => machine.install(&Download { url, sha256 }, path).await,
-            Source::Listed { asset: Asset::File(source), .. } | Source::Own(Engine { path: source, .. }) => {
-                machine.place([(path, Content::File { source: zirbana_machine::files::Source::File(source.clone()), mode: 0o755, .. })]).await?;
-                if !is_placed().await? {
-                    machine.place([(path, Content::Absent)]).await?;
-                    return Err(changed(source).into());
-                }
-                Ok(())
-            }
+        if is_placed().await? {
+            return Ok(());
         }
+        machine.place([(path, Content::File { source: Source::File(source.clone()), mode: 0o755, .. })]).await?;
+        if is_placed().await? {
+            return Ok(());
+        }
+        machine.place([(path, Content::Absent)]).await?;
+        Err(changed(source).into())
     }
 }
 
@@ -274,5 +297,3 @@ fn versioned(build: impl Display) -> String {
 }
 
 fn changed(path: &Path) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, format!("`{}` changed after its checksum was read", path.display())) }
-
-fn unsupported(target: &Name, reason: String) -> DeploymentError { DeploymentError::Unsupported { target: target.clone(), reason } }

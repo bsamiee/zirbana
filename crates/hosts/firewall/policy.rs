@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ipnet::IpNet;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
+use zirbana_reachability::rules::{IngressRule, Protocol, Source};
 
 use crate::ruleset::{Family, Table};
 
@@ -23,12 +24,18 @@ pub struct Policy {
 pub struct HostPolicy {
     pub ssh: BTreeSet<NonZero<u16>>,
     pub public: BTreeSet<NonZero<u16>>,
-    pub admissions: BTreeSet<Admission>,
+    pub admissions: BTreeSet<IngressRule>,
     pub forwarded: BTreeSet<Forwarding>,
 }
 
 impl Policy {
     pub const NONE: Self = Self { published: BTreeMap::new(), host: None };
+
+    pub fn publishing(listening: impl IntoIterator<Item = SocketAddr>, openings: impl IntoIterator<Item = (SocketAddr, Source)>) -> Self {
+        let closed = listening.into_iter().map(|socket| (socket, None));
+        let sources = closed.chain(openings.into_iter().map(|(socket, source)| (socket, Some(source)))).into_group_map();
+        Self { published: sources.into_iter().map(|(socket, sources)| (socket, sources.into_iter().flatten().collect())).collect(), host: None }
+    }
 }
 
 impl BitOr for &Policy {
@@ -51,43 +58,15 @@ impl BitOr for &HostPolicy {
 
 impl HostPolicy {
     pub(crate) fn admits(&self, caller: IpAddr, port: u16) -> bool {
-        let is_admitting = |&Admission { source, protocol, first_port, last_port }: &Admission| protocol == Protocol::Tcp && (first_port..=last_port).contains(&port) && source.contains(&caller);
-        caller.is_loopback() || self.public.iter().any(|public| public.get() == port) || self.admissions.iter().any(is_admitting)
+        let login = IngressRule { protocol: Protocol::Tcp(port.into()), source: caller.into() };
+        caller.is_loopback() || self.public.iter().any(|public| public.get() == port) || self.admissions.iter().any(|open| open.covers(&login))
     }
-}
-
-// --- [CALLERS]
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Source {
-    pub range: IpNet,
-    pub interface: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Admission {
-    pub source: IpNet,
-    pub protocol: Protocol,
-    pub first_port: u16,
-    pub last_port: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Forwarding {
     pub source: IpNet,
     pub destination: IpNet,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
-#[serde(rename_all = "lowercase")]
-#[display(rename_all = "lowercase")]
-pub enum Protocol {
-    Tcp,
-    Udp,
-}
-
-impl Admission {
-    pub const fn new(source: IpNet, protocol: Protocol, port: NonZero<u16>) -> Self { Self { source, protocol, first_port: port.get(), last_port: port.get() } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -102,6 +81,15 @@ const fn family(address: IpAddr) -> &'static str {
 }
 
 fn sender(range: &IpNet) -> impl Display { fmt::from_fn(move |out| write!(out, "{} saddr {range}", family(range.addr()))) }
+
+fn over(protocol: Protocol) -> impl Display {
+    fmt::from_fn(move |out| match protocol {
+        Protocol::Tcp(ports) => write!(out, "tcp dport {ports} "),
+        Protocol::Udp(ports) => write!(out, "udp dport {ports} "),
+        Protocol::Icmp => out.write_str("meta l4proto { icmp, icmpv6 } "),
+        Protocol::Any => Ok(()),
+    })
+}
 
 fn original_port(port: u16) -> impl Display { fmt::from_fn(move |out| write!(out, "meta l4proto tcp ct original proto-dst {port}")) }
 
@@ -137,9 +125,7 @@ pub(crate) fn table(name: &str, Policy { published, host }: &Policy) -> Table {
     let hosts = || host.iter();
     let sessions = hosts().flat_map(|host| &host.ssh).map(|port| format!("tcp dport {port} tcp flags ack accept"));
     let public = hosts().flat_map(|host| &host.public).map(|port| format!("tcp dport {port} accept"));
-    let admissions = hosts()
-        .flat_map(|host| &host.admissions)
-        .map(|Admission { source, protocol, first_port, last_port }| format!("{} {protocol} dport {} accept", sender(source), [first_port, last_port].iter().dedup().format("-")));
+    let admissions = hosts().flat_map(|host| &host.admissions).map(|IngressRule { protocol, source }| format!("{} {}accept", sender(source), over(*protocol)));
     let entrances = hosts().flat_map(|host| &host.public).map(|port| format!("ct status dnat {} accept", original_port(port.get())));
     let forwarded = hosts()
         .flat_map(|host| &host.forwarded)

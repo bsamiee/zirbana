@@ -1,7 +1,7 @@
 use core::num::NonZero;
 
 use crate::names::{VariableName, text};
-use crate::provider::{Admission, AssetOption, Login, Offering, ProviderLocation, ProviderName, ProviderScope};
+use crate::provider::{Admission, AssetOption, Attachment, BootDiskOption, LaunchTerms, Login, Offering, ProviderAccount, ProviderName, ProviderScope};
 use crate::quantities::Size;
 use crate::reference::Origin;
 use crate::schema::record;
@@ -14,8 +14,6 @@ text! {
         r"(?:[a-z0-9.-]+:)?[a-z][a-z0-9-]*\.[A-Za-z0-9_]+\.[A-Za-z0-9_-]+"
     );
 }
-
-crate::Rewrite! { BillingExport }
 
 #[record(PartialOrd, Ord)]
 #[schemars(rename = "google.Compute", description = "A Compute Engine instance in a Google Cloud project and zone. Without `launch`, the plan prices the offering and creates nothing.")]
@@ -34,13 +32,17 @@ pub struct Compute {
 
 impl Compute {
     pub(crate) fn offering(&self) -> Offering<'_> {
-        Offering {
-            scope: ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Google { project: &self.project, region: None, zone: Some(&self.zone) }, .. },
-            launches: self.launch.is_some(),
+        let launch = self.launch.as_ref().map(|Launch { network, subnetwork, external_ip, .. }| LaunchTerms {
             login: Login::Unprivileged,
-            unattached: self.launch.as_ref().is_some_and(|launch| launch.network.is_none() && launch.subnetwork.is_none()),
-            subnet: self.launch.as_ref().and_then(|launch| launch.subnetwork.as_deref()),
-            private: self.launch.as_ref().is_some_and(|launch| !launch.external_ip),
+            attachment: subnetwork.as_deref().or(network.as_deref()).map_or(Attachment::Missing, Attachment::Network),
+            private: Some(!external_ip),
+            withheld: (!external_ip).then_some("externalIp"),
+            ..
+        });
+        Offering {
+            scope: ProviderScope { zone: Some(&self.zone), ..ProviderAccount::Google { project: &self.project }.scope(self.credential.as_ref(), None) },
+            launch,
+            boot: BootDiskOption::Speed,
             options: &[AssetOption::Device, AssetOption::DiskKind, AssetOption::Interface, AssetOption::Ipv6],
             ..
         }
@@ -101,14 +103,7 @@ pub struct Filestore {
     pub origin: Origin = Origin::Create,
 }
 
-impl Filestore {
-    pub(crate) fn scope(&self) -> ProviderScope<'_> {
-        let region = self.location.try_as_region_ref().map(|region| &**region);
-        ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Google { project: &self.project, region, zone: self.location.try_as_zone_ref().map(|zone| &**zone) }, .. }
-    }
-}
-
-#[record(strum::EnumTryAs)]
+#[record]
 #[schemars(rename = "google.Location", description = "Region or zone that keeps the files of a Filestore instance.")]
 pub enum Location {
     #[schemars(description = "Keep the files in several zones of a region, such as `europe-west3`.")]

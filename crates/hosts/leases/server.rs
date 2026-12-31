@@ -3,7 +3,7 @@ use core::future::ready;
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write};
 
-use futures::{StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt, stream};
 use jsonrpsee_types::Id;
 use serde::Serialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -30,14 +30,17 @@ pub trait Broker {
 
     fn pools(&self) -> Vec<&dyn Drain<Self::Error>> { Vec::new() }
 
+    fn drain(&self) -> impl Future<Output = Vec<Self::Error>> { stream::iter(self.pools()).then(Drain::drain).map(stream::iter).flatten().collect() }
+
     fn refusal(error: &Self::Error) -> Refusal { Refusal::internal(error) }
 }
 
 pub trait Resource: Sized {
     type Action: DeserializeOwned;
+    type Answer: Serialize = ();
     type Error;
 
-    fn perform(&mut self, action: Self::Action) -> impl Future<Output = Result<(), Self::Error>>;
+    fn perform(&mut self, action: Self::Action) -> impl Future<Output = Result<Self::Answer, Self::Error>>;
 
     fn release(self) -> impl Future<Output = Result<(), Unreleased<Self, Self::Error>>>;
 }
@@ -111,7 +114,8 @@ impl<E> Offer<E> {
                             let Performance { handle: IgnoredAny, action } = protocol::decode(&params)?;
                             resource.perform(action).await.map_err(|error| refusal(&error))
                         };
-                        reply.send(performing.await.map(|()| &()));
+                        let performed = performing.await;
+                        reply.send(performed.as_ref().map_err(Refusal::clone));
                         resource
                     }
                     Some((Command::Release, reply)) => match resource.release().await {
@@ -143,8 +147,8 @@ pub struct Lent<E>(Option<E>);
 
 // --- [SERVING]
 
-pub async fn answer<B: Broker>(stream: impl AsyncRead + AsyncWrite, broker: &B, closed: impl Future) -> (Result<(), LeaseError>, Vec<B::Error>) {
-    let (output, input) = Framed::new(stream, LinesCodec::new()).split::<String>();
+pub async fn answer<B: Broker>(transport: impl AsyncRead + AsyncWrite, broker: &B, closed: impl Future) -> (Result<(), LeaseError>, Vec<B::Error>) {
+    let (output, input) = Framed::new(transport, LinesCodec::new()).split::<String>();
     let ((lines, replies), (requests, requested)) = (unbounded_channel(), unbounded_channel());
     let receiving = async move {
         let (departed, mut leases) = (CancellationToken::new().drop_guard(), BTreeMap::<Handle, UnboundedSender<_>>::new());

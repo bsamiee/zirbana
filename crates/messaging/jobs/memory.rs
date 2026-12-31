@@ -12,10 +12,10 @@ use uuid::Uuid;
 
 use crate::configuration::WorkerConfig;
 use crate::errors::JobsError;
-use crate::job::{DeadLetter, DeadLetterCause, DeadLetterFilter, Envelope, JobKey, JobStatus, Lease, NewJob, Occurrence, PendingEffect, Replay};
-use crate::operation::{Operation, SignalResult};
-use crate::schedule::{PositiveDuration, truncate_interval};
-use crate::store::{DeliveryChange, LeaseGrant, LeaseRequest, LeaseStatus, Leased, ScheduleState, StepRecord, StepRequest, Store, WorkerRecord};
+use crate::job::{CancellationReason, DeadLetter, DeadLetterCause, DeadLetterFilter, Envelope, JobKey, JobStatus, Lease, NewJob, Occurrence, PendingEffect, Replay};
+use crate::operation::{Answer, Operation, SignalResult, truncate_interval};
+use crate::schedule::PositiveDuration;
+use crate::store::{DeliveryChange, LeaseGrant, LeaseRequest, LeaseStatus, Leased, ScheduleState, StepRequest, Store, WorkerRecord};
 use crate::worker::Worker;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -101,7 +101,7 @@ impl Store for MemoryQueue {
         ready(self.locked(|state, now| state.enqueue_scheduled(name, due, now)))
     }
 
-    fn record_step(&self, step: &StepRequest) -> impl Future<Output = Result<StepRecord, JobsError>> + Send { ready(self.locked(|state, now| state.record_step(step, now.at))) }
+    fn record_step(&self, step: &StepRequest) -> impl Future<Output = Result<Answer, JobsError>> + Send { ready(self.locked(|state, now| state.record_step(step, now.at))) }
 
     async fn observe(&self, WorkerRecord { id, config, activity }: &WorkerRecord) {
         self.locked(|state, _| state.present.extend(config.version.clone().map(|version| (*id, version))));
@@ -249,9 +249,9 @@ impl Job {
         }
     }
 
-    fn record(&mut self, step: &StepRequest, signals: &BTreeMap<String, (Instant, Box<RawValue>)>, now: Instant) -> Result<StepRecord, JobsError> {
+    fn record(&mut self, step: &StepRequest, signals: &BTreeMap<String, (Instant, Box<RawValue>)>, now: Instant) -> Result<Answer, JobsError> {
         let StepRequest { lease, id, operation, parent, result, receipt } = step;
-        self.admits(step).ok_or_else(|| JobsError::ChangedStep { id: lease.id, name: operation.name().to_owned() })?;
+        self.admits(step).ok_or_else(|| JobsError::Diverged { id: lease.id, step: Some(operation.name().to_owned()) })?;
         let place = (*parent, *id);
         let is_known = self.steps.contains_key(&place);
         if let (false, RunVersion::Preferred(preferred), Stage::Leased { version, .. }) = (is_known, &mut self.run_version, &self.stage) {
@@ -263,7 +263,7 @@ impl Job {
             record.result = record.resolve(result.as_deref(), signals, now)?;
             record.receipt = receipt.clone().or_else(|| record.receipt.take());
         }
-        Ok(step.record(record.result.clone(), is_known, record.receipt.clone().filter(|_| record.is_pending())))
+        step.answer(record.result.clone(), is_known, record.receipt.clone().filter(|_| record.is_pending()))
     }
 }
 
@@ -448,19 +448,19 @@ impl State {
 
     // --- [WORKFLOWS]
 
-    fn record_step(&mut self, step: &StepRequest, now: Instant) -> Result<StepRecord, JobsError> {
+    fn record_step(&mut self, step: &StepRequest, now: Instant) -> Result<Answer, JobsError> {
         if step.operation == Operation::Completion {
-            return Ok(step.record(None, false, None));
+            return step.answer(None, false, None);
         }
         self.delete_expired_signals(now);
-        let mut job = self.held(&step.lease).ok_or_else(|| step.lease.lost())?;
+        let mut job = self.held(&step.lease).ok_or_else(|| step.lease.revoked(CancellationReason::Lost))?;
         let recorded = job.record(step, &self.signals, now);
         match &recorded {
-            Ok(StepRecord::Suspended) => {
+            Err(JobsError::Revoked { reason: CancellationReason::Suspended, .. }) => {
                 let due = job.steps.get(&(step.parent, step.id)).and_then(|record| record.deadline);
                 self.enqueue(Job { attempt: job.attempt - 1, ..job }, due.unwrap_or(now));
             }
-            Ok(StepRecord::Answered(_)) | Err(_) => self.insert(job),
+            Ok(_) | Err(_) => self.insert(job),
         }
         recorded
     }

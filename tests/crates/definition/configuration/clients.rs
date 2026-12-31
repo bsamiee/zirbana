@@ -1,37 +1,68 @@
 use core::{assert_matches, error::Error};
-use std::fs::Permissions;
-use std::io::{self, BufRead, BufReader};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::{fs::Permissions, os::unix::fs::PermissionsExt};
 
 use itertools::Itertools;
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rstest::rstest;
-use serde_json::{Map, Value, json};
-use tempfile::TempDir;
-use walkdir::WalkDir;
-use zirbana::app::App;
 use zirbana::decoding::read;
-use zirbana::reference::ProcessReference;
-use zirbana_configuration::{Inputs, InterfaceError, Language, Library, ProjectError, Reader, RenderError, SourceTree, Toolchain};
+use zirbana::errors::InvalidValue;
+use zirbana_configuration::{Language, Library, Reader, RenderError, SourceTree};
+use zirbana_declarations::{App, Backend, Process, Unnamed, app, backend, dotnet, grpc, node, openapi, secret};
+use zirbana_project_tests::document;
 
-use crate::{ROOT, SHARED_CSHARP, build_dotnet, document, run_command, type_checker, write_csproj, write_files};
+use crate::programs::{Failure, Project, ROOT, consumer, reader, run_command, shop};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const STOCK: &str = r#"syntax = "proto3";
+const APIS: [(&str, &str); 5] = [
+    ("api/frameworks.yaml", include_str!("clients/frameworks.yaml")),
+    ("api/orders.yaml", include_str!("clients/orders.yaml")),
+    ("api/schemas/line.yaml", "type: object\nproperties: { article: { type: string } }\n$defs: { Problem: { type: object, properties: { title: { type: string } } } }\n"),
+    ("api/proto/stock/v1/item.proto", "syntax = \"proto3\";\npackage stock.v1;\nmessage Item {\n  string id = 1;\n  int64 count = 2;\n}\n"),
+    (
+        "api/proto/stock/v1/stock.proto",
+        r#"syntax = "proto3";
 package stock.v1;
 import "stock/v1/item.proto";
 service Stock {
   rpc Get(Item) returns (Item);
   rpc Watch(Item) returns (stream Item);
 }
-"#;
+"#,
+    ),
+];
 
-const ITEM: &str = "syntax = \"proto3\";\npackage stock.v1;\nmessage Item {\n  string id = 1;\n  int64 count = 2;\n}\n";
+const CONNECT: [&str; 4] = ["@bufbuild/protobuf", "@connectrpc/connect", "@connectrpc/connect-node", "allowImportingTsExtensions"];
 
-const MANIFEST: &str = r#"[workspace]
+const TYPESCRIPT: [(&str, &str); 4] = [
+    ("shop/main.ts", "for (const program of ['orders', 'statuses', 'stock']) await import(`./${program}.ts`);\nprocess.exit();\n"),
+    ("shop/orders.ts", include_str!("clients/orders.ts")),
+    ("shop/statuses.ts", include_str!("clients/statuses.ts")),
+    ("shop/stock.ts", include_str!("clients/stock.ts")),
+];
+
+const PYTHON: [(&str, &str); 8] = [
+    ("api/proto/2-fa/class/foo_pb.proto", "syntax = \"proto3\";\npackage two.fa;\nmessage Item { string id = 1; }\nservice Depot { rpc Get(Item) returns (Item); }\n"),
+    (
+        "api/proto/pb_y/a.b.proto",
+        "syntax = \"proto3\";\npackage y;\nimport \"2-fa/class/foo_pb.proto\";\nservice Depot { rpc Get(two.fa.Item) returns (two.fa.Item); }\nservice class {}\nservice pb_Odd {}\n",
+    ),
+    ("shop/main.py", "import frameworks\nimport names\nimport orders\nimport stock\n"),
+    ("shop/frameworks.py", include_str!("clients/frameworks.py")),
+    ("shop/gateway.py", include_str!("clients/gateway.py")),
+    ("shop/names.py", include_str!("clients/names.py")),
+    ("shop/orders.py", include_str!("clients/orders.py")),
+    ("shop/stock.py", include_str!("clients/stock.py")),
+];
+
+const RUST: [(&str, &str); 5] = [
+    (
+        "shop/Cargo.toml",
+        concat!(
+            r#"[workspace]
 
 [package]
 name = "shop"
@@ -42,7 +73,7 @@ name = "shop"
 path = "main.rs"
 
 [dependencies]
-futures-core = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 prost = "0.14"
 reqwest = { version = "0.13", default-features = false, features = ["multipart", "rustls"] }
 serde = { version = "1", features = ["derive"] }
@@ -50,7 +81,9 @@ serde_json = "1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
 tonic = { version = "0.14", default-features = false, features = ["channel", "codegen", "tls-aws-lc", "tls-native-roots"] }
 tonic-prost = "0.14"
-zirbana-resources = { path = "<root>/crates/definition/resources", features = ["clients"] }
+zirbana-resources = { path = ""#,
+            env!("CARGO_MANIFEST_DIR"),
+            r#"/../resources", features = ["clients"] }
 
 [lints.clippy]
 all = { level = "deny", priority = -1 }
@@ -66,351 +99,167 @@ unused_lifetimes = "deny"
 unused_qualifications = "deny"
 unused_results = "deny"
 warnings = "deny"
-"#;
-
-const SHOP: &str = r#"#![doc = "Shop that calls its orders and its stock."]
+"#
+        ),
+    ),
+    (
+        "shop/main.rs",
+        r#"#![doc = "Shop that calls its orders and its stock."]
 
 mod answers;
-mod names;
+mod embedded;
 mod orders;
 mod resources;
-mod shared;
-mod statuses;
 mod stock;
-mod warehouse;
 
-const _: fn(shared::clients::CallError) -> zirbana_resources::clients::CallError = |error| error;
+const _: fn(resources::clients::CallError) -> zirbana_resources::clients::CallError = |error| error;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    match std::env::args().nth(1).as_deref() {
-        Some("answers") => answers::run().await,
-        Some("stock") => stock::run().await,
-        _ => orders::run().await,
-    }
+    answers::run().await?;
+    orders::run().await?;
+    stock::run().await
 }
-"#;
+"#,
+    ),
+    ("shop/answers.rs", include_str!("clients/answers.rs")),
+    ("shop/orders.rs", include_str!("clients/orders.rs")),
+    ("shop/stock.rs", include_str!("clients/stock.rs")),
+];
 
-const CSHARP: &str = r#"<PropertyGroup><IsAotCompatible>true</IsAotCompatible><JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault></PropertyGroup>
+const CSHARP: [(&str, &str); 7] = [
+    (
+        "shop/Directory.Build.props",
+        r#"<Project><PropertyGroup><IsAotCompatible>true</IsAotCompatible><JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault></PropertyGroup>
     <ItemGroup><PackageReference Include="Google.Protobuf" Version="3.37.1" /><PackageReference Include="Grpc.Net.Client" Version="2.85.0" />
-    <PackageReference Include="Grpc.Tools" Version="2.86.0" PrivateAssets="all" /></ItemGroup>"#;
-
-const CONNECT: [&str; 4] = ["@bufbuild/protobuf", "@connectrpc/connect", "@connectrpc/connect-node", "allowImportingTsExtensions"];
+    <PackageReference Include="Grpc.Tools" Version="2.86.0" PrivateAssets="all" /></ItemGroup></Project>"#,
+    ),
+    ("shop/Program.cs", "await OrderCalls.RunAsync();\nawait NameCalls.RunAsync();\nawait StatusCalls.RunAsync();\nawait StockCalls.RunAsync();\n"),
+    ("shop/Gateway.cs", include_str!("clients/Gateway.cs")),
+    ("shop/Names.cs", include_str!("clients/Names.cs")),
+    ("shop/Orders.cs", include_str!("clients/Orders.cs")),
+    ("shop/Statuses.cs", include_str!("clients/Statuses.cs")),
+    ("shop/Stock.cs", include_str!("clients/Stock.cs")),
+];
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-struct Orders {
-    server: Child,
-    environment: [(&'static str, String); 6],
+struct Servers {
+    processes: Vec<Child>,
+    environment: Vec<(String, String)>,
 }
 
-impl Orders {
-    fn start(folder: &Path, program: &str) -> Result<Self, Box<dyn Error>> {
+impl Servers {
+    fn start(folder: &Path) -> Result<Self, Box<dyn Error>> {
         let CertifiedKey { cert, signing_key } = generate_simple_self_signed(["localhost".to_owned()])?;
         let [authority, key] = ["authority.pem", "server.key"].map(|file| folder.join(file));
         fs_err::write(&authority, cert.pem())?;
         fs_err::write(&key, signing_key.serialize_pem())?;
-        let program = Path::new(ROOT).join("tests/crates/definition/configuration/clients").join(program);
-        let mut server = Command::new("node").arg(program).args([&authority, &key]).stdout(Stdio::piped()).spawn()?;
-        let mut ports = String::new();
-        BufReader::new(server.stdout.take().ok_or("no output")?).read_line(&mut ports)?;
-        let [plain, secure] = read::<[u16; 2]>(ports.as_bytes())?;
-        let environment = [
-            ("ZIRBANA_ORDERS_HOST", "localhost".to_owned()),
-            ("ZIRBANA_ORDERS_PORT", plain.to_string()),
-            ("ZIRBANA_ORDERS_TLS", "false".to_owned()),
-            ("ZIRBANA_ORDERS_URL", format!("http://localhost:{plain}")),
-            ("SECURE_URL", format!("https://localhost:{secure}")),
-            ("AUTHORITY", authority.display().to_string()),
-        ];
-        Ok(Self { server, environment })
+        let mut servers = Self { processes: Vec::new(), environment: vec![("AUTHORITY".to_owned(), authority.display().to_string())] };
+        for (name, program) in [("ORDERS", "server.js"), ("STOCK", "stock.js")] {
+            let program = Path::new(ROOT).join("tests/crates/definition/configuration/clients").join(program);
+            let mut process = Command::new("node").arg(program).args([&authority, &key]).stdout(Stdio::piped()).spawn()?;
+            let output = process.stdout.take();
+            servers.processes.push(process);
+            let mut ports = String::new();
+            BufReader::new(output.ok_or("no output")?).read_line(&mut ports)?;
+            let [plain, secure] = read::<[u16; 2]>(ports.as_bytes())?;
+            servers.environment.extend([
+                (format!("ZIRBANA_{name}_HOST"), "localhost".to_owned()),
+                (format!("ZIRBANA_{name}_PORT"), plain.to_string()),
+                (format!("ZIRBANA_{name}_TLS"), "false".to_owned()),
+                (format!("ZIRBANA_{name}_URL"), format!("http://localhost:{plain}")),
+                (format!("{name}_SECURE_URL"), format!("https://localhost:{secure}")),
+            ]);
+        }
+        Ok(servers)
     }
 }
 
-impl Drop for Orders {
-    fn drop(&mut self) { drop(self.server.kill().and_then(|()| self.server.wait())); }
+impl Drop for Servers {
+    fn drop(&mut self) { self.processes.iter_mut().for_each(|process| drop(process.kill().and_then(|()| process.wait()))); }
 }
 
-fn apps(language: Language, api: &Value) -> Result<[App; 2], serde_path_to_error::Error<serde_json::Error>> {
-    let source = match language {
-        Language::CSharp => json!({ "dotnet": { "path": "shop/Shop.csproj" } }),
-        Language::Rust => json!({ "rust": { "path": "shop" } }),
-        Language::TypeScript | Language::JavaScript | Language::Python => json!({ "node": { "path": "shop" } }),
-    };
-    let called = json!({ "id": "app:api", "source": { "node": { "path": "api" } }, "processes": { "web": { "port": 8000, "api": api } } });
-    let caller = json!({ "id": "app:shop", "source": source, "resources": { "orders": { "process": "app:api/process:web" } } });
-    Ok([serde_path_to_error::deserialize(called)?, serde_path_to_error::deserialize(caller)?])
+fn calling(shop: App) -> Backend {
+    let api = app("api", node("api"))
+        .processes("frameworks", Process::new().port(8000).api(openapi("frameworks.yaml")))
+        .processes("orders", Process::new().port(8000).api(openapi("orders.yaml")))
+        .processes("stock", Process::new().port(8000).api(grpc("proto")));
+    let shop = shop.resources("frameworks", api.select("frameworks")).resources("orders", api.select("orders")).resources("stock", api.select("stock"));
+    backend("readers").apps([api, shop])
 }
-
-async fn write_caller(root: &Path, reader: &Reader, api: &Value) -> Result<Result<(), Vec<RenderError>>, Box<dyn Error>> { write_clients(root, reader, &apps(reader.language, api)?).await }
-
-async fn write_clients(root: &Path, reader: &Reader, apps: &[App; 2]) -> Result<Result<(), Vec<RenderError>>, Box<dyn Error>> {
-    let ([called, caller], tree) = (apps, SourceTree { root, .. });
-    let interfaces = tree.interfaces([called]).await.into_iter().map(|(process, interface)| Ok((process, interface?))).collect::<Result<Vec<_>, InterfaceError>>()?;
-    let stubs = tree.stubs(&[(caller, reader)], &interfaces, |_, _| None).await.into_iter().map(|(_, process, files)| files.map(|files| (process, files))).collect::<Result<Vec<_>, _>>()?;
-    let rendered = reader.render(&document(apps), caller, Inputs { interfaces: &interfaces, stubs: &stubs, .. });
-    Ok(match rendered {
-        Ok(files) => Ok(write_files(root, files)?),
-        Err(refusals) => Err(refusals.into()),
-    })
-}
-
-fn project(files: &[(&str, &str)]) -> io::Result<TempDir> {
-    let project = TempDir::new()?;
-    write_files(project.path(), files.iter().map(|&(path, text)| (path.into(), text.to_owned())).collect())?;
-    fs_err::os::unix::fs::symlink(format!("{ROOT}/node_modules"), project.path().join("node_modules"))?;
-    Ok(project)
-}
-
-fn check_types(root: &Path) -> Result<(), Box<dyn Error>> {
-    let config = json!({ "extends": format!("{ROOT}/tests/fixtures/tsconfig.json"), "compilerOptions": { "types": ["node"], "skipLibCheck": true } });
-    let files = [("shop/tsconfig.json", config), ("shop/package.json", json!({ "type": "module" }))];
-    write_files(root, files.map(|(path, value)| (path.into(), value.to_string())).into())?;
-    run_command(Command::new(format!("{ROOT}/node_modules/.bin/tsc")).arg("-p").arg(root.join("shop")))?;
-    Ok(())
-}
-
-fn report_lints(folder: &Path) -> io::Result<()> {
-    WalkDir::new(folder).into_iter().filter_ok(|entry| entry.file_type().is_file()).try_for_each(|entry| {
-        let file = entry?.into_path();
-        fs_err::write(&file, fs_err::read_to_string(&file)?.replace("clippy::all, ", ""))
-    })
-}
-
-fn reader(language: Language, features: &[&str]) -> Reader { Reader { path: "shop/zirbana/resources.ts".into(), language, features: features.iter().map(|&feature| feature.to_owned()).collect(), .. } }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-// --- [HTTP]
-
 #[rstest]
+#[case::typescript(Language::TypeScript, Library::Embedded, &TYPESCRIPT, &CONNECT)]
+#[case::typescript_with_the_sdk(Language::TypeScript, Library::Referenced, &TYPESCRIPT, &CONNECT)]
+#[case::javascript(Language::JavaScript, Library::Embedded, &TYPESCRIPT, &CONNECT)]
+#[case::python(Language::Python, Library::Embedded, &PYTHON, &["connectrpc", "httpx2"])]
+#[case::python_with_the_sdk(Language::Python, Library::Referenced, &PYTHON, &["connectrpc", "httpx2"])]
+#[case::csharp_without_reflection(Language::CSharp, Library::Referenced, &CSHARP, &[])]
 #[tokio::test]
-async fn a_program_calls_a_described_process_with_the_types_of_each_answer(#[values(Library::Embedded, Library::Referenced)] library: Library) -> Result<(), Box<dyn Error>> {
-    let project = project(&[("api/openapi.json", include_str!("clients/openapi.json")), ("shop/main.ts", include_str!("clients/orders.ts"))])?;
-    let reader = Reader { library, ..reader(Language::TypeScript, &["allowImportingTsExtensions"]) };
-    assert_eq!(write_caller(project.path(), &reader, &json!({ "openapi": { "document": "openapi.json" } })).await?, Ok(()));
-    check_types(project.path())?;
-    let orders = Orders::start(project.path(), "server.js")?;
-    run_command(Command::new("node").arg(project.path().join("shop/main.ts")).envs(orders.environment.clone()))?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_failure_narrows_by_its_status_beside_a_range_and_a_default() -> Result<(), Box<dyn Error>> {
-    let project = project(&[("api/openapi.json", include_str!("clients/statuses.json")), ("shop/main.ts", include_str!("clients/statuses.ts"))])?;
-    assert_eq!(write_caller(project.path(), &reader(Language::TypeScript, &["allowImportingTsExtensions"]), &json!({ "openapi": { "document": "openapi.json" } })).await?, Ok(()));
-    check_types(project.path())?;
-    run_command(Command::new("node").arg(project.path().join("shop/main.ts")))?;
-    Ok(())
-}
-
-// --- [GRPC]
-
-#[rstest]
-#[case::typescript(Language::TypeScript)]
-#[case::javascript(Language::JavaScript)]
-#[tokio::test]
-async fn a_program_calls_a_grpc_service_through_the_official_client(#[case] language: Language) -> Result<(), Box<dyn Error>> {
-    let project = project(&[("api/proto/stock/v1/stock.proto", STOCK), ("api/proto/stock/v1/item.proto", ITEM), ("shop/main.ts", include_str!("clients/stock.ts"))])?;
-    assert_eq!(write_caller(project.path(), &reader(language, &CONNECT), &json!({ "grpc": { "protos": "proto" } })).await?, Ok(()));
-    check_types(project.path())?;
-    run_command(Command::new("node").arg(project.path().join("shop/main.ts")))?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_grpc_client_names_each_package_the_app_lacks() -> Result<(), Box<dyn Error>> {
-    let project = project(&[("api/proto/stock/v1/stock.proto", STOCK), ("api/proto/stock/v1/item.proto", ITEM)])?;
-    let written = write_caller(project.path(), &reader(Language::TypeScript, &["@connectrpc/connect"]), &json!({ "grpc": { "protos": "proto" } })).await?;
-    let missing = |package: &str| Ok::<_, Box<dyn Error>>(RenderError::MissingDependency { process: "app:api/process:web".parse()?, dependency: format!("`{package}`") });
-    assert_eq!(written, Err(vec![missing("@bufbuild/protobuf")?, missing("@connectrpc/connect-node")?]));
-    Ok(())
-}
-
-// --- [PYTHON]
-
-#[rstest]
-#[case::http("httpx2", json!({ "openapi": { "document": "openapi.json" } }), include_str!("clients/orders.py"), "server.js")]
-#[case::names_forms_and_events("httpx2", json!({ "openapi": { "document": "names.json" } }), include_str!("clients/names.py"), "server.js")]
-#[case::grpc("connectrpc", json!({ "grpc": { "protos": "proto" } }), include_str!("clients/stock.py"), "stock.js")]
-#[tokio::test]
-async fn a_python_program_calls_a_process_blocking_and_awaited(
-    #[case] distribution: &str,
-    #[case] api: Value,
-    #[case] program: &str,
-    #[case] server: &str,
-    #[values(Library::Embedded, Library::Referenced)] library: Library,
+async fn a_program_calls_each_process_it_requests_with_the_types_of_each_answer(
+    #[case] language: Language,
+    #[case] library: Library,
+    #[case] files: &[(&str, &str)],
+    #[case] features: &[&str],
 ) -> Result<(), Box<dyn Error>> {
-    let types = if library == Library::Embedded { "app_resources" } else { "zirbana" };
-    let program = program.replace("from app_resources.clients import", &format!("from {types}.clients import"));
-    let sources = [
-        ("api/openapi.json", include_str!("clients/openapi.json")),
-        ("api/names.json", include_str!("clients/names.json")),
-        ("api/proto/stock/v1/stock.proto", STOCK),
-        ("api/proto/stock/v1/item.proto", ITEM),
-        ("shop/main.py", &program),
-    ];
-    let project = project(&sources)?;
-    fs_err::os::unix::fs::symlink(format!("{ROOT}/.venv"), project.path().join(".venv"))?;
-    let reader = Reader { path: "shop/app_resources/__init__.py".into(), language: Language::Python, library, features: [distribution.to_owned()].into(), .. };
-    assert_eq!(write_caller(project.path(), &reader, &api).await?, Ok(()));
-    run_command(&mut type_checker(&project.path().join("shop")))?;
-    let orders = Orders::start(project.path(), server)?;
-    run_command(Command::new(format!("{ROOT}/.venv/bin/python")).arg("-B").arg(project.path().join("shop/main.py")).envs(orders.environment.clone()))?;
+    let package = if library == Library::Embedded { "app_resources" } else { "zirbana" };
+    let files = files.iter().map(|(path, text)| (*path, text.replace("from app_resources.clients import", &format!("from {package}.clients import")))).collect_vec();
+    let project = Project::new(language, APIS.into_iter().chain(files.iter().map(|(path, text)| (*path, text.as_str()))))?;
+    project.generate(&reader(language, library, features), &calling(shop(language)), &[]).await?;
+    let servers = Servers::start(&project.path("."))?;
+    run_command(project.build()?.envs(servers.environment.clone()))?;
     Ok(())
 }
 
 #[tokio::test]
-async fn a_python_grpc_client_finds_the_module_of_its_service_whatever_the_file_is_called() -> Result<(), Box<dyn Error>> {
-    const KEYS: &str = "syntax = \"proto3\";\npackage two.fa;\nmessage Item { string id = 1; }\nservice Stock { rpc Get(Item) returns (Item); }\n";
-    const CLASSES: &str = "syntax = \"proto3\";\npackage y;\nimport \"2-fa/class/foo_pb.proto\";\nservice Stock { rpc Get(two.fa.Item) returns (two.fa.Item); }\nservice class {}\nservice pb_Odd {}\n";
-    let project = project(&[("api/proto/2-fa/class/foo_pb.proto", KEYS), ("api/proto/pb_y/a.b.proto", CLASSES), ("shop/main.py", "")])?;
-    fs_err::os::unix::fs::symlink(format!("{ROOT}/.venv"), project.path().join(".venv"))?;
-    let reader = Reader { path: "shop/app_resources/__init__.py".into(), language: Language::Python, features: ["connectrpc".to_owned()].into(), .. };
-    assert_eq!(write_caller(project.path(), &reader, &json!({ "grpc": { "protos": "proto" } })).await?, Ok(()));
-    run_command(&mut type_checker(&project.path().join("shop")))?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_python_client_names_the_package_the_app_lacks() -> Result<(), Box<dyn Error>> {
-    let project = project(&[("api/openapi.json", include_str!("clients/openapi.json"))])?;
-    let reader = Reader { path: "shop/app_resources/__init__.py".into(), language: Language::Python, .. };
-    let missing = RenderError::MissingDependency { process: "app:api/process:web".parse()?, dependency: "`httpx2`".to_owned() };
-    assert_eq!(write_caller(project.path(), &reader, &json!({ "openapi": { "document": "openapi.json" } })).await?, Err(vec![missing]));
-    Ok(())
-}
-
-// --- [RUST]
-
-#[tokio::test]
-async fn a_rust_program_that_clippy_accepts_calls_each_kind_of_process() -> Result<(), Box<dyn Error>> {
-    let sources = [
-        ("api/names.json", include_str!("clients/names.json")),
-        ("api/openapi.json", include_str!("clients/openapi.json")),
-        ("api/statuses.json", include_str!("clients/statuses.json")),
-        ("api/proto/stock/v1/stock.proto", STOCK),
-        ("api/proto/stock/v1/item.proto", ITEM),
-        ("shop/Cargo.toml", &MANIFEST.replace("<root>", ROOT)),
-        ("shop/main.rs", SHOP),
-        ("shop/answers.rs", include_str!("clients/answers.rs")),
-        ("shop/orders.rs", include_str!("clients/orders.rs")),
-        ("shop/stock.rs", include_str!("clients/stock.rs")),
-    ];
-    let project = project(&sources)?;
-    let [http, names, statuses] = ["openapi.json", "names.json", "statuses.json"].map(|document| json!({ "openapi": { "document": document } }));
-    let grpc = json!({ "grpc": { "protos": "proto" } });
-    let [_, shop] = &apps(Language::Rust, &http)?;
-    let located = SourceTree { root: project.path(), .. }.locate([shop], |_, _| None).await?.pop().ok_or("the app has no reader")?.1?;
-    let readers = [
-        ("resources", Library::Embedded, &http),
-        ("shared", Library::Referenced, &http),
-        ("names", Library::Referenced, &names),
-        ("statuses", Library::Embedded, &statuses),
-        ("warehouse", Library::Embedded, &grpc),
-    ];
-    for (folder, library, api) in readers {
-        let reader = Reader { path: Path::new("shop").join(folder).join("mod.rs"), library, ..located.clone() };
-        assert_eq!(write_caller(project.path(), &reader, api).await?, Ok(()), "{folder}");
+async fn a_rust_program_under_the_lints_of_its_team_calls_each_process_with_its_own_types_and_with_those_of_the_sdk() -> Result<(), Box<dyn Error>> {
+    let project = Project::new(Language::Rust, APIS.into_iter().chain(RUST))?;
+    let backend = calling(shop(Language::Rust));
+    let document = document(&backend)?;
+    let located = project.tree().locate([consumer(&document)?], |_, _| None).await?.pop().ok_or("the app has no reader")?.1?;
+    for reader in [&located, &Reader { path: "shop/embedded/mod.rs".into(), library: Library::Embedded, ..located.clone() }] {
+        project.generate(reader, &backend, &[]).await?;
     }
-    ["resources", "shared", "names", "statuses"].into_iter().try_for_each(|folder| report_lints(&project.path().join("shop").join(folder)))?;
-    fs_err::copy(format!("{ROOT}/Cargo.lock"), project.path().join("shop/Cargo.lock"))?;
-    for (program, server) in [("orders", "server.js"), ("answers", "server.js"), ("stock", "stock.js")] {
-        let server = Orders::start(project.path(), server)?;
-        let mut cargo = Command::new("cargo");
-        cargo.args(["run", "--quiet", "--offline", "--", program]).current_dir(project.path().join("shop")).env("RUSTC_WORKSPACE_WRAPPER", "clippy-driver").env_remove("CLIPPY_CONF_DIR");
-        run_command(cargo.envs(server.environment.clone()))?;
-    }
+    let servers = Servers::start(&project.path("."))?;
+    run_command(project.build()?.envs(servers.environment.clone()))?;
     Ok(())
 }
 
-#[rstest]
-#[case::http(
-    &["reqwest", "reqwest/json", "serde", "serde/default"],
-    json!({ "openapi": { "document": "openapi.json" } }),
-    &["`reqwest` 0.13 with its feature `rustls`", "`serde` with its feature `derive`", "`serde_json`", "`futures-core`", "`reqwest` 0.13 with its feature `multipart`"]
-)]
-#[case::grpc(
-    &["prost", "prost/derive", "tonic", "tonic/default"],
-    json!({ "grpc": { "protos": "proto" } }),
-    &["`tonic` 0.14 with its feature `tls-ring`", "`tonic` 0.14 with its feature `tls-native-roots`", "`tonic-prost` 0.14"]
-)]
-#[tokio::test]
-async fn a_rust_client_names_each_dependency_the_app_lacks(#[case] features: &[&str], #[case] api: Value, #[case] dependencies: &[&str]) -> Result<(), Box<dyn Error>> {
-    let project = project(&[("api/openapi.json", include_str!("clients/openapi.json")), ("api/proto/stock/v1/stock.proto", STOCK), ("api/proto/stock/v1/item.proto", ITEM)])?;
-    let reader = Reader { path: "shop/resources/mod.rs".into(), language: Language::Rust, features: features.iter().map(|&feature| feature.to_owned()).collect(), .. };
-    let process = "app:api/process:web".parse::<ProcessReference>()?;
-    let missing = dependencies.iter().map(|&dependency| RenderError::MissingDependency { process: process.clone(), dependency: dependency.to_owned() }).collect();
-    assert_eq!(write_caller(project.path(), &reader, &api).await?, Err(missing));
-    Ok(())
-}
-
-// --- [CSHARP]
+// --- [REFUSALS]
 
 #[tokio::test]
-async fn a_csharp_program_without_reflection_calls_each_process_it_requests() -> Result<(), Box<dyn Error>> {
-    const PROGRAM: &str = r#"await (args switch { ["stock"] => StockCalls.RunAsync(), ["names"] => NameCalls.RunAsync(), ["statuses"] => StatusCalls.RunAsync(), _ => OrderCalls.RunAsync() });"#;
-    let sources = [
-        ("api/openapi.json", include_str!("clients/openapi.json")),
-        ("api/names.json", include_str!("clients/names.json")),
-        ("api/statuses.json", include_str!("clients/statuses.json")),
-        ("api/proto/stock/v1/stock.proto", STOCK),
-        ("api/proto/stock/v1/item.proto", ITEM),
-        ("shop/Program.cs", PROGRAM),
-        ("shop/Gateway.cs", include_str!("clients/Gateway.cs")),
-        ("shop/Names.cs", include_str!("clients/Names.cs")),
-        ("shop/Orders.cs", include_str!("clients/Orders.cs")),
-        ("shop/Statuses.cs", include_str!("clients/Statuses.cs")),
-        ("shop/Stock.cs", include_str!("clients/Stock.cs")),
+async fn a_rust_client_names_each_crate_and_feature_the_app_lacks() -> Result<(), Box<dyn Error>> {
+    const FEATURES: [&str; 11] = ["prost", "prost/derive", "reqwest", "reqwest/json", "serde", "serde/default", "serde_json", "futures-util", "futures-util/std", "tonic", "tonic/default"];
+    let refused = Project::new(Language::Rust, APIS)?.generate(&reader(Language::Rust, Library::Embedded, &FEATURES), &calling(shop(Language::Rust)), &[]).await;
+    let missing = [
+        ("frameworks", "`reqwest` 0.13 with its feature `rustls`"),
+        ("frameworks", "`serde` with its feature `derive`"),
+        ("orders", "`reqwest` 0.13 with its feature `rustls`"),
+        ("orders", "`serde` with its feature `derive`"),
+        ("orders", "`reqwest` 0.13 with its feature `multipart`"),
+        ("stock", "`tonic` 0.14 with its feature `tls-ring`"),
+        ("stock", "`tonic` 0.14 with its feature `tls-native-roots`"),
+        ("stock", "`tonic-prost` 0.14"),
     ];
-    let project = project(&sources)?;
-    let shop = project.path().join("shop/Shop.csproj");
-    write_csproj(&shop, "Exe", &format!("{CSHARP}{SHARED_CSHARP}"))?;
-
-    let apis = [("orders", "openapi.json"), ("names", "names.json"), ("statuses", "statuses.json")].map(|(key, document)| (key, json!({ "openapi": { "document": document } })));
-    let apis = apis.into_iter().chain([("stock", json!({ "grpc": { "protos": "proto" } }))]);
-    let processes = apis.map(|(key, api)| (key.to_owned(), json!({ "port": 8000, "api": api }))).collect::<Map<_, _>>();
-    let resources = processes.keys().map(|key| (key.clone(), json!({ "process": format!("app:api/process:{key}") }))).collect::<Map<_, _>>();
-    let apps = [
-        serde_path_to_error::deserialize(json!({ "id": "app:api", "source": { "node": { "path": "api" } }, "processes": processes }))?,
-        serde_path_to_error::deserialize(json!({ "id": "app:shop", "source": { "dotnet": { "path": "shop/Shop.csproj" } }, "resources": resources }))?,
-    ];
-    let reader = Reader { path: "shop/zirbana/Zirbana.g.cs".into(), language: Language::CSharp, library: Library::Referenced, .. };
-    assert_eq!(write_clients(project.path(), &reader, &apps).await?, Ok(()));
-
-    let program = build_dotnet(&shop)?;
-    let run = |argument: &str, environment: &[(&'static str, String)]| run_command(Command::new(program.get_program()).args(program.get_args()).arg(argument).envs(environment.iter().cloned()));
-    ["names", "statuses"].into_iter().try_for_each(|argument| run(argument, &[]).map(drop))?;
-    for (argument, server) in [("orders", "server.js"), ("stock", "stock.js")] {
-        run(argument, &Orders::start(project.path(), server)?.environment)?;
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_csharp_project_is_told_which_packages_a_grpc_client_needs() -> Result<(), Box<dyn Error>> {
-    let project = project(&[("api/proto/stock/v1/stock.proto", STOCK), ("api/proto/stock/v1/item.proto", ITEM), ("shop/Program.cs", "")])?;
-    write_csproj(&project.path().join("shop/Shop.csproj"), "Exe", r#"<ItemGroup><PackageReference Include="Grpc.Net.Client" Version="2.85.0" /></ItemGroup>"#)?;
-    let reader = Reader { path: "shop/zirbana/Zirbana.g.cs".into(), language: Language::CSharp, .. };
-    let refused = write_caller(project.path(), &reader, &json!({ "grpc": { "protos": "proto" } })).await.err().ok_or("the generator ran")?.downcast::<ProjectError>()?;
-    assert_matches!(*refused, ProjectError::Refused { project, reason } if project == *"shop/Shop.csproj" && reason.contains("`Google.Protobuf` and `Grpc.Tools`"));
+    let missing = missing.map(|(process, dependency)| Ok(RenderError::MissingDependency { process: format!("app:api/process:{process}").parse()?, dependency: dependency.to_owned() }));
+    let missing = missing.into_iter().collect::<Result<Vec<_>, InvalidValue>>()?;
+    assert_matches!(refused, Err(Failure::Refused(refusals)) if refusals == missing);
     Ok(())
 }
 
 #[tokio::test]
 async fn packages_of_a_csharp_grpc_client_are_restored_with_the_build_secrets_of_its_app() -> Result<(), Box<dyn Error>> {
-    const DOTNET: &str = "#!/bin/sh\necho \"$FEED_TOKEN\" > restored\nexit 1\n";
-    let project = project(&[("api/proto/stock/v1/stock.proto", STOCK), ("api/proto/stock/v1/item.proto", ITEM), ("shop/dotnet", DOTNET)])?;
-    let shop = project.path().join("shop");
-    fs_err::set_permissions(shop.join("dotnet"), Permissions::from_mode(0o700))?;
-    let [called, _] = apps(Language::CSharp, &json!({ "grpc": { "protos": "proto" } }))?;
-    let source = json!({ "dotnet": { "path": "shop/Shop.csproj", "secrets": { "FEED_TOKEN": { "secret": {} } } } });
-    let caller = serde_path_to_error::deserialize::<_, App>(json!({ "id": "app:shop", "source": source, "resources": { "orders": { "process": "app:api/process:web" } } }))?;
-    let tree = SourceTree { root: project.path(), toolchain: Toolchain { path: Some(shop.as_os_str()), .. }, .. };
-    let interfaces = tree.interfaces([&called]).await.into_iter().map(|(process, interface)| Ok((process, interface?))).collect::<Result<Vec<_>, InterfaceError>>()?;
-    let reader = Reader { path: "shop/zirbana/Zirbana.g.cs".into(), language: Language::CSharp, .. };
-    let generated = tree.stubs(&[(&caller, &reader)], &interfaces, |_, _| Some("amber")).await;
-    assert_matches!(generated.as_slice(), [(_, _, Err(ProjectError::Refused { project, .. }))] if *project == *"shop/Shop.csproj");
-    assert_eq!(fs_err::read_to_string(shop.join("restored"))?, "amber\n");
+    let project = Project::new(Language::CSharp, APIS.into_iter().chain([("shop/dotnet", "#!/bin/sh\necho \"$FEED_TOKEN\" > restored\nexit 1\n")]))?;
+    let folder = project.path("shop");
+    fs_err::set_permissions(folder.join("dotnet"), Permissions::from_mode(0o700))?;
+    let document = document(&calling(app("shop", dotnet("shop/Shop.csproj").secrets("FEED_TOKEN", secret(Unnamed)))))?;
+    let tree = SourceTree { path: Some(folder.as_os_str()), ..project.tree() };
+    let interfaces = tree.interfaces(&document.apps).await.into_iter().map(|(process, interface)| interface.map(|interface| (process, interface))).collect::<Result<Vec<_>, _>>()?;
+    let generated = tree.stubs(&[(consumer(&document)?, &reader(Language::CSharp, Library::Embedded, &[]))], &interfaces, |_, _| Some("amber")).await;
+    assert_matches!(generated.as_slice(), [(_, _, Err(refused))] if refused.path == *"shop/Shop.csproj" && refused.reason.contains("MSBuild"));
+    assert_eq!(fs_err::read_to_string(folder.join("restored"))?, "amber\n");
     Ok(())
 }

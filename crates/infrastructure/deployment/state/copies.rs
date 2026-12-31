@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::Timestamp;
 use uuid::Uuid;
 use zirbana::reference::{Address, RecordedName};
+use zirbana_provisioning::record::Record;
 
 use super::Snapshot;
 use super::checkouts::BranchedDatabase;
@@ -12,17 +13,7 @@ use super::work::{Work, stored};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[stored(schemars::JsonSchema)]
-pub enum DataCopy {
-    Awaited {
-        resources: BTreeSet<Address>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        former: Option<PublishedCopy>,
-    },
-    Published(PublishedCopy),
-}
-
-#[stored(schemars::JsonSchema)]
-pub struct PublishedCopy {
+pub struct DataCopy {
     pub resources: BTreeMap<Address, CopiedResource>,
     #[schemars(with = "Option<String>")]
     pub schedules: Option<Timestamp>,
@@ -56,82 +47,40 @@ pub enum CopySource {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl DataCopy {
-    pub const fn published(&self) -> Option<&PublishedCopy> {
-        match self {
-            Self::Awaited { former, .. } => former.as_ref(),
-            Self::Published(published) => Some(published),
-        }
-    }
-}
-
 impl Snapshot {
-    pub(crate) const fn awaited(&self) -> &BTreeSet<Address> {
-        match &self.copy {
-            Some(DataCopy::Awaited { resources, .. }) => resources,
-            Some(DataCopy::Published(_)) | None => const { &BTreeSet::new() },
-        }
-    }
-
     pub(crate) fn branched_databases(&self) -> impl Iterator<Item = (&Address, &BranchedDatabase)> {
-        let copied = self.copy.as_ref().and_then(DataCopy::published).map(|copy| &copy.resources);
+        let copied = self.copy.as_ref().map(|copy| &copy.resources);
         let is_current = move |owner: &Address| copied.and_then(|copied| copied.get(owner)).is_some_and(|copied| matches!(copied.source, CopySource::Branch { .. }));
         self.checkout.iter().flat_map(|checkout| &checkout.databases).filter(move |&(owner, _)| is_current(owner))
     }
 
-    pub(crate) const fn schedules_from(&self) -> Option<Timestamp> {
-        match &self.copy {
-            None => Some(Timestamp::MIN),
-            Some(DataCopy::Awaited { .. }) => None,
-            Some(DataCopy::Published(published)) => published.schedules,
-        }
-    }
+    pub(crate) fn schedules_from(&self) -> Option<Timestamp> { if self.awaited.is_empty() { self.copy.as_ref().map_or(Some(Timestamp::MIN), |copy| copy.schedules) } else { None } }
 
-    pub(crate) const fn runs_queue_schedules(&self) -> Option<bool> {
-        match &self.copy {
-            Some(DataCopy::Published(published)) => Some(published.schedules.is_some()),
-            Some(DataCopy::Awaited { .. }) | None => None,
-        }
-    }
-
-    pub(crate) fn await_copy(&mut self, resources: BTreeSet<Address>) -> BTreeSet<Address> {
-        let abandoned = self.awaited() - &resources;
-        let former = self.copy.take().and_then(|copy| copy.published().cloned());
-        self.copy = if resources.is_empty() { former.map(DataCopy::Published) } else { Some(DataCopy::Awaited { resources, former }) };
-        abandoned
-    }
+    pub(crate) fn runs_queue_schedules(&self) -> Option<bool> { self.copy.as_ref().filter(|_| self.awaited.is_empty()).map(|copy| copy.schedules.is_some()) }
 
     pub(crate) fn start_schedules(&mut self, from: Timestamp) {
-        match &mut self.copy {
-            Some(DataCopy::Published(published) | DataCopy::Awaited { former: Some(published), .. }) => _ = published.schedules.get_or_insert(from),
-            Some(DataCopy::Awaited { former: None, .. }) | None => (),
-        }
-        let open = self.records.values_mut().filter_map(|record| record.latest.as_mut()).filter(|request| request.outcome.is_none());
-        open.for_each(|request| {
-            if let Work::Load(load) = &mut request.work {
-                _ = load.published.schedules.get_or_insert(from);
-            }
+        let loading = self.records.values_mut().filter_map(Record::open_mut).filter_map(|request| if let Work::Load(load) = &mut request.work { Some(&mut load.published) } else { None });
+        self.copy.iter_mut().chain(loading).for_each(|copy| _ = copy.schedules.get_or_insert(from));
+    }
+
+    pub(crate) fn abandon_copy(&mut self, emptied: BTreeSet<Address>) {
+        self.copy = self.copy.take().and_then(|copy| {
+            let resources = copy.resources.into_iter().filter(|(owner, _)| !emptied.contains(owner)).collect::<BTreeMap<_, _>>();
+            (!resources.is_empty()).then_some(DataCopy { resources, ..copy })
         });
+        self.awaited.extend(emptied);
     }
 
-    pub(crate) fn abandon_copy(&mut self, emptied: &BTreeSet<Address>) {
-        let resources = self.awaited() | emptied;
-        let former = self.copy.take().and_then(|copy| copy.published().cloned());
-        let former = former.map(|former| PublishedCopy { resources: former.resources.into_iter().filter(|(owner, _)| !emptied.contains(owner)).collect(), ..former });
-        let former = former.filter(|copy| !copy.resources.is_empty());
-        self.copy = if resources.is_empty() { former.map(DataCopy::Published) } else { Some(DataCopy::Awaited { resources, former }) };
-    }
-
-    pub(crate) fn publish_copy(&mut self, published: PublishedCopy) {
-        let former = self.copy.take().and_then(|copy| copy.published().cloned());
-        let remaining = former.filter(|former| former.resources.keys().any(|owner| !published.resources.contains_key(owner)));
-        self.copy = Some(DataCopy::Published(match remaining {
+    pub(crate) fn publish_copy(&mut self, published: DataCopy) {
+        self.awaited.retain(|owner| !published.resources.contains_key(owner));
+        let former = self.copy.take().filter(|former| former.resources.keys().any(|owner| !published.resources.contains_key(owner)));
+        self.copy = Some(match former {
             None => published,
-            Some(former) => PublishedCopy {
+            Some(former) => DataCopy {
                 resources: former.resources.into_iter().chain(published.resources).collect(),
                 schedules: former.schedules.or(published.schedules),
                 expires: published.expires.or(former.expires),
             },
-        }));
+        });
     }
 }

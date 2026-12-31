@@ -26,7 +26,7 @@ use jiff::Timestamp;
 use object_store::path::Path;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
-use zirbana_state::{Claim, Files, Holder, Partition, Scope};
+use zirbana_state::{Files, Holder, Partition, Scope};
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Version {
@@ -40,12 +40,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let production = Partition { store: Arc::new(Files::new(PathBuf::from("state"))), root: Path::from("shop/production"), .. };
     let holder = Holder { user: "ann".to_owned(), host: "laptop".to_owned(), program: "deploy 1.0".to_owned(), command: format!("deploy {version}"), started: Timestamp::now() };
 
-    let claim: Claim<String, Version> = production.claim(Scope::write(["web"]), &holder).await?;
     let web = "web".to_owned();
-    let deploying = claim.during(async |claim| {
+    let deploying = production.claim::<String, Version>(Scope::write([&web]), &holder).during(async |claim| {
         match claim.state().get(&web) {
-            Some(Version::Deployed(held)) if *held == version => return Ok(()),
-            Some(Version::Deploying(held)) => return Err(format!("inspect the unfinished deployment of {held}").into()),
+            Some(Version::Deployed(current)) if *current == version => return Ok(()),
+            Some(Version::Deploying(started)) => return Err(format!("inspect the unfinished deployment of {started}").into()),
             Some(Version::Deployed(_)) | None => (),
         }
         claim.set(web.clone(), Some(Version::Deploying(version.clone()))).await?;
@@ -65,9 +64,11 @@ Use types that implement [`Address` and `Value`](records.rs) for the keys and va
 
 ## [02]-[CLAIMS]
 
-`claim.during(work)` releases the claim after the work, whatever its answer. When both fail, you get an `Unreleased` with both failures, which your error type takes through `From`, as `Box<dyn Error>` does. A failed release after work that succeeded is logged, as the values are written and the addresses are free once the lease ends. When you drop the future of `during`, the claim is dropped with it. Call `release` yourself for a claim that outlives one function.
+`partition.claim(scope, &holder).during(work)` claims, works and releases the claim, whatever the work answers. When work and release both fail, you get an `Unreleased` with both failures, which your error type takes through `From`, as `Box<dyn Error>` does. A failed release after work that succeeded is logged, as the values are written and the addresses are free once the lease ends. When you drop the future, the claim is dropped with it. For a claim that outlives one function, await `partition.claim(scope, &holder)` alone and call `release` yourself.
 
-Calling `claim` asks once. In contrast, `claim_until(scope, &holder, stop)` waits for the claims in its way until the future `stop` completes, then returns the last `StateFailure::Held`. Pass `sleep_until(deadline)`, or a future that also ends when your program is told to stop. Waiting programs get no order among themselves.
+Requests ask once. With `.until(stop)`, a request waits for the claims in its way until the future `stop` completes, then returns the last `StateFailure::Held`. Pass `sleep_until(deadline)`, or a future that also ends when your program is told to stop. Waiting programs get no order among themselves.
+
+Change values together in one step with `claim.update(|state| ..)`. The closure edits a snapshot of the claimed values with `set` and `retain`, or replaces it as a whole, and what differs afterwards is written at once. An address outside the claim refuses the whole change with `StateFailure::Conflict`. A closure that can fail goes to `try_update`, which then writes nothing.
 
 Claims conflict when they write the same address, or when one reads what another writes. `Scope::write(["web"]).reading(["db"])` keeps `db` as it is while you work. `inspect` reads everything without a claim, and `partition.read(&scope)` some addresses alone.
 
@@ -81,7 +82,7 @@ Claims conflict when they write the same address, or when one reads what another
 |  [02]   | Killed, or dropped unreleased | Ends at once  | Blocks others until `lease` has passed |
 |  [03]   | Computer asleep or offline    | Stays         | Next program can take it after `lease` |
 
-`lease` is 60 seconds by default, and a Tokio task renews it. Do not block the thread of a single-threaded runtime for that long, or another program takes the addresses while yours works. PostgreSQL gets leases too, although a session can hold an advisory lock. Such a lock ends with the connection, and a failover or a pooler would free every address while its holders go on working.
+`lease` is 60 seconds by default, and a Tokio task renews it. Time counts while a computer sleeps, so a claim has ended when its computer wakes after more than that. Do not block the thread of a single-threaded runtime for that long, or another program takes the addresses while yours works. PostgreSQL gets leases too, although a session can hold an advisory lock. Such a lock ends with the connection, and a failover or a pooler would free every address while its holders go on working.
 
 Give addresses up while your work goes on with `claim.narrow(scope)`. It keeps the addresses of a scope inside its present one and leaves the rest to others. What the claim wrote there before stays. From then on, `state()` shows the narrower scope alone. After an error, others may already have the addresses you gave up, or still see the old scope. Your claim then keeps to what both allow, and repeating the call settles it.
 
@@ -89,15 +90,15 @@ Give addresses up while your work goes on with `claim.narrow(scope)`. It keeps t
 
 `claim.ended().await` returns when a claim is lost, at the latest after a third of `lease`. Race long work against it.
 
-Without a claim, `partition.abandoned(&scope).await` returns once no live program writes into `scope`. Local files answer at once. Elsewhere, a killed program is recognized after its lease has stood still for its whole length. `claim.expiring(margin).await` tells a holder that cannot reach the store how much of its lease is left, and `partition.time()` reads the clock of the store.
+Without a claim, `partition.abandoned(&scope).await` returns once no live program writes into `scope`. Local files answer at once. Elsewhere, a killed program is recognized once its lease has passed. `claim.expiring(margin).await` tells a holder that cannot reach the store how much of its lease is left, and `partition.time()` reads the clock of the store.
 
 `take_over` ends conflicting claims that it saw when it first read the partition. It leaves later claims alone, even when the same program acquired them. Use it when you know the holder has stopped. A displaced holder gets `StateFailure::Ended` at its next write.
 
-Call `require_current` right before an effect you cannot repeat. `fence` serves clients that ask before each request, such as `Docker::fenced`. Keep the claim alive while the client works. Releasing or dropping the claim closes its fences immediately, even during a store read. If release stops partway through, retry `release` or drop the claim to stop renewing its lease.
+Call `require_current` right before an effect you cannot repeat. `fence()` serves clients that ask before each request, as in `docker.fenced(claim.fence())`, and `admit` asks once in the same way. Keep the claim alive while the client works. Releasing or dropping the claim closes its fences immediately, even during a store read. If release stops partway through, retry `release` or drop the claim to stop renewing its lease.
 
-`require_current` reports shared store read errors. A `fence` lets requests pass during a timeout or store error while the lease remains live. After expiry the holder must acquire a new claim. Requests already sent can finish after the lease ends.
+`require_current` reports shared store read errors. `admit` and a fence let requests pass during a timeout or store error while the lease remains live. After expiry the holder must acquire a new claim. Requests already sent can finish after the lease ends.
 
-Calls of `update` that change nothing write nothing and fail once the claim ends. Object field order does not affect equality. Array order does. Repeated calls to `reading` add dependencies to the scope.
+Updates that change nothing write nothing and fail once the claim ends. Object field order does not affect equality. Array order does. Repeated calls to `reading` add dependencies to the scope.
 
 Requests to PostgreSQL that lose their connection, as while a server restarts, are repeated for ten seconds. Each write carries the ID of the version it makes, so one that arrived without an answer is recognized and not taken for that of a rival.
 
@@ -105,7 +106,7 @@ After `StateFailure::Store`, the write may have reached the store. Repeating `se
 
 `StateFailure::kind` says in the words of `std::io::ErrorKind` what a failure asks of you. `ResourceBusy` can succeed later, `Interrupted` needs a new claim, and `PermissionDenied` another key or login. `io::Error::from(failure)` keeps that kind for a client that takes a fence, such as `Docker::fenced`.
 
-Call `partition.child(name)` for another partition below this one, with claims and values of its own. A new child inherits readers from its nearest sealed ancestor. `stored()` lists the direct children, and `location()` answers `None` for a partition nobody has used yet.
+Call `partition.child(name)` for another partition below this one, with claims and values of its own. A new child inherits readers from its nearest sealed ancestor. `children()` names the direct children, and `location()` answers `None` for a partition nobody has used yet.
 
 `partition.transfer(&destination, &holder, &[])` moves a partition with everything below it: children, documents and blobs. `partition.share(&readers, &holder, &[])` seals the same tree under new keys for the readers you pass. Neither asks for the types of the values.
 
@@ -127,6 +128,8 @@ Repeat an interrupted call with the same destination or readers. In row 01, it c
 
 - What you wrote without a key into a sealed tree stays plain text
 - `share`, or a key at the destination, seals all of a plain tree
+- Trees can return to a place they left. `transfer` then waits until `lease` has passed since they left, and logs how long
+- `transfer` waits because a program that fell asleep may still clear the place that the tree left
 - Everything below a partition is read as a record of this package. Keep objects of your own out of it
 
 `claim.reset()` consumes a claim on a whole partition, gives it a new location identity and removes its values and readers. The next writer can initialize the empty partition with a different key. Children have independent lifetimes.
@@ -161,7 +164,7 @@ Nothing leaves by itself. `retain_attached` keeps the blobs you pass and removes
 
 ## [04]-[DOCUMENTS]
 
-Use a document for one value that programs change together without holding it. It is a partition that keeps its value in its head, at `<partition>/documents/<name>/head`, so it needs no claim and keeps no log. `revise` reads the value, derives the next one and writes it, unless another program wrote first. It then derives again from the newer value.
+Use a document for one value that programs change together without holding it. It is a partition that keeps its value in its head, at `<partition>/documents/<name>/head`, so it needs no claim and keeps no log. `write` replaces the value. `revise` reads it, derives the next one and writes that, unless another program wrote first. It then derives again from the newer value.
 
 ```rust
 use std::collections::BTreeMap;
@@ -172,22 +175,20 @@ use zirbana_state::{Partition, StateFailure};
 
 pub async fn announce(partition: &Partition, machine: &str, address: &str) -> Result<usize, StateFailure> {
     let machines = partition.document::<BTreeMap<String, String>>("machines");
-    machines
-        .revise(|known| {
-            let known = known.unwrap_or_default().into_iter().chain([(machine.to_owned(), address.to_owned())]).collect::<BTreeMap<_, _>>();
-            let count = known.len();
-            Ok((known, count))
-        })
-        .await
+    let announcing = machines.revise(|known| {
+        let known = known.unwrap_or_default().into_iter().chain([(machine.to_owned(), address.to_owned())]).collect::<BTreeMap<_, _>>();
+        let count = known.len();
+        (known, count)
+    });
+    announcing.await
 }
 
 pub async fn follow(partition: &Partition, react: impl AsyncFn(Option<BTreeMap<String, String>>) -> Result<(), StateFailure>) -> Result<(), StateFailure> {
-    let machines = partition.document("machines");
-    machines.changes(Duration::from_secs(10)).try_for_each(async |()| react(machines.read().await?).await).await
+    partition.document("machines").changes(Duration::from_secs(10)).try_for_each(async |machines| react(machines).await).await
 }
 ```
 
-- Let the closure decide and start nothing, as it can run again. Its second value is the result of `revise`
+- Let the closure decide and start nothing, as it can run again. Its second value is the result of `revise`. One that can fail goes to `try_revise`
 - Nothing is written when the value stays the same
 - After a lost reply, a revision counts once, also when another program wrote right behind it. After more than one such write, it can run again
 - Record an operation ID with a change that counts or appends, so that the closure recognizes it
@@ -195,9 +196,9 @@ pub async fn follow(partition: &Partition, react: impl AsyncFn(Option<BTreeMap<S
 - If the removing program dies halfway, the value is gone. The next write or removal goes on once `lease` has passed
 - `read_dated` adds the time at which the store received the value, by its own clock
 - With a key, the first write seals the document for the readers of the partition around it. `share` replaces them for this document alone
-- `changes` yields at once, so read after its first item, and then once for each new version it sees. Versions between questions count as one
+- `changes` yields the value at once, `None` where nobody has given one, and then each new value it sees. Versions between questions count as one
 - After an error, `changes` goes on with the next question
-- `partition.documents()` lists the documents of a partition and reads none of them. `stored()` leaves documents out
+- `partition.documents()` lists the documents of a partition and reads none of them. `children()` leaves documents out
 - `documents()` can name one that nobody has given a value yet, or whose removal was interrupted, so remove that one again
 - Give large values, or values that few programs read, documents of their own. Neither a first revision nor a claim reads the documents beside it
 - PostgreSQL and local files tell of a write at once. All stores are asked again after the interval you state

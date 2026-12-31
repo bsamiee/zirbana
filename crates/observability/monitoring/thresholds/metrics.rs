@@ -82,8 +82,7 @@ impl MetricRule {
         let Self { rule, metric: name, origin, reading, except } = self;
         let (lookback, condition) = match (rule.condition, reading) {
             (Threshold::Absent { held }, _) => (held, rule.condition),
-            (Threshold::Limit(Limit { held, fresh_for, .. }), Reading::Value) => (held.saturating_add(fresh_for), rule.condition),
-            (Threshold::Limit(Limit { held, fresh_for, .. }), Reading::Rate) => (held.saturating_add(fresh_for.saturating_mul(2)), rule.condition),
+            (Threshold::Limit(Limit { held, fresh_for, .. }), Reading::Value | Reading::Rate) => (held.saturating_add(fresh_for.saturating_mul(2)), rule.condition),
             (Threshold::Limit(limit), Reading::Increase) => (limit.held.saturating_add(limit.fresh_for), Threshold::Limit(Limit { held: Duration::ZERO, ..limit })),
         };
         let known = known.iter().filter(|series| series.rule == rule.name);

@@ -168,8 +168,7 @@ async fn a_batch_that_expires_while_it_is_sent_ends_its_delivery() -> Result<(),
 #[tokio::test]
 async fn an_answer_to_a_sender_whose_batch_another_took_over_changes_nothing() -> Result<(), Failure> {
     let (_folder, store) = temporary_store()?;
-    let subscription = Subscription::History { endpoint: "http://history.internal:4318".to_owned(), position: 0 };
-    store.subscribe(&BTreeMap::from([("history".to_owned(), subscription)]), at(9)).await?;
+    store.subscribe([("history".to_owned(), Subscription::History("http://history.internal:4318".parse()?))], [], at(9)).await?;
     store.record(&note("first"), at(9), None, &["history"]).await?;
     let turns = Arc::new(Barrier::new(2));
     let answer = async |State(turns): State<Arc<Barrier>>| {
@@ -272,9 +271,8 @@ async fn a_delivery_cut_at_any_request_loses_no_batch(#[values(Fault::LostReques
         store.deliver(&whole, "collector", at(10) + LATER).await?;
         assert_eq!(store.deliver(&whole, "collector", at(10) + LATER).await?.accepted, 0, "a settled batch is not sent again");
         let held = collected.read(&everything(BatchFilter::default()), Timestamp::now()).await?.records;
-        let mut arrived = held.iter().rev().map(|stored| format!("{:?}", stored.batch)).collect::<Vec<_>>();
-        arrived.dedup();
-        assert_eq!(arrived, sent.map(|batch| format!("{batch:?}")), "batches in the order they were owed after {ended:?}");
+        let arrived = held.iter().rev().map(|stored| format!("{:?}", stored.batch)).collect::<Vec<_>>();
+        assert_eq!(arrived, sent.map(|batch| format!("{batch:?}")), "each batch once, in the order they were owed, after {ended:?}");
         Ok(())
     });
     cut.await.map_err(|broken| broken.to_string())?;

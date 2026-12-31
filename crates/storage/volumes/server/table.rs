@@ -32,54 +32,51 @@ impl Entry {
         })
     }
 
-    fn is_for(&self, row: &Row<'_>) -> bool { self.directory == row.directory && self.client.as_ref() == Ok(&row.client) }
+    fn is_for(&self, row: &Row<'_>) -> bool { self.directory == row.path && self.client.as_ref() == Ok(&row.client) }
 
     fn is(&self, row: &Row<'_>) -> bool { self.is_for(row) && self.rights == row.rights() }
 
     fn reaches(&self, path: &Path, Directory { disk, .. }: &Directory) -> bool { overlap(&self.directory, path) && (self.crosses_mounts || self.directory.starts_with(&disk.mount)) }
 }
 
-pub(super) struct Table {
+pub(crate) struct Table {
     entries: Vec<Entry>,
     messages: String,
 }
 
 impl Table {
-    pub(super) async fn read(root: &Machine) -> Result<Self, MachineError> {
-        let table = root.read(Path::new("/var/lib/nfs/etab")).await?.unwrap_or_default();
+    pub(crate) async fn read(root: &Machine) -> Result<Self, MachineError> {
+        let table = root.read("/var/lib/nfs/etab").await?.unwrap_or_default();
         let lines = table.split(|byte| *byte == b'\n').filter(|line| !line.is_empty());
         let entries = lines.map(|line| Entry::parse(line).ok_or_else(|| root.malformed("table of its NFS exports", None))).collect::<Result<_, _>>()?;
         Ok(Self { entries, messages: String::new() })
     }
+
+    pub(crate) fn serves(&self, path: &Path) -> bool { self.entries.iter().any(|entry| path.starts_with(&entry.directory)) }
 
     pub(super) async fn refresh(root: &Machine) -> Result<Self, MachineError> {
         let output = root.run(shell("! command -v exportfs >/dev/null || exec exportfs -r")).await?;
         Ok(Self { messages: String::from_utf8_lossy(output.stderr.trim_ascii()).into_owned(), ..Self::read(root).await? })
     }
 
-    pub(super) fn missing<'record>(&self, record: &'record Record, mut is_asked: impl FnMut(&Path) -> bool) -> Option<Row<'record>> {
-        record.rows().filter(|row| is_asked(row.directory)).find(|row| !self.entries.iter().any(|entry| entry.is(row)))
+    pub(super) fn difference(&self, record: &Record, former: Option<&Record>, is_own: impl Fn(&Directory) -> bool) -> Option<ServerError> {
+        self.surplus(record, former, &is_own).or_else(|| self.missing(record, is_own))
     }
 
-    pub(super) fn require_open(&self, record: &Record, is_asked: impl FnMut(&Path) -> bool) -> Result<(), ServerError> {
-        let closed = |row: Row<'_>| ServerError::Closed { directory: row.directory.to_owned(), client: row.client, messages: self.messages.clone() };
-        self.missing(record, is_asked).map_or(Ok(()), |row| Err(closed(row)))
+    pub(super) fn missing(&self, record: &Record, is_own: impl Fn(&Directory) -> bool) -> Option<ServerError> {
+        let missing = record.rows().filter(|row| is_own(row.directory)).find(|row| !self.entries.iter().any(|entry| entry.is(row)))?;
+        Some(ServerError::Closed { directory: missing.path.to_owned(), client: missing.client, messages: self.messages.clone() })
     }
 
-    pub(super) fn require_withdrawn(&self, former: &Record, next: &Record) -> Result<(), ServerError> {
-        let exported = next.rows().map(|row| (row.directory, row.client)).collect::<BTreeSet<_>>();
-        let remaining = former.rows().filter(|row| !exported.contains(&(row.directory, row.client))).find(|row| self.entries.iter().any(|entry| entry.is_for(row)));
-        remaining.map_or(Ok(()), |Row { directory, client, .. }| Err(self.open(directory, directory, client.to_string())))
-    }
-
-    pub(super) fn require_closed<'path>(&self, record: &Record, directories: impl IntoIterator<Item = (&'path PathBuf, &'path Directory)>) -> Result<(), ServerError> {
-        let undeclared = self.entries.iter().filter(|entry| !record.rows().any(|row| entry.is(&row))).collect::<Vec<_>>();
-        let open = directories.into_iter().find_map(|(path, directory)| Some((path, *undeclared.iter().find(|entry| entry.reaches(path, directory))?)));
-        open.map_or(Ok(()), |(path, Entry { directory, client, .. })| Err(self.open(path, directory, client.as_ref().map_or_else(Clone::clone, IpAddr::to_string))))
-    }
-
-    fn open(&self, directory: &Path, export: &Path, client: String) -> ServerError {
-        ServerError::Open { directory: directory.to_owned(), export: export.to_owned(), client, messages: self.messages.clone() }
+    pub(super) fn surplus(&self, record: &Record, former: Option<&Record>, is_own: impl Fn(&Directory) -> bool) -> Option<ServerError> {
+        let rows = record.rows().collect::<Vec<_>>();
+        let withdrawn = former.into_iter().flat_map(Record::rows).filter(|row| is_own(row.directory)).collect::<Vec<_>>();
+        self.entries.iter().filter(|entry| !rows.iter().any(|row| entry.is(row))).find_map(|entry| {
+            let reached = record.directories.iter().find(|(path, directory)| is_own(directory) && entry.reaches(path, directory)).map(|(path, _)| path.as_path());
+            let directory = reached.or_else(|| withdrawn.iter().find(|row| entry.is_for(row)).map(|row| row.path))?.to_owned();
+            let client = entry.client.as_ref().map_or_else(Clone::clone, IpAddr::to_string);
+            Some(ServerError::Open { directory, export: entry.directory.clone(), client, messages: self.messages.clone() })
+        })
     }
 }
 

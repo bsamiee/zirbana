@@ -1,20 +1,19 @@
 use core::future::ready;
-use std::collections::BTreeSet;
 
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use object_store::path::Path;
 use uuid::Uuid;
 
+use crate::claim::Attempt;
 use crate::encryption::{Readers, Seal};
 use crate::errors::StateFailure;
-use crate::head::{Active, ClaimRecord, Head, Stage};
-use crate::lease::{Fence, LeaseGuard};
+use crate::head::{ClaimRecord, Head, Stage};
+use crate::lease::{Fence, LeaseGuard, Term};
 use crate::object::Revision;
-use crate::partition::Partition;
+use crate::partition::{ATTACHMENTS, HEAD, OBJECTS, Partition};
 use crate::records::Fingerprint;
 use crate::scope::{Holder, Scope};
-use crate::store::write_confirmed;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -22,14 +21,13 @@ const MAX_CONCURRENT_COPIES: usize = 8;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-struct Tree {
-    guard: LeaseGuard,
-    root: Place,
-    places: Vec<Place>,
+struct Tree<'claim> {
+    guard: &'claim LeaseGuard,
+    places: Vec<Partition>,
     is_plain: bool,
 }
 
-struct Passage<'transfer> {
+struct Move<'transfer> {
     from: &'transfer Partition,
     to: &'transfer Partition,
     holder: &'transfer Holder,
@@ -39,130 +37,120 @@ struct Passage<'transfer> {
     fence: Option<&'transfer Fence>,
 }
 
-impl Passage<'_> {
-    fn readers(&self, was_sealed: bool) -> Option<Readers> { self.readers.clone().filter(|_| was_sealed || self.is_plain) }
-
-    fn arrival(&self, place: &Partition) -> Partition { self.to.beside(place, self.from) }
+impl Move<'_> {
+    fn arrival(&self, place: &Partition) -> Partition { self.to.at(self.to.relocated(&place.root, self.from)) }
 
     async fn confirm(&self) -> Result<(), StateFailure> {
         match self.fence {
             Some(fence) => fence.require_open(),
-            None => self.to.read_head().await?.is_some_and(|head| !head.is_moved() && head.lineage.last() == Some(&self.attempt)).ok_or_else(|| self.to.ended()),
+            None => self.to.read_head().await?.is_some_and(|root| !root.is_moved() && self.is_ours(&root)).ok_or_else(|| self.to.ended()),
         }
     }
-}
 
-// --- [PLACES]
+    fn is_ours(&self, root: &Head) -> bool { root.lineage.last() == Some(&self.attempt) }
 
-struct Place {
-    partition: Partition,
-    keys: Vec<Path>,
-}
-
-impl Place {
-    async fn is_empty(&self, head: &Head<Active>, passage: &Passage<'_>) -> Result<bool, StateFailure> {
-        let holds_blobs = !self.partition.attached(&self.keys).is_empty();
-        Ok(!holds_blobs && self.partition.root != passage.from.root && self.partition.is_vacant(head).await?)
+    async fn has_left(&self, place: &Partition, head: &Head) -> Result<bool, StateFailure> {
+        Ok(place.root != self.from.root && place.list(&[ATTACHMENTS]).await?.is_empty() && place.is_vacant(head).await?)
     }
 
-    async fn copy(&self, passage: &Passage<'_>) -> Result<(), StateFailure> {
-        while let Some(head) = self.partition.read_head().await?.filter(|head| !head.is_moved()) {
-            let head = self.partition.active(head)?;
-            if self.is_empty(&head, passage).await? || self.carry(&head, passage).await? {
+    // --- [ARRIVAL]
+
+    async fn copy(&self, place: &Partition) -> Result<(), StateFailure> {
+        while let Some(head) = place.staying().await? {
+            if self.has_left(place, &head).await? || self.carry(place, &head).await? {
                 break;
             }
         }
         Ok(())
     }
 
-    async fn carry(&self, head: &Head<Active>, passage: &Passage<'_>) -> Result<bool, StateFailure> {
-        let (from, to) = (&self.partition, passage.arrival(&self.partition));
-        let (of, lineage, is_root) = (Fingerprint::of(head)?, head.relocated(passage.attempt), from.root == passage.from.root);
-        let carrying = to.change(async |found: Option<&Head>| {
-            let Some(found) = found else { return Ok(Revision::Continue(Head::new().into())) };
+    async fn carry(&self, place: &Partition, head: &Head) -> Result<bool, StateFailure> {
+        let (to, is_root) = (self.arrival(place), place.root == self.from.root);
+        let (of, lineage) = (Fingerprint::of(head)?, head.relocated(self.attempt));
+        let carrying = to.change(async |found: Option<Head>| {
+            let Some(found) = found else { return Ok(Revision::Continue(Head::new())) };
             let is_free = match &found.stage {
                 Stage::Arriving { of: copied, .. } if found.lineage == lineage && *copied == of => return Ok(Revision::Keep(true)),
-                Stage::Arriving { .. } => !is_root || found.lineage.last().is_some_and(|attempt| head.stage.departures.contains(attempt)),
+                Stage::Arriving { .. } => !is_root || found.lineage.last().is_some_and(|attempt| head.departures.contains(attempt)),
                 Stage::Moved { .. } => !is_root || head.lineage.starts_with(&found.lineage),
-                Stage::Active(_) | Stage::Removed { .. } => !(is_root && found.lineage.starts_with(&head.lineage)) && to.is_spent(found).await?,
+                Stage::Active | Stage::Removed => !(is_root && found.lineage.starts_with(&head.lineage)) && to.is_vacant(&found).await?,
             };
-            is_free.ok_or_else(|| to.active(found.clone()).err().unwrap_or_else(|| occupied(&to)))?;
-            let seal = Seal::create(passage.readers(head.vault.is_some()))?;
-            let Some(Active { contents, .. }) = from.fold(head, Vec::new(), &to, &seal).await? else { return Ok(Revision::Keep(false)) };
-            self.carry_attached(&to).await?;
-            if from.read_head().await? != Some(head.clone().into()) {
+            is_free.ok_or_else(|| to.require_active(&found).err().unwrap_or_else(|| occupied(&to)))?;
+            if found.clearing.is_some() {
+                return Ok(Revision::Continue(Head { clearing: None, ..found }));
+            }
+            let seal = Seal::create(self.readers.clone().filter(|_| head.vault.is_some() || self.is_plain))?;
+            let Some(Head { vault, contents, .. }) = place.fold(head, Vec::new(), &to, &seal).await? else { return Ok(Revision::Keep(false)) };
+            place.copy_blobs(&to).await?;
+            if place.read_head().await?.as_ref() != Some(head) {
                 return Ok(Revision::Keep(false));
             }
-            passage.confirm().await?;
-            let stage = Stage::Arriving { from: from.to_string(), holder: passage.holder.clone(), of, contents };
-            Ok::<_, StateFailure>(Revision::Replace(Head { lineage: lineage.clone(), vault: seal.vault().cloned(), stage }, true))
+            self.confirm().await?;
+            let stage = Stage::Arriving { from: place.to_string(), holder: self.holder.clone(), of };
+            Ok::<_, StateFailure>(Revision::Replace(Head { lineage: lineage.clone(), vault, contents, stage, .. }, true))
         });
         Box::pin(carrying).await
     }
 
-    async fn carry_attached(&self, to: &Partition) -> Result<(), StateFailure> {
-        let from = &self.partition;
-        let attached = from.attached(&self.keys);
-        if attached.is_empty() {
-            return Ok(());
-        }
-        let arrived = to.attached(&to.list_attached().await?);
-        each(&attached - &arrived, async |name| {
-            let [source, target] = [from, to].map(|place| place.root.parts().chain(name.parts()).collect::<Path>());
-            let stored = from.store.read(&source).await?.ok_or_else(|| StateFailure::altered(format_args!("`{source}` of {}", from.store)))?;
-            write_confirmed(&*to.store, &target, None, &stored.bytes).await?.map(drop).ok_or_else(|| StateFailure::conflict(&target, "already holds other contents"))
-        })
-        .await
-    }
+    // --- [DEPARTURE]
 
-    async fn leave(&self, passage: &Passage<'_>) -> Result<Option<Vec<Uuid>>, StateFailure> {
-        let (from, to) = (&self.partition, passage.arrival(&self.partition));
-        let leaving = from.change(async |head: Option<&Head>| {
+    async fn leave(&self, place: &Partition) -> Result<Option<(Vec<Uuid>, Term)>, StateFailure> {
+        let leaving = place.change(async |head: Option<Head>| {
             let Some(head) = head else { return Ok(Revision::Keep(None)) };
-            let next = if head.is_moved() {
-                head.clone()
+            let head = if head.is_moved() {
+                head
             } else {
-                let active = passage.fence.map_or_else(|| from.active(head.clone()), |fence| fence.held(Some(head)))?;
-                if self.is_empty(&active, passage).await? {
+                let head = match self.fence {
+                    Some(fence) => fence.held(Some(head))?,
+                    None => place.require_active(&head).map(|()| head)?,
+                };
+                if self.has_left(place, &head).await? {
                     return Ok(Revision::Keep(None));
                 }
-                if !self.carry(&active, passage).await? {
+                if !self.carry(place, &head).await? {
                     return Ok(Revision::Outdated);
                 }
-                active.moved(passage.attempt, to.to_string())
+                Head { lineage: head.relocated(self.attempt), vault: head.vault, stage: Stage::Moved { to: self.arrival(place).to_string() }, .. }
             };
-            passage.confirm().await?;
-            let lineage = next.lineage.clone();
-            Ok::<_, StateFailure>(Revision::Replace(next, Some(lineage)))
+            self.confirm().await?;
+            let ((term, clearing), lineage) = (place.clearing(), head.lineage.clone());
+            Ok::<_, StateFailure>(Revision::Replace(Head { clearing, ..head }, Some((lineage, term))))
         });
         Box::pin(leaving).await
     }
 
-    async fn settle(&self, passage: &Passage<'_>) -> Result<(), StateFailure> {
-        let (from, to) = (&self.partition, passage.arrival(&self.partition));
+    async fn settle(&self, place: &Partition) -> Result<(), StateFailure> {
+        let to = self.arrival(place);
         loop {
-            if let Some(lineage) = self.leave(passage).await? {
-                if to.read_head().await?.is_some_and(|head| head.lineage == lineage) {
-                    from.remove_all(self.keys.iter().cloned()).await?;
-                    to.activate(&lineage).await?;
+            let left = place.list(&OBJECTS).await?;
+            if let Some((lineage, term)) = self.leave(place).await? {
+                let clearing = async {
+                    if to.read_head().await?.is_some_and(|head| head.lineage == lineage) {
+                        place.remove_all(left).await?;
+                        to.activate(&lineage).await?;
+                    }
+                    Ok(())
+                };
+                match term.during(clearing).await {
+                    Some(cleared) => break cleared,
+                    None => continue,
                 }
-                break Ok(());
             }
             let clearing = to.erase(async |found: &Head| {
-                let is_vacated = match from.read_head().await? {
-                    Some(head) => from.is_spent(&head).await?,
+                let is_vacated = match place.read_head().await? {
+                    Some(head) => place.is_vacant(&head).await?,
                     None => true,
                 };
-                let is_awaited = passage.to.read_head().await?.is_some_and(|root| root.lineage.last() == Some(&passage.attempt) && matches!(root.stage, Stage::Arriving { .. }));
-                Ok(is_vacated && is_awaited && !matches!(&found.stage, Stage::Active(stage) if !stage.is_blank()))
+                let is_awaited = self.to.read_head().await?.is_some_and(|root| self.is_ours(&root) && matches!(root.stage, Stage::Arriving { .. }));
+                Ok(is_vacated && is_awaited && (found.is_blank() || !matches!(found.stage, Stage::Active)))
             });
             Box::pin(clearing).await?;
-            let leaving = from.erase(async |head: &Head| {
-                passage.confirm().await?;
-                from.is_spent(head).await
+            let leaving = place.erase(async |head: &Head| {
+                self.confirm().await?;
+                place.is_vacant(head).await
             });
             if Box::pin(leaving).await? {
-                break from.remove_all(self.keys.iter().cloned()).await;
+                break Ok(());
             }
         }
     }
@@ -175,171 +163,129 @@ impl Partition {
 
     pub async fn share(&self, readers: &Readers, holder: &Holder, displaced: &[Self]) -> Result<(), StateFailure> {
         self.require_reader(readers)?;
-        let Tree { guard, places, is_plain, .. } = Box::pin(self.claim_tree(holder, displaced)).await?;
-        let sharing = async {
-            each(places, async |Place { partition, .. }| partition.reseal(readers, is_plain, Some(&guard)).await).await?;
-            self.reseal(readers, true, Some(&guard)).await
-        };
-        let shared = Box::pin(sharing).await;
-        guard.finish(shared).await
+        let sharing = self.with_tree(holder, displaced, async |Tree { guard, places, is_plain }| {
+            each(places, async |place| place.reseal(readers, is_plain, Some(guard)).await).await?;
+            self.reseal(readers, true, Some(guard)).await
+        });
+        Box::pin(sharing).await
     }
 
     pub(crate) async fn reseal(&self, readers: &Readers, seals_plain: bool, fence: Option<&Fence>) -> Result<(), StateFailure> {
-        let resealing = self.change(async |head: Option<&Head>| {
-            let Some(head) = head.filter(|head| !head.is_moved()) else { return Ok(Revision::Keep(Active::default())) };
-            let head = self.active(head.clone())?;
-            if head.vault.is_none() && !seals_plain {
-                return Ok(Revision::Replace(head.into(), Active::default()));
-            }
-            let claim = fence.map(|fence| fence.claim);
-            let late = head.stage.claims.iter().filter(|record| !record.ended && Some(record.id) != claim).map(|record| record.id).collect::<BTreeSet<_>>();
-            self.close_logs(&late).await?;
-            let seal = Seal::create(Some(readers.clone()))?;
-            let Some(head) = self.compacted(head.ending(&late), Vec::new(), &seal).await? else { return Ok(Revision::Outdated) };
+        let (clock, claim) = (self.clock(), fence.map(|fence| fence.claim));
+        let resealing = self.change(async |head: Option<Head>| {
+            let Some(head) = self.active(head.filter(|head| !head.is_moved()))? else { return Ok(Revision::Keep(Vec::new())) };
             fence.map_or(Ok(()), Fence::require_open)?;
-            let next = claim.into_iter().fold(head, Head::without);
-            Ok::<_, StateFailure>(Revision::Replace(next.clone().into(), next.stage))
+            let seal = Seal::create((seals_plain || head.vault.is_some()).then(|| readers.clone()))?;
+            let late = head.claims.iter().map(|record| record.id).filter(|&id| Some(id) != claim).collect();
+            self.close_logs(&late).await?;
+            let former = head.ending(&late);
+            self.succeed(&former, claim.into_iter().fold(former.clone(), Head::without), Vec::new(), &seal, &clock).await
         });
-        let stage = Box::pin(resealing).await?;
-        self.sweep(stage, fence).await;
+        let unused = Box::pin(resealing).await?;
+        drop(self.remove_all(unused).await);
         Ok(())
     }
 
     // --- [MOVES]
 
     pub async fn transfer(&self, to: &Self, holder: &Holder, displaced: &[Self]) -> Result<(), StateFailure> {
-        match Box::pin(self.claim_tree(holder, displaced)).await {
-            Err(StateFailure::Moved { .. }) => (),
-            tree => {
-                let tree = tree?;
-                let departed = Box::pin(self.depart(to, holder, &tree)).await;
-                if departed.is_err() {
-                    return tree.guard.finish(departed).await;
-                }
-            }
-        }
-        Box::pin(self.settle(to, holder)).await
+        let departed = Box::pin(self.with_tree(holder, displaced, async |tree| self.depart(to, holder, tree).await)).await;
+        let Some(Head { lineage, vault, stage: Stage::Moved { to: place }, .. }) = self.read_head().await? else { return departed };
+        let arrived = to.read_head().await?.filter(|head| head.lineage == lineage).ok_or_else(|| StateFailure::Moved { partition: self.name(), to: place })?;
+        let Stage::Arriving { .. } = arrived.stage else { return to.require_active(&arrived) };
+        let attempt = lineage.last().copied().ok_or_else(|| self.ended())?;
+        let moving = Move { from: self, to, holder, attempt, readers: arrived.vault.and_then(|vault| vault.readers), is_plain: vault.is_none(), fence: None };
+        let (here, there) = tokio::join!(self.places(), to.places());
+        let places = here?.into_iter().chain(there?.into_iter().map(|place| self.at(self.relocated(&place.root, to)))).unique_by(|place| place.root.clone());
+        each(places, async |place| moving.settle(&place).await).await?;
+        moving.settle(self).await
     }
 
-    async fn depart(&self, to: &Self, holder: &Holder, Tree { guard, root, places, is_plain }: &Tree) -> Result<(), StateFailure> {
-        let arrival = match Box::pin(to.claim_tree(holder, &[])).await {
-            Err(StateFailure::Arriving { .. } | StateFailure::Moved { .. }) => to.ancestors().await.map(|_| None)?,
-            tree => Some(tree?.guard),
-        };
-        let arriving = async {
-            let recording = self.change(async |head: Option<&Head>| Ok::<_, StateFailure>(Revision::Replace(guard.held(head)?.departing(guard.claim).into(), ())));
+    async fn depart(&self, to: &Self, holder: &Holder, Tree { guard, places, is_plain }: Tree<'_>) -> Result<(), StateFailure> {
+        let arriving = async || {
+            let recording = self.change(async |head: Option<Head>| {
+                let head = guard.held(head)?;
+                Ok::<_, StateFailure>(Revision::Replace(Head { departures: [head.departures, vec![guard.claim]].concat(), ..head }, ()))
+            });
             recording.await?;
             let is_arriving = to.read_head().await?.is_some_and(|head| matches!(head.stage, Stage::Arriving { .. }));
-            let within = if is_arriving { Vec::new() } else { to.places().await?.1 };
-            let yielding = stream::iter(within).map(async |Place { partition, .. }| partition.yields().await).buffer_unordered(MAX_CONCURRENT_COPIES);
+            let within = if is_arriving { Vec::new() } else { to.places().await? };
+            let yielding = stream::iter(within).map(async |place| place.yields().await).buffer_unordered(MAX_CONCURRENT_COPIES);
             yielding.try_all(ready).await?.ok_or_else(|| occupied(to))?;
-            let known = [if *is_plain { None } else { self.readers().await? }, to.readers().await?];
+            let known = [if is_plain { None } else { self.readers().await? }, to.readers().await?];
             let readers = to.key.as_deref().map(|key| known.into_iter().flatten().find(|readers| readers.shares(key)).unwrap_or_else(|| key.readers().clone()));
-            let passage = Passage { from: self, to, holder, attempt: guard.claim, readers, is_plain: *is_plain, fence: Some(guard) };
-            root.copy(&passage).await?;
-            Ok::<_, StateFailure>(passage)
+            let moving = Move { from: self, to, holder, attempt: guard.claim, readers, is_plain, fence: Some(guard) };
+            moving.copy(self).await.map(|()| moving)
         };
-        let arrived = arriving.await;
-        let passage = match &arrival {
-            Some(guard) => guard.finish(arrived).await?,
-            None => arrived?,
+        let moving = match Box::pin(to.with_tree(holder, &[], async |_| arriving().await)).await {
+            Err(StateFailure::Arriving { .. } | StateFailure::Moved { .. }) => {
+                to.ancestors().await?;
+                Box::pin(arriving()).await?
+            }
+            arrived => arrived?,
         };
-        each(places, async |place| place.copy(&passage).await).await?;
-        root.leave(&passage).await.map(drop)
-    }
-
-    async fn settle(&self, to: &Self, holder: &Holder) -> Result<(), StateFailure> {
-        let Some(Head { lineage, vault, stage: Stage::Moved { to: place } }) = self.read_head().await? else { return Err(self.ended()) };
-        let arrived = to.read_head().await?.filter(|head| head.lineage == lineage).ok_or_else(|| StateFailure::Moved { partition: self.name(), to: place })?;
-        let Stage::Arriving { .. } = arrived.stage else { return to.active(arrived).map(drop) };
-        let attempt = lineage.last().copied().ok_or_else(|| self.ended())?;
-        let passage = Passage { from: self, to, holder, attempt, readers: arrived.vault.map(|vault| vault.readers), is_plain: vault.is_none(), fence: None };
-        let (root, places) = self.places().await?;
-        let here = places.iter().map(|place| place.partition.root.clone()).collect::<BTreeSet<_>>();
-        let arrived = to.places().await?.1.into_iter().map(|place| Place { partition: self.beside(&place.partition, to), keys: Vec::new() });
-        each(places.into_iter().chain(arrived.filter(|place| !here.contains(&place.partition.root))), async |place| place.settle(&passage).await).await?;
-        root.settle(&passage).await
+        each(places, async |place| moving.copy(&place).await).await?;
+        moving.leave(self).await.map(drop)
     }
 
     async fn yields(&self) -> Result<bool, StateFailure> {
-        let yielding = self.change(async |head: Option<&Head>| {
+        let yielding = self.change(async |head: Option<Head>| {
             let Some(head) = head.filter(|head| !head.is_moved()) else { return Ok(Revision::Keep(true)) };
-            let is_spent = self.is_spent(head).await?;
-            Ok::<_, StateFailure>(if is_spent { Revision::Replace(head.clone(), true) } else { Revision::Keep(false) })
+            Ok::<_, StateFailure>(if self.is_vacant(&head).await? { Revision::Replace(head, true) } else { Revision::Keep(false) })
         });
         yielding.await
     }
 
-    async fn is_spent(&self, head: &Head) -> Result<bool, StateFailure> { Ok(!head.is_moved() && self.is_vacant(&self.active(head.clone())?).await?) }
-
     async fn activate(&self, lineage: &[Uuid]) -> Result<(), StateFailure> {
-        let activating = self.change(async |head: Option<&Head>| {
+        let activating = self.change(async |head: Option<Head>| {
             Ok::<_, StateFailure>(match head {
-                Some(Head { lineage: arrived, vault, stage: Stage::Arriving { contents, .. } }) if arrived == lineage => {
-                    let stage = Active { contents: contents.clone(), ..Active::default() };
-                    Revision::Replace(Head { lineage: arrived.clone(), vault: vault.clone(), stage }.into(), ())
-                }
+                Some(head) if head.lineage == lineage && matches!(head.stage, Stage::Arriving { .. }) => Revision::Replace(Head { stage: Stage::Active, ..head }, ()),
                 Some(_) | None => Revision::Keep(()),
             })
         });
         activating.await
     }
 
-    // --- [PLACES]
-
-    fn beside(&self, place: &Self, root: &Self) -> Self { self.at(self.root.parts().chain(place.root.prefix_match(&root.root).into_iter().flatten()).collect()) }
-
-    async fn places(&self) -> Result<(Place, Vec<Place>), StateFailure> {
-        let listed = self.store.list(&self.root).await?;
-        let mut keys = listed.into_iter().filter_map(|key| Some((self.home(&key)?, key))).into_group_map();
-        let root = Place { partition: self.clone(), keys: keys.remove(&self.root).unwrap_or_default() };
-        let places = keys.into_iter().map(|(root, keys)| Place { partition: self.at(root), keys }).filter(|place| place.keys.contains(place.partition.head().path()));
-        let without_head = |place: Place| {
-            let head = place.partition.head();
-            Place { keys: place.keys.into_iter().filter(|key| key != head.path()).collect(), ..place }
-        };
-        Ok((without_head(root), places.map(without_head).collect()))
+    async fn copy_blobs(&self, to: &Self) -> Result<(), StateFailure> {
+        let (sources, arrived) = tokio::join!(self.list(&[ATTACHMENTS]), to.list(&[ATTACHMENTS]));
+        let arrived = arrived?;
+        let missing = sources?.into_iter().map(|source| (to.relocated(&source, self), source)).filter(|(target, _)| !arrived.contains(target));
+        let copying = each(missing, async |(target, source)| {
+            let stored = self.store.read(&source).await?.ok_or_else(|| self.altered(&source))?;
+            to.store.write_confirmed(&target, None, &stored.bytes).await?.map(drop).ok_or_else(|| StateFailure::conflict(&target, "already holds other contents"))
+        });
+        copying.await
     }
 
-    fn attached(&self, keys: &[Path]) -> BTreeSet<Path> {
-        keys.iter().filter(|key| key.prefix_matches(&self.attachments())).filter_map(|key| key.prefix_match(&self.root).map(Iterator::collect)).collect()
+    // --- [PLACES]
+
+    fn relocated(&self, key: &Path, from: &Self) -> Path { self.root.parts().chain(key.prefix_match(&from.root).into_iter().flatten()).collect() }
+
+    async fn places(&self) -> Result<Vec<Self>, StateFailure> {
+        let heads = self.store.list(&self.root).await?.into_iter().filter(|key| key.filename() == Some(HEAD));
+        Ok(heads.filter_map(|key| key.parent()).filter(|root| *root != self.root).map(|root| self.at(root)).collect())
     }
 
     // --- [CLAIMS]
 
-    async fn claim_tree(&self, holder: &Holder, displaced: &[Self]) -> Result<Tree, StateFailure> {
-        let (record, displaces) = (ClaimRecord::new(holder, Scope::everything(), true), |place: &Self| displaced.iter().any(|partition| partition.root == place.root));
-        let guard = self.acquire_lease(record.id).await?;
-        let entering = self.enter(&record, &guard, displaces(self), async |head| {
-            let (root, places) = self.places().await?;
-            let partitions = places.iter().map(|place| &place.partition).filter(|partition| !partition.is_document());
-            let judging = stream::iter(partitions).map(async |partition| {
-                let Some(head) = partition.read_head().await?.filter(|head| !head.is_moved()) else { return Ok(None) };
-                let rivals = partition.rivals_to_end(&partition.active(head)?.stage, &record.scope, &guard, displaces(partition)).await?;
-                Ok::<_, StateFailure>((!rivals.is_empty()).then_some((partition, rivals)))
+    async fn with_tree<T>(&self, holder: &Holder, displaced: &[Self], work: impl AsyncFnOnce(Tree<'_>) -> Result<T, StateFailure>) -> Result<T, StateFailure> {
+        let everything = Scope::everything();
+        let record = |id: Uuid| ClaimRecord { id, holder: holder.clone(), scope: everything.clone(), covers_children: true, .. };
+        let load = async |head: Head, _: Uuid, attempt: &Attempt| {
+            let places = self.places().await?;
+            let judging = stream::iter(places.iter().filter(|place| !place.is_document())).map(async |place| {
+                let head = place.staying().await?;
+                Ok::<_, StateFailure>((place, attempt.unattended(place, head.iter().flat_map(|head| head.rivals(&everything))).await?))
             });
-            let judged = judging.buffer_unordered(MAX_CONCURRENT_COPIES).try_filter_map(|judged| ready(Ok(judged))).try_collect::<Vec<_>>().await?;
-            each(judged, async |(partition, rivals)| partition.end(&rivals).await.map(drop)).await?;
-            Ok((root, places, head.vault.is_none()))
-        });
-        match Box::pin(entering).await {
-            Ok((root, places, is_plain)) => {
-                guard.open();
-                Ok(Tree { guard, root, places, is_plain })
-            }
-            Err(refused) => {
-                guard.discard().await;
-                Err(refused)
-            }
-        }
-    }
-}
-
-impl LeaseGuard {
-    async fn finish<T>(&self, worked: Result<T, StateFailure>) -> Result<T, StateFailure> {
-        self.close();
-        let withdrawn = self.partition.withdraw(self).await;
-        self.discard().await;
+            let judged = judging.buffer_unordered(MAX_CONCURRENT_COPIES).try_collect::<Vec<_>>().await?;
+            each(judged, async |(place, ended)| place.end(&ended).await.map(drop)).await?;
+            Ok::<_, StateFailure>((places, head.vault.is_none()))
+        };
+        let (guard, (places, is_plain)) = Box::pin(self.enter(record, displaced, ready(()), load)).await?;
+        let worked = work(Tree { guard: &guard, places, is_plain }).await;
+        guard.close();
+        let withdrawn = self.withdraw(guard.claim).await;
+        guard.discard().await;
         worked.and_then(|worked| withdrawn.map(|()| worked))
     }
 }

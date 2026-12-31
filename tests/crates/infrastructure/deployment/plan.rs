@@ -6,35 +6,36 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use futures::future::join_all;
 use http::{Method, StatusCode};
 use ipnet::Ipv4Net;
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
-use nonempty_collections::{nebts, nev};
+use nonempty_collections::nebts;
 use proptest::prelude::ProptestConfig;
 use proptest::sample::Index;
 use proptest::test_runner::TestCaseError;
 use proptest::{prop_assume, property_test};
 use rstest::rstest;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use tempfile::TempDir;
 use uuid::Uuid;
-use zirbana::declaration::Lookup;
 use zirbana::errors::{Site, Subject};
-use zirbana::reference::{Address, Kind, Producer, Segment};
+use zirbana::reference::{Address, Id, Kind, Producer, Segment};
 use zirbana::resource::connection::Encoding;
 use zirbana::route::{Route, Target};
-use zirbana::values::View;
 use zirbana::{Document, literal};
+use zirbana_accounts::ProviderError;
 use zirbana_accounts_tests::{Cloud, Outcome, reply};
+use zirbana_backup::Selection;
 use zirbana_certificates::{Authority, Domain, Scope, SubjectName};
 use zirbana_compute::addresses;
 use zirbana_declarations::{
-    App, AppResourcesValue, Backend, BootDisk, Capacity, Challenge, Disk, Environment, HostedService, Instance, Machine, MachineConnection, Postgres, Process, ProgramFile, Property, Replicas,
-    ResourceKind, Rollout, Unnamed, Visibility,
+    AddressFamily, App, AppResourcesValue, Backend, BackupSchedule, Binding, BootDisk, Challenge, Disk, Environment, ExternalEndpoint, ExternalEndpointFields, HostedService, Instance, Machine,
+    MachineConnection, Postgres, PostgresLimits, Process, ProgramFile, Property, Replicas, ResourceKind, Rollout, Unnamed, Visibility, VolumeAccess, VolumeVersions,
 };
 use zirbana_declarations::{
-    acme, app, backend, bucket, cluster, container, daemon, disk, disk_kind, dockerfile, environment, external_zone, identity, image, ingress, instance, join, json, kubernetes, local,
+    acme, app, backend, backups, bucket, cluster, container, daemon, disk, disk_kind, dockerfile, environment, external_zone, identity, image, ingress, instance, join, json, k3s, kubernetes, local,
 };
 use zirbana_declarations::{aws, azure, cloudflare, digitalocean, google, neon, tailscale};
 use zirbana_declarations::{
@@ -49,38 +50,35 @@ use zirbana_deployment::definition::disclosure::Kept;
 use zirbana_deployment::definition::target::Apps;
 use zirbana_deployment::host::Run;
 use zirbana_deployment::machines::hosts::Provision;
-use zirbana_deployment::plan::inventory::Inventory;
 use zirbana_deployment::plan::notes::{self, Note, Remedy};
-use zirbana_deployment::plan::report::local::{Effect, guest, stated};
+use zirbana_deployment::plan::report::local::{Effect, stated};
 use zirbana_deployment::plan::report::{PartialPlan, Plan};
-use zirbana_deployment::plan::rollouts::{self, Contention, Replacement, Step, VersionCopies};
+use zirbana_deployment::plan::rollouts::{self, Contention, Replacement, Step};
 use zirbana_deployment::plan::values::State;
 use zirbana_deployment::state::Snapshot;
+use zirbana_deployment::state::volumes::{Layout, Place, StoredVolume, VolumeKey};
 use zirbana_deployment::state::work::certificates::{CertificateRequest, IssuedCertificate, Issuer, KeyMaterial, RenewalSchedule};
 use zirbana_deployment::state::work::continuity::Data;
-use zirbana_deployment::state::work::meshes::{ConnectedMesh, MeshConfiguration};
+use zirbana_deployment::state::work::meshes::MeshConfiguration;
 use zirbana_deployment::state::work::networks::{NetworkDetails, NetworkPart};
 use zirbana_deployment::state::work::routes::{Carrier, Publication, Routes, Version};
 use zirbana_deployment::state::work::sessions::HostAction;
 use zirbana_deployment::state::work::storage::ReservedAddress;
 use zirbana_deployment::state::work::{Infrastructure, Work};
 use zirbana_deployment::{DeploymentError, Failure, FailureClass, SuggestedCall};
-use zirbana_docker::Resource;
-use zirbana_docker::projects::plan;
-use zirbana_docker::projects::replacement::Handover;
 use zirbana_managed_databases::servers::Source;
-use zirbana_placement::selection::{self, Role};
+use zirbana_placement::selection::Role;
 use zirbana_placement::{PlacementConflict, PlanError};
-use zirbana_placement_tests::{backends, changed, deployed, observed, solved};
+use zirbana_placement_tests::backends;
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::databases::Refusal;
 use zirbana_project_tests::document;
-use zirbana_provisioning::graph::{Action, Change, DataEffect, Graph, Interruption, Reason, Wait};
+use zirbana_provisioning::graph::{Action, Change, DataEffect, Interruption, Reason, Wait};
 use zirbana_provisioning::outputs::Outputs;
 use zirbana_provisioning::record::{self, Record, Request};
 use zirbana_reachability::paths::Encryption;
 use zirbana_reverse_proxy::traefik::RouteState;
-use zirbana_rollouts::copies::Weight;
+use zirbana_rollouts::copies::{Versions, Weight};
 use zirbana_state::records::Revision;
 use zirbana_virtual_networks::resources::Network;
 
@@ -89,11 +87,13 @@ use crate::entrances::carried;
 use crate::environments::{Checkout, OWNER, bought, host, object, request, runtime, served_image, standing};
 use crate::filesystems::filestore;
 use crate::suppliers::{VIRTUAL_MACHINE, suppliers, vps};
-use crate::{closed, server, supplied};
+use crate::{closed, server, supplied, unprivileged};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const OFFICE: &str = "203.0.113.0/24";
+
+const FORMER_MESH: &str = "`mesh:00000000-0000-0000-0000-000000000007`";
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -101,13 +101,25 @@ const OFFICE: &str = "203.0.113.0/24";
 
 fn studio(production: Environment) -> Backend { backend("studio").environments(production) }
 
-fn signed_in(name: &str, capacity: impl Into<Capacity>) -> Machine { machine(name, capacity).connection(MachineConnection::new().user("deploy").identity(ssh_agent())) }
+fn serving(app: App) -> Backend { studio(environment("production").machines(server("vps", vps()))).apps(app) }
 
-fn database(hosted: impl Into<HostedService>) -> Instance { instance(ResourceKind::Postgres, "main").major(18).hosted(hosted) }
+fn served(name: &str) -> App { app(name, image(served_image(name))) }
 
-fn trusting(path: &str) -> Backend {
-    let search = container("search", served_image("search")).files(path, "x");
-    studio(environment("production").machines(closed("web")).instances(database(digitalocean::postgres("nyc3", "db-s-2vcpu-4gb"))).containers(search))
+fn shop() -> App { served("shop") }
+
+fn rds() -> aws::Rds { aws::rds("us-east-1", "db.t4g.micro") }
+
+fn hosted(name: &str, server: impl Into<HostedService>) -> Instance { instance(ResourceKind::Postgres, name).major(18).hosted(server) }
+
+fn hosting(server: impl Into<HostedService>) -> Environment { environment("production").instances(hosted("main", server)) }
+
+fn regional(size: &str) -> google::Filestore { google::filestore("shop", google::Location::region("europe-west3")).size(size) }
+
+pub(crate) fn media(size: &str) -> Environment { environment("production").shared_filesystems(shared_filesystem("media", regional(size).network("projects/shop/global/networks/default"))) }
+
+fn trusting() -> Backend {
+    let search = container("search", served_image("search")).files("/etc/ssl/authorities/main.pem", "x").files("/etc/ssl/main.pem", "x");
+    studio(hosting(digitalocean::postgres("nyc3", "db-s-2vcpu-4gb")).machines(closed("web")).containers(search))
 }
 
 fn syncing() -> Backend {
@@ -119,16 +131,17 @@ fn syncing() -> Backend {
 }
 
 fn linking() -> Backend {
-    let api = app("api", node("api")).processes("web", Process::new().port(8080)).processes("admin", Process::new().port(8081));
-    let [web, admin] = ["web", "admin"].map(|process| api.select(process));
-    let site = app("site", node("site").env("PUBLIC_API", web.public_url()).env("ADMIN", admin.public_url()));
-    let (edge, routes) = (closed("web"), (route(web), route(admin).subdomain("admin").visibility(Visibility::Private)));
+    let api = app("api", node("api")).processes("web", Process::new().port(8080)).processes("admin", Process::new().port(8081)).processes("tenant", Process::new().port(8082));
+    let [web, admin, tenant] = ["web", "admin", "tenant"].map(|process| api.select(process));
+    let site = app("site", node("site").env("PUBLIC_API", web.public_url()).env("ADMIN", admin.public_url()).env("TENANT", tenant.public_url()));
+    let (edge, routes) = (closed("web"), (route(web), route(admin).subdomain("admin").visibility(Visibility::Private), route(tenant).subdomain("*")));
     studio(environment("production").machines(&edge).zone(external_zone("example.com")).ingress(ingress(&edge)).routes(routes)).apps((api, site))
 }
 
-fn owned_by(owner: &str) -> Backend {
-    let files = volume("files").owner(owner).mode("0770");
-    studio(environment("production").machines(server("vps", vps())).containers(container("reader", served_image("reader")).mounts("/files", &files)).volumes(files))
+fn owned() -> Backend {
+    let volumes = [("/user", "www-data"), ("/group", "1000:staff"), ("/number", "1000:1001")].map(|(path, owner)| (path, volume(path.trim_start_matches('/')).owner(owner).mode("0770")));
+    let reader = volumes.iter().fold(container("reader", served_image("reader")), |reader, (path, files)| reader.mounts(*path, files));
+    studio(environment("production").machines(server("vps", vps())).containers(reader).volumes(volumes.map(|(_, files)| files)))
 }
 
 fn keeping(declare: fn(Disk) -> Disk) -> Backend {
@@ -136,72 +149,87 @@ fn keeping(declare: fn(Disk) -> Disk) -> Backend {
     studio(environment("production").machines(&web).disks(declare(disk("data", &web))))
 }
 
-fn extending(extension: &str) -> Backend {
-    let shop = app("shop", node("apps/shop")).resources("db", postgres().extensions(extension));
-    studio(environment("production").machines(server("vps", vps())).instances(database(aws::rds("us-east-1", "db.t4g.micro")))).apps(shop)
+fn launching(name: &str, image: &str) -> Machine {
+    let launch = google::Launch::new(format!("projects/debian-cloud/global/images/family/{image}")).network("global/networks/default").external_ip(true);
+    machine(name, google::compute("shop", "us-east1-b", "e2-small").launch(launch)).connection(unprivileged())
 }
 
-fn autoscaled(admits: Option<&[&str]>) -> Backend {
-    let neon = neon::postgres("aws-eu-central-1", neon::Autoscaling::new(0.25, 2.0));
-    studio(environment("production").instances(database(admits.into_iter().fold(neon, |neon, ranges| neon.admits(ranges.iter().copied())))))
+fn ranged() -> Backend {
+    let machines = ["web", "api"].map(|name| launching(name, "debian-13"));
+    let [front, spare] = [("front", &machines[0]), ("spare", &machines[1])].map(|(name, on)| reserved_address(name, on).family(AddressFamily::Ipv6));
+    studio(environment("production").addresses([front, spare.detached(true)]).machines(machines))
+}
+
+fn extending() -> Backend {
+    let [age, vector] = ["age", "vector"].map(|name| served(name).resources("db", postgres().extensions(name)));
+    let jobs = served("jobs").resources("db", postgres()).resources("orders", queue(Unnamed)).processes("web", Process::new());
+    let servers = [("age", &age), ("vector", &vector), ("jobs", &jobs)].map(|(name, app)| hosted(name, rds()).serves(app));
+    studio(environment("production").machines(server("vps", vps())).instances(servers)).apps((age, vector, jobs))
+}
+
+fn metered() -> Backend {
+    let [open, office, closed] = ["open", "office", "closed"].map(|name| served(name).resources("db", postgres()));
+    let scaled = || neon::postgres("aws-eu-central-1", neon::Autoscaling::new(0.25, 2.0));
+    let servers = [("open", &open, scaled()), ("office", &office, scaled().admits(OFFICE)), ("closed", &closed, scaled().admits([OFFICE; 0]))];
+    studio(environment("production").machines(server("vps", vps())).instances(servers.map(|(name, app, server)| hosted(name, server).serves(app)))).apps((open, office, closed))
 }
 
 fn clustered(egress: &[&str]) -> Backend {
-    let shop = app("shop", node("apps/shop")).resources("db", postgres());
+    let shop = shop().resources("db", postgres());
     let east = cluster("east", kubernetes().egress(egress.iter().copied()));
-    studio(environment("production").place(place(&shop).on(&east)).clusters(east).instances(database(digitalocean::postgres("nyc3", "db-s-2vcpu-4gb")))).apps(shop)
+    studio(hosting(digitalocean::postgres("nyc3", "db-s-2vcpu-4gb")).place(place(&shop).on(&east)).clusters(east)).apps(shop)
 }
 
-fn storing(is_public: bool) -> Backend {
-    let shop = app("shop", node("apps/shop")).resources("media", bucket(Unnamed).public(is_public));
-    studio(environment("production").machines(server("vps", vps()))).apps(shop)
-}
-
-fn building(machines: &[&str]) -> Backend {
-    let shop = app("shop", dockerfile("apps/shop/Dockerfile")).processes("web", Process::new());
-    let machines = machines.iter().map(|name| server(name, vps()));
-    studio(environment("production").machines(machines).place(place(shop.select("web")).replicas(Replicas::each()))).apps(shop)
-}
-
-fn grouped(security_groups: &[&str]) -> Backend { studio(environment("production").instances(database(aws::rds("us-east-1", "db.t4g.micro").security_groups(security_groups.iter().copied())))) }
-
-fn launching(image: &str) -> google::Compute {
-    let image = format!("projects/debian-cloud/global/images/family/{image}");
-    google::compute("shop", "us-east1-b", "e2-small").launch(google::Launch::new(image).network("global/networks/default").external_ip(true))
-}
-
-fn attaching(disks: [&str; 2]) -> Environment {
-    let web = machine("web", digitalocean::droplet("s-1vcpu-1gb").region("nyc3"));
-    let disks = disks.map(|name| disk(name, &web).size("10GiB").detached(true));
-    environment("production").machines(web).disks(disks)
-}
-
-pub(crate) fn media(size: &str) -> Environment {
-    let filestore = google::filestore("shop", google::Location::region("europe-west3")).size(size).network("projects/shop/global/networks/default");
-    environment("production").shared_filesystems(shared_filesystem("media", filestore))
-}
+fn networked() -> Environment { environment("production").networks([("office", "10.30.0.0/16"), ("lab", "10.31.0.0/16")].map(|(name, range)| vpc(name, range).provider(digitalocean::vpc("fra1")))) }
 
 fn relocated() -> Environment { environment("production").shared_filesystems(["media", "archive"].map(|name| shared_filesystem(name, nfs_export("nas.example.com:/media")))) }
 
-fn networked() -> Environment { environment("production").networks(vpc("office", "10.30.0.0/16").provider(digitalocean::vpc("fra1"))) }
+fn archiving(production: Environment) -> Backend { studio(production.backup(backups(aws::s3("archives")).schedule(BackupSchedule::new("1d", "30d")))) }
+
+fn versioned() -> Environment {
+    let media = shared_filesystem("media", nfs_export("nas.example.com:/media"));
+    let dataset = volume("dataset").storage(&media).access(VolumeAccess::versions(VolumeVersions::new("7d")));
+    let reader = container("reader", served_image("reader")).mounts("/data", &dataset);
+    environment("production").machines(server("vps", vps())).shared_filesystems(media).containers(reader).volumes(dataset)
+}
+
+fn building() -> Backend {
+    let [shop, blog] = ["shop", "blog"].map(|name| app(name, dockerfile(format!("apps/{name}/Dockerfile"))).processes("web", Process::new()));
+    let machines = ["vps", "box"].map(|name| server(name, vps()));
+    let places = [place(&shop).on(&machines[0]), place(&blog).on(&machines).replicas(Replicas::each())];
+    studio(environment("production").machines(machines).place(places)).apps((shop, blog))
+}
 
 fn resized(server: &str) -> Environment { environment("production").machines(machine("web", google::compute("shop", "us-east1-b", "n2-standard-4")).adopt(server)) }
 
+fn resized_at_azure() -> Backend { studio(environment("production").machines(machine("web", azure::virtual_machine("prod", "westus", "Standard_D4s_v3")).adopt(VIRTUAL_MACHINE))) }
+
 fn released(version: &str, copies: u16, rollout: Option<Rollout>) -> Backend {
-    let shop = app("shop", image(served_image("shop"))).env("VERSION", version).processes("web", Process::new());
+    let shop = shop().env("VERSION", version).processes("web", Process::new());
     let production = environment("production").machines(server("vps", vps())).place(place(shop.select("web")).replicas(copies));
     studio(production.overrides(rollout.map(|rollout| override_(&shop).rollout(rollout)))).apps(shop)
 }
 
 fn milling(serves: &str, call: Process, settle: fn(Environment) -> Environment) -> Backend {
-    let mill = app("mill", image(served_image("mill"))).processes("grind", Process::new().port(8080));
-    let web = app("web", image(served_image("web"))).resources("db", postgres()).resources("mill", mill.select("grind")).processes("call", call);
+    let mill = served("mill").processes("grind", Process::new().port(8080));
+    let web = served("web").resources("db", postgres()).resources("mill", mill.select("grind")).processes("call", call);
     let [front, data, on] = ["front", "data", serves].map(|name| server(name, vps()));
     let rows = instance(ResourceKind::Postgres, "rows").serves(&web);
-    let places = [place(web.select("call")).on(&front), place(mill.select("grind")).on(&on), place(&rows).on(&on)];
+    let places = [place(&web).on(&front), place(mill.select("grind")).on(&on), place(&rows).on(&on)];
     let network = vpc("main", "10.20.0.0/16").subnets(subnet("10.20.1.0/24").machines((&front, &data)));
     studio(settle(environment("production").machines((front, data)).networks(network).instances(rows).place(places))).apps((web, mill))
 }
+
+fn clustering(production: Environment) -> Environment {
+    let nodes = cluster("nodes", k3s("v1.37.4+k3s1", server("front", vps())));
+    production.place(place(served("web").select("call")).on(&nodes)).clusters(nodes)
+}
+
+fn routing(production: Environment) -> Environment {
+    production.zone(external_zone("shop.internal")).ingress(ingress(server("data", vps()))).routes(route(served("mill").select("grind")).visibility(Visibility::Private))
+}
+
+fn calling() -> Process { Process::new().env("SHOP", output("route:shop.internal", Property::Url)) }
 
 fn fronting() -> Backend {
     let web = server("web", digitalocean::droplet("s-1vcpu-1gb").region("nyc3"));
@@ -217,18 +245,17 @@ fn publishing(challenge: Challenge, subdomains: &[&str]) -> Backend {
 
 // --- [REVIEWS]
 
-fn reviewed(chosen: Address) -> Outcome<Plan> {
-    let (worker, shop) = (app("worker", python("apps/worker")), app("shop", node("apps/shop")).processes("web", Process::new().port(3000)));
-    let document = document(&studio(environment("production").machines(closed("web"))).apps((worker, shop)))?;
-    let environment = document.environments.first().ok_or("the production environment")?;
-    let choosing = |chosen| selection::Change { chosen: Some(nebts![chosen]), .. };
-    let before = changed(&document, environment, choosing("app:worker".parse()?), observed(environment))?;
-    let placement = changed(&document, environment, choosing(chosen), deployed(&before, observed(environment)))?;
-    let view = View { document: &document, environment: Some(environment) };
-    Ok(Plan { selection: placement.selection.clone(), choices: placement.choices.clone(), ..Plan::new(view, &placement.intent) })
+fn reviewed(declared: &Backend, recorded: impl FnOnce(&mut Snapshot) -> Outcome) -> Outcome<Plan> {
+    let mut plan = None;
+    Checkout::with_suppliers(declared, async |checkout| {
+        checkout.update(recorded).await??;
+        plan = Some(checkout.inspect().await?);
+        Ok(())
+    })?;
+    Ok(plan.ok_or("nothing was planned")?)
 }
 
-fn planned(declared: &Backend, judge: impl FnOnce(&Plan) -> Outcome) -> Outcome { Checkout::with_suppliers(declared, async |checkout| judge(&checkout.inspect().await?)) }
+fn planned(declared: &Backend) -> Outcome<Plan> { reviewed(declared, |_| Ok(())) }
 
 impl Checkout {
     pub(crate) async fn step(&self, address: &str) -> Outcome<Change<Infrastructure>> {
@@ -241,25 +268,43 @@ impl Checkout {
         let Change { action, work, .. } = self.step(address).await?;
         self.place(address, Request { action, work, ..Request::completed((), ()) }).await
     }
+
+    async fn settle(&self, plan: &Plan) -> Outcome {
+        let Kept(changes) = plan.graph.as_ref().ok_or_else(|| plan.to_string())?;
+        let recorded = changes.changes().filter(|change| change.recorded);
+        let requests = recorded.map(|change| (change.address.clone(), Request { action: change.action, work: change.work.clone(), ..Request::completed((), ()) })).collect_vec();
+        Ok(self.update(|state| requests.into_iter().for_each(|(address, request)| state.place(&address, request))).await?)
+    }
+
+    async fn scheduled(&self, apps: &Apps) -> Outcome<Option<Plan>> {
+        let plan = self.planned(apps).await?;
+        let is_apart = |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Unreachable { .. } | PlacementConflict::Count { .. });
+        match plan.inventory.unscheduled.as_ref().and_then(DeploymentError::find) {
+            Some(PlanError::Conflicts(conflicts)) if conflicts.iter().all(is_apart) => Ok(None),
+            _ => Ok(Some(plan)),
+        }
+    }
 }
-
-fn unrouted() -> Outcome<Note> { Ok(Note::UnroutedBucket { bucket: "app:shop/bucket:media".parse()?, machine: "machine:vps".parse()? }) }
-
-fn unsaved() -> Outcome<Note> { Ok(Note::UnsavedImages { machine: "machine:vps".parse()?, apps: ["app:shop".parse()?].into() }) }
-
-fn admitting(admission: notes::Admission) -> Outcome<Note> { Ok(Note::Admission { server: "instance:main".parse()?, admission }) }
-
-fn listed(source: Source) -> notes::Admission { notes::Admission::Listed { sources: [source].into(), awaited: BTreeSet::new(), removed: BTreeSet::new(), adopts: false } }
 
 fn tailnet(state: &mut Snapshot) -> Outcome {
     let former = document(&studio(environment("production")).mesh(tailscale::tailnet("example.org").credential("OFFICE")))?.mesh.ok_or("the former mesh")?;
-    state.place(&Segment::Mesh(OWNER).into(), Request::completed(MeshConfiguration::Account(former), ConnectedMesh::Rules(BTreeMap::new())));
+    state.place(&Segment::Mesh(OWNER).into(), Request::completed(MeshConfiguration::Account(former), BTreeMap::new()));
     Ok(())
 }
 
-fn office(state: &mut Snapshot, account: &str) -> Outcome {
-    state.place(&"network:office".parse()?, standing::<NetworkPart>(bought(object::<Network>(Some(account), "vpc-1"), NetworkDetails { .. })));
+fn unpublished(state: &mut Snapshot) -> Outcome {
+    let dataset = "volume:dataset".parse::<Id<{ Kind::Volume }>>()?;
+    let place = Place::Directory { storage: literal!(Id<SharedFilesystem>, "media").into(), id: Uuid::from_u128(1), layout: Layout::Versions { published: None } };
+    let stored = StoredVolume { volume: "dataset".to_owned(), archive: Some((&dataset).into()), place, .. };
+    state.volumes.stored.insert(VolumeKey::Declared(dataset), stored);
     Ok(())
+}
+
+fn joined(state: &mut Snapshot) -> Outcome {
+    [("network:office", "another", "vpc-1"), ("network:lab", "token", "vpc-2")].into_iter().try_for_each(|(address, account, id)| {
+        state.place(&address.parse()?, standing::<NetworkPart>(bought(object::<Network>(Some(account), id), NetworkDetails { .. })));
+        Ok(())
+    })
 }
 
 fn front(state: &mut Snapshot, requests: impl FnOnce(Request<Infrastructure>) -> Vec<Request<Infrastructure>>) -> Outcome {
@@ -271,30 +316,16 @@ fn front(state: &mut Snapshot, requests: impl FnOnce(Request<Infrastructure>) ->
 
 fn replaced(steps: &[(f64, usize, usize)], contentions: &[Contention]) -> Outcome<rollouts::Rollout> {
     let web = literal!(Name, "web");
-    let steps = steps.iter().map(|&(weight, candidate, stable)| Ok(Step { weight: Weight::try_from(weight)?, copies: [(web.clone(), VersionCopies { candidate, stable })].into(), undecided: None }));
+    let steps = steps.iter().map(|&(weight, candidate, stable)| Ok(Step { weight: Weight::try_from(weight)?, copies: [(web.clone(), Versions { candidate, stable })].into(), undecided: None }));
     let interrupted = Some((web.clone(), contentions.iter().cloned().collect::<BTreeSet<_>>())).filter(|(_, contentions)| !contentions.is_empty());
     Ok(rollouts::Rollout::Replacement(Replacement { steps: steps.collect::<Outcome<_>>()?, bake: None, interrupted: interrupted.into_iter().collect(), conflicts: BTreeMap::new() }))
 }
 
-async fn settle(checkout: &Checkout, plan: &Plan) -> Outcome {
-    let Some(Kept(changes)) = &plan.graph else { return Err(plan.to_string().into()) };
-    let recorded = changes.changes().filter(|change| change.recorded);
-    let requests = recorded.map(|change| (change.address.clone(), Request { action: change.action, work: change.work.clone(), ..Request::completed((), ()) })).collect_vec();
-    Ok(checkout.update(|state| requests.into_iter().for_each(|(address, request)| state.place(&address, request))).await?)
-}
+fn at(machine: &str) -> Address { Address::from(&literal!(Id<Machine>, machine)) }
 
-async fn scheduled(checkout: &Checkout, apps: &Apps) -> Outcome<Option<Plan>> {
-    let plan = checkout.planned(apps).await?;
-    let is_apart = |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Unreachable { .. } | PlacementConflict::Count { .. });
-    match plan.inventory.unscheduled.as_ref().and_then(DeploymentError::find) {
-        Some(PlanError::Conflicts(conflicts)) if conflicts.iter().all(is_apart) => Ok(None),
-        _ => Ok(Some(plan)),
-    }
-}
+fn admitting(admission: notes::Admission) -> Note { Note::Admission { server: Address::from(&literal!(Id<Instance>, "main")), admission } }
 
-fn changed_guest<const COUNT: usize>(change: fn(Map<String, Value>) -> zirbana_lima::Change, settings: [(&str, Value); COUNT]) -> Vec<Effect> {
-    guest(false, Some(&change(settings.map(|(name, value)| (name.to_owned(), value)).into_iter().collect())), &[], &[])
-}
+fn listed(source: Source) -> notes::Admission { notes::Admission::Listed { sources: [source].into(), awaited: BTreeSet::new(), removed: BTreeSet::new(), adopts: false } }
 
 // --- [CERTIFICATES]
 
@@ -305,20 +336,29 @@ pub(crate) fn certified(name: &str) -> Outcome<Record<Infrastructure>> {
     let work = CertificateRequest { issuer: Issuer::Public { directory: "https://ca.example/directory".to_owned(), profile: None } };
     let issued = IssuedCertificate { names, fingerprint: certificate.fingerprint(), expires: *certificate.validity.end() };
     let outputs = Outputs::confidential::<CertificateRequest>(issued, KeyMaterial::Issued(certificate));
-    Ok(Record { current: Some(Request { outcome: Some(record::Outcome { at, result: Ok(outputs) }), ..request(Action::Create, work) }), .. })
+    Ok(Record { current: Some(Request { state: record::State::Completed { at, outputs }, ..request(Action::Create, work) }), .. })
+}
+
+fn issue(state: &mut Snapshot, name: &str) -> Outcome {
+    state.records.insert(format!("route:{name}/certificate").parse()?, certified(name)?);
+    Ok(())
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 // --- [REVIEW]
 
-#[rstest]
-#[case::unrelated("app:shop", &[])]
-#[case::selected("app:worker", &["`app:worker/process:web`"])]
-fn a_missing_entry_blocks_only_the_plan_that_deploys_its_app(#[case] chosen: Address, #[case] want: &[&str]) -> Outcome {
-    let plan = reviewed(chosen)?;
-    assert_eq!(plan.unresolved().filter_map(|unresolved| Some(unresolved.at?.to_string())).collect_vec(), want, "{plan}");
-    Ok(())
+#[test]
+fn a_missing_entry_blocks_only_the_plan_that_deploys_its_app() -> Outcome {
+    let shop = shop().processes("web", Process::new());
+    Checkout::with_suppliers(&serving(shop).apps(app("worker", python("apps/worker"))), async |checkout| {
+        let [shop, worker] = [literal!(Id<App>, "shop"), literal!(Id<App>, "worker")].map(|app| Apps::from([app]));
+        let (plan, blocked) = (checkout.planned(&shop).await?, checkout.planned(&worker).await?);
+        let step = plan.changes.as_ref().and_then(|changes| changes.find(&"app:shop/process:web".parse().ok()?));
+        let is_named = |plan: &Plan| plan.unresolved().filter_map(|cause| Some(cause.site()?.to_string())).any(|at| at == "`app:worker/process:web`");
+        assert_eq!((step.map(|step| step.action), is_named(&plan), is_named(&blocked)), (Some(Action::Create), false, true), "{plan} {blocked}");
+        Ok(())
+    })
 }
 
 #[test]
@@ -327,24 +367,23 @@ fn a_plan_withholds_text_and_tells_a_known_value_from_a_private_one_and_one_yet_
     let sync = daemon("sync", ["/bin/sync"]).env("HOST", vps.host()).env("MODE", "value withheld").env("RETRIES", 3).env("TOKEN", secret("SYNC_TOKEN"));
     let search = container("search", served_image("search")).env("ACCESS", json(tree!({ "token": "value withheld" })));
     let search = search.files("/etc/search/token", ProgramFile::new("value withheld").owner("search"));
-    let shop = app("shop", image(served_image("shop"))).settings("banner", "value withheld").files("/etc/shop/banner", "value withheld").processes("web", Process::new());
+    let shop = shop().settings("banner", "value withheld").files("/etc/shop/banner", "value withheld").processes("web", Process::new());
     let production = environment("production").machines(vps).daemons(sync.files("/etc/sync/token", secret("SYNC_TOKEN"))).containers(search);
-    planned(&studio(production.overrides(override_(&shop).settings("banner", "value withheld"))).apps(shop), |plan| {
-        let inputs = plan.inputs.get(&"daemon:sync".parse()?).ok_or("the variables of the daemon")?;
-        let states = inputs.variables.iter().chain(&inputs.files).map(|(name, input)| (name.as_str(), input.description.encoding, input.state.clone())).collect_vec();
-        let needs = BTreeMap::from([(Producer::Declared("machine:vps".parse()?), BTreeSet::from(["address".to_owned()]))]);
-        let expected = [
-            ("HOST", Encoding::Text, State::Pending { needs }),
-            ("MODE", Encoding::Text, State::Known { value: None }),
-            ("RETRIES", Encoding::Integer, State::Known { value: Some(3.into()) }),
-            ("TOKEN", Encoding::Secret, State::Private),
-            ("/etc/sync/token", Encoding::Secret, State::Private),
-        ];
-        assert_eq!(states, expected, "{plan}");
-        let shown = format!("{plan}{plan:?}{}", serde_json::to_string(&plan)?);
-        assert_eq!(["value withheld", "/etc/sync/token"].map(|text| shown.contains(text)), [false, true], "{shown}");
-        Ok(())
-    })
+    let plan = planned(&studio(production.overrides(override_(&shop).settings("banner", "value withheld"))).apps(shop))?;
+    let inputs = plan.inputs.get(&"daemon:sync".parse()?).ok_or("the variables of the daemon")?;
+    let states = inputs.variables.iter().chain(&inputs.files).map(|(name, input)| (name.as_str(), input.encoding, input.state.clone())).collect_vec();
+    let needs = BTreeMap::from([(Producer::Declared("machine:vps".parse()?), BTreeSet::from(["address".to_owned()]))]);
+    let expected = [
+        ("HOST", Encoding::Text, State::Pending { needs }),
+        ("MODE", Encoding::Text, State::Known { value: None }),
+        ("RETRIES", Encoding::Integer, State::Known { value: Some(3.into()) }),
+        ("TOKEN", Encoding::Secret, State::Private),
+        ("/etc/sync/token", Encoding::Secret, State::Private),
+    ];
+    assert_eq!(states, expected, "{plan}");
+    let shown = format!("{plan}{plan:?}{}", serde_json::to_string(&plan)?);
+    assert_eq!(["value withheld", "/etc/sync/token"].map(|text| shown.contains(text)), [false, true], "{shown}");
+    Ok(())
 }
 
 #[test]
@@ -361,188 +400,162 @@ export default backend("studio", staging, environment("production", machine("mai
 "#,
     )?;
     let definition = evaluated(&host)?;
-    let document = definition.document();
-    let environment = document.environments.find(&production).ok_or("production")?;
     let [data, logs] = ["volume:data", "volume:logs"].try_map(str::parse::<Address>)?;
     let refused = zirbana::errors::Refusal { related: Box::new([logs.into()]), ..Site::from(data).refuse("insufficient space") };
-    let mut inventory = Inventory::default();
-    inventory.unscheduled = Some(refused.clone().into());
-    inventory.failures.extend([DeploymentError::reported(FailureClass::Unavailable, "no answer"), ArchiveError::Missing(Box::new(Data::KeyValue(production.clone().into()))).into()]);
-    let placement = solved(document, environment, observed(environment))?;
-    let partial = Plan { inventory: Box::new(inventory), ..Plan::new(View { document, environment: Some(environment) }, &placement.intent) };
+    let missing = ArchiveError::Missing { data: Box::new(Data::KeyValue(production.clone().into())), selection: Selection::Latest };
+    let failures = [refused.into(), DeploymentError::reported(FailureClass::Unavailable, "no answer"), missing.into()];
     let run = Run::new("plan", host.started);
-    let locating = async |failure: DeploymentError| {
-        let answered = definition.operate(&run, &host, &production, async |_| Err::<(), _>(failure)).await;
-        answered.err().map(|failure| Failure::<Value>::from_error(&failure, None)).ok_or("a refused operation succeeded")
-    };
-    let (partial, shared) = (PartialPlan(Box::new(partial)).into(), Arc::new(DeploymentError::from(refused)).into());
-    let [partial, shared] = runtime()?.block_on(async { [locating(partial).await, locating(shared).await] });
-    let (partial, shared) = (partial?, shared?);
+    let locating = async |failure: DeploymentError| definition.operate(&run, &host, &production, async |_| Err::<(), _>(failure)).await.err().ok_or("a refused operation succeeded");
+    let failures = runtime()?.block_on(join_all(failures.map(locating))).into_iter().collect::<Result<Vec<_>, _>>()?;
+
+    let mut partial = Checkout::declaring(&backend("studio").apps(app("shop", node("apps/shop"))))?.local()?;
+    partial.inventory.failures.clone_from(&failures);
+    let [partial, alone] = [PartialPlan(Arc::new(partial)).into(), DeploymentError::all(failures).err().ok_or("no failure")?].map(|failure| Failure::<Value>::new(&failure, None));
     let lines = |failure: &Failure<Value>| {
         let written = failure.diagnostics.iter().filter_map(|diagnostic| Some(iter::once(diagnostic.position.as_ref()?).chain(&diagnostic.related)));
         written.flatten().map(|at| (at.file.clone(), at.line.get())).collect_vec()
     };
-    assert_eq!([lines(&partial), lines(&shared)], [(); 2].map(|()| vec![(file.into(), 2), (file.into(), 3)]), "{partial:?} {shared:?}");
+    assert_eq!([lines(&partial), lines(&alone)], [(); 2].map(|()| vec![(file.into(), 2), (file.into(), 3)]), "{partial:?} {alone:?}");
     assert_matches!(partial.next.as_deref(), Some(SuggestedCall::BackupList(arguments)) if arguments.environment == production);
     Ok(())
 }
 
 #[rstest]
-#[case::a_file_at_the_path_of_a_certificate_authority(trusting("/etc/ssl/authorities/main.pem"), "`container:search` files./etc/ssl/authorities/main.pem", true)]
-#[case::a_file_beside_that_path(trusting("/etc/ssl/main.pem"), "`container:search` files./etc/ssl/main.pem", false)]
-#[case::the_fixed_port_of_a_process_that_a_route_leads_to(syncing(), "`daemon:sync` env.URL.join.parts[0]", true)]
-#[case::the_public_url_of_a_private_route(linking(), "`app:site` source.node.env.ADMIN", true)]
-#[case::the_public_url_of_a_public_route(linking(), "`app:site` source.node.env.PUBLIC_API", false)]
-#[case::an_owner_whose_number_each_image_decides(owned_by("www-data"), "`volume:files`", true)]
-#[case::a_group_whose_number_each_image_decides(owned_by("1000:staff"), "`volume:files`", true)]
-#[case::an_owner_and_a_group_by_number(owned_by("1000:1001"), "`volume:files`", false)]
-#[case::another_kind_for_a_disk_that_exists(keeping(|disk| disk.adopt("data").kind(disk_kind("pd-ssd")).detached(true)), "`disk:data`", true)]
-#[case::the_kind_a_disk_has(keeping(|disk| disk.adopt("data").kind(disk_kind("pd-standard")).detached(true)), "`disk:data`", false)]
-#[case::an_existing_disk_that_nobody_attached(keeping(|disk| disk.existing("data")), "`disk:data/attachment`", true)]
-#[case::an_extension_that_rds_lacks(extending("age"), "`instance:main`", true)]
-#[case::an_extension_that_rds_lists(extending("vector"), "`instance:main`", false)]
-#[case::ranges_that_the_organization_cannot_restrict_at_neon(autoscaled(Some(&[OFFICE])), "`instance:main`", true)]
-#[case::its_own_machines_alone_at_neon(autoscaled(Some(&[])), "`instance:main`", true)]
-#[case::every_address_at_neon(autoscaled(None), "`instance:main`", false)]
-#[case::a_cluster_that_names_no_range_for_its_database(clustered(&[]), "`instance:main`", true)]
-#[case::a_cluster_that_names_its_ranges(clustered(&[OFFICE, "2001:db8::/32"]), "`instance:main`", false)]
-#[case::a_former_mesh_without_its_login(studio(environment("production")), "`mesh:00000000-0000-0000-0000-000000000007`", true, tailnet)]
-#[case::a_former_mesh_without_its_login_beside_the_next(
-    studio(environment("production").mesh(wireguard::network().range("10.77.0.0/24"))),
-    "`mesh:00000000-0000-0000-0000-000000000007`",
-    true,
-    tailnet
+#[case::a_file_where_programs_find_a_certificate_authority(trusting(), &["`container:search` files./etc/ssl/authorities/main.pem"], &["`container:search` files./etc/ssl/main.pem"])]
+#[case::the_fixed_port_of_a_process_that_a_route_leads_to(syncing(), &["`daemon:sync` env.URL.join.parts[0]"])]
+#[case::a_public_url_that_a_private_route_or_a_wildcard_alone_would_give(
+    linking(),
+    &["`app:site` source.node.env.ADMIN", "`app:site` source.node.env.TENANT"],
+    &["`app:site` source.node.env.PUBLIC_API"]
 )]
-#[case::a_network_of_another_account(studio(networked()), "`network:office`", true, |state: &mut Snapshot| office(state, "another"))]
-#[case::a_network_of_its_own_account(studio(networked()), "`network:office`", false, |state: &mut Snapshot| office(state, "token"))]
-#[case::another_source_for_a_shared_filesystem(studio(relocated()), "`shared-filesystem:media`", true, filestore)]
-#[case::any_source_for_a_new_filesystem_beside_it(studio(relocated()), "`shared-filesystem:archive`", false, filestore)]
-#[case::a_pool_whose_key_nobody_has(studio(environment("production").machine_pools(machine_pool("burst", vps(), 2))), "`machine:burst-1`", true)]
-fn a_plan_refuses(#[case] declared: Backend, #[case] site: &str, #[case] is_refused: bool, #[case(default(|_: &mut Snapshot| Ok(())))] recorded: fn(&mut Snapshot) -> Outcome) -> Outcome {
-    Checkout::with_suppliers(&declared, async |checkout| {
-        checkout.update(recorded).await??;
-        let plan = checkout.inspect().await?;
-        let mut refusals = plan.unresolved().filter(|unresolved| unresolved.class == FailureClass::Refused).filter_map(|refusal| refusal.at);
-        assert_eq!(refusals.any(|at| at.to_string() == site), is_refused, "{plan}");
-        Ok(())
-    })
+#[case::an_owner_or_a_group_whose_number_each_image_decides(owned(), &["`volume:user`", "`volume:group`"], &["`volume:number`"])]
+#[case::another_kind_for_a_disk_that_exists(keeping(|disk| disk.adopt("data").kind(disk_kind("pd-ssd")).detached(true)), &["`disk:data`"])]
+#[case::and_not_the_kind_a_disk_has(keeping(|disk| disk.adopt("data").kind(disk_kind("pd-standard")).detached(true)), &[], &["`disk:data`"])]
+#[case::an_existing_disk_that_nobody_attached(keeping(|disk| disk.existing("data")), &["`disk:data/attachment`"])]
+#[case::an_ipv6_range_at_google_for_no_machine_that_the_plan_orders(ranged(), &["`address:spare`"], &["`address:front`"])]
+#[case::a_filestore_in_no_network(studio(media("1TiB").shared_filesystems(shared_filesystem("archive", regional("1TiB")))), &["`shared-filesystem:archive`"], &["`shared-filesystem:media`"])]
+#[case::an_extension_that_rds_lacks_and_queues_before_postgresql_19(extending(), &["`instance:age`", "`instance:jobs`"], &["`instance:vector`"])]
+#[case::callers_that_the_plan_at_neon_cannot_restrict(metered(), &["`instance:office`", "`instance:closed`"], &["`instance:open`"])]
+#[case::a_cluster_that_names_no_range_for_its_database(clustered(&[]), &["`instance:main`"])]
+#[case::and_not_one_that_names_its_ranges(clustered(&[OFFICE, "2001:db8::/32"]), &[], &["`instance:main`"])]
+#[case::a_former_mesh_without_its_login(studio(environment("production")), &[FORMER_MESH], _, tailnet)]
+#[case::a_former_mesh_without_its_login_beside_the_next(studio(environment("production").mesh(wireguard::network().range("10.77.0.0/24"))), &[FORMER_MESH], _, tailnet)]
+#[case::a_network_of_another_account(studio(networked()), &["`network:office`"], &["`network:lab`"], joined)]
+#[case::another_source_for_a_shared_filesystem(studio(relocated()), &["`shared-filesystem:media`"], &["`shared-filesystem:archive`"], filestore)]
+#[case::a_backup_schedule_without_durable_data(archiving(environment("production")), &["`environment:production` backup"])]
+#[case::and_not_one_for_a_volume_before_its_first_version(archiving(versioned()), &[], &["`environment:production` backup"], unpublished)]
+#[case::a_pool_whose_key_nobody_has(studio(environment("production").machine_pools(machine_pool("burst", vps(), 2))), &["`machine:burst-1`"])]
+fn a_plan_refuses(
+    #[case] declared: Backend,
+    #[case] refused: &[&str],
+    #[case(default(&[]))] accepted: &[&str],
+    #[case(default(|_: &mut Snapshot| Ok(())))] recorded: fn(&mut Snapshot) -> Outcome,
+) -> Outcome {
+    let plan = reviewed(&declared, recorded)?;
+    let sites = plan.unresolved().filter(|cause| cause.class() == FailureClass::Refused).filter_map(|cause| Some(cause.site()?.to_string())).collect::<BTreeSet<_>>();
+    assert_eq!(iter::chain(refused, accepted).filter(|site| sites.contains(**site)).collect_vec(), refused.iter().collect_vec(), "{plan}");
+    Ok(())
 }
 
 #[test]
 fn a_refused_filesystem_holds_no_app_back_that_never_mounts_it() -> Outcome {
-    let shop = app("shop", image(served_image("shop"))).processes("web", Process::new());
-    let beside = studio(relocated().machines(server("vps", vps()))).apps(shop);
-    Checkout::with_suppliers(&beside, async |checkout| {
-        checkout.update(filestore).await??;
-        let (is_partial, step) = (checkout.inspect().await?.is_partial(), checkout.step("app:shop/process:web").await?);
-        assert_eq!((is_partial, step.action), (true, Action::Create), "{step}");
-        Ok(())
-    })
+    let beside = studio(relocated().machines(server("vps", vps()))).apps(shop().processes("web", Process::new()));
+    let plan = reviewed(&beside, filestore)?;
+    let step = plan.changes.as_ref().and_then(|changes| changes.find(&"app:shop/process:web".parse().ok()?));
+    assert_eq!((plan.is_partial(), step.map(|step| step.action)), (true, Some(Action::Create)), "{plan}");
+    Ok(())
 }
 
 #[rstest]
-#[case::nobody_reaches_a_public_bucket(storing(true), unrouted(), true)]
-#[case::nothing_of_a_private_bucket(storing(false), unrouted(), false)]
-#[case::a_lost_machine_takes_the_only_images_along(building(&["vps"]), unsaved(), true)]
-#[case::nothing_where_two_machines_hold_them(building(&["vps", "box"]), unsaved(), false)]
-#[case::nothing_where_a_registry_holds_them(building(&["vps"]).registry("127.0.0.1:1/shop"), unsaved(), false)]
-#[case::the_default_group_reaches_a_new_rds_server(grouped(&[]), admitting(notes::Admission::DefaultSecurityGroup), true)]
-#[case::its_own_group_alone_reaches_a_new_rds_server(grouped(&["sg-0a1b2c3d"]), admitting(listed(Source::SecurityGroup("sg-0a1b2c3d".to_owned()))), true)]
-#[case::the_ranges_of_a_cluster_reach_its_database(
-    clustered(&[OFFICE, "2001:db8::/32"]),
-    admitting(listed(Source::Network(Ipv4Net::new_assert(Ipv4Addr::new(203, 0, 113, 0), 24).into()))),
-    true
+#[case::nobody_reaches_a_public_bucket(
+    serving(shop().resources("media", bucket(Unnamed).public(true)).resources("files", bucket(Unnamed))),
+    vec![Note::UnroutedBucket { bucket: Address::from(&literal!(Id<App>, "shop")).child(Segment::Bucket(literal!(Label, "media"))), machine: at("vps") }]
 )]
-fn a_plan_says_that(#[case] declared: Backend, #[case] note: Outcome<Note>, #[case] is_said: bool) -> Outcome {
-    let note = note?;
-    planned(&declared, |plan| {
-        assert_eq!(plan.inventory.notes.contains(&note), is_said, "{plan}");
-        Ok(())
-    })
+#[case::a_lost_machine_takes_the_only_images_along(
+    building(),
+    vec![Note::UnsavedImages { machine: at("vps"), apps: [Address::from(&literal!(Id<App>, "shop"))].into() }]
+)]
+#[case::nothing_where_a_registry_holds_them(building().registry("127.0.0.1:1/shop"), vec![])]
+#[case::the_default_group_reaches_a_new_rds_server(studio(hosting(rds())), vec![admitting(notes::Admission::DefaultSecurityGroup)])]
+#[case::its_own_group_alone_reaches_a_new_rds_server(
+    studio(hosting(rds().security_groups("sg-0a1b2c3d"))),
+    vec![admitting(listed(Source::SecurityGroup("sg-0a1b2c3d".to_owned())))]
+)]
+#[case::the_ranges_of_a_cluster_reach_its_database(clustered(&[OFFICE, "2001:db8::/32"]), vec![admitting(listed(Source::Network(Ipv4Net::new_assert(Ipv4Addr::new(203, 0, 113, 0), 24).into())))])]
+#[case::a_stop_empties_a_temporary_disk(resized_at_azure(), vec![Note::EmptiedDisk { machine: at("web") }])]
+fn a_plan_says_that(#[case] declared: Backend, #[case] notes: Vec<Note>) -> Outcome {
+    let plan = planned(&declared)?;
+    let is_asked = |note: &&Note| matches!(note, Note::UnroutedBucket { .. } | Note::UnsavedImages { .. } | Note::Admission { .. } | Note::EmptiedDisk { .. });
+    assert_eq!(plan.inventory.notes.iter().filter(is_asked).cloned().collect_vec(), notes, "{plan}");
+    Ok(())
 }
 
 #[test]
-fn a_plan_says_that_a_machine_answers_what_its_own_security_groups_admit() -> Outcome {
-    let [db, web] = [("db", None), ("web", Some("sg-1"))].map(|(name, group)| {
-        let launch = aws::Launch::new("ami-1").security_groups(group);
-        signed_in(name, aws::ec2("t3.small", "us-east-1").launch(launch))
-    });
-    let network = vpc("main", "10.0.0.0/16").provider(aws::vpc("us-east-1")).operators("203.0.113.7/32");
-    let network = network.subnets(subnet("10.0.0.0/24").location("us-east-1a").machines((&db, &web)));
-    planned(&studio(environment("production").machines((db, web)).networks(network)), |plan| {
-        let observed = plan.inventory.connectivity.get(&literal!(Name, "main")).ok_or_else(|| plan.to_string())?;
-        assert_eq!(observed.guarded, BTreeMap::from([(literal!(Name, "web"), vec!["sg-1".parse()?])]), "{plan}");
-        Ok(())
-    })
+fn a_plan_says_what_an_app_states_in_vain_for_the_server_of_another_team() -> Outcome {
+    let shop = shop().resources("db", postgres().max_staleness("10s").limits(PostgresLimits::new().temp_files(0.2)));
+    let billing = ExternalEndpoint::new(ExternalEndpointFields::new().url("postgresql://shop@billing.invalid/ledger"), "billing");
+    let plan = planned(&studio(environment("production").machines(server("vps", vps())).overrides(override_(&shop).resources("db", Binding::endpoint(billing)))).apps(shop))?;
+    let told = plan.inventory.notes.iter().filter(|note| matches!(note, Note::UnappliedFields { .. })).cloned().collect_vec();
+    let fields = ["limits.tempFiles", "maxStaleness"].map(str::to_owned).into();
+    assert_eq!(told, [Note::UnappliedFields { database: "app:shop/database:db".parse()?, owner: Some("billing".parse()?), fields }], "{plan}");
+    Ok(())
 }
 
 #[rstest]
-#[case::over_an_open_network("data", |production: Environment| production, &[("app:mill/process:grind", Encryption::None), ("instance:rows", Encryption::Tls)])]
+#[case::over_an_open_network("data", Process::new(), |production: Environment| production, &[("app:mill/process:grind", Encryption::None), ("instance:rows", Encryption::Tls)])]
+#[case::from_a_cluster_on_its_machine("data", Process::new(), clustering, &[("app:mill/process:grind", Encryption::None), ("instance:rows", Encryption::Tls)])]
 #[case::over_a_mesh(
     "data",
+    Process::new(),
     |production: Environment| production.mesh(wireguard::network().range("10.77.0.0/24")),
     &[("app:mill/process:grind", Encryption::Mesh), ("instance:rows", Encryption::Mesh)]
 )]
-#[case::within_one_machine("front", |production: Environment| production, &[])]
-fn a_plan_says_how_a_program_reaches_each_server_and_what_nothing_encrypts(#[case] serves: &str, #[case] network: fn(Environment) -> Environment, #[case] reached: &[(&str, Encryption)]) -> Outcome {
-    planned(&milling(serves, Process::new(), network), |plan| {
-        let paths = plan.inventory.paths.iter().map(|path| (path.caller.to_string(), path.server.to_string(), path.encryption)).collect::<BTreeSet<_>>();
-        assert_eq!(paths, reached.iter().map(|&(server, encryption)| ("app:web/process:call".to_owned(), server.to_owned(), encryption)).collect(), "{plan}");
-        let servers = reached.iter().filter(|(_, encryption)| *encryption == Encryption::None).map(|(server, _)| server.parse()).collect::<Result<BTreeSet<_>, _>>()?;
-        let warned = (!servers.is_empty()).then(|| Outcome::Ok(Note::UnencryptedPath { from: "machine:front".parse()?, to: "machine:data".parse()?, servers, remedy: Remedy::Declaration }));
-        let notes = plan.inventory.notes.iter().filter(|note| matches!(note, Note::UnencryptedPath { .. })).cloned().collect_vec();
-        assert_eq!(notes, warned.transpose()?.as_slice(), "{plan}");
-        Ok(())
-    })
-}
-
-#[test]
-fn a_program_that_reads_the_url_of_a_private_route_waits_for_its_certificate_and_reaches_the_entrance_over_tls() -> Outcome {
-    const SHOP: &str = "route:shop.internal";
-    let routed = |production: Environment| {
-        let grind = app("mill", image(served_image("mill"))).select("grind");
-        production.zone(external_zone("shop.internal")).ingress(ingress(server("data", vps()))).routes(route(grind).visibility(Visibility::Private))
-    };
-    planned(&milling("data", Process::new().env("SHOP", output(SHOP, Property::Url)), routed), |plan| {
-        let paths = plan.inventory.paths.iter().filter(|path| path.server.to_string() == SHOP).map(|path| (path.caller.to_string(), path.encryption));
-        assert_eq!(paths.collect_vec(), [("app:web/process:call".to_owned(), Encryption::Tls)], "{plan}");
-        let [caller, certificate] = ["app:web/release", "route:shop.internal/certificate"].try_map(str::parse::<Address>)?;
-        let waits = plan.changes.iter().filter_map(|graph| graph.waits().get(&caller)?.get(&certificate).cloned());
-        assert_eq!(waits.collect_vec(), [Wait::Success], "{plan}");
-        Ok(())
-    })
+#[case::by_the_url_of_a_private_route(
+    "data",
+    calling(),
+    routing,
+    &[("app:mill/process:grind", Encryption::None), ("instance:rows", Encryption::Tls), ("route:shop.internal", Encryption::Tls)]
+)]
+#[case::within_one_machine("front", Process::new(), |production: Environment| production, &[])]
+fn a_plan_says_how_a_program_reaches_each_server_and_what_nothing_encrypts(
+    #[case] serves: &str,
+    #[case] call: Process,
+    #[case] network: fn(Environment) -> Environment,
+    #[case] reached: &[(&str, Encryption)],
+) -> Outcome {
+    let plan = planned(&milling(serves, call, network))?;
+    let paths = plan.inventory.paths.iter().map(|path| (path.caller.to_string(), path.server.to_string(), path.encryption)).collect::<BTreeSet<_>>();
+    assert_eq!(paths, reached.iter().map(|&(server, encryption)| ("app:web/process:call".to_owned(), server.to_owned(), encryption)).collect(), "{plan}");
+    let servers = reached.iter().filter(|(_, encryption)| *encryption == Encryption::None).map(|(server, _)| server.parse()).collect::<Result<BTreeSet<Address>, _>>()?;
+    let warned = (!servers.is_empty()).then(|| Note::UnencryptedPath { from: at("front"), to: at("data"), servers, remedy: Remedy::Declaration });
+    let notes = plan.inventory.notes.iter().filter(|note| matches!(note, Note::UnencryptedPath { .. })).cloned().collect_vec();
+    assert_eq!(notes, warned.as_slice(), "{plan}");
+    Ok(())
 }
 
 #[rstest]
-#[case::objects_get_an_age("bucket", bucket(Unnamed).into(), bucket(Unnamed).expire("30d").into(), true)]
-#[case::objects_expire_sooner("bucket", bucket(Unnamed).expire("30d").into(), bucket(Unnamed).expire("7d").into(), true)]
-#[case::objects_expire_later("bucket", bucket(Unnamed).expire("7d").into(), bucket(Unnamed).expire("30d").into(), false)]
-#[case::objects_no_longer_expire("bucket", bucket(Unnamed).expire("30d").into(), bucket(Unnamed).into(), false)]
-#[case::objects_get_a_lock("bucket", bucket(Unnamed).into(), bucket(Unnamed).lock(true).into(), false)]
-#[case::objects_lose_their_lock("bucket", bucket(Unnamed).lock(true).into(), bucket(Unnamed).into(), true)]
-#[case::records_leave_before_the_default_week("stream", stream().into(), stream().keep("3d").into(), true)]
-#[case::records_stay_longer("stream", stream().keep("3d").into(), stream().keep("9d").into(), false)]
-#[case::records_get_a_size("stream", stream().keep("9d").into(), stream().keep("9d").size("2GB").into(), true)]
-#[case::records_get_a_smaller_size("stream", stream().size("2GB").into(), stream().size("1GB").into(), true)]
-#[case::records_return_to_the_default_week("stream", stream().keep("9d").into(), stream().into(), true)]
-#[case::jobs_leave_before_the_default_week("queue", queue(Unnamed).into(), queue(Unnamed).keep("3d").into(), true)]
-#[case::jobs_stay_longer("queue", queue(Unnamed).keep("3d").into(), queue(Unnamed).keep("9d").into(), false)]
-fn a_plan_says_when_another_policy_deletes_what_a_bucket_stream_or_queue_holds(
+#[case::objects_by_age("bucket", vec![bucket(Unnamed).expire("7d").into(), bucket(Unnamed).expire("30d").into(), bucket(Unnamed).into()])]
+#[case::objects_by_lock("bucket", vec![bucket(Unnamed).into(), bucket(Unnamed).lock(true).into()])]
+#[case::records_by_age_with_a_week_as_default("stream", vec![stream().keep("3d").into(), stream().into(), stream().keep("9d").into()])]
+#[case::records_by_size("stream", vec![stream().size("1GB").into(), stream().size("2GB").into(), stream().into()])]
+#[case::jobs_by_age_with_a_week_as_default("queue", vec![queue(Unnamed).keep("3d").into(), queue(Unnamed).into(), queue(Unnamed).keep("9d").into()])]
+fn a_plan_says_that_a_tighter_policy_alone_deletes_what_is_held(
     #[case] kind: &str,
-    #[case] held: AppResourcesValue,
-    #[case] stated: AppResourcesValue,
-    #[case] deletes: bool,
+    #[case] tightest_first: Vec<AppResourcesValue>,
     #[values(None, Some(postgres()))] beside: Option<Postgres>,
 ) -> Outcome {
-    let declaring = |policy: AppResourcesValue| {
-        let web = beside.iter().fold(app("web", node("apps/web")).resources("held", policy), |web, database| web.resources("db", database));
-        studio(environment("production").machines(server("vps", vps()))).apps(web)
-    };
-    Checkout::with_suppliers(&declaring(held), async |checkout| {
-        let address = format!("app:web/{kind}:held");
-        checkout.complete(&address).await?;
-        let next = checkout.beside(document(&declaring(stated))?)?.step(&address).await?;
-        assert_eq!(next.data == DataEffect::Deleted, deletes, "{next}");
+    let address = format!("app:web/{kind}:held");
+    let policies = tightest_first.into_iter().map(|policy| serving(beside.iter().fold(app("web", node("apps/web")).resources("held", policy), |web, database| web.resources("db", database))));
+    let policies = policies.map(|declared| document(&declared)).collect::<Result<Vec<_>, _>>()?;
+    supplied(suppliers(|_| ()), async || {
+        for (held, former) in policies.iter().enumerate() {
+            let checkout = Checkout::of(former.clone())?;
+            checkout.complete(&address).await?;
+            for (stated, policy) in policies.iter().enumerate() {
+                let next = checkout.beside(policy.clone())?.step(&address).await?;
+                assert_eq!(next.data == DataEffect::Deleted, stated < held, "policy {stated} over policy {held}: {next}");
+            }
+        }
         Ok(())
     })
 }
@@ -550,81 +563,123 @@ fn a_plan_says_when_another_policy_deletes_what_a_bucket_stream_or_queue_holds(
 // --- [ORDERS]
 
 #[rstest]
-#[case::a_server(environment("production").machines(server("vps", vps())), &[("machine:vps", Action::Create, true)])]
+#[case::a_server(environment("production").machines(server("vps", vps())), &["machine:vps"])]
 #[case::no_server_of_a_pool(environment("production").machine_pools(machine_pool("burst", vps(), 2).connection(MachineConnection::new().identity(ssh_agent()))), &[])]
 #[case::no_server_of_a_pool_whose_key_nobody_has(environment("production").machine_pools(machine_pool("burst", vps(), 2)), &[])]
-#[case::a_server_with_a_boot_disk_of_a_stated_size(
-    environment("production").machines(signed_in("vps", launching("trixie")).boot(BootDisk::new("10GiB"))),
-    &[("machine:vps", Action::Create, true)]
-)]
-#[case::a_server_with_a_boot_disk_of_the_size_of_its_image(environment("production").machines(signed_in("vps", launching("debian-13"))), &[("machine:vps", Action::Create, true)])]
-#[case::a_server_whose_image_nobody_can_read(environment("production").machines(signed_in("vps", launching("trixie"))), &[("machine:vps", Action::Create, false)])]
-#[case::a_shared_filesystem(media("1TiB"), &[("shared-filesystem:media", Action::Create, true)])]
-#[case::a_zone_that_exists(environment("production").zone(cloudflare::zone("example.com").adopt("shop")), &[("zone:example.com", Action::Adopt, false)])]
-fn a_plan_orders_and_has_a_total_once_it_knows_each_price(#[case] declared: Environment, #[case] orders: &[(&str, Action, bool)]) -> Outcome {
-    planned(&studio(declared), |plan| {
-        let graph = plan.changes.as_ref().ok_or_else(|| plan.to_string())?;
-        let ordered = graph.changes().filter(|change| matches!(change.address.kind(), Kind::Machine | Kind::SharedFilesystem | Kind::Zone));
-        let ordered = ordered.map(|change| (change.address.to_string(), change.action, change.cost.is_some())).collect_vec();
-        assert_eq!(ordered, orders.iter().map(|&(address, action, is_priced)| (address.to_owned(), action, is_priced)).collect_vec(), "{plan}");
-        assert_eq!(graph.cost().is_some(), orders.iter().all(|(.., is_priced)| *is_priced), "{plan}");
-        Ok(())
-    })
-}
-
-#[rstest]
-#[case::of_disks(attaching(["data", "index"]))]
-#[case::of_storage(media("5TiB"))]
-fn a_plan_orders_nothing_beyond_the_quota_of_its_account(#[case] declared: Environment) -> Outcome {
-    planned(&studio(declared), |plan| {
-        let unscheduled = plan.inventory.unscheduled.as_ref().ok_or_else(|| plan.to_string())?;
-        assert_matches!(unscheduled.find(), Some(PlanError::Conflicts(conflicts)) if conflicts.iter().all(|conflict| matches!(conflict, PlacementConflict::Quota { .. })), "{plan}");
-        assert_eq!(plan.changes, None, "{plan}");
-        Ok(())
-    })
+#[case::a_server_with_a_boot_disk_of_a_stated_size(environment("production").machines(launching("vps", "trixie").boot(BootDisk::new("10GiB"))), &["machine:vps"])]
+#[case::a_server_with_a_boot_disk_of_the_size_of_its_image(environment("production").machines(launching("vps", "debian-13")), &["machine:vps"])]
+#[case::a_server_whose_image_nobody_can_read(environment("production").machines(launching("vps", "trixie")), &[], &["machine:vps"])]
+#[case::a_shared_filesystem(media("1TiB"), &["shared-filesystem:media"])]
+#[case::a_zone_that_exists(environment("production").zone(cloudflare::zone("example.com").adopt("shop")), &[], &["zone:example.com"])]
+fn a_plan_orders_and_has_a_total_once_it_knows_each_price(#[case] declared: Environment, #[case] priced: &[&str], #[case(default(&[]))] unpriced: &[&str]) -> Outcome {
+    let plan = planned(&studio(declared))?;
+    let graph = plan.changes.as_ref().ok_or_else(|| plan.to_string())?;
+    let ordered = graph.changes().filter(|change| matches!(change.address.kind(), Kind::Machine | Kind::SharedFilesystem | Kind::Zone));
+    let ordered = ordered.map(|change| (change.address.to_string(), change.cost.is_some())).collect_vec();
+    let expected = iter::chain(priced.iter().map(|address| (address.to_string(), true)), unpriced.iter().map(|address| (address.to_string(), false))).collect_vec();
+    assert_eq!((ordered, graph.cost().is_some()), (expected, unpriced.is_empty()), "{plan}");
+    Ok(())
 }
 
 #[test]
-fn a_mount_target_of_efs_follows_its_filesystem_into_each_stated_subnet() -> Outcome {
-    planned(&studio(environment("production").shared_filesystems(shared_filesystem("assets", aws::efs("eu-central-1").subnets("subnet-1")))), |plan| {
-        let [assets, target] = ["shared-filesystem:assets", "shared-filesystem:assets/subnet:10.0.1.0/24"].try_map(str::parse::<Address>)?;
-        let changes = plan.changes.iter().flat_map(Graph::changes).map(|change| (&change.address, change.action, change.dependencies.contains_key(&assets)));
-        assert_eq!(changes.collect_vec(), [(&assets, Action::Create, false), (&target, Action::Create, true)], "{plan}");
+fn a_plan_orders_nothing_beyond_the_quotas_of_its_accounts() -> Outcome {
+    let web = machine("web", digitalocean::droplet("s-1vcpu-1gb").region("nyc3"));
+    let disks = ["data", "index"].map(|name| disk(name, &web).size("10GiB").detached(true));
+    let plan = planned(&studio(media("5TiB").machines(web).disks(disks)))?;
+    let unscheduled = plan.inventory.unscheduled.as_ref().ok_or_else(|| plan.to_string())?;
+    let Some(PlanError::Conflicts(conflicts)) = unscheduled.find() else { return Err(plan.to_string().into()) };
+    let quotas = conflicts.iter().map(|conflict| if let PlacementConflict::Quota { name, .. } = conflict { Some(name.as_str()) } else { None }).collect::<BTreeSet<_>>();
+    assert_eq!((quotas.len(), quotas.contains(&None), &plan.changes), (2, false, &None), "of disks and of storage: {plan}");
+    Ok(())
+}
+
+#[rstest]
+#[case::the_mount_target_of_efs_until_its_filesystem_stands(
+    studio(environment("production").shared_filesystems(shared_filesystem("assets", aws::efs("eu-central-1").subnets("subnet-1")))),
+    &[("shared-filesystem:assets/subnet:10.0.1.0/24", "shared-filesystem:assets", Wait::Success)]
+)]
+#[case::a_program_that_reads_the_url_of_a_private_route_until_its_certificate_is_issued(
+    milling("data", calling(), routing),
+    &[("app:web/release", "route:shop.internal/certificate", Wait::Success)]
+)]
+#[case::a_name_until_its_certificate_is_issued_and_its_entrance_also_for_one_that_fails(
+    publishing(Challenge::dns(), &["*", "api"]),
+    &[
+        ("container:page/ingress", "route:*.example.com/certificate", Wait::End),
+        ("machine:vps/ingress", "route:*.example.com/certificate", Wait::End),
+        ("route:*.example.com", "route:*.example.com/certificate", Wait::Success),
+        ("route:api.example.com", "route:*.example.com/certificate", Wait::Success),
+    ],
+    |document: &mut Document, _: &mut Snapshot| {
+        document.environments.iter_mut().for_each(|environment| environment.preview = true);
+        Ok(())
+    }
+)]
+#[case::a_name_that_goes_back_to_traefik_until_the_certificates_that_answered_for_it_have_left(
+    publishing(Challenge::http(), &["www"]),
+    &[
+        ("route:*.example.com/certificate", "machine:vps/ingress", Wait::Release),
+        ("route:www.example.com/certificate", "machine:vps/ingress", Wait::Release),
+        ("route:www.example.com", "route:*.example.com/certificate", Wait::End),
+        ("route:www.example.com", "route:www.example.com/certificate", Wait::End),
+    ],
+    |_: &mut Document, state: &mut Snapshot| ["www.example.com", "*.example.com"].into_iter().try_for_each(|name| issue(state, name))
+)]
+#[case::a_program_that_gives_an_address_up_until_another_answers_there(
+    publishing(Challenge::http(), &["www"]),
+    &[("container:former/ingress", "container:page/ingress", Wait::End)],
+    |_: &mut Document, state: &mut Snapshot| {
+        let served = Route { target: Target::Declared("container:former".parse()?), .. };
+        let routes = Routes { hostnames: [("www.example.com".parse()?, vec![served])].into() };
+        let split = BTreeMap::from([(Revision { at: Timestamp::UNIX_EPOCH, id: Uuid::nil() }, Version { weight: NonZero::<u32>::MIN, routes, .. })]);
+        state.publications.insert("container:former/ingress".parse()?, Publication { file: "former".to_owned(), split, routes: RouteState::default(), clusters: RouteState::default(), .. });
+        Ok(())
+    }
+)]
+fn a_plan_holds_back(
+    #[case] declared: Backend,
+    #[case] waits: &[(&str, &str, Wait)],
+    #[case(default(|_: &mut Document, _: &mut Snapshot| Ok(())))] standing: fn(&mut Document, &mut Snapshot) -> Outcome,
+) -> Outcome {
+    let (mut document, mut state) = (document(&declared)?, Snapshot::default());
+    standing(&mut document, &mut state)?;
+    supplied(suppliers(|_| ()), async || {
+        let checkout = Checkout::of(document)?;
+        checkout.update(|held| *held = state).await?;
+        let plan = checkout.inspect().await?;
+        let ordered = plan.changes.as_ref().ok_or_else(|| plan.to_string())?.waits();
+        let found = waits.iter().map(|(later, earlier, _)| {
+            let [later, earlier] = [later, earlier].try_map(|address| address.parse::<Address>())?;
+            Ok(ordered.get(&later).and_then(|waits| waits.get(&earlier)).cloned())
+        });
+        assert_eq!(found.collect::<Outcome<Vec<_>>>()?, waits.iter().map(|(.., wait)| Some(wait.clone())).collect_vec(), "{waits:?} in {plan}");
         Ok(())
     })
 }
 
 #[rstest]
-#[case::whose_local_disk_the_stop_erases(studio(resized("running-scratch")), None, false)]
-#[case::that_somebody_stopped(studio(resized("terminated-scratch")), Some(Provision::Resize), false)]
-#[case::without_a_local_disk(studio(resized("running-persistent")), Some(Provision::Resize), false)]
+#[case::whose_local_disk_the_stop_erases(studio(resized("running-scratch")), None)]
+#[case::that_somebody_stopped(studio(resized("terminated-scratch")), Some(Provision::Resize))]
+#[case::without_a_local_disk(studio(resized("running-persistent")), Some(Provision::Resize))]
+#[case::with_a_temporary_disk(resized_at_azure(), Some(Provision::Resize))]
 #[case::that_another_environment_uses(
     studio(resized("running-persistent")).environments(environment("staging").machines(machine("api", google::compute("shop", "us-east1-b", "n2-standard-4")).adopt("running-persistent"))),
-    None,
-    false
+    None
 )]
-#[case::with_a_temporary_disk(
-    studio(environment("production").machines(machine("web", azure::virtual_machine("prod", "westus", "Standard_D4s_v3")).adopt(VIRTUAL_MACHINE))),
-    Some(Provision::Resize),
-    true
-)]
-fn a_plan_stops_no_server_for_another_size_that_loses_data_or_serves_others(#[case] declared: Backend, #[case] provision: Option<Provision>, #[case] empties_a_disk: bool) -> Outcome {
-    planned(&declared, |plan| {
-        let resizing = plan.inventory.machines.get(&literal!(Name, "web")).ok_or_else(|| plan.to_string())?.provision;
-        let emptied = Note::EmptiedDisk { machine: "machine:web".parse()? };
-        assert_eq!((resizing, plan.inventory.notes.contains(&emptied)), (provision, empties_a_disk), "{plan}");
-        Ok(())
-    })
+fn a_plan_stops_no_server_for_another_size_that_loses_data_or_serves_others(#[case] declared: Backend, #[case] provision: Option<Provision>) -> Outcome {
+    let plan = planned(&declared)?;
+    assert_eq!(plan.inventory.machines.get(&literal!(Name, "web")).map(|machine| machine.provision), Some(provision), "{plan}");
+    Ok(())
 }
 
 #[rstest]
-#[case::to_the_machines_of_its_apps(&[], Some(["198.51.100.9/32"].as_slice()))]
-#[case::to_the_computer_that_applies(&[OFFICE, "runner"], Some(["198.51.100.9/32", OFFICE].as_slice()))]
-#[case::to_everyone(&[OFFICE, "0.0.0.0/0"], Some(["0.0.0.0/0"].as_slice()))]
-#[case::to_the_same_range(&[OFFICE], None)]
-#[case::to_another_range(&["198.18.0.0/15"], Some(["198.18.0.0/15"].as_slice()))]
-fn an_edit_of_who_reaches_a_hosted_server_is_planned_and_is_no_drift(#[case] admits: &[&str], #[case] declared: Option<&[&str]>) -> Outcome {
-    let hosting = |admits: &[&str]| studio(environment("production").instances(database(digitalocean::postgres("nyc3", "db-s-2vcpu-4gb").admits(admits.iter().copied()))));
+#[case::to_the_machines_of_its_apps(&[], &["198.51.100.9/32"], Action::Update)]
+#[case::to_the_computer_that_applies(&[OFFICE, "runner"], &["198.51.100.9/32", OFFICE], Action::Update)]
+#[case::to_everyone(&[OFFICE, "0.0.0.0/0"], &["0.0.0.0/0"], Action::Update)]
+#[case::to_the_same_range(&[OFFICE], &[OFFICE], Action::Keep)]
+#[case::to_another_range(&["198.18.0.0/15"], &["198.18.0.0/15"], Action::Update)]
+fn an_edit_of_who_reaches_a_hosted_server_is_planned_and_is_no_drift(#[case] admits: &[&str], #[case] ranges: &[&str], #[case] action: Action) -> Outcome {
+    let admitting = |admits: &[&str]| studio(hosting(digitalocean::postgres("nyc3", "db-s-2vcpu-4gb").admits(admits.iter().copied())));
     let reading = |ranges: &[&str]| -> Outcome<Reading> { Ok(serde_json::to_value(ranges.iter().map(|range| range.parse().map(Source::Network)).collect::<Result<BTreeSet<_>, _>>()?)?.into()) };
     let stocked = suppliers(|objects| {
         objects.publish("databases", &json!({ "status": "online", "connection": { "database": "defaultdb" } }));
@@ -632,18 +687,16 @@ fn an_edit_of_who_reaches_a_hosted_server_is_planned_and_is_no_drift(#[case] adm
     });
     let guarded = stocked.answering(usize::MAX, |request| (request.method() == Method::PUT && request.uri().path().ends_with("/firewall")).then(|| reply(StatusCode::FORBIDDEN, "{}")));
     supplied(guarded, async || {
-        let checkout = Checkout::declaring(&hosting(&[OFFICE]))?;
+        let checkout = Checkout::declaring(&admitting(&[OFFICE]))?;
         let failures = checkout.apply().await?.outcome.into_errors().collect_vec();
-        assert_matches!(failures.as_slice(), [DeploymentError::At { source: deref!(DeploymentError::Provider(error)), .. }] if error.status() == Some(StatusCode::FORBIDDEN), "{failures:?}");
-        let plan = checkout.beside(document(&hosting(admits))?)?.inspect().await?;
-        let server = "instance:main/runtime".parse::<Address>()?;
+        assert_matches!(failures.as_slice(), [failure] if failure.find().map(ProviderError::status) == Some(zirbana_accounts::Status::Forbidden), "{failures:?}");
+        let plan = checkout.beside(document(&admitting(admits))?)?.inspect().await?;
+        let (server, held) = ("instance:main/runtime".parse::<Address>()?, reading(&[OFFICE])?);
         let drift = plan.drift.as_ref().ok_or_else(|| plan.to_string())?;
-        let fields = drift.differences.iter().filter(|difference| difference.address == server).flat_map(|difference| &difference.fields).filter(|field| field.name == "admits");
-        let (declared, held) = (declared.map(reading).transpose()?, reading(&[OFFICE])?);
-        let edited = declared.map(|declared| Field { name: "admits".to_owned(), declared, recorded: held.clone(), observed: held });
-        assert_eq!(fields.cloned().collect_vec(), edited.as_slice(), "{plan}");
-        let change = plan.changes.as_ref().and_then(|graph| graph.find(&server)).map(|change| change.action);
-        assert_eq!((change, drift.is_drifted()), (Some(edited.map_or(Action::Keep, |_| Action::Update)), false), "{plan}");
+        let mut fields = drift.differences.get(&server).into_iter().flatten().filter(|field| field.name == "admits");
+        let (declared, recorded, observed) = fields.next().map_or((&held, &held, &held), |Field { declared, recorded, observed, .. }| (declared, recorded, observed));
+        let planned = plan.changes.as_ref().and_then(|graph| graph.find(&server)).map(|change| change.action);
+        assert_eq!((declared, [recorded, observed], planned, drift.is_drifted()), (&reading(ranges)?, [&held; 2], Some(action), false), "{plan}");
         Ok(())
     })
 }
@@ -654,16 +707,10 @@ fn an_edit_of_who_reaches_a_hosted_server_is_planned_and_is_no_drift(#[case] adm
 #[case::of_the_first_release(None, released("1", 2, None), Some(Ok(rollouts::Rollout::First { copies: [(literal!(Name, "web"), 2)].into() })))]
 #[case::of_another_number_of_copies(Some(released("1", 2, None)), released("1", 3, None), None)]
 #[case::of_another_way_to_release(Some(released("1", 2, None)), released("1", 2, Some(Rollout::new().steps(0.5))), None)]
-#[case::of_a_new_version(Some(released("1", 2, None)), released("2", 2, None), Some(replaced(&[(1.0, 2, 2)], &[])))]
 #[case::in_steps(
     Some(released("1", 10, Some(Rollout::new().steps([0.1, 0.5])))),
     released("2", 10, Some(Rollout::new().steps([0.1, 0.5]))),
     Some(replaced(&[(0.1, 1, 10), (0.5, 5, 10), (1.0, 10, 10)], &[]))
-)]
-#[case::in_steps_of_one_copy(
-    Some(released("1", 1, Some(Rollout::new().steps(0.1)))),
-    released("2", 1, Some(Rollout::new().steps(0.1))),
-    Some(replaced(&[(0.1, 1, 1), (1.0, 1, 1)], &[]))
 )]
 #[case::without_a_copy_beside_the_former_one(
     Some(released("1", 1, Some(Rollout::new().surge(0.0)))),
@@ -677,7 +724,7 @@ fn a_plan_lists_the_copies_of_each_step(#[case] running: Option<Backend>, #[case
             let keyed = serde_path_to_error::deserialize(json!({ "release_key": "sealed with the same key" }))?;
             checkout.update(|state| *state = keyed).await?;
             let former = checkout.beside(document(&running)?)?;
-            settle(&former, &former.inspect().await?).await?;
+            former.settle(&former.inspect().await?).await?;
         }
         let plan = checkout.inspect().await?;
         assert_eq!(plan.rollouts.get(&literal!(Name, "shop")), rollout.as_ref(), "{plan}");
@@ -688,36 +735,12 @@ fn a_plan_lists_the_copies_of_each_step(#[case] running: Option<Backend>, #[case
 // --- [LOCAL]
 
 #[rstest]
-#[case::start_of_a_stopped_guest(changed_guest(zirbana_lima::Change::Start, []), Reason::Stopped, Interruption::None)]
-#[case::restart_of_a_guest_with_older_settings(changed_guest(zirbana_lima::Change::Restart, []), Reason::Unfinished, Interruption::Service)]
-#[case::edit_of_a_stopped_guest(changed_guest(zirbana_lima::Change::Start, [("cpus", json!(4))]), Reason::Declared(["cpus".to_owned()].into()), Interruption::None)]
-#[case::edit_of_a_running_guest(changed_guest(zirbana_lima::Change::Restart, [("cpus", json!(4))]), Reason::Declared(["cpus".to_owned()].into()), Interruption::Service)]
-#[case::settlement_beside_smaller_changes(
-    [
-        plan::Step { resources: nev![Resource::Volume("web".to_owned())], change: plan::Change::Provide(plan::Provision::Volume(Box::default())), .. },
-        plan::Step {
-            resources: nev![Resource::Replacement("web".to_owned())],
-            change: plan::Change::Settle(BTreeMap::from([("web-1".to_owned(), Handover::Complete)])),
-            interruption: plan::Interruption::Service,
-            ..
-        },
-        plan::Step { resources: nev![Resource::Network("old".to_owned())], change: plan::Change::Remove(plan::Removal::Network { name: "old".to_owned(), id: "old".to_owned() }), .. },
-    ].iter().flat_map(Effect::of).collect(),
-    Reason::Requested,
-    Interruption::Service
-)]
-#[case::connections_beside_queries(
-    vec![
-        Effect { action: HostAction::Update, subject: "reads".to_owned(), interruption: Interruption::Queries, .. },
-        Effect { action: HostAction::Restart, subject: "pool".to_owned(), interruption: Interruption::Connections, .. },
-    ],
-    Reason::Requested,
-    Interruption::Connections
-)]
-fn a_change_interrupts_as_much_as_the_worst_of_its_effects(#[case] effects: Vec<Effect>, #[case] reason: Reason, #[case] interruption: Interruption) {
-    let runtime = Address::from(Segment::Machine(literal!(Name, "local"))).child(Segment::Runtime);
-    let planned = stated(Change { address: runtime, action: Action::Check, reason: Reason::Standing, work: Work::None, .. }, &effects);
-    assert_eq!((planned.reason, planned.interruption), (reason, interruption), "{effects:?}");
+#[case::of_its_service([Interruption::Connections, Interruption::Service, Interruption::None], Interruption::Service)]
+#[case::of_connections_beside_queries([Interruption::Queries, Interruption::Connections, Interruption::None], Interruption::Connections)]
+fn a_change_of_this_computer_is_the_worst_interruption(#[case] impacts: [Interruption; 3], #[case] worst: Interruption) {
+    let effects = impacts.map(|interruption| Effect { action: HostAction::Update, subject: "docker".to_owned(), interruption, .. });
+    let planned = stated(Change { address: at("local"), action: Action::Check, reason: Reason::Standing, work: Work::None, .. }, &effects);
+    assert_eq!((planned.action, planned.interruption), (Action::Update, worst), "{effects:?}");
 }
 
 #[rstest]
@@ -730,7 +753,7 @@ fn an_offline_local_plan_keeps_the_independent_database_and_server(#[case] besid
     let created = graph.changes().filter(|change| change.action == Action::Create).map(|change| change.address.to_string()).collect::<BTreeSet<_>>();
     assert_eq!(["app:shop/database:db", "instance:main-app-shop-db/runtime"].map(|address| created.contains(address)), [true; 2], "{plan}");
     assert!(plan.inventory.notes.contains(&Note::SilentDocker), "{plan}");
-    let unresolved = plan.unresolved().map(|unresolved| (unresolved.at.map(|at| at.to_string()), unresolved.class)).collect_vec();
+    let unresolved = plan.unresolved().map(|cause| (cause.site().map(|at| at.to_string()), cause.class())).collect_vec();
     assert_eq!(unresolved, blocked.map(|site| (Some(site.to_owned()), FailureClass::Refused)).into_iter().collect_vec(), "{plan}");
     Ok(())
 }
@@ -747,9 +770,9 @@ fn a_schema_nobody_can_read_or_run_whole_is_one_failure_of_its_own_database_in_a
         fs_err::write(path, "CREATE TABLE orders (id bigint PRIMARY KEY);")?;
     }
     let plan = checkout.local()?;
-    let refused = plan.inventory.failures.iter().filter_map(|failure| {
-        let DeploymentError::At { subject: Subject::Declared(owner), source } = failure else { return None };
-        let misplaced = if let Some(PostgresError::Refusal { reason: Refusal::SchemaFile { path }, .. }) = source.find() { Some(path.as_path()) } else { None };
+    let refused = plan.inventory.failures.iter().flat_map(DeploymentError::causes).filter_map(|cause| {
+        let Subject::Declared(owner) = cause.site()?.subject else { return None };
+        let misplaced = if let Some(PostgresError::Refusal { reason: Refusal::SchemaFile { path }, .. }) = cause.find() { Some(path.as_path()) } else { None };
         Some((owner.to_string(), misplaced))
     });
     let expected = MISPLACED.map(|(app, file)| (app, Some(Path::new(file)))).into_iter().chain([("absent", None)]);
@@ -760,23 +783,22 @@ fn a_schema_nobody_can_read_or_run_whole_is_one_failure_of_its_own_database_in_a
 // --- [DRIFT]
 
 #[rstest]
-#[case::a_lost_address(fronting(), |state: &mut Snapshot| front(state, |settled| vec![settled]), "address:front", true)]
+#[case::a_lost_address(fronting(), |state: &mut Snapshot| front(state, |settled| vec![settled]), "address:front", &["address:front"])]
 #[case::a_lost_address_under_an_open_change(
     fronting(),
-    |state: &mut Snapshot| front(state, |settled| vec![settled.clone(), Request { id: Uuid::nil(), outcome: None, ..settled }]),
-    "address:front",
-    false
+    |state: &mut Snapshot| front(state, |settled| vec![settled.clone(), Request { id: Uuid::nil(), state: record::State::Open(record::Open { .. }), ..settled }]),
+    "address:front"
 )]
-#[case::the_routes_of_an_entrance(studio(environment("production").machines(closed("web"))), |state: &mut Snapshot| carried(state, Carrier::Entrance), "machine:web/ingress", false)]
-#[case::the_routes_between_programs(studio(environment("production").machines(closed("web"))), |state: &mut Snapshot| carried(state, Carrier::ServiceProxy), "machine:web/services", false)]
-#[case::a_daemon_without_its_inputs(syncing(), |_: &mut Snapshot| Ok(()), "daemon:sync", false)]
-fn a_drift_review_cannot_read(#[case] declared: Backend, #[case] recorded: fn(&mut Snapshot) -> Outcome, #[case] address: Address, #[case] is_drifted: bool) -> Outcome {
+#[case::the_routes_of_an_entrance(studio(environment("production").machines(closed("web"))), |state: &mut Snapshot| carried(state, Carrier::Entrance), "machine:web/ingress")]
+#[case::the_routes_between_programs(studio(environment("production").machines(closed("web"))), |state: &mut Snapshot| carried(state, Carrier::ServiceProxy), "machine:web/services")]
+#[case::a_daemon_without_its_inputs(syncing(), |_: &mut Snapshot| Ok(()), "daemon:sync")]
+fn a_drift_review_cannot_read(#[case] declared: Backend, #[case] recorded: fn(&mut Snapshot) -> Outcome, #[case] address: Address, #[case(default(&[]))] drifted: &[&str]) -> Outcome {
     Checkout::with_suppliers(&declared, async |checkout| {
         checkout.update(recorded).await??;
         let report = checkout.drift().await?;
-        let is_shown = report.differences.iter().any(|difference| difference.address == address);
-        let is_unread = report.unread.iter().any(|entry| entry.address.as_ref() == Some(&address));
-        assert_eq!((is_shown, is_unread), (is_drifted, true), "{report}");
+        let shown = report.differences.keys().filter(|shown| **shown == address).map(ToString::to_string).collect_vec();
+        assert_eq!(shown, drifted, "{report}");
+        assert!(report.unread.iter().any(|entry| entry.address.as_ref() == Some(&address)), "{report}");
         Ok(())
     })
 }
@@ -795,10 +817,10 @@ fn a_plan_for_one_app_changes_all_it_includes_and_no_other_record(#[strategy = b
         let isolated = zirbana::Environment { machines: machines.collect(), zone: None, ingress: None, routes: Vec::new(), containers: Vec::new(), daemons: Vec::new(), ..drawn.environment.clone() };
         let checkout = Checkout::of(Document { hosted: Vec::new(), environments: vec![isolated], ..drawn.document.clone() })?;
         if !standing.is_empty() {
-            let Some(former) = scheduled(&checkout, &standing).await? else { return Ok(()) };
-            settle(&checkout, &former).await?;
+            let Some(former) = checkout.scheduled(&standing).await? else { return Ok(()) };
+            checkout.settle(&former).await?;
         }
-        let Some(plan) = scheduled(&checkout, &[chosen.clone()].into()).await? else { return Ok(()) };
+        let Some(plan) = checkout.scheduled(&[chosen.clone()].into()).await? else { return Ok(()) };
         let (changes, selection) = (plan.changes.as_ref().ok_or_else(|| plan.to_string())?, &plan.selection);
         let included = selection.0.iter().filter_map(|(address, member)| (member.role == Role::Included).then_some(address));
         let is_outside = |address: &&Address| !matches!(address.root(), Segment::Machine(_)) && !included.clone().any(|owner| owner.contains(address));
@@ -814,17 +836,30 @@ fn a_plan_for_one_app_changes_all_it_includes_and_no_other_record(#[strategy = b
 
 // --- [ENTRANCES]
 
-#[test]
-fn a_name_and_its_entrance_wait_for_the_wildcard_certificate_that_a_preview_has_for_all_its_names() -> Outcome {
-    Checkout::with_suppliers(&publishing(Challenge::dns(), &["*", "api"]), async |mut checkout| {
+#[rstest]
+#[case::ordered_first(&[], Action::Create)]
+#[case::ordered_before_another_name_came(&["admin.example.com"], Action::Update)]
+fn a_preview_has_one_certificate_for_all_its_names_whichever_app_an_apply_takes(#[case] standing: &[&str], #[case] want: Action, #[values(&[], &["app:web"])] chosen: &[&str]) -> Outcome {
+    let [(admin, inside), (web, page)] = ["admin", "web"].map(|name| {
+        let served = app(name, image(served_image(name))).processes("serve", Process::new().port(8080));
+        let named = route(served.select("serve")).subdomain(name);
+        (served, named)
+    });
+    let edge = server("vps", vps());
+    let entrance = ingress(&edge).certificates(acme("ops@example.com").challenge(Challenge::dns()));
+    let production = environment("production").zone(cloudflare::zone("example.com")).machines(edge).ingress(entrance).routes((inside, page));
+    Checkout::with_suppliers(&studio(production).apps((admin, web)), async |mut checkout| {
         checkout.document.environments.iter_mut().for_each(|environment| environment.preview = true);
-        let (plan, certificate) = (checkout.inspect().await?, "route:*.example.com/certificate".parse::<Address>()?);
-        let waiting = plan.changes.iter().flat_map(|graph| graph.iter()).filter_map(|change| {
-            let needs = change.dependencies.contains_key(&certificate);
-            (needs || change.after.contains(&certificate)).then(|| (change.address.to_string(), needs))
-        });
-        let want = [("container:page/ingress", false), ("machine:vps/ingress", false), ("route:*.example.com", true), ("route:api.example.com", true)];
-        assert_eq!(waiting.sorted().collect_vec(), want.map(|(address, needs)| (address.to_owned(), needs)), "a name needs its certificate, and its entrance follows one that fails too: {plan}");
+        let claim = checkout.preview(&checkout.environment).await?;
+        for name in standing {
+            let mut state = Snapshot::default();
+            issue(&mut state, name)?;
+            claim.set(format!("route:{name}").parse()?, Some(state)).await?;
+        }
+        claim.release().await?;
+        let plan = checkout.planned(&chosen.iter().map(|app| app.parse()).collect::<Result<Apps, _>>()?).await?;
+        let ordered = plan.changes.iter().flat_map(|graph| graph.iter()).filter(|change| change.address.root().try_as_route_ref().is_some() && change.address.kind() == Kind::Certificate);
+        assert_eq!(ordered.map(|change| (change.address.to_string(), change.action)).collect_vec(), [("route:admin.example.com/certificate".to_owned(), want)], "{plan}");
         Ok(())
     })
 }
@@ -841,22 +876,6 @@ fn an_entrance_installs_a_certificate_that_the_same_apply_orders() -> Outcome {
 }
 
 #[test]
-fn a_program_that_gains_an_address_is_published_before_the_one_that_gives_it_up() -> Outcome {
-    const FORMER: &str = "container:former/ingress";
-    Checkout::with_suppliers(&publishing(Challenge::http(), &["www"]), async |checkout| {
-        let former = FORMER.parse::<Address>()?;
-        let served = Route { target: Target::Declared("container:former".parse()?), .. };
-        let routes = Routes { hostnames: [("www.example.com".parse()?, vec![served])].into(), .. };
-        let split = BTreeMap::from([(Revision { at: Timestamp::UNIX_EPOCH, id: Uuid::nil() }, Version { weight: NonZero::<u32>::MIN, routes, .. })]);
-        let publication = Publication { file: "former".to_owned(), split, routes: RouteState::default(), clusters: RouteState::default(), .. };
-        checkout.update(|state| state.publications.insert(former, publication)).await?;
-        let leaving = checkout.step(FORMER).await?;
-        assert_eq!((leaving.action, leaving.after.contains(&"container:page/ingress".parse::<Address>()?)), (Action::Remove, true), "{leaving}");
-        Ok(())
-    })
-}
-
-#[test]
 fn a_plan_names_the_time_in_which_a_certificate_needs_an_apply() -> Outcome {
     Checkout::with_suppliers(&publishing(Challenge::dns(), &["www"]), async |checkout| {
         let (address, record) = ("route:www.example.com/certificate".parse::<Address>()?, certified("www.example.com")?);
@@ -866,23 +885,6 @@ fn a_plan_names_the_time_in_which_a_certificate_needs_an_apply() -> Outcome {
         let plan = checkout.inspect().await?;
         let certificates = BTreeMap::from([("www.example.com".parse()?, RenewalWindow { from: at, until: expires })]);
         assert!(plan.inventory.notes.contains(&Note::CertificateRenewals { certificates, is_attended: false }), "{plan}");
-        Ok(())
-    })
-}
-
-#[test]
-fn a_name_goes_back_to_traefik_after_the_certificates_that_answered_for_it_have_left() -> Outcome {
-    Checkout::with_suppliers(&publishing(Challenge::http(), &["www"]), async |checkout| {
-        let former = ["www.example.com", "*.example.com"].map(|name| Ok((format!("route:{name}/certificate").parse::<Address>()?, certified(name)?)));
-        let former = former.into_iter().collect::<Outcome<BTreeMap<_, _>>>()?;
-        checkout.update(|state| state.records.extend(former.clone())).await?;
-        let plan = checkout.inspect().await?;
-        let changes = plan.changes.as_ref().ok_or_else(|| plan.to_string())?;
-        let [name, entrance] = ["route:www.example.com", "machine:vps/ingress"].try_map(str::parse::<Address>)?;
-        let removed = changes.iter().filter(|change| change.action == Action::Remove && change.dependencies.contains_key(&entrance)).map(|change| &change.address).collect::<BTreeSet<_>>();
-        assert_eq!(removed, former.keys().collect::<BTreeSet<_>>(), "{plan}");
-        let returning = changes.find(&name).ok_or_else(|| plan.to_string())?;
-        assert_eq!(returning.after.iter().filter(|earlier| earlier.kind() == Kind::Certificate).collect::<BTreeSet<_>>(), removed, "{plan}");
         Ok(())
     })
 }

@@ -18,27 +18,23 @@ use schemars::JsonSchema;
 use sd_notify::{NotifyState, notify};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
-use tokio::time::{Interval, MissedTickBehavior, interval};
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, RecordedAddress};
 use zirbana_machine::Machine;
-use zirbana_provisioning::record::Record;
 use zirbana_state::records::Fingerprint;
 use zirbana_state::{Partition, Replaceable, StateFailure};
 
 use self::duties::Schedule;
 use self::installation::{Configuration, Installation};
-use self::update::Standing;
-use crate::errors::unsupported_by;
+use self::update::Request;
 use crate::grants::imports::Absence;
 use crate::host::{Host, Run};
 use crate::observation::Observer;
 use crate::operator::{Context, Operator};
 use crate::state::Snapshot;
-use crate::state::controllers::{Fleet, Heartbeat, Member, Received, Role, Trial, Update};
+use crate::state::controllers::{Fleet, Heartbeat, Received};
 use crate::state::release::{RefusedStart, WaitingVersion};
 use crate::state::work::workloads::Attempt;
 use crate::{Cancel, DeploymentError};
@@ -100,55 +96,12 @@ pub enum ControllerReport {
     Unread,
     Reported {
         active: bool,
-        version: String,
         #[schemars(with = "String")]
         last_seen: Timestamp,
-        refused: Option<RefusedEngine>,
+        engine: RunningEngine,
         #[schemars(with = "BTreeMap<String, Failure>")]
         failures: BTreeMap<Duty, Failure>,
     },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
-pub enum Request {
-    Fulfilled,
-    Open { version: String },
-    Withheld { reason: String },
-}
-
-impl Request {
-    fn new(update: &Update, member: &Member, running: Option<Standing>) -> Option<Self> {
-        match (update.version(member), &member.obstacle) {
-            (_, Some(reason)) => Some(Self::Withheld { reason: reason.clone() }),
-            (Some(_), None) if running == Some(Standing::Updated) => Some(Self::Fulfilled),
-            (Some(version), None) => Some(Self::Open { version: version.to_owned() }),
-            (None, None) => None,
-        }
-    }
-}
-
-impl fmt::Display for Request {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Fulfilled => Ok(()),
-            Self::Open { version } => write!(out, ", asked to follow with engine {version}"),
-            Self::Withheld { reason } => write!(out, ", stays as it is: {reason}"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct RefusedEngine {
-    pub version: String,
-    #[schemars(with = "String")]
-    pub since: Timestamp,
-    pub reason: String,
-}
-
-impl RefusedEngine {
-    fn of(Trial { version, since, refusal, .. }: &Trial) -> Option<Self> { Some(Self { version: version.clone(), since: *since, reason: refusal.clone()? }) }
 }
 
 impl fmt::Display for Status {
@@ -160,21 +113,24 @@ impl fmt::Display for Status {
                 ControllerReport::Moved => write!(out, "  {machine} needs reinstallation at the new store")?,
                 ControllerReport::Enrolled => write!(out, "  {machine} enrolled, awaiting first report")?,
                 ControllerReport::Unread => write!(out, "  {machine} reports in the format of another engine version")?,
-                ControllerReport::Reported { active, version, last_seen, .. } => {
+                ControllerReport::Reported { active, last_seen, engine, .. } => {
                     let role = match (self.leader.as_ref() == Some(machine), active) {
                         (true, _) => "leader",
                         (false, true) => "standby",
                         (false, false) => "offline",
                     };
-                    write!(out, "  {machine} {role}, engine {version}, last seen {last_seen}")?;
+                    write!(out, "  {machine} {role}, engine {}, last seen {last_seen}", engine.version)?;
                 }
             }
             match (requested, report) {
-                (Some(Request::Open { version: next }), ControllerReport::Reported { version, .. }) if next == version => writeln!(out, ", asked to follow with another definition")?,
+                (Some(Request::Open { version: next }), ControllerReport::Reported { engine, .. }) if *next == engine.version => writeln!(out, ", asked to follow with another definition")?,
                 (requested, _) => writeln!(out, "{}", requested.iter().format(""))?,
             }
-            let ControllerReport::Reported { refused, failures, .. } = report else { return Ok(()) };
-            refused.iter().try_for_each(|RefusedEngine { version, since, reason }| writeln!(out, "    refused engine {version} at {since}: {reason}"))?;
+            let ControllerReport::Reported { engine, failures, .. } = report else { return Ok(()) };
+            engine.trial.iter().try_for_each(|Trial { version, since, refusal, .. }| match refusal {
+                Some(reason) => writeln!(out, "    refused engine {version} at {since}: {reason}"),
+                None => writeln!(out, "    tries engine {version} since {since}"),
+            })?;
             failures.iter().try_for_each(|(duty, Failure { since, reason })| writeln!(out, "    {duty} fails since {since}: {reason}"))
         })?;
         self.silent.iter().try_for_each(|(machine, since)| {
@@ -214,7 +170,6 @@ struct Controller {
     store: Arc<Replaceable>,
     leading: watch::Sender<Option<Schedule>>,
     trial: watch::Sender<Option<Trial>>,
-    unmet: watch::Sender<BTreeMap<Address, UnmetDemand>>,
     observer: Observer,
     installation: Installation,
     revision: PathBuf,
@@ -237,29 +192,29 @@ impl Controller {
         let bundle = Fingerprint::of(&configuration.bundle)?;
         let trial = installation.trial().await?.filter(|trial| trial.bundle != bundle).map(Trial::resumed);
         let (leading, trial) = (watch::Sender::new(None), watch::Sender::new(trial));
-        Ok(Self { configuration, bundle, document, host, fleet, store, leading, trial, unmet: watch::Sender::default(), observer: Observer::default(), installation, revision, credentials })
+        Ok(Self { configuration, bundle, document, host, fleet, store, leading, trial, observer: Observer::default(), installation, revision, credentials })
     }
 
     fn operator<'run>(&'run self, run: &'run Run) -> Result<Operator<'run>, DeploymentError> { Context::new(run, &self.host, &self.document).operator(&self.configuration.environment) }
 
-    async fn begin(&self, run: &Run, record: fn(&Fleet, Uuid) -> zirbana_state::Document<Heartbeat>) -> Result<(), DeploymentError> {
+    async fn begin(&self, run: &Run, record: &zirbana_state::Document<Heartbeat>) -> Result<(), DeploymentError> {
         let operator = self.operator(run)?;
         run.bounded(async || operator.require_readable_runs(&self.fleet.main, &self.fleet.state().await?).await).await?;
         self.heartbeat(run, record).await.map(drop)
     }
 
     async fn begin_on_trial(&self, run: &Run) -> Result<(), DeploymentError> {
-        let begun = self.begin(run, Fleet::trial_heartbeat).await;
-        let removed = self.fleet.trial_heartbeat(self.configuration.member).remove().await;
-        DeploymentError::cleaned(begun, removed.map_err(DeploymentError::from))
+        let record = self.fleet.trial_heartbeat(self.configuration.member);
+        let begun = self.begin(run, &record).await;
+        DeploymentError::cleaned(begun, record.remove().await.map_err(DeploymentError::from))
     }
 
     fn period(&self) -> Duration { self.fleet.main.lease / 6 }
 
     fn report<T>(&self, operation: impl fmt::Display, result: Result<T, DeploymentError>) -> Option<T> {
         match result {
-            Err(DeploymentError::Ended { cancel: Cancel::Requested | Cancel::Signal(_), .. }) => None,
-            result => result.inspect_err(|error| tracing::warn!(environment = %self.configuration.environment, %operation, error = %Report::new(error), "controller operation failed")).ok(),
+            Err(error) if matches!(error.cancel(), Some(Cancel::Requested | Cancel::Signal(_))) => None,
+            result => result.inspect_err(|error| tracing::warn!(environment = %self.configuration.environment, %operation, %error, "controller operation failed")).ok(),
         }
     }
 
@@ -274,9 +229,9 @@ impl Controller {
         let leading = self.stand_by(run.clone().with_cancellation(cancellation.clone()), changes(&enrollments));
         let updating = changes(&enrollments).filter_map(async |enrollment| self.report("update the engine", self.update(run, &enrollment).await).flatten());
         let location = || Some(self.member(enrollments.borrow().as_ref()?)?.0.clone());
-        let observing = run.with_connections(async |run| self.observer.observe(&operator.with_run(run), &location, self.period(), self.fleet.main.lease / 3).await);
+        let observing = run.connected(async |run| self.observer.observe(&operator.with_run(run), &location, self.period(), self.fleet.main.lease / 3).await);
         let pruning = async {
-            let pruned = Machine::LOCAL.root().while_locked(&self.installation.lock, self.installation.prune(), DeploymentError::from).await;
+            let pruned = Machine::LOCAL.root().while_locked(&self.installation.lock, self.installation.prune()).await.map_err(DeploymentError::from).flatten();
             self.report("remove superseded controller engines", pruned);
             pending().await
         };
@@ -306,11 +261,11 @@ pub async fn serve(run: &Run, host: &Host, path: &Path) -> Result<Exit, Deployme
     let run = run.unlimited();
     let serving = async {
         let controller = Controller::open(&run, host, path).await?;
-        controller.report("read what the duties need", controller.begin(&run, Fleet::heartbeat).await);
-        controller.serve(&run).await
+        controller.report("read what the duties need", controller.begin(&run, &controller.fleet.heartbeat(controller.configuration.member)).await);
+        Box::pin(controller.serve(&run)).await
     };
     match Box::pin(serving).await {
-        Err(DeploymentError::Store(error @ StateFailure::Moved { .. })) => {
+        Err(error) if matches!(error.only(), Some(StateFailure::Moved { .. })) => {
             tracing::warn!(%error, "controller state moved, install the controller for its new store");
             tell_systemd("its state moved to another store");
             Ok(Exit::Stop)
@@ -328,12 +283,6 @@ pub async fn prove(run: &Run, host: &Host, path: &Path) -> Result<(), Deployment
 
 fn tell_systemd(status: &str) { notify(&[NotifyState::Ready, NotifyState::Status(status)]).unwrap_or_else(|error| tracing::warn!(%error, "systemd did not take the status of this controller")); }
 
-fn every(period: Duration) -> Interval {
-    let mut clock = interval(period);
-    clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    clock
-}
-
 fn changes<T: Clone>(latest: &watch::Sender<Option<T>>) -> impl futures::Stream<Item = T> + use<T> {
     let values = futures::stream::unfold(latest.subscribe(), async |mut latest| {
         latest.changed().await.ok()?;
@@ -349,7 +298,7 @@ async fn modified(credentials: Option<&Path>) -> io::Result<Option<SystemTime>> 
 
 impl Operator<'_> {
     async fn controller_fleet(&self) -> Result<Fleet, DeploymentError> {
-        self.document.state.is_some().ok_or_else(|| unsupported_by(self.name(), "controllers need a shared state store"))?;
+        self.document.state.is_some().ok_or_else(|| DeploymentError::refused(self.name(), "controllers need a shared state store"))?;
         self.run.bounded(async || Ok(Fleet::open(self.partition().await?).await?)).await
     }
 
@@ -358,29 +307,25 @@ impl Operator<'_> {
         let reading = async || {
             let enrollment = fleet.read().await?;
             let roster = fleet.roster(&enrollment).await?;
-            let bundle = enrollment.desired.as_ref().map(|update| Fingerprint::of(&update.bundle)).transpose()?;
-            let (leader, unmet) = roster.leader().map(|(machine, unmet)| (machine.name().clone(), unmet.clone())).unzip();
+            let (leader, unmet) = roster.leader().map(|(machine, leadership)| (machine.name().clone(), leadership.unmet.clone())).unzip();
             let (waiting, silent, unread) = match fleet.state().await {
                 Ok(state) => (self.waiting_apps(&state).await, roster.silent(&state).map(|(machine, since)| (machine.name().clone(), since)).collect(), None),
                 Err(failure) => (BTreeMap::new(), BTreeMap::new(), Some(Report::new(failure).to_string())),
             };
             let moved = enrollment.machines.keys().map(|machine| (machine.name().clone(), ControllerStatus { report: ControllerReport::Moved, requested: None }));
             let enrolled = roster.members.iter().map(|(machine, (member, received))| {
-                let (report, standing) = match received {
-                    None => (ControllerReport::Enrolled, None),
-                    Some(Received::Unread) => (ControllerReport::Unread, None),
-                    Some(Received::Read(at, heartbeat)) => {
-                        let report = ControllerReport::Reported {
-                            active: roster.is_recent(*at),
-                            version: heartbeat.version.clone(),
-                            last_seen: at.0,
-                            refused: heartbeat.trial.as_ref().and_then(RefusedEngine::of),
-                            failures: if let Role::Leader { failures, .. } = &heartbeat.role { failures.clone() } else { BTreeMap::new() },
-                        };
-                        (report, bundle.map(|bundle| Standing::new(bundle, heartbeat.bundle, heartbeat.trial.as_ref())))
-                    }
+                let report = match received {
+                    None => ControllerReport::Enrolled,
+                    Some(Received::Unread) => ControllerReport::Unread,
+                    Some(Received::Read(at, heartbeat)) => ControllerReport::Reported {
+                        active: roster.is_recent(*at),
+                        last_seen: at.0,
+                        engine: heartbeat.engine.clone(),
+                        failures: heartbeat.leadership.as_ref().map_or_default(|leadership| leadership.failures.clone()),
+                    },
                 };
-                let requested = enrollment.desired.as_ref().and_then(|update| Request::new(update, member, standing));
+                let engine = if let ControllerReport::Reported { engine, .. } = &report { Some(engine) } else { None };
+                let requested = enrollment.desired.as_ref().and_then(|update| Request::new(update, member, engine));
                 (machine.name().clone(), ControllerStatus { report, requested })
             });
             Ok(Status { environment: self.name().clone(), leader, machines: moved.chain(enrolled).collect(), silent, unmet: unmet.unwrap_or_default(), waiting, unread })
@@ -392,7 +337,7 @@ impl Operator<'_> {
         let reading = (!state.waiting.is_empty()).then(|| self.grants(Some(state)));
         let mut missing = OptionFuture::from(reading).await.map_or_default(|grants| grants.waiting(state));
         let has_failed = |task: &&Address| {
-            let attempt = state.record(task).and_then(Record::open).and_then(Attempt::of);
+            let attempt = state.open(task).and_then(Attempt::of);
             matches!(attempt, Some(Attempt::Started(run)) if run.exit.is_some())
         };
         let waiting = state.waiting.iter().map(|(app, WaitingVersion { request, refused, .. })| {
@@ -405,4 +350,4 @@ impl Operator<'_> {
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use crate::state::controllers::{Duty, Failure, Settings, UnmetDemand};
+pub use crate::state::controllers::{Duty, Failure, Leadership, RunningEngine, Settings, Trial, UnmetDemand};

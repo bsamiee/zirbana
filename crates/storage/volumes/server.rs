@@ -8,8 +8,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use futures::future::OptionFuture;
-use futures::stream::{self, StreamExt, TryStreamExt};
 use itertools::Itertools;
+use nonempty_collections::NEBTreeSet;
 use serde::{Deserialize, Serialize};
 use url::Host;
 use uuid::Uuid;
@@ -22,9 +22,8 @@ use zirbana_service_manager::ActiveState;
 use zirbana_service_manager::supervision::Scope;
 use zirbana_service_manager::units::{DropIn, UnitName, UnitType, Units};
 
-use self::record::{Directory, Disk, EXPORTS, Exported, RECORD, Record, SETTINGS};
-use self::table::Table;
-use crate::errors::{HandshakeError, ServerError};
+use self::record::{Directory, Disk, EXPORTS, Record, SETTINGS};
+use crate::errors::ServerError;
 use crate::export::{Authentication, Export, Network, Transport, Version};
 use crate::handshake::{self, Identity, Role};
 use crate::obstacles::{Obstacle, PRIVILEGES, SYSTEMD, offered, unmet};
@@ -50,31 +49,16 @@ const LOCK: &str = concat!("/run/lock/", env!("CARGO_PKG_NAME"), ".lock");
 
 #[derive(Debug, Clone)]
 pub struct Exports {
-    pub directories: BTreeMap<PathBuf, BTreeMap<IpAddr, Client>>,
-    pub security: Security,
+    pub directories: BTreeMap<PathBuf, BTreeMap<IpAddr, Access>>,
+    pub identity: Option<Identity> = None,
 }
 
 impl Exports {
-    pub fn export(&self, directory: &Path, client: IpAddr) -> Option<Export> {
-        let Client { host, .. } = self.directories.get(directory)?.get(&client)?;
-        Some(Export { host: host.clone(), path: directory.to_str()?.to_owned(), version: Version::V4_2, transport: self.security.transport(), .. })
+    pub fn export(&self, directory: &Path, host: Host) -> Option<Export> {
+        let path = self.directories.get_key_value(directory)?.0.to_str()?.to_owned();
+        let encrypted = self.identity.as_ref().map(|identity| Transport::Rpc { authentication: Authentication::Mutual, authority: Some(identity.authorities.clone()) });
+        Some(Export { host, path, version: Version::V4_2, transport: encrypted.unwrap_or(Transport::Plain { network: Network::Open }), .. })
     }
-
-    fn clients(&self) -> BTreeSet<IpAddr> { self.directories.values().flat_map(BTreeMap::keys).copied().collect() }
-
-    async fn locate(&self, root: &Machine) -> Result<Exported, ServerError> {
-        let directories = stream::iter(&self.directories).then(async |(path, clients)| {
-            let disk = locate(root, path).await?;
-            Ok::<_, ServerError>((path.clone(), Directory { disk, clients: clients.iter().map(|(address, client)| (*address, client.access)).collect() }))
-        });
-        Ok(Exported { authentication: self.security.authentication(), directories: directories.try_collect().await? })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Client {
-    pub host: Host,
-    pub access: Access,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,38 +68,10 @@ pub struct Access {
     pub root: bool,
 }
 
-#[derive(Debug, Clone)]
-pub enum Security {
-    Plain(Network),
-    Mutual(Identity),
-}
-
-impl Security {
-    fn transport(&self) -> Transport {
-        match self {
-            Self::Plain(network) => Transport::Plain { network: *network },
-            Self::Mutual(identity) => Transport::Rpc { authentication: Authentication::Mutual, authority: Some(identity.authorities.clone()) },
-        }
-    }
-
-    const fn authentication(&self) -> Option<Authentication> {
-        match self {
-            Self::Plain(_) => None,
-            Self::Mutual(_) => Some(Authentication::Mutual),
-        }
-    }
-
-    const fn identity(&self) -> Option<&Identity> {
-        match self {
-            Self::Plain(_) => None,
-            Self::Mutual(identity) => Some(identity),
-        }
-    }
-}
-
 // --- [OBSERVATION]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum State {
     Stopped,
     Changed,
@@ -168,49 +124,39 @@ pub struct Observation {
     pub authentication: Option<Authentication>,
     pub state: State,
     pub sessions: BTreeMap<IpAddr, Vec<Session>>,
-    pub exclusions: Vec<Exclusion>,
-}
-
-impl Observation {
-    pub fn admits(&self, desired: &Exports) -> bool {
-        let clients = |clients: &BTreeMap<IpAddr, Client>| clients.iter().map(|(address, client)| (*address, client.access)).collect();
-        self.directories == desired.directories.iter().map(|(directory, admitted)| (directory.clone(), clients(admitted))).collect::<BTreeMap<PathBuf, BTreeMap<IpAddr, Access>>>()
-    }
+    pub exclusions: BTreeMap<String, NEBTreeSet<IpAddr>>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [REQUIREMENTS]
 
-pub async fn obstacles(machine: &Machine, owner: Uuid, desired: &Exports) -> Result<Vec<Obstacle>, ServerError> {
-    let root = machine.root();
+pub async fn obstacles<'desired>(machine: &Machine, owners: impl IntoIterator<Item = (Uuid, Option<&'desired Exports>)>) -> Result<Vec<Obstacle>, ServerError> {
+    let (root, owners) = (machine.root(), owners.into_iter().collect());
     let record = Record::read(&root).await?;
-    unsuitable(&root, record.as_ref(), &[(owner, Some(desired))].into()).await
+    unsuitable(&root, record.as_ref(), &owners).await
 }
 
 async fn unsuitable(root: &Machine, record: Option<&Record>, owners: &BTreeMap<Uuid, Option<&Exports>>) -> Result<Vec<Obstacle>, ServerError> {
-    let is_encrypted = owners.values().flatten().any(|desired| desired.security.identity().is_some());
+    let is_encrypted = owners.values().flatten().any(|exports| exports.identity.is_some());
     let host = OptionFuture::from(record.is_none().then(|| unserved(root))).await.transpose()?.unwrap_or_default();
     let encryption = OptionFuture::from(is_encrypted.then(|| handshake::obstacles(root))).await.transpose()?.unwrap_or_default();
     Ok(host.into_iter().chain(apart(root, record, owners).await?).chain(encryption).unique().collect())
 }
 
 async fn apart(root: &Machine, record: Option<&Record>, owners: &BTreeMap<Uuid, Option<&Exports>>) -> Result<Vec<Obstacle>, MachineError> {
-    let desired = owners.iter().filter_map(|(owner, desired)| desired.map(|desired| (*owner, desired.security.authentication(), desired.clients()))).collect::<Vec<_>>();
-    let recorded = record.into_iter().flat_map(|record| &record.owners).filter(|(owner, _)| !owners.contains_key(*owner));
-    let served = recorded.map(|(owner, exported)| (*owner, exported.authentication, exported.clients())).chain(desired.clone()).collect::<Vec<_>>();
-    let pairs = desired.iter().cartesian_product(&served).filter(|((owner, own, _), (other, authentication, _))| owner != other && own != authentication);
-    let others = pairs.map(|((.., clients), (other, _, beside))| (*other, clients & beside)).filter(|(_, clients)| !clients.is_empty()).map(|(owner, clients)| Obstacle::Transport { owner, clients });
-    let former = desired.iter().filter_map(|(owner, authentication, clients)| {
-        let exported = record?.owners.get(owner).filter(|exported| exported.authentication != *authentication)?;
-        Some(&exported.clients() & clients)
-    });
-    let former = former.flatten().collect::<BTreeSet<_>>();
-    let sessions = OptionFuture::from((!former.is_empty()).then(|| Session::observe(root))).await.transpose()?.unwrap_or_default();
-    let is_connected = |client: &IpAddr| sessions.iter().any(|(_, address, session)| address == client && session.presence == Presence::Confirmed);
-    let connected = former.into_iter().filter(is_connected).collect::<BTreeSet<_>>();
-    let connected = iter::once(connected).filter(|clients| !clients.is_empty()).map(|clients| Obstacle::Connected { clients });
-    Ok(others.chain(connected).collect())
+    let desired = served(owners).flat_map(|(_, clients, authentication, owner)| clients.keys().map(move |client| (*client, authentication, owner))).collect::<BTreeSet<_>>();
+    let recorded = record.into_iter().flat_map(|record| record.directories.values());
+    let recorded = recorded.flat_map(|directory| directory.clients.keys().map(move |client| (*client, directory.authentication, directory.owner)));
+    let (replaced, kept) = recorded.partition::<BTreeSet<_>, _>(|(.., owner)| owners.contains_key(owner));
+    let is_apart = |(client, authentication, _): &&(IpAddr, Option<Authentication>, Uuid)| desired.iter().any(|(same, chosen, _)| same == client && chosen != authentication);
+
+    let others = iter::chain(&kept, &desired).filter(is_apart).map(|(client, _, owner)| (*owner, *client)).into_grouping_map().collect::<BTreeSet<_>>();
+    let others = others.into_iter().sorted().map(|(owner, clients)| Obstacle::Transport { owner, clients });
+    let former = replaced.iter().filter(is_apart).map(|(client, ..)| *client).collect::<BTreeSet<_>>();
+    let sessions = Session::observe(root).await?.into_iter().filter(|(_, client, session)| session.presence == Presence::Confirmed && former.contains(client));
+    let connected = Some(sessions.map(|(_, client, _)| client).collect::<BTreeSet<_>>()).filter(|clients| !clients.is_empty());
+    Ok(others.chain(connected.map(|clients| Obstacle::Connected { clients })).collect())
 }
 
 async fn unserved(root: &Machine) -> Result<Vec<Obstacle>, MachineError> {
@@ -253,70 +199,55 @@ fn release(version: &str) -> Vec<u64> {
 // --- [CHANGES]
 
 pub async fn reconcile<'desired>(machine: &Machine, owners: impl IntoIterator<Item = (Uuid, Option<&'desired Exports>)>, within: Duration) -> Result<(), ServerError> {
-    let (root, owners) = (machine.root(), owners.into_iter().map(|(owner, desired)| (owner, desired.filter(|desired| !desired.directories.is_empty()))).collect::<BTreeMap<_, _>>());
-    if owners.is_empty() {
-        return Ok(());
-    }
-    let is_withdrawal = owners.values().all(Option::is_none);
-    let change = async {
-        match Record::read(&root).await? {
-            None if is_withdrawal => Ok(()),
-            Some(former) if is_withdrawal && owners.keys().all(|owner| !former.owners.contains_key(owner)) => Ok(()),
-            Some(former) if is_withdrawal && former.owners.keys().all(|owner| owners.contains_key(owner)) => end(&root, &former, &owners, within).await,
-            former => change(&root, former.as_ref(), &owners, within).await,
-        }
-    };
-    root.while_locked(Path::new(LOCK), change, ServerError::from).await
+    let owners = owners.into_iter().map(|(owner, desired)| (owner, desired.filter(|desired| !desired.directories.is_empty()))).collect::<BTreeMap<_, _>>();
+    let root = machine.root();
+    let change = async { change(&root, Record::read(&root).await?.as_ref(), &owners, within).await };
+    root.while_locked(LOCK, change).await?
 }
 
 async fn change(root: &Machine, former: Option<&Record>, owners: &BTreeMap<Uuid, Option<&Exports>>, within: Duration) -> Result<(), ServerError> {
+    let is_own = |directory: &Directory| owners.contains_key(&directory.owner);
+    let recorded = former.map_or_default(|former| former.directories.clone());
+    let (leaving, staying) = recorded.into_iter().partition::<BTreeMap<_, _>, _>(|(_, directory)| is_own(directory));
+    let desired = served(owners).collect::<Vec<_>>();
+    if leaving.is_empty() && desired.is_empty() {
+        return Ok(());
+    }
     let obstacles = unsuitable(root, former, owners).await?;
     obstacles.is_empty().ok_or_else(|| ServerError::Obstacles { host: root.host().into_owned(), obstacles })?;
-    let desired = owners.iter().filter_map(|(owner, desired)| desired.map(|desired| (*owner, desired))).collect::<BTreeMap<_, _>>();
-    let located = stream::iter(&desired).then(async |(owner, desired)| Ok::<_, ServerError>((*owner, desired.locate(root).await?)));
-    let located = located.try_collect::<BTreeMap<_, _>>().await?;
-    let recorded = former.map_or_default(|former| former.owners.clone());
-    let next = recorded.iter().filter(|(owner, _)| !owners.contains_key(*owner)).map(|(owner, exported)| (*owner, exported.clone())).chain(located.clone()).collect::<BTreeMap<_, _>>();
-    let conflict = located.iter().cartesian_product(&next).filter(|((owner, _), (other, _))| owner != other).find_map(|((_, exported), (other, beside))| {
-        let directory = beside.directories.keys().find(|directory| exported.directories.contains_key(*directory))?;
-        Some((*other, directory.clone()))
-    });
-    conflict.map_or(Ok(()), |(owner, directory)| Err(ServerError::Owned { directory, owner }))?;
+    let disks = locate(root, &desired.iter().map(|(path, ..)| path.as_path()).collect::<Vec<_>>()).await?;
+    let is_serving = !disks.is_empty();
+    let located = iter::zip(desired, disks).map(|((path, clients, authentication, owner), disk)| (path.clone(), Directory { owner, disk, authentication, clients: clients.clone() }));
+    let directories = located.into_iter().try_fold(staying, |mut directories, (path, directory)| {
+        directories.try_insert(path, directory).map_err(|taken| ServerError::Owned { directory: taken.entry.key().clone(), owner: taken.entry.get().owner })?;
+        Ok::<_, ServerError>(directories)
+    })?;
 
-    let (record, attached) = Record::derive(root, former, next).await?;
-    (located.is_empty() || attached.contains(&record.clients.disk)).ok_or_else(|| record.detached(&record.clients.disk))?;
-    let touched = located.iter().map(|(owner, exported)| {
-        let before = recorded.get(owner).map_or_default(|before| before.directories.clone());
-        (*owner, Exported { directories: before.into_iter().chain(exported.directories.clone()).collect(), ..exported.clone() })
-    });
-    let touched = touched.collect::<BTreeMap<_, _>>();
+    let (record, attached) = Record::derive(root, former, directories).await?;
+    (!is_serving || attached.contains(&record.clients.disk)).ok_or_else(|| record.detached(&record.clients.disk))?;
     let clients = former.map_or(&record.clients, |former| &former.clients).clone();
-    let underway = recorded.into_iter().chain(touched.clone()).collect();
-    root.place([Record { clients, owners: underway, exclusions: record.exclusions.clone() }.file(root)?]).await?;
-    stream::iter(desired).map(Ok).try_for_each(async |(owner, desired)| handshake::reconcile(root, Role::Server, owner, desired.security.identity(), within).await).await?;
-    let table = install(root, former, &record, &attached, within).await?;
-    former.map_or(Ok(()), |former| table.require_withdrawn(former, &record))?;
-    table.require_closed(&record, touched.values().flat_map(|exported| &exported.directories))?;
-    table.require_open(&record, |path| located.values().any(|exported| exported.directories.contains_key(path)))?;
-    forget(root, owners, within).await?;
+    let underway = Record { clients, directories: iter::chain(leaving, record.directories.clone()).collect(), exclusions: record.exclusions.clone() };
+    root.place([underway.file(root)?]).await?;
+    let identities = owners.iter().map(|(owner, exports)| (*owner, exports.and_then(|exports| exports.identity.as_ref())));
+    let (presented, withdrawn) = identities.partition::<Vec<_>, _>(|(_, identity)| identity.is_some());
+    handshake::reconcile(root, Role::Server, presented, within).await?;
+    if record.directories.is_empty() {
+        uninstall(root).await?;
+    } else {
+        install(root, former, &record, &attached, within).await?;
+    }
+    Table::refresh(root).await?.difference(&record, former, is_own).map_or(Ok(()), Err)?;
+    handshake::reconcile(root, Role::Server, withdrawn, within).await?;
     root.place([record.file(root)?]).await?;
     Ok(())
 }
 
-async fn end(root: &Machine, former: &Record, owners: &BTreeMap<Uuid, Option<&Exports>>, within: Duration) -> Result<(), ServerError> {
-    let table = uninstall(root).await?;
-    table.require_withdrawn(former, &Record { owners: BTreeMap::new(), ..former.clone() })?;
-    forget(root, owners, within).await?;
-    root.place([(PathBuf::from(RECORD), Content::Absent)]).await?;
-    Ok(())
+fn served<'desired>(owners: &'desired BTreeMap<Uuid, Option<&Exports>>) -> impl Iterator<Item = (&'desired PathBuf, &'desired BTreeMap<IpAddr, Access>, Option<Authentication>, Uuid)> {
+    let desired = owners.iter().flat_map(|(owner, exports)| exports.iter().map(move |exports| (*owner, *exports)));
+    desired.flat_map(|(owner, exports)| exports.directories.iter().map(move |(path, clients)| (path, clients, exports.identity.as_ref().map(|_| Authentication::Mutual), owner)))
 }
 
-async fn forget(root: &Machine, owners: &BTreeMap<Uuid, Option<&Exports>>, within: Duration) -> Result<(), HandshakeError> {
-    let leaving = owners.iter().filter(|(_, desired)| desired.is_none()).map(|(owner, _)| Ok(*owner));
-    stream::iter(leaving).try_for_each(async |owner| handshake::reconcile(root, Role::Server, owner, None, within).await).await
-}
-
-async fn install(root: &Machine, former: Option<&Record>, next: &Record, attached: &BTreeSet<Disk>, within: Duration) -> Result<Table, ServerError> {
+async fn install(root: &Machine, former: Option<&Record>, next: &Record, attached: &BTreeSet<Disk>, within: Duration) -> Result<(), ServerError> {
     const MOVE: &str = r#"
         mkdir -p -m 700 -- "${1%/*}" || exit
         test "$1" != "$2" && test -d "$2" || exec mkdir -p -m 700 -- "$1"
@@ -330,7 +261,7 @@ async fn install(root: &Machine, former: Option<&Record>, next: &Record, attache
         units.stop([&server, &tracker]).await?;
         root.exec(shell(MOVE).args([disk.clients(), source])).await?;
     }
-    units.override_units(env!("CARGO_PKG_NAME"), &next.drop_ins()).await?;
+    units.install(&next.drop_ins()).await?;
     root.place(iter::chain([settings, next.exports()], is_attached.then(|| next.clients.scope()))).await?;
     if is_attached {
         let package = Distribution::observe(root).await?.package_manager().map(package);
@@ -341,22 +272,22 @@ async fn install(root: &Machine, former: Option<&Record>, next: &Record, attache
         let superseded = attached.iter().filter(|other| *other != disk).map(Disk::clients);
         root.exec(shell(r#"exec rm -rf -- "$@""#).args(superseded)).await?;
     }
-    Ok(Table::refresh(root).await?)
+    Ok(())
 }
 
-async fn uninstall(root: &Machine) -> Result<Table, ServerError> {
+async fn uninstall(root: &Machine) -> Result<(), ServerError> {
     let (units, [server, tracker]) = (Units::connect(root, Scope::System).await?, [SERVER, TRACKER].map(service));
     units.stop([&server, &tracker]).await?;
-    units.override_units(env!("CARGO_PKG_NAME"), &[server.clone(), tracker].map(|unit| DropIn { unit, .. })).await?;
+    units.install(&[server.clone(), tracker].map(|unit| DropIn { name: env!("CARGO_PKG_NAME").to_owned(), unit, .. })).await?;
     root.place([EXPORTS, SETTINGS].map(|path| (PathBuf::from(path), Content::Absent))).await?;
     match foreign_exports(root).await? {
         None => units.disable([&server]).await?,
         Some(_) => units.start([&server]).await?,
     }
-    Ok(Table::refresh(root).await?)
+    Ok(())
 }
 
-async fn locate(root: &Machine, directory: &Path) -> Result<Disk, ServerError> {
+async fn locate(root: &Machine, directories: &[&Path]) -> Result<Vec<Disk>, ServerError> {
     #[derive(Deserialize)]
     struct Mounts {
         filesystems: Vec<Mounted>,
@@ -367,15 +298,20 @@ async fn locate(root: &Machine, directory: &Path) -> Result<Disk, ServerError> {
         target: PathBuf,
     }
     const FIND: &str = r#"
-        stat -- "$1" >/dev/null && target=$(readlink -f -- "$1") || exit
-        mounts=$(findmnt --json --types noautofs --output UUID,TARGET --target "$1") && printf '%s\0%s\0' "$target" "$mounts""#;
-    let subject = "filesystem of an exported directory";
-    let [target, mounts] = root.record(subject, shell(FIND).args([directory])).await?;
-    let target = Path::new(OsStr::from_bytes(&target));
-    (target == directory).ok_or_else(|| ServerError::Linked { directory: directory.to_owned(), target: target.to_owned() })?;
-    let Mounts { filesystems } = root.decode(subject, &mounts)?;
-    let disk = filesystems.into_iter().rev().find_map(|Mounted { uuid, target }| Some(Disk { mount: target, filesystem: uuid?.parse().ok()? }));
-    disk.ok_or_else(|| ServerError::Unidentified { directory: directory.to_owned() })
+        for directory do
+            stat -- "$directory" >/dev/null && target=$(readlink -f -- "$directory") || exit
+            mounts=$(findmnt --json --types noautofs --output UUID,TARGET --target "$directory") && printf '%s\0%s\0' "$target" "$mounts" || exit
+        done"#;
+    let subject = "filesystems of its exported directories";
+    let located = root.records::<2>(subject, shell(FIND).args(directories)).await?;
+    let disks = iter::zip(directories, located).map(|(directory, [target, mounts])| {
+        let target = Path::new(OsStr::from_bytes(&target));
+        (target == *directory).ok_or_else(|| ServerError::Linked { directory: directory.to_path_buf(), target: target.to_owned() })?;
+        let Mounts { filesystems } = root.decode(subject, &mounts)?;
+        let disk = filesystems.into_iter().rev().find_map(|Mounted { uuid, target }| Some(Disk { mount: target, filesystem: uuid?.parse().ok()? }));
+        disk.ok_or_else(|| ServerError::Unidentified { directory: directory.to_path_buf() })
+    });
+    disks.collect()
 }
 
 fn service(name: &str) -> UnitName { UnitName::new(name, UnitType::Service) }
@@ -386,32 +322,26 @@ pub async fn observe(machine: &Machine, owner: Uuid) -> Result<Option<Observatio
     let root = machine.root();
     let observing = async {
         let Some(record) = Record::read(&root).await? else { return Ok(None) };
-        let Some(Exported { authentication, directories }) = record.owners.get(&owner) else { return Ok(None) };
+        let Some((_, &Directory { authentication, .. })) = record.exported_by(owner).next() else { return Ok(None) };
         let (files, server) = ([record.settings(), record.exports()], service(SERVER));
         let units = Units::connect(&root, Scope::System).await?;
         let identity = OptionFuture::from(authentication.map(|_| handshake::is_current(&root, Role::Server, owner)));
         let (status, table, sessions, are_placed, identity) = tokio::join!(units.status(&server), Table::read(&root), Session::observe(&root), root.are_placed(&files), identity);
-        let is_whole = are_placed? && identity.transpose()?.unwrap_or(true) && table?.missing(&record, |path| directories.contains_key(path)).is_none();
+        let is_whole = are_placed? && identity.transpose()?.unwrap_or(true) && table?.difference(&record, None, |directory| directory.owner == owner).is_none();
         let state = match status?.active {
             Some(ActiveState::Active) if is_whole => State::Current,
             Some(ActiveState::Active) => State::Changed,
             Some(_) | None => State::Stopped,
         };
-        let clients = directories.values().flat_map(|directory| directory.clients.keys()).collect::<BTreeSet<_>>();
-        let sessions = sessions?.into_iter().filter(|(_, client, _)| clients.contains(client)).map(|(_, client, session)| (client, session)).into_group_map();
-        let exclusions = record.exclusions.values().filter(|exclusion| directories.values().any(|directory| directory.disk.filesystem == exclusion.filesystem()));
-        Ok(Some(Observation {
-            directories: directories.iter().map(|(path, directory)| (path.clone(), directory.clients.clone())).collect(),
-            authentication: *authentication,
-            state,
-            sessions: sessions.into_iter().collect(),
-            exclusions: exclusions.cloned().collect(),
-        }))
+        let directories = record.exported_by(owner).map(|(path, directory)| (path.clone(), directory.clients.clone())).collect::<BTreeMap<_, _>>();
+        let sessions = sessions?.into_iter().filter(|(_, client, _)| directories.values().any(|clients| clients.contains_key(client)));
+        let sessions = sessions.map(|(_, client, session)| (client, session)).into_group_map().into_iter().collect();
+        Ok(Some(Observation { directories, authentication, state, sessions, exclusions: record.excluded_by(owner) }))
     };
-    root.while_locked(Path::new(LOCK), observing, ServerError::from).await
+    root.while_locked(LOCK, observing).await?
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use exclusion::exclude;
-pub use record::Exclusion;
+pub use exclusion::{exclude, lift};
+pub(crate) use table::Table;

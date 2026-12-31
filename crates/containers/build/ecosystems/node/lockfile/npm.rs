@@ -26,7 +26,7 @@ struct Location {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn read(root: &str, lock: &Marker<'_, PackageManager>) -> Result<Vec<Entry>, EcosystemError> {
+pub(super) fn read(root: &str, lock: &Marker<'_, PackageManager>) -> Result<BTreeMap<String, Entry>, EcosystemError> {
     let Document { packages } = decode(lock.path, lock.text.as_bytes())?;
     let target = |path: &String, location: &Location| location.resolved.clone().filter(|_| location.link).unwrap_or_else(|| path.clone());
     let keys = packages.iter().map(|(path, location)| (path.clone(), target(path, location))).collect::<BTreeMap<_, _>>();
@@ -38,7 +38,7 @@ pub(super) fn read(root: &str, lock: &Marker<'_, PackageManager>) -> Result<Vec<
             None => Package::Remote,
         };
         let dependencies = groups.installed().chain(groups.peers()).filter_map(|(group, name, _)| Some((group, nearest(&keys, path, "node_modules", name)?)));
-        Entry { key: path.clone(), package, dependencies: dependencies.collect() }
+        (path.clone(), Entry { package, dependencies: dependencies.collect() })
     });
     Ok(entries.collect())
 }

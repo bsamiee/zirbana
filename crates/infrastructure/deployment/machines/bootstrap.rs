@@ -4,7 +4,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use futures::future::{join, join_all};
+use futures::future::join;
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
@@ -20,7 +20,6 @@ use zirbana_service_manager::{InstalledService, Manager, Schedule, Service, Serv
 
 use super::daemons::{manager, service_name};
 use crate::DeploymentError;
-use crate::errors::unsupported_by;
 use crate::host::Host;
 use crate::host::engine::Release;
 use crate::host::paths::{EngineHome, Location, RESOURCE_PREFIX, SESSION_NAME, path_digest};
@@ -33,20 +32,6 @@ pub(crate) const DOCKER: &str = "docker";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub(crate) struct Destination {
-    pub(crate) home: PathBuf,
-    pub(crate) architecture: Arch,
-}
-
-impl Destination {
-    pub(crate) async fn read(machine: &Machine, target: &Name) -> Result<Self, DeploymentError> {
-        let (home, platform) = tokio::join!(machine.home(), Platform::observe(machine));
-        let (home, Platform { operating_system, architecture, .. }) = (home?, platform?);
-        (operating_system == Os::Linux).then_some(Self { home, architecture }).ok_or_else(|| unsupported_by(target, format!("needs Linux, got {operating_system}")))
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub struct Installation {
     pub scope: Scope,
@@ -58,11 +43,11 @@ impl Installation {
     async fn observe(services: &ServiceManager, release: &Release, scope: Scope) -> Result<Self, NEVec<ServiceError>> {
         let home = EngineHome::new(scope, &services.home);
         let (name, timer, machine) = (cleanup_name(home), [timer(home, services.manager)?], services.machine.with_privilege(scope.into()));
-        let (is_installed, timer) = join(release.is_installed(&machine, home), services.plan(&name, &timer)).await;
+        let (is_installed, timer) = join(release.is_installed(&machine, home), services.group(&name).plan(&timer)).await;
         Ok(Self { scope, engine: (!is_installed.map_err(ServiceError::from)?).then(|| release.version.clone()), timer: timer? })
     }
 
-    fn is_current(&self) -> bool { self.engine.is_none() && self.timer.changes().next().is_none() && self.timer.interrupted().next().is_none() }
+    fn is_current(&self) -> bool { self.engine.is_none() && self.timer.is_empty() }
 }
 
 #[derive(Debug, Default)]
@@ -95,6 +80,13 @@ impl EngineFiles {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub(crate) async fn destination(machine: Machine, target: &Name) -> Result<(ServiceManager, Arch), DeploymentError> {
+    let (home, platform) = tokio::join!(machine.home(), Platform::observe(&machine));
+    let (home, Platform { operating_system, architecture, .. }) = (home?, platform?);
+    (operating_system == Os::Linux).ok_or_else(|| DeploymentError::refused(target, format!("needs Linux, got {operating_system}")))?;
+    Ok((manager(machine, &home), architecture))
+}
+
 pub(crate) fn engine_path(home: EngineHome<'_>) -> PathBuf { home.path(Location::CurrentEngine) }
 
 pub(crate) fn cleanup_name(home: EngineHome<'_>) -> String { service_name(&format!("{CLEANUP}{}", path_digest(&home.path(Location::Data)))) }
@@ -126,11 +118,11 @@ pub(crate) async fn installations(host: &Host, scopes: &BTreeSet<Scope>) -> Resu
         return Ok(Vec::new());
     }
     let (services, release) = (manager(Machine::LOCAL, &host.home), host.engine.own_release().await?);
-    DeploymentError::collected(join_all(scopes.iter().map(async |&scope| Ok(Installation::observe(&services, &release, scope).await?))).await)
+    DeploymentError::settled(scopes.iter().map(async |&scope| Ok(Installation::observe(&services, &release, scope).await?))).await
 }
 
 pub(crate) async fn while_locked<T>(machine: &Machine, home: EngineHome<'_>, work: impl Future<Output = Result<T, DeploymentError>>) -> Result<T, DeploymentError> {
-    machine.with_privilege(home.scope().into()).while_locked(&home.path(Location::InstallLock), work, DeploymentError::from).await
+    machine.with_privilege(home.scope().into()).while_locked(&home.path(Location::InstallLock), work).await?
 }
 
 pub(crate) async fn install(services: &ServiceManager, release: &Release, scopes: &BTreeSet<Scope>) -> Result<(), DeploymentError> {

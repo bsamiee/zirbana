@@ -46,7 +46,7 @@ where
 
 async fn login(server: Machine) -> Result<(Access, SocketAddr), K3sError> {
     let malformed = |source| server.malformed("login to its cluster", source);
-    let kubeconfig = server.root().read(KUBECONFIG.as_ref()).await?.ok_or_else(|| K3sError::Unstarted { host: server.host().into_owned() })?;
+    let kubeconfig = server.root().read(KUBECONFIG).await?.ok_or_else(|| K3sError::Unstarted { host: server.host().into_owned() })?;
     let kubeconfig = String::from_utf8(kubeconfig).map_err(|source| malformed(Some(source.utf8_error().into())))?;
     let access = Access::kubeconfig(&SecretString::from(kubeconfig), None).await?;
     let address = address(access.server()).ok_or_else(|| malformed(None))?;

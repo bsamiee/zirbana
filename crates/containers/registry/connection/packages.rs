@@ -65,7 +65,7 @@ impl Registry {
             return Err(RegistryError::Unauthorized { host: self.host.clone(), repository: address.to_owned() });
         };
         let authorization = sensitive("Bearer", token.expose_secret()).map_err(io::Error::other)?;
-        let request = http::Request::builder().method(method).uri(address).header(ACCEPT, "application/vnd.github+json").header("X-GitHub-Api-Version", "2022-11-28");
+        let request = http::Request::builder().method(method).uri(address).header(ACCEPT, "application/vnd.github+json").header("X-GitHub-Api-Version", "2026-03-10");
         let (parts, body) = request.body(Bytes::new()).map_err(io::Error::other)?.into_parts();
         repeated(async || self.accepted(address, self.exchange(&parts, &body, Some(&authorization)).await).await).await
     }

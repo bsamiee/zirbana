@@ -20,7 +20,7 @@ type Outcome<T = ()> = Result<T, Box<dyn Error>>;
 
 fn member(computer: &Computer, memberships: &[Membership]) -> Outcome<Member> {
     let address = computer.system.address.into();
-    let host = Host { id: computer.hostname().to_owned(), addresses: [address].into(), egress: Some([address.into()].into()), interfaces: Vec::new() };
+    let host = Host { id: computer.hostname().to_owned(), addresses: [address].into(), egress: Some([address.into()].into()), .. };
     let recorded = memberships.iter().find(|membership| membership.name == computer.hostname());
     let key = recorded.map(PublicKey::try_from).transpose()?;
     Ok(Member { host, public: [address].into(), key, machine: Some(computer.machine.clone()), .. })

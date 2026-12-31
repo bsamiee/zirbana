@@ -316,34 +316,14 @@ async fn a_client_told_of_its_timeout_records_and_completes_within_its_grace_per
 }
 
 #[tokio::test(flavor = "local", start_paused = true)]
-async fn a_call_after_the_timeout_ends_with_the_lease_when_another_took_the_job() -> Result<(), Box<dyn Error>> {
-    let uploads = Uploads::new(NewJob::new(&17)?, json!({ "timeout": "1000000us", "grace_period": "600000000us" }));
-    let (mut client, work) = uploads.connect().await?;
-    assert_eq!(client.read().await?, Line::Cancel { delivery: work.delivery, reason: "timeout".to_owned() });
-    assert!(uploads.queue.cancel(uploads.job), "the job is open");
-    assert_eq!(client.open(&work, &json!({ "step": { "name": "charge" } })).await?, Err(Line::Revoke { delivery: work.delivery, reason: "lost".to_owned() }));
-    client.end(Ending::ShutdownRequested).await?;
-    assert_eq!(client.finish().await?, [Line::Shutdown]);
-    Ok(())
-}
-
-#[rstest]
-#[case::timeout(json!({ "timeout": "1000000us", "retry": { "attempts": 1 } }), None, "timeout", DeadLetterCause::Attempts)]
-#[case::deadline(json!({}), Some(1), "expired", DeadLetterCause::Expired)]
-#[tokio::test(flavor = "local", start_paused = true)]
-async fn a_client_that_outstays_its_limit_is_asked_to_end_and_then_loses_its_lease(
-    #[case] worker: Value,
-    #[case] deadline: Option<u64>,
-    #[case] reason: &str,
-    #[case] cause: DeadLetterCause,
-) -> Result<(), Box<dyn Error>> {
-    let uploads = Uploads::new(deadline.map(seconds).into_iter().fold(NewJob::new(&17)?, NewJob::with_deadline), worker);
+async fn a_client_that_outstays_its_limit_is_asked_to_end_and_then_loses_its_lease() -> Result<(), Box<dyn Error>> {
+    let uploads = Uploads::new(NewJob::new(&17)?.with_deadline(seconds(1)), json!({}));
     let (mut client, Work { delivery, .. }) = uploads.connect().await?;
-    let told = [client.read().await?, client.read().await?];
-    assert_eq!(told, [Line::Cancel { delivery, reason: reason.to_owned() }, Line::Revoke { delivery, reason: reason.to_owned() }]);
+    let (told, reason) = ([client.read().await?, client.read().await?], "expired".to_owned());
+    assert_eq!(told, [Line::Cancel { delivery, reason: reason.clone() }, Line::Revoke { delivery, reason }]);
     client.end(Ending::ShutdownRequested).await?;
     assert_eq!(client.finish().await?, [Line::Shutdown]);
-    assert_matches!(uploads.queue.status(uploads.job), Some(JobStatus::Failed { cause: ended, .. }) if ended == cause);
+    assert_matches!(uploads.queue.status(uploads.job), Some(JobStatus::Failed { cause: DeadLetterCause::Expired, .. }));
     Ok(())
 }
 

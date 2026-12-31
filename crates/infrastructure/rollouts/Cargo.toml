@@ -20,17 +20,16 @@ path = "../../../tests/crates/infrastructure/rollouts/main.rs"
 
 [features]
 provisioning = ["dep:zirbana-provisioning"]
-schema = ["dep:schemars", "zirbana-monitoring/schema"]
 
 [dependencies]
 derive_more = { workspace = true, features = ["into"] }
 itertools.workspace = true
 jiff = { workspace = true, features = ["serde"] }
 nonempty-collections = { workspace = true, features = ["serde"] }
-schemars = { workspace = true, optional = true }
+schemars.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-zirbana-monitoring.workspace = true
+zirbana-monitoring = { workspace = true, features = ["schema"] }
 zirbana-provisioning = { workspace = true, optional = true }
 
 [dev-dependencies]

@@ -5,7 +5,6 @@ use std::sync::{Arc, OnceLock};
 
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
-use itertools::Itertools;
 use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -24,11 +23,11 @@ use zirbana_provisioning::execution::Step;
 use zirbana_provisioning::graph::{Action, Change};
 use zirbana_provisioning::outputs::Outputs;
 use zirbana_provisioning::procedure::Next;
-use zirbana_state::{Scope, StateFailure};
+use zirbana_state::Scope;
 
+use super::CreatedArchives;
 use super::data::{Captured, Contents};
 use super::sources::{ArchiveSource, Archiver};
-use super::{CreatedArchives, refused};
 use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::changes::execution::Executor;
@@ -103,25 +102,22 @@ impl<'run> Copier<'run> {
         };
         let copied = self.perform(copying, using).await;
         self.forget(address, copied).await?;
-        made.into_inner().ok_or_else(|| refused(address, "recorded no copy"))
+        made.into_inner().ok_or_else(|| DeploymentError::refused(address, "recorded no copy"))
     }
 
     pub(super) async fn settle(&self, address: &Address) -> Result<(), DeploymentError> {
-        let open = || self.claimed.state().record(address)?.open().filter(|open| open.work_of::<ServerCopy>().is_some()).cloned();
+        let open = || self.claimed.state().open(address).filter(|open| open.work_of::<ServerCopy>().is_some()).cloned();
         let Some(request) = open() else { return Ok(()) };
         let reason = "the command that ordered it ended before it was through with it".to_owned();
         let withdrawing = self.claimed.claim.record(address, |record| record.withdraw(reason, CopyStage::undo::<DeploymentError>));
-        withdrawing.await?.map_err(|fault| refused(address, format_args!("cannot be removed, as {fault}")))?;
-        let removing = open().map(async |_| self.perform(request.resumed(address.clone()), async |_, _| Err(refused(address, "was copied by a command that has ended"))).await);
+        withdrawing.await?.map_err(|fault| DeploymentError::refused(address, format_args!("cannot be removed, as {fault}")))?;
+        let removing = open().map(async |_| self.perform(request.resumed(address.clone()), async |_, _| Err(DeploymentError::refused(address, "was copied by a command that has ended"))).await);
         let removed = OptionFuture::from(removing).await.unwrap_or(Ok(()));
         self.forget(address, if open().is_some() { removed } else { Ok(()) }).await
     }
 
     pub(super) async fn forget(&self, address: &Address, ended: Result<(), DeploymentError>) -> Result<(), DeploymentError> {
-        let forgetting = self.claimed.claim.update(|state| {
-            state.forget_ended(address);
-            Ok::<_, StateFailure>(())
-        });
+        let forgetting = self.claimed.claim.update(|state| state.forget_ended(address));
         DeploymentError::cleaned(ended, forgetting.await.map_err(DeploymentError::from))
     }
 
@@ -140,7 +136,7 @@ impl<'run> Copier<'run> {
         work: &impl AsyncFn(&CopiedServer<'_>, &Step<'_, Infrastructure, DeploymentError>) -> Result<(), DeploymentError>,
     ) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let (address, state) = (step.change.address.clone(), self.claimed.state());
-        let order = step.request.work_of::<ServerCopy>().cloned().ok_or_else(|| refused(&address, "orders no copy"))?;
+        let order = step.work::<ServerCopy>()?;
         let service: Arc<dyn DatabaseService> = self.accounts.database_account(&address, &order.offering).await?;
         let (servers, name): (&dyn Supplier<Server>, _) = (&*service, Owner::name(&order.resource, step.request.id));
         let performing = async |step: &mut Step<'_, Infrastructure, DeploymentError>, stage| match stage {
@@ -148,7 +144,7 @@ impl<'run> Copier<'run> {
             CopyStage::Copying(server) => {
                 let client = order.open(&self.claimed, Arc::clone(&service), &server).await?;
                 let (client, administrator, cutoff) = Box::pin(client.complete_copy(&address, &order.copy, &state, step)).await?;
-                work(&CopiedServer { order: &order, client, administrator, cutoff }, step).await?;
+                work(&CopiedServer { order, client, administrator, cutoff }, step).await?;
                 Ok(if order.archives.is_empty() { Next::Stage(CopyStage::Removing { server: Some(server), failure: None }) } else { Next::Complete(Some(server)) })
             }
             CopyStage::Removing { server, failure } => {
@@ -159,7 +155,7 @@ impl<'run> Copier<'run> {
                 for server in &left {
                     let found = step.bounded(servers.recorded(server)).await??;
                     if found.is_some_and(|found| found.condition != Condition::Leaving) {
-                        let owner = server.owner.ok_or_else(|| refused(&address, format_args!("has a copy {} that nobody marked as ours", server.identity.id)))?;
+                        let owner = server.owner.ok_or_else(|| DeploymentError::refused(&address, format_args!("has a copy {} that nobody marked as ours", server.identity.id)))?;
                         step.bounded(order.copy.discard(servers, &name, owner, step.request.id, step.remaining()?)).await??;
                     }
                     step.remove(servers, server).await?;
@@ -175,8 +171,8 @@ impl<'run> Copier<'run> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Operator<'_> {
-    pub(super) async fn sanitize_server_copy(&self, state: &Snapshot, databases: &[ArchiveSource], archiver: &Archiver) -> CreatedArchives {
-        let Some(server) = databases.first().and_then(|database| database.data.server(state)) else { return CreatedArchives::default() };
+    pub(super) async fn sanitize_server_copy(&self, state: &Snapshot, databases: &[ArchiveSource], archiver: &Archiver) -> Result<CreatedArchives, DeploymentError> {
+        let Some(server) = databases.first().and_then(|database| database.data.server(state)) else { return Ok(CreatedArchives::default()) };
         let (server, address, sanitized) = (&server, &server.operation(), OnceLock::new());
         let copying = self.claimed(Scope::write([address]), format!("backup create {} --sanitized", self.name()), async |claimed| {
             let copier = Copier::new(claimed);
@@ -192,17 +188,16 @@ impl Operator<'_> {
             let (docker, order) = preparing.await?;
             let sanitizing = async |CopiedServer { order: ServerCopy { copy: order, .. }, client, cutoff, .. }: &CopiedServer<'_>, step: &Step<'_, Infrastructure, DeploymentError>| {
                 let archiving = async |server: Administration<'_>| {
-                    let making = async |source: &ArchiveSource| {
-                        let (Data::Database(database), Some(image)) = (&source.data, &source.image) else { return Err(refused(&source.data, "is no database at a supplier")) };
+                    let capturing = async |source: &ArchiveSource| {
+                        let (Data::Database(database), Some(image)) = (&source.data, &source.image) else { return Err(DeploymentError::refused(&source.data, "is no database at a supplier")) };
                         let copy = docker::ServerCopy { connection: Connection { database: &database.name, ..server.administrator }, captured: cutoff.earliest };
                         let file = NamedTempFile::new()?;
                         let mut output = File::from_std(file.reopen()?);
                         let (snapshot, prepared) = Box::pin(copy.sanitize(&docker, image, &source.preparation(), &mut output)).await?;
                         output.flush().await?;
-                        let captured = Captured { at: snapshot.captured, contents: Contents::Postgres(snapshot), file };
-                        Ok((archiver.save(&source.subject, &captured).await?, prepared.cleared))
+                        Ok((Captured { at: snapshot.captured, contents: Contents::Postgres(snapshot), file }, prepared.cleared))
                     };
-                    drop(sanitized.set(Box::pin(archiver.each(self.run, databases, making)).await?));
+                    drop(sanitized.set(Box::pin(archiver.each(self.run, databases, capturing)).await?));
                     Ok(())
                 };
                 Box::pin(client.administer(state, Some(step), archiving)).await?;
@@ -214,12 +209,11 @@ impl Operator<'_> {
                 None => error,
             })
         });
-        let (copies, failures) = match (copying.await, sanitized.get()) {
-            (Ok(copy), _) => (vec![copy], Vec::new()),
-            (Err(failure), Some(_)) => (Vec::new(), vec![failure]),
-            (Err(failure), None) => (Vec::new(), vec![failure.during(format!("archive {}", databases.iter().flat_map(|database| &database.owners).format(" and ")))]),
-        };
-        sanitized.into_inner().unwrap_or_default().beside(CreatedArchives { failures, copies, ..CreatedArchives::default() })
+        match (copying.await, sanitized.into_inner()) {
+            (Ok(copy), made) => Ok(CreatedArchives { copies: vec![copy], ..made.unwrap_or_default() }),
+            (Err(failure), Some(made)) => Ok(made.beside(CreatedArchives { failures: vec![failure], ..CreatedArchives::default() })),
+            (Err(failure), None) => Err(failure),
+        }
     }
 
     pub(crate) async fn settle_server_copies(&self) -> Result<(), DeploymentError> {
@@ -229,7 +223,7 @@ impl Operator<'_> {
             let command = format!("remove the copy of {}", address.subject());
             self.claimed(Scope::write([&address]), command, async |claimed| Copier::new(claimed).settle(&address).await).await
         });
-        DeploymentError::all(settling.collect::<Vec<_>>().await.into_iter().filter_map(Result::err))
+        DeploymentError::collected(settling.collect::<Vec<_>>().await)
     }
 
     async fn ordered_copy(&self, state: &Snapshot, server: &Address) -> Result<ServerCopy, DeploymentError> {
@@ -238,7 +232,7 @@ impl Operator<'_> {
         let HostedServer { instance, provider: offering, major, .. } = client.configuration.clone();
         let copy = limited(client.order_copy(&runtime, Point::Latest, state).await?, &*client.service, Some(Timestamp::now() + LONGEST))?;
         let price = match self.accounts.database_offer(&offering, Some(major), Timestamp::now()).await {
-            Ok(offer) => offer.map_or_default(|offer| offer.estimate),
+            Ok(offer) => offer.map_or_else(|| Gap::Omitted("its supplier offers no server of this size now".to_owned()).into(), |offer| offer.estimate),
             Err(unread) => Gap::Unread(Report::new(unread).to_string()).into(),
         };
         self.run.progressed(Progress::ServerCopy { address: server.clone(), source: copy.source.identity.id.clone(), copying: copy.copying, price: price.to_string() });

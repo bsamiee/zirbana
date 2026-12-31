@@ -5,7 +5,6 @@ use std::{env, path::Path};
 
 use futures::TryStreamExt;
 use gix::{ObjectId, bstr::ByteSlice, remote::Direction, url::Scheme};
-use http::StatusCode;
 use jiff::Timestamp;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
@@ -13,7 +12,7 @@ use serde_with::{As, DisplayFromStr};
 use tempfile::TempDir;
 use url::Url;
 use zirbana_accounts::http::Client;
-use zirbana_accounts::{Provider, ProviderError};
+use zirbana_accounts::{Provider, ProviderError, Status};
 
 use crate::checkout::{CheckoutError, Commit, Remote};
 
@@ -110,7 +109,7 @@ pub enum GitHubError {
     #[error(transparent)]
     GitHub(ProviderError),
     #[error("GitHub takes no further requests from this caller until {until}")]
-    Limited { until: Timestamp, source: ProviderError },
+    Limited { until: Timestamp, source: Box<ProviderError> },
     #[error("the commit belongs to repository {commit}, and the selected one is {selected}")]
     OtherRepository { commit: NonZero<u64>, selected: NonZero<u64> },
     #[error("no job of {run} has ended a deployment to `{environment}`")]
@@ -127,12 +126,9 @@ pub enum GitHubError {
 
 impl From<ProviderError> for GitHubError {
     fn from(source: ProviderError) -> Self {
-        let until = match source {
-            ProviderError::Answered { status: StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS, after: Some(pause), .. } => Timestamp::now().checked_add(pause).ok(),
-            _ => None,
-        };
-        match until {
-            Some(until) => Self::Limited { until, source },
+        let pause = source.retry_after().filter(|_| source.status() == Status::Throttled);
+        match pause.and_then(|pause| Timestamp::now().checked_add(pause).ok()) {
+            Some(until) => Self::Limited { until, source: Box::new(source) },
             None => Self::GitHub(source),
         }
     }

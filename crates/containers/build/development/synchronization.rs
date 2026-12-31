@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use gix::object::tree::EntryKind;
 use gix::{ObjectId, Repository};
 use globset::{GlobBuilder, GlobMatcher};
 
 use super::Contents;
-use crate::ecosystems::{EcosystemError, Role, join_within};
-use crate::source::{File, Snapshot, SourceError, edit_tree, find, select};
+use crate::definition::Capture;
+use crate::ecosystems::{EcosystemError, FileRole, join_within};
+use crate::source::{File, SourceError, edit_tree, find, select};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -27,12 +27,11 @@ impl Synchronization {
         Ok(Self { places, named: named.collect::<Result<_, _>>()? })
     }
 
-    pub(super) async fn divide(self, context: &Snapshot) -> Result<(Snapshot, Contents), SourceError> {
-        let synchronization = Arc::new(self);
-        let (building, placing) = (Arc::clone(&synchronization), Arc::clone(&synchronization));
-        let image = context.derive(move |repository, tree| building.image(repository, tree)).await?;
-        let files = context.derive(move |repository, tree| select(repository, tree, |path| placing.root(path).is_some())).await?;
-        Ok((image, Contents::Packed { files, places: synchronization.places.clone() }))
+    pub(super) async fn divide(self, capture: Capture) -> Result<(Capture, Contents), SourceError> {
+        let dividing = capture.context.open(move |repository, tree| Ok((self.image(&repository, tree)?, select(&repository, tree, |path| self.root(path).is_some())?, self.places)));
+        let (built, placed, places) = dividing.await?;
+        let [context, files] = [built, placed].map(|tree| capture.context.at(tree));
+        Ok((Capture { context, ..capture }, Contents::Packed { files, places }))
     }
 
     fn image(&self, repository: &Repository, tree: ObjectId) -> Result<ObjectId, SourceError> {
@@ -53,7 +52,7 @@ impl Synchronization {
     fn is_built(&self, path: &Path) -> bool {
         self.root(path).is_none_or(|root| {
             let is_named = |(source, pattern): &(PathBuf, GlobMatcher)| !Path::new(root).starts_with(source) && path.ancestors().any(|at| pattern.is_match(at));
-            Role::of(path) == Some(Role::Dependency) || self.named.iter().any(is_named)
+            FileRole::of(path) == Some(FileRole::Dependency) || self.named.iter().any(is_named)
         })
     }
 

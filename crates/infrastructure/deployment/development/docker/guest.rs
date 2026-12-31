@@ -15,10 +15,10 @@ use zirbana::app::process::Ready;
 use zirbana::local::DockerStart;
 use zirbana::quantities::Size;
 use zirbana_docker::containers::names;
+use zirbana_docker::installation::{INSTALLER, RELEASE};
 use zirbana_docker::{DockerError, Host, Label, Project};
 use zirbana_lima::{Allocation, Capabilities, Change, Lima, LimaError, Login, Plan, Requirement, Template};
 use zirbana_machine::Machine;
-use zirbana_machine::docker::{INSTALLER, RELEASE};
 use zirbana_service_manager::supervision::{Restart, Scope};
 use zirbana_service_manager::{Manager, Service, ServiceId, Trigger};
 use zirbana_ssh::authentication::private_key;
@@ -81,14 +81,12 @@ impl<'home> Guest<'home> {
         Ok(described.collect())
     }
 
-    async fn interrupted(&self, change: &Change) -> Vec<String> {
-        match change {
-            Change::Restart(_) => self.containers().await.unwrap_or_else(|unread| {
-                tracing::warn!(error = %Report::new(unread), "the containers of the Linux guest could not be listed");
-                Vec::new()
-            }),
-            Change::Create(_) | Change::Start(_) | Change::Unchanged => Vec::new(),
-        }
+    async fn interrupted(&self, change: Option<&Change>) -> Option<Vec<String>> {
+        let Some(Change::Restart(_)) = change else { return None };
+        Some(self.containers().await.unwrap_or_else(|unread| {
+            tracing::warn!(error = %Report::new(unread), "the containers of the Linux guest could not be listed");
+            Vec::new()
+        }))
     }
 
     // --- [CHANGES]
@@ -102,10 +100,8 @@ impl<'home> Guest<'home> {
 
     async fn apply(&self, run: &Run, plan: Plan<'_>) -> Result<(), LimaError> {
         let plan = self.restart_unless_docker_answers(plan).await;
-        let interrupted = self.interrupted(&plan.change).await;
-        match &plan.change {
-            Change::Restart(_) => tracing::warn!(containers = interrupted.join(", "), "the Linux guest restarts, which stops its containers"),
-            Change::Create(_) | Change::Start(_) | Change::Unchanged => (),
+        if let Some(containers) = self.interrupted(Some(&plan.change)).await {
+            tracing::warn!(containers = containers.join(", "), "the Linux guest restarts, which stops its containers");
         }
         let progress = |requirement: Requirement| preparing(run, format_args!("guest {LIMA_INSTANCE}, {} of {}: {}", requirement.step, requirement.total, requirement.description));
         plan.apply(progress).await
@@ -131,41 +127,32 @@ impl<'home> Guest<'home> {
                     let memory = (other.memory == size.memory && own.memory != size.memory).then(|| format!("{} of memory", ByteSize(size.memory.get())));
                     [cpus, memory].into_iter().flatten().map(move |share| format!("{share} for `{}`", folder.display()))
                 });
-                match self.restart_unless_docker_answers(self.lima.plan(LIMA_INSTANCE, Ready::within().into(), &template(size)).await?).await.change {
-                    change @ Change::Create(_) => (Some(change), Vec::new()),
-                    change => (Some(change), shared.collect()),
-                }
+                let planned = self.lima.plan(LIMA_INSTANCE, Ready::within().into(), &template(size)).await?;
+                (Some(self.restart_unless_docker_answers(planned).await.change), shared.collect())
             }
         };
-        let interrupted = match &change {
-            Some(change) => self.interrupted(change).await,
-            None => Vec::new(),
-        };
-        let agent = self.home.services().plan(&service_name("lima"), &self.agents(requests())?).await?;
+        let interrupted = self.interrupted(change.as_ref()).await.unwrap_or_default();
+        let agent = self.home.services().group(&service_name("lima")).plan(&self.agents(requests())?).await?;
         Ok(local::guest(!is_installed, change.as_ref(), &interrupted, &shared).into_iter().chain(local::supervised("daemon", &agent)).collect())
     }
 
     pub(super) async fn converge(&self, run: &Run, request: Option<(&Project, &zirbana::local::Docker)>) -> Result<(), DeploymentError> {
         preparing(run, format_args!("guest {LIMA_INSTANCE}"));
-        self.home.services().recover(&service_name("lima"), |_| true, run.parallel).await?;
+        self.home.services().group(&service_name("lima")).recover().await?;
         Lima::install(&self.home.path(Location::LimaRelease)).await?;
-        let configured = match request {
-            Some(_) => None,
-            None => self.lima.resume(LIMA_INSTANCE, Ready::within().into()).await?,
-        };
-        match configured {
-            Some(plan) => Ok(self.apply(run, plan).await?),
-            None => {
-                let (project, request) = request.unzip();
-                let others = self.requests(project).await?;
-                let requests = || others.iter().map(|(_, other)| other).chain(request);
-                let size = largest(requests(), self.lima.capabilities().await?.allocation);
-                let plan = self.lima.plan(LIMA_INSTANCE, Ready::within().into(), &template(size)).await?;
-                self.apply(run, plan).await?;
-                let agents = self.agents(requests())?;
-                Ok(self.home.services().reconcile(&service_name("lima"), &agents, |_| true, run.parallel).await?)
-            }
+        if request.is_none()
+            && let Some(plan) = self.lima.resume(LIMA_INSTANCE, Ready::within().into()).await?
+        {
+            return Ok(self.apply(run, plan).await?);
         }
+        let (project, request) = request.unzip();
+        let others = self.requests(project).await?;
+        let requests = || others.iter().map(|(_, other)| other).chain(request);
+        let size = largest(requests(), self.lima.capabilities().await?.allocation);
+        let plan = self.lima.plan(LIMA_INSTANCE, Ready::within().into(), &template(size)).await?;
+        self.apply(run, plan).await?;
+        let agents = self.agents(requests())?;
+        Ok(self.home.services().group(&service_name("lima")).reconcile(&agents).await?)
     }
 
     // --- [LOGIN]

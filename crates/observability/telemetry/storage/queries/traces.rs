@@ -17,10 +17,9 @@ use uuid::Uuid;
 use super::errors::{Exception, is_failed, nonempty};
 use super::{Line, Page, Query, elapsed, label_list, severity_name};
 use crate::ServiceIdentity;
-use crate::signals::attributes::{json, labels};
 use crate::signals::timestamp;
 use crate::storage::database::UnixNanos;
-use crate::storage::records::{body, hex_identifier, record_time, span_extent};
+use crate::storage::records::{body, hex_identifier, json, labels, record_time, span_extent};
 use crate::storage::{StoreError, TelemetryStore, decode_stored_batch};
 
 // --- [TYPES] ---------------------------------------------------------------------------

@@ -5,8 +5,7 @@ use async_trait::async_trait;
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use zirbana_accounts::{Cache, ProviderError};
 
-use super::{Estimate, Product};
-use crate::Gap;
+use super::Product;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -34,13 +33,5 @@ impl Query<'_> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl Estimate {
-    pub fn new(subject: &str, list: &Result<Arc<[Product]>, ProviderError>, sells: impl Fn(&Product) -> bool) -> Self {
-        list.as_ref().map_or_else(Self::unknown, |products| Self::of(subject, products.iter().filter(|product| sells(product))))
-    }
-
-    pub fn unknown(reason: &ProviderError) -> Self { Gap::from(reason).into() }
-}
 
 pub(super) fn day(at: Timestamp) -> Date { TimeZone::UTC.to_datetime(at).date() }

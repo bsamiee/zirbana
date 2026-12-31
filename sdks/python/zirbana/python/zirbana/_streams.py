@@ -25,7 +25,7 @@ _SESSIONS: Final[dict[_Key, _SharedSession]] = {}
 type _Blocking = Connection[Any]
 type _Key = tuple[asyncio.AbstractEventLoop, str, str]
 type _Position = int | Literal["start", "end"]
-type _Question = str | tuple[bool, int | None]
+type _Question = tuple[Literal["records", "stream_cursor"], str]
 type StreamItem[Message] = StreamRecord[Message] | Gap | Keepalive
 
 # --- [ITEMS]
@@ -248,8 +248,8 @@ class Records[Message](Iterable[StreamItem[Message]], AsyncIterable[StreamItem[M
 
     async def _read(self, session: _Session, /) -> AsyncGenerator[StreamItem[Message]]:
         """Read until the stream has no more, then wait for news. A read that finds nothing once a keepalive is due, as the first one is, gives it. A stop ends with the item in hand."""
-        cursor, due = self.after or await session.ask(_begin(self.from_)), monotonic()
-        while cursor is not None and (answer := await session.ask(cursor)) is not None:
+        cursor, due = self.after or await session.ask(("stream_cursor", str(self.from_))), monotonic()
+        while cursor is not None and (answer := await session.ask(("records", cursor))) is not None:
             sent = _decode(self.stream, answer)
             for item in sent if sent or monotonic() < due else (Keepalive(cursor=cursor),):
                 yield item
@@ -268,16 +268,9 @@ async def _listen(connection: Database, stream: str, /) -> None:
     await execute(connection, t"LISTEN {channel:i}")
 
 
-def _begin(from_: _Position, /) -> tuple[bool, int | None]:
-    return from_ == "start", from_ if isinstance(from_, int) else None
-
-
 def _statement(stream: str, question: _Question, /) -> Template:
-    match question:
-        case str(cursor):
-            return t"SELECT jobs.records({stream}, {cursor})::text"
-        case (from_start, position):
-            return t"SELECT jobs.stream_cursor({stream}, {from_start}, {position}::bigint)"
+    function, place = question
+    return t"SELECT jobs.{function:i}({stream}, {place})::text"
 
 
 def _decode[Message](_: Stream[Message], answer: str, /) -> Sequence[StreamRecord[Message] | Gap]:
@@ -334,7 +327,7 @@ def stream_cursor(connection: Database, stream: Stream[Any], from_: _Position = 
 
     Take it before a page reads its state, so the client misses nothing that follows. A connection in a transaction is refused, as every reader of the stream would wait for its end.
     """
-    return settled(connection, _statement(stream.name, _begin(from_)), "Take the cursor of a stream before the transaction that reads the page begins")
+    return settled(connection, _statement(stream.name, ("stream_cursor", str(from_))), "Take the cursor of a stream before the transaction that reads the page begins")
 
 
 # --- [EXPORTS] --------------------------------------------------------------------------

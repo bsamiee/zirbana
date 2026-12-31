@@ -1,7 +1,7 @@
 use core::{error::Error, future::pending, iter, num::NonZero, time::Duration};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::{env, io, process::Stdio, sync::Arc, thread};
+use std::{io, sync::Arc};
 
 use futures::{FutureExt, stream};
 use proptest::{collection::vec, prop_assert, prop_assert_eq, property_test};
@@ -16,8 +16,7 @@ use zirbana_terminal::process::{CommandError, ExitStatus, Process, line, with_gr
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod descendants;
-mod foreground;
+mod commands;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -27,17 +26,6 @@ pub(super) fn shell(script: &str) -> Command {
     let mut command = Command::new("sh");
     command.args(["-c", script]);
     command
-}
-
-pub(super) fn caller() -> io::Result<Option<Command>> {
-    let current = thread::current();
-    let case = current.name().ok_or_else(|| io::Error::other("the test must run on its named thread"))?;
-    let launch = || {
-        let mut command = Command::new(env::current_exe()?);
-        command.args(["--exact", case, "--nocapture"]).env(case, "").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
-        Ok(command)
-    };
-    env::var_os(case).is_none().then(launch).transpose()
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -73,8 +61,9 @@ async fn a_failed_command_is_a_failure_at_the_end_of_its_stream_and_a_status_bes
     unchecked.stdout.read_to_end(&mut output).await?;
     assert_eq!(unchecked.output(empty()).await?.status, want.status);
     assert_eq!([read, output], [input; 2]);
-    let absent = Process::<io::Error>::spawn(shell("exit 127"))?.read_to_end(&mut Vec::new()).await;
-    assert_eq!(absent.map_err(|failure| failure.kind()), Err(io::ErrorKind::NotFound), "a program that its shell cannot find");
+    let absent = Process::<io::Error>::spawn(shell("exit 127"))?.named("probe".to_owned()).read_to_end(&mut Vec::new()).await;
+    let absent = absent.err().ok_or("a program that its shell cannot find counts as run")?;
+    assert_eq!((absent.kind(), absent.downcast::<CommandError>()?.command.as_str()), (io::ErrorKind::NotFound, "probe"));
     Ok(())
 }
 

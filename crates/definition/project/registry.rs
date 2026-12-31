@@ -39,8 +39,6 @@ text! {
     );
 }
 
-crate::Rewrite! { RegistryHost, RootCertificate }
-
 #[record]
 #[schemars(description = "How the engine, its builders and the Docker of each machine connect to an image registry.", rename = "RegistryConnection")]
 pub enum Connection {

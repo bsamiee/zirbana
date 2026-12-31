@@ -1,4 +1,4 @@
-use core::{iter, ops::Bound};
+use core::{iter, ops::Bound, time::Duration};
 use std::collections::BTreeMap;
 
 use itertools::chain;
@@ -19,11 +19,26 @@ pub struct Member {
     pub successors: BTreeMap<u32, Lsn> = BTreeMap::new(),
     pub limits: BTreeMap<String, u64> = BTreeMap::new(),
     pub is_held: bool = false,
+    pub last_positions: Vec<LastPosition> = Vec::new(),
     pub role: Role,
 }
 
 impl Member {
-    pub fn end_of(&self, timeline: u32) -> Option<Lsn> { (timeline == self.position.timeline).then_some(self.position.lsn).or_else(|| self.ancestors.get(&timeline).copied()) }
+    pub const fn is_writer(&self) -> bool { matches!(self.role, Role::Writer { .. }) }
+
+    pub(crate) const fn replayed(&self) -> Lsn {
+        match &self.role {
+            Role::Writer { .. } => self.position.lsn,
+            Role::Standby(Standby { replayed, .. }) => *replayed,
+        }
+    }
+
+    pub(crate) const fn precedence(&self) -> (u32, bool, Lsn) { (self.position.timeline, self.is_writer(), self.position.lsn) }
+
+    pub fn silence(&self) -> Option<Duration> {
+        let Role::Standby(Standby { heard_at, .. }) = &self.role else { return None };
+        heard_at.map(|heard| Duration::try_from(self.time.duration_since(heard)).unwrap_or_default())
+    }
 
     pub fn is_settled(&self, timeline: u32) -> bool {
         match &self.role {
@@ -38,6 +53,10 @@ impl Member {
             }
         }
     }
+
+    // --- [TIMELINES]
+
+    pub(super) fn end_of(&self, timeline: u32) -> Option<Lsn> { (timeline == self.position.timeline).then_some(self.position.lsn).or_else(|| self.ancestors.get(&timeline).copied()) }
 
     pub(super) fn beginnings(&self) -> impl Iterator<Item = Position> {
         let own = (self.position.timeline, self.ancestors.last_key_value().map_or(Lsn(0), |(_, &fork)| fork));
@@ -63,7 +82,7 @@ impl Sample for Member {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
-    Writer { slots: BTreeMap<String, Option<Lsn>>, archived: Option<Lsn> },
+    Writer { slots: BTreeMap<String, Option<Lsn>>, archived: Option<Lsn>, oldest: Lsn },
     Standby(Standby),
 }
 
@@ -74,12 +93,5 @@ pub struct Standby {
     pub replayed: Lsn,
     pub awaits_wal: bool,
     pub is_paused: bool = false,
-    pub writer: Option<WriterPosition> = None,
-    pub saved: Option<LastPosition> = None,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub struct WriterPosition {
-    pub lsn: Lsn,
-    pub time: Timestamp,
+    pub heard_at: Option<Timestamp> = None,
 }

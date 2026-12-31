@@ -4,14 +4,15 @@ use reqwest::StatusCode;
 use reqwest::header::CONTENT_TYPE;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{DeliveryError, Http, Notice, Notification, confirmed};
+use super::{DeliveryError, Http, Notification, confirmed};
 use crate::alerts::Severity;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub(super) struct PagerDuty {
     pub(super) http: Http,
     pub(super) routing_key: SecretString,
@@ -38,8 +39,7 @@ struct Payload<'notification> {
     source: &'notification str,
     severity: Severity,
     timestamp: Timestamp,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    custom_details: Option<&'notification Notification>,
+    custom_details: Value,
 }
 
 #[derive(Deserialize)]
@@ -61,18 +61,18 @@ impl PagerDuty {
     fn event(&self, notification: &Notification) -> String {
         const SUMMARY_LIMIT: usize = 1_024;
         const EVENT_LIMIT: usize = 512_000;
-        let Notification { occurrence, alert, firing, through, notice: Notice { severity, .. }, .. } = notification;
-        let event = |custom_details| {
-            let payload = || Payload {
+        let Notification { occurrence, alert, firing, through, severity, .. } = notification;
+        let event = |custom_details: Value| {
+            let payload = Payload {
                 summary: notification.summary().to_string().chars().take(SUMMARY_LIMIT).collect(),
                 source: alert.subject.get(HOST_NAME).unwrap_or(&alert.definition),
                 severity: *severity,
                 timestamp: *through,
                 custom_details,
             };
-            let event = if *firing { Event::Trigger { payload: payload() } } else { Event::Resolve };
+            let event = if *firing { Event::Trigger { payload } } else { Event::Resolve };
             json!(Request { routing_key: self.routing_key.expose_secret(), dedup_key: *occurrence, event }).to_string()
         };
-        Some(event(Some(notification))).filter(|encoded| encoded.len() <= EVENT_LIMIT).unwrap_or_else(|| event(None))
+        Some(event(json!(notification))).filter(|encoded| encoded.len() <= EVENT_LIMIT).unwrap_or_else(|| event(json!({ "excerpt": notification.message(EVENT_LIMIT / 8) })))
     }
 }

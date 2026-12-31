@@ -6,7 +6,7 @@
 namespace Zirbana;
 
 /// <summary>PostgreSQL database.</summary>
-/// <param name="Url">Direct connection, for session state, `LISTEN` and advisory locks.</param>
+/// <param name="Url">Direct connection, for session state, <c>LISTEN</c> and advisory locks.</param>
 /// <param name="PoolUrl">Connection through the transaction pool, for request handlers and workers.</param>
 /// <param name="ReadUrl">Connection of a role that only reads, to the reader endpoint or the primary.</param>
 /// <param name="Tls">Whether the server proves its name with a certificate.</param>
@@ -45,7 +45,7 @@ public sealed record RelationalDatabaseConnection(
 /// <summary>Bucket behind the S3 API.</summary>
 /// <param name="Tls">Whether the server proves its name with a certificate.</param>
 /// <param name="Authority">File of the certificate authority to trust the server by. Absent without TLS, or when the system trusts the certificate.</param>
-/// <param name="RequestChecksumCalculation">When an S3 client sends a checksum, `WHEN_REQUIRED` or `WHEN_SUPPORTED`.</param>
+/// <param name="RequestChecksumCalculation">When an S3 client sends a checksum, <c>WHEN_REQUIRED</c> or <c>WHEN_SUPPORTED</c>.</param>
 public sealed record ObjectStorageConnection(
     string Endpoint,
     string Region,
@@ -120,8 +120,8 @@ public sealed record KeyValueConnection(
 }
 
 /// <summary>Queue of this app alone, which sends and receives.</summary>
-/// <param name="Store">Service that holds the messages, such as `postgres`.</param>
-/// <param name="Url">Direct connection, for session state, `LISTEN` and advisory locks.</param>
+/// <param name="Store">Service that holds the messages, such as <c>postgres</c>.</param>
+/// <param name="Url">Direct connection, for session state, <c>LISTEN</c> and advisory locks.</param>
 /// <param name="PoolUrl">Connection through the transaction pool, for request handlers and workers.</param>
 /// <param name="Tls">Whether the server proves its name with a certificate.</param>
 public sealed record QueueConnection(
@@ -144,8 +144,8 @@ public sealed record QueueConnection(
 }
 
 /// <summary>Queue this app sends to and another app receives from.</summary>
-/// <param name="Store">Service that holds the messages, such as `postgres`.</param>
-/// <param name="Url">Direct connection, for session state, `LISTEN` and advisory locks.</param>
+/// <param name="Store">Service that holds the messages, such as <c>postgres</c>.</param>
+/// <param name="Url">Direct connection, for session state, <c>LISTEN</c> and advisory locks.</param>
 /// <param name="PoolUrl">Connection through the transaction pool, for request handlers and workers.</param>
 /// <param name="Tls">Whether the server proves its name with a certificate.</param>
 public sealed record QueueSenderConnection(
@@ -168,8 +168,8 @@ public sealed record QueueSenderConnection(
 }
 
 /// <summary>Queue this app receives from.</summary>
-/// <param name="Store">Service that holds the messages, such as `postgres`.</param>
-/// <param name="Url">Direct connection, for session state, `LISTEN` and advisory locks.</param>
+/// <param name="Store">Service that holds the messages, such as <c>postgres</c>.</param>
+/// <param name="Url">Direct connection, for session state, <c>LISTEN</c> and advisory locks.</param>
 /// <param name="PoolUrl">Connection through the transaction pool, for request handlers and workers.</param>
 /// <param name="Tls">Whether the server proves its name with a certificate.</param>
 public sealed record QueueReceiverConnection(
@@ -192,8 +192,8 @@ public sealed record QueueReceiverConnection(
 }
 
 /// <summary>Event stream this app publishes and subscribes to.</summary>
-/// <param name="Store">Service that holds the messages, such as `postgres`.</param>
-/// <param name="Url">Direct connection, for session state, `LISTEN` and advisory locks.</param>
+/// <param name="Store">Service that holds the messages, such as <c>postgres</c>.</param>
+/// <param name="Url">Direct connection, for session state, <c>LISTEN</c> and advisory locks.</param>
 /// <param name="PoolUrl">Connection through the transaction pool, for request handlers and workers.</param>
 /// <param name="App">Name of this app, which starts the name of each of its subscriptions.</param>
 /// <param name="Tls">Whether the server proves its name with a certificate.</param>
@@ -219,7 +219,7 @@ public sealed record StreamConnection(
 }
 
 /// <summary>Identity provider whose tokens this app verifies.</summary>
-/// <param name="Audience">Value the `aud` claim of a token must hold.</param>
+/// <param name="Audience">Value the <c>aud</c> claim of a token must hold.</param>
 /// <param name="Tls">Whether the server proves its name with a certificate.</param>
 public sealed record IdentityConnection(
     string Issuer,
@@ -237,7 +237,7 @@ public sealed record IdentityConnection(
 }
 
 /// <summary>Identity provider that signs users in to this app, which holds no secret.</summary>
-/// <param name="Audience">Value the `aud` claim of a token must hold.</param>
+/// <param name="Audience">Value the <c>aud</c> claim of a token must hold.</param>
 /// <param name="Tls">Whether the server proves its name with a certificate.</param>
 public sealed record IdentityPublicClientConnection(
     string Issuer,
@@ -259,7 +259,7 @@ public sealed record IdentityPublicClientConnection(
 }
 
 /// <summary>Identity provider that signs users in to this app.</summary>
-/// <param name="Audience">Value the `aud` claim of a token must hold.</param>
+/// <param name="Audience">Value the <c>aud</c> claim of a token must hold.</param>
 /// <param name="Tls">Whether the server proves its name with a certificate.</param>
 /// <param name="Scopes">Scopes to request, separated by spaces.</param>
 public sealed record IdentityConfidentialClientConnection(

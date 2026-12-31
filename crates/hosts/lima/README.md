@@ -65,6 +65,7 @@ Guests of another processor need the archive `lima-additional-guestagents` besid
 - `Provision` scripts run at every start, so write them to run more than once. `Data` with `overwrite: false` leaves a file that exists
 - Lima does not report a script that failed. Read its output with `shell` from `/var/log/cloud-init-output.log`
 - `additional_disks` names disks that outlive the machine. `ensure_disk` creates or enlarges one, and `disks` returns its `mount_point` in the guest
+- `remove_disk` deletes such a disk with its data. It succeeds when there is none, and fails with `DiskInUse` while a machine has it attached
 
 `Template::docker` describes a machine that runs the Docker release you name, on a Debian or Ubuntu base:
 

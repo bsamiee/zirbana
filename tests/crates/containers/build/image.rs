@@ -8,10 +8,10 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
 use rstest::rstest;
 use tempfile::TempDir;
-use zirbana_build::{Application, Build, BuildContext, BuildError, Capture, Content, Dockerfile, Ecosystem, EcosystemError, Evaluation, Files, Image, Offer, VariableError, VariableName, WorkingTree};
-use zirbana_registry::{AuthConfig, Client, RegistryError, platforms::parse};
+use zirbana_build::{Application, Build, BuildContext, BuildError, Capture, Content, Dockerfile, Ecosystem, EcosystemError, Files, Image, Offer, Variable, VariableError, VariableName, WorkingTree};
+use zirbana_registry::{Client, RegistryError, platforms::parse};
 
-use crate::shell;
+use crate::{capture, shell, unasked};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -34,14 +34,14 @@ async fn source(folder: &Path, committed: &str) -> io::Result<()> {
 
 async fn captured(folder: &Path, change: impl Fn(Application) -> Image) -> Result<Capture, BuildError> {
     let application = Application { project: "shop".to_owned(), ecosystem: Ecosystem::Node { folder: "./".into(), .. }, .. };
-    WorkingTree::read(folder, None).await?.capture(&change(application), async |_: Evaluation<'_>| Ok(Vec::new())).await
+    capture(folder, &change(application)).await
 }
 
 async fn digest(folder: &Path, change: Change) -> Result<Digest, BuildError> { Ok(captured(folder, change).await?.digest()) }
 
 fn dockerfile(contexts: BTreeMap<String, BuildContext>) -> Image { Image { content: Content::Dockerfile(Dockerfile { path: "Dockerfile".into(), contexts, .. }), .. } }
 
-fn site() -> Content { Content::Files { folder: "site".into(), from: None } }
+fn site() -> Content { Content::Files("site".into()) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -92,7 +92,7 @@ async fn each_input_beside_the_source_changes_the_name_of_the_image() -> Result<
         ("nothing", image),
         ("generated file", |application| Image { generated: one("zirbana/resources.js", "1"), ..image(application) }),
         ("command", |application| image(Application { command: Some(nev!["true".to_owned()]), ..application })),
-        ("secret", |application| image(Application { secrets: "TOKEN".parse().into_iter().collect(), ..application })),
+        ("secret", |application| image(Application { variables: "TOKEN".parse().into_iter().map(|name| (name, Variable::Secret)).collect(), ..application })),
         ("cache", |application| image(Application { cache: vec!["dist".into()], ..application })),
         ("project of a cache", |application| image(Application { project: "other".to_owned(), cache: vec!["dist".into()], ..application })),
     ];
@@ -102,31 +102,9 @@ async fn each_input_beside_the_source_changes_the_name_of_the_image() -> Result<
     let mut named = HashMap::new();
     for (input, change) in changes {
         let application = Application { project: "shop".to_owned(), ecosystem: Ecosystem::Node { folder: "./".into(), .. }, .. };
-        let capture = working.capture(&change(application), async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new())).await?;
+        let capture = working.capture(&change(application), unasked).await?;
         assert_eq!(named.insert(capture.digest(), input), None, "`{input}` has the name of another build");
     }
-    Ok(())
-}
-
-#[rstest]
-#[case::application(Content::Application)]
-#[case::built_files(|from| Content::Files { folder: "site".into(), from: Some(from) })]
-#[case::dockerfile(|application: Application| Content::Dockerfile(Dockerfile { path: "Dockerfile".into(), arguments: application.arguments, secrets: application.secrets, .. }))]
-#[tokio::test]
-async fn a_mounted_secret_cannot_become_a_public_argument_of_a_capture(#[case] content: fn(Application) -> Content) -> Result<(), Box<dyn Error>> {
-    let home = TempDir::new()?;
-    fs_err::write(home.path().join("Dockerfile"), "FROM scratch")?;
-    let secret = "TOKEN".parse::<VariableName>()?;
-    let application = Application {
-        project: "shop".to_owned(),
-        ecosystem: Ecosystem::Node { folder: "./".into(), .. },
-        arguments: BTreeMap::from([(secret.clone(), "private".to_owned())]),
-        secrets: [secret.clone()].into(),
-        ..
-    };
-    let image = Image { content: content(application), .. };
-    let capture = WorkingTree::read(home.path(), None).await?.capture(&image, async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new())).await;
-    assert_matches!(capture, Err(BuildError::Ecosystem(EcosystemError::Variable(VariableError::Public { name }))) if name == secret);
     Ok(())
 }
 
@@ -135,9 +113,9 @@ async fn a_mounted_secret_cannot_become_a_public_argument_of_a_capture(#[case] c
 #[case::no_text(Some(vec![0xFE, 0xFF]), |failure: &VariableError| matches!(failure, VariableError::Encoding { .. }))]
 #[tokio::test]
 async fn a_secret_no_generated_step_can_read_is_refused_before_a_builder_is_asked(#[case] value: Option<Vec<u8>>, #[case] is_refusal: fn(&VariableError) -> bool) -> Result<(), Box<dyn Error>> {
-    let (home, secret, registry) = (TempDir::new()?, "TOKEN".parse::<VariableName>()?, Client::new(AuthConfig::default()));
+    let (home, secret, registry) = (TempDir::new()?, "TOKEN".parse::<VariableName>()?, Client::default());
     source(home.path(), "").await?;
-    let capture = captured(home.path(), |application| image(Application { secrets: [secret.clone()].into(), ..application })).await?;
+    let capture = captured(home.path(), |application| image(Application { variables: [(secret.clone(), Variable::Secret)].into(), ..application })).await?;
     let secrets = value.into_iter().map(|value| (secret.clone(), value.into())).collect();
     let build = Build { builders: &[], registry: &registry, secrets: &secrets, .. };
     let refused = capture.files(&platform("linux/amd64"), Files::Stage, &build, tokio::io::sink()).await;
@@ -162,16 +140,16 @@ async fn a_path_a_build_writes_outside_the_repository_is_refused(#[case] change:
 #[tokio::test]
 async fn a_python_build_cache_changes_the_build_identity_without_changing_the_source(
     #[case] command: Option<NEVec<String>>,
-    #[values(Content::Application, |from| Content::Files { folder: "site".into(), from: Some(from) })] content: fn(Application) -> Content,
+    #[values(None, Some("site".into()))] static_files: Option<PathBuf>,
 ) -> Result<(), Box<dyn Error>> {
     const PROJECT: &str = r#"echo '[project]' > pyproject.toml; echo 'package = [{ name = "shop", source = { editable = "." } }]' > uv.lock; echo 'serve()' > main.py"#;
     let home = TempDir::new()?;
     shell(home.path(), PROJECT, &[]).await?;
     let working = WorkingTree::read(home.path(), None).await?;
     let capture = async |cache| {
-        let application = Application { project: "shop".to_owned(), ecosystem: Ecosystem::Python { folder: "./".into() }, command: command.clone(), cache, .. };
-        let image = Image { content: content(application), .. };
-        working.capture(&image, async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new())).await
+        let application = Application { project: "shop".to_owned(), ecosystem: Ecosystem::Python { folder: "./".into() }, command: command.clone(), static_files: static_files.clone(), cache, .. };
+        let image = Image { content: Content::Application(application), .. };
+        working.capture(&image, unasked).await
     };
     let (plain, cached) = (capture(Vec::new()).await?, capture(vec!["target".into()]).await?);
     assert_eq!(plain.context().tree(), cached.context().tree());
@@ -202,13 +180,9 @@ echo "{lockfileVersion: '9.0', importers: {.: {}, apps/web: {}}}" > pnpm-lock.ya
     source(home.path(), MEMBER).await?;
     let inputs = input.map(|input| BTreeSet::from([PathBuf::from(input)]));
     let image = image(Application { project: "shop".to_owned(), ecosystem: Ecosystem::Node { folder: "./".into(), .. }, command, inputs, .. });
-    let capture = async || {
-        let working = WorkingTree::read(home.path(), None).await?;
-        working.capture(&image, async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new())).await
-    };
-    let before = capture().await?;
+    let before = capture(home.path(), &image).await?;
     fs_err::write(home.path().join(edited), "edited")?;
-    let after = capture().await?;
+    let after = capture(home.path(), &image).await?;
     assert_eq!(before.context().tree() != after.context().tree(), is_read, "`{edited}`");
     Ok(())
 }
@@ -224,7 +198,7 @@ echo "{lockfileVersion: '9.0', importers: {.: {}, apps/web: {}}}" > pnpm-lock.ya
 async fn a_dockerfile_is_named_by_the_files_its_contexts_hold(#[case] edited: &str, #[case] is_input: bool) -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
     shell(home.path(), "mkdir shared site; echo '*.log' > shared/.dockerignore; echo page > site/index.html; echo 'FROM scratch' > Dockerfile; echo '*' > .dockerignore", &[]).await?;
-    let app = BuildContext::App { content: Box::new(site()), generated: BTreeMap::new() };
+    let app = BuildContext::App(Box::new(Image { content: site(), .. }));
     let image = dockerfile([("shared".to_owned(), BuildContext::Folder("shared".into())), ("site".to_owned(), app)].into());
     let digest = async || Ok::<_, BuildError>(captured(home.path(), |_| image.clone()).await?.digest());
     let before = digest().await?;
@@ -304,7 +278,7 @@ async fn a_plan_without_a_builder_says_which_input_only_a_builder_can_resolve(#[
     let home = TempDir::new()?;
     fs_err::write(home.path().join("Dockerfile"), text)?;
     let capture = captured(home.path(), |_| dockerfile([("shared".to_owned(), BuildContext::Folder("./".into()))].into())).await?;
-    let answer = match capture.sources(&nev![platform("linux/amd64")], &Build { builders: &[], registry: &Client::new(AuthConfig::default()), .. }).await {
+    let answer = match capture.sources(&nev![platform("linux/amd64")], &Build { builders: &[], registry: &Client::default(), .. }).await {
         Err(BuildError::Unresolved { input }) => Err(input),
         Err(failure) => return Err(failure.into()),
         Ok(sources) => Ok(sources.is_empty()),
@@ -315,7 +289,7 @@ async fn a_plan_without_a_builder_says_which_input_only_a_builder_can_resolve(#[
 
 #[tokio::test]
 async fn a_frontend_or_a_stage_that_cannot_exist_is_refused_by_name() -> Result<(), Box<dyn Error>> {
-    let (home, registry) = (TempDir::new()?, Client::new(AuthConfig::default()));
+    let (home, registry) = (TempDir::new()?, Client::default());
     let sources = async |text: &str, target: Option<&str>| {
         fs_err::write(home.path().join("Dockerfile"), text)?;
         let image = Image { content: Content::Dockerfile(Dockerfile { path: "Dockerfile".into(), target: target.map(str::to_owned), .. }), .. };

@@ -7,19 +7,20 @@ use nonempty_collections::nev;
 use oci_spec::distribution::Reference;
 use rstest::rstest;
 use tempfile::TempDir;
-use zirbana_build::{Artifact, Build, BuildContext, BuildError, Builder, Capture, Content, Dockerfile, Evaluation, Files, Image, VariableName, WorkingTree};
+use zirbana_build::{Artifact, Build, BuildContext, BuildError, Builder, Capture, Content, Dockerfile, Files, Image, Variable, VariableName};
 use zirbana_docker::containers::temporary::IMAGES;
 use zirbana_docker_tests::Service;
-use zirbana_registry::{AuthConfig, Client};
+use zirbana_registry::Client;
 
 use super::{Outcome, engine, loaded, repository, run, unique};
+use crate::capture;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 async fn captured(checkout: &TempDir, recipe: &str, dockerfile: Dockerfile) -> Outcome<Capture> {
     fs_err::write(checkout.path().join(&dockerfile.path), recipe)?;
     let image = Image { content: Content::Dockerfile(dockerfile), .. };
-    Ok(WorkingTree::read(checkout.path(), None).await?.capture(&image, async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new())).await?)
+    Ok(capture(checkout.path(), &image).await?)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -39,8 +40,8 @@ async fn a_dockerfile_mounts_a_secret_that_is_not_text() -> Outcome<()> {
     let (docker, checkout, folder, keystore) = (engine()?, TempDir::new()?, TempDir::new()?, vec![0xFE, 0xFF, 0x00, b'\n', 0x80]);
     let recipe = format!("FROM {} AS build\nUSER 0\nRUN --mount=type=secret,id=KEYSTORE,required=true cp /run/secrets/KEYSTORE /keystore\nFROM scratch\nCOPY --from=build /keystore .\n", IMAGES.curl);
     let name = "KEYSTORE".parse::<VariableName>()?;
-    let capture = captured(&checkout, &recipe, Dockerfile { path: "Dockerfile".into(), secrets: [name.clone()].into(), .. }).await?;
-    let (registry, builders) = (Client::new(AuthConfig::default()), [Builder::docker(&docker).await?]);
+    let capture = captured(&checkout, &recipe, Dockerfile { path: "Dockerfile".into(), variables: [(name.clone(), Variable::Secret)].into(), .. }).await?;
+    let (registry, builders) = (Client::default(), [Builder::docker(&docker).await?]);
     let secrets = &BTreeMap::from([(name, keystore.clone().into())]);
     let archive = folder.path().join("files.tar");
     capture.files(&docker.daemon().await?.platform, Files::Stage, &Build { builders: &builders, registry: &registry, secrets, .. }, File::create(&archive).await?).await?;
@@ -69,7 +70,7 @@ async fn a_build_leaves_the_files_of_its_stages_in_one_archive(#[case] files: Fi
     );
     fs_err::write(checkout.path().join("source.txt"), &word)?;
     let capture = captured(&checkout, &recipe, Dockerfile { path: "Dockerfile".into(), .. }).await?;
-    let (registry, builders, folder) = (Client::new(AuthConfig::default()), [Builder::docker(&docker).await?], TempDir::new()?);
+    let (registry, builders, folder) = (Client::default(), [Builder::docker(&docker).await?], TempDir::new()?);
     let (platform, build) = (docker.daemon().await?.platform, Build { builders: &builders, registry: &registry, .. });
     let archive = folder.path().join("files.tar");
     capture.files(&platform, files, &build, File::create(&archive).await?).await?;
@@ -99,10 +100,10 @@ async fn a_dockerfile_reads_the_folder_the_image_and_the_app_it_names_as_context
     }
     fs_err::create_dir(checkout.path().join("api"))?;
     let recipe = "FROM tools\nUSER 0\nCOPY --from=shared . /shared\nCOPY --from=site /public/index.html /site.html\nRUN ls /shared > /listing\nENTRYPOINT [\"cat\"]\n";
-    let site = BuildContext::App { content: Box::new(Content::Files { folder: "site".into(), from: None }), generated: BTreeMap::new() };
+    let site = BuildContext::App(Box::new(Image { content: Content::Files("site".into()), .. }));
     let contexts = [("shared", BuildContext::Folder("shared".into())), ("site", site), ("tools", BuildContext::Image(IMAGES.curl.clone()))].map(|(name, context)| (name.to_owned(), context));
     let capture = captured(&checkout, recipe, Dockerfile { path: "api/Dockerfile".into(), contexts: contexts.into(), .. }).await?;
-    let (registry, apps, digest) = (Client::new(AuthConfig::default()), Reference::with_tag(Service::registry(None)?.address, "apps".to_owned(), String::new()), capture.digest());
+    let (registry, apps, digest) = (Client::default(), Reference::with_tag(Service::registry(None)?.address, "apps".to_owned(), String::new()), capture.digest());
     capture.publish(&registry, &apps).await?;
     drop((capture, checkout));
     let stored = Capture::find(&registry, &apps, &digest, &nev![docker.daemon().await?.platform], None).await?;

@@ -1,8 +1,8 @@
 use core::{net::IpAddr, time::Duration};
-use std::{collections::BTreeSet, sync::Arc};
+use std::collections::BTreeSet;
 
 use async_trait::async_trait;
-use futures::{StreamExt, TryFutureExt, stream, stream::BoxStream};
+use futures::{TryStreamExt, stream::BoxStream};
 use ipnet::IpNet;
 use jiff::Timestamp;
 use reqwest::Method;
@@ -11,8 +11,8 @@ use serde::Deserialize;
 use serde_json::json;
 use serde_with::{NoneAsEmptyString, serde_as};
 use uuid::Uuid;
-use zirbana_accounts::http::{self, Grant, Issuer};
-use zirbana_accounts::{Guarantees, Idempotency, Kind, Lookup, Natives, Observation, Operation, Owner, Ownership, Provider, ProviderError, Resource, Scope, present};
+use zirbana_accounts::http::{self, Grant};
+use zirbana_accounts::{Guarantees, Idempotency, Kind, Lookup, Natives, Observation, Operation, Owner, Ownership, Provider, ProviderError, Scope, present};
 
 use crate::peers::{Change, Peer, Routes};
 
@@ -45,32 +45,25 @@ impl Client {
         let api = http::Client::hosted(PROVIDER, "https://api.tailscale.com/api/v2/")?;
         match credential {
             Credential::AccessToken(token) => api.authorized("Bearer", token).map(Self),
-            Credential::OauthClient { id, secret } => Ok(Self(api.clone().issued(Arc::new(OauthClient { api, id: id.to_owned(), secret: secret.into() })))),
+            Credential::OauthClient { id, secret } => {
+                let (issuer, id, secret) = (api.clone(), id.to_owned(), SecretString::from(secret));
+                Ok(Self(api.issued(move || sign_in(issuer.clone(), id.clone(), secret.clone()), None)))
+            }
         }
     }
 
     pub fn tailnet(&self, name: &str, tags: BTreeSet<String>) -> Tailnet { Tailnet { api: self.0.clone(), name: name.to_owned(), tags } }
 }
 
-#[derive(Debug)]
-struct OauthClient {
-    api: http::Client,
-    id: String,
-    secret: SecretString,
-}
-
-#[async_trait]
-impl Issuer for OauthClient {
-    async fn issue(&self) -> Result<Grant, ProviderError> {
-        #[derive(Deserialize)]
-        struct TokenResponse {
-            access_token: SecretString,
-            expires_in: u64,
-        }
-        let fields = [("grant_type", "client_credentials"), ("client_id", self.id.as_str()), ("client_secret", self.secret.expose_secret())];
-        let TokenResponse { access_token, expires_in } = self.api.query(self.api.request(Method::POST, ["oauth", "token"])?.form(&fields)).await?.decode()?;
-        Grant::new(PROVIDER, "Bearer", access_token.expose_secret(), Some(Duration::from_secs(expires_in)))
+async fn sign_in(api: http::Client, id: String, secret: SecretString) -> Result<Grant, ProviderError> {
+    #[derive(Deserialize)]
+    struct TokenResponse {
+        access_token: SecretString,
+        expires_in: u64,
     }
+    let fields = [("grant_type", "client_credentials"), ("client_id", id.as_str()), ("client_secret", secret.expose_secret())];
+    let TokenResponse { access_token, expires_in } = api.query(api.request(Method::POST, ["oauth", "token"])?.form(&fields)).await?.decode()?;
+    Grant::new(PROVIDER, "Bearer", access_token.expose_secret(), Some(Duration::from_secs(expires_in)))
 }
 
 // --- [TAILNETS]
@@ -83,13 +76,7 @@ pub struct Tailnet {
 }
 
 impl Tailnet {
-    async fn devices(&self) -> Result<Vec<Device>, ProviderError> {
-        #[derive(Deserialize)]
-        struct Devices {
-            devices: Vec<Device>,
-        }
-        self.api.get::<Devices>(["tailnet", &self.name, "devices"], EVERY_FIELD).await.map(|Devices { devices }| devices)
-    }
+    async fn devices(&self) -> Result<Vec<Device>, ProviderError> { self.rows((), None).try_collect().await }
 }
 
 #[async_trait]
@@ -99,12 +86,13 @@ impl Scope for Tailnet {
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.name.clone())) }
 }
 
-#[async_trait]
 impl Natives<Device> for Tailnet {
-    type Endpoint = ();
-
     fn rows(&self, (): (), _: Option<Lookup<'_>>) -> BoxStream<'_, Result<Device, ProviderError>> {
-        self.devices().map_ok(|devices| stream::iter(devices.into_iter().map(Ok))).try_flatten_stream().boxed()
+        #[derive(Deserialize)]
+        struct Devices {
+            devices: Vec<Device>,
+        }
+        self.api.pages(["tailnet", &self.name, "devices"], EVERY_FIELD.iter().copied(), |Devices { devices }| devices)
     }
 
     async fn fetch(&self, (): (), id: &str) -> Result<Option<Device>, ProviderError> { present(self.api.get(["device", id], EVERY_FIELD).await) }
@@ -147,12 +135,10 @@ impl Device {
     fn label(&self) -> &str { self.name.split_once('.').map_or(self.name.as_str(), |(label, _)| label) }
 }
 
-#[async_trait]
 impl Kind<Tailnet> for Peer {
     type Native = Device;
 
-    const ENDPOINT: () = ();
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name };
+    fn guarantees() -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name } }
 
     fn observe(_: &Tailnet, device: Device, (): &()) -> Result<Observation<Self>, ProviderError> {
         let owner = device.hostname.rsplit_once('-').and_then(|(_, request)| request.parse().ok()).map(Owner::Request);
@@ -175,7 +161,7 @@ impl Kind<Tailnet> for Peer {
         Ok(peer.observed(device.node_id, name, owner, obstacles))
     }
 
-    async fn apply(tailnet: &Tailnet, peer: &Observation<Self>, change: &<Self as Resource>::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
+    async fn apply(tailnet: &Tailnet, peer: &Observation<Self>, change: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
         let id = peer.identity.id.as_str();
         let (action, body) = match change {
             Change::Approval(approved) => ("authorized", json!({ "authorized": approved })),

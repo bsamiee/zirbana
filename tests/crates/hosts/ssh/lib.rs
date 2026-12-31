@@ -1,4 +1,4 @@
-#![feature(default_field_values)]
+#![feature(default_field_values, nonpoison_mutex, sync_nonpoison)]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -8,4 +8,4 @@ mod server;
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use container::{Container, Order, launch_systems};
-pub use server::with_host;
+pub use server::{Server, with_host};

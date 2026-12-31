@@ -1,11 +1,12 @@
 use core::net::IpAddr;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::models::{
-    ContainerSummary, EndpointIpamConfig, EndpointSettings, Network, NetworkConnectRequest, NetworkCreateRequest, NetworkCreateResponse, NetworkDisconnectRequest, NetworkInspect, VolumeCreateRequest,
+    ContainerSummary, EndpointIpamConfig, EndpointSettings, Network, NetworkConnectRequest, NetworkCreateRequest, NetworkCreateResponse, NetworkDisconnectRequest, NetworkInspect, Volume,
+    VolumeCreateRequest,
 };
 use bollard::{errors::Error, query_parameters::ListNetworksOptions};
-use futures::future::OptionFuture;
+use futures::FutureExt;
 use ipnet::IpNet;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
@@ -13,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::client::{Docker, ProjectClient, filters, warn};
-use crate::containers::comparison::{Difference, agrees};
+use crate::containers::comparison::{Difference, differing, object, record};
 use crate::containers::{Container, specification::ContainerSpec};
 use crate::errors::{DockerError, allow_missing, decode, reject_conflicts};
 use crate::ownership::{Conflict, ConflictReason, Label, Namespace, Owner, Project, Resource, SharedNetwork};
@@ -89,24 +90,23 @@ pub(crate) fn requested<'spec>(project: &Project, specs: impl IntoIterator<Item 
     requests.collect()
 }
 
-pub(crate) fn conflict(namespace: &Namespace, request: &NetworkCreateRequest, held: &Network) -> Result<Option<ConflictReason>, DockerError> {
-    if let Some(owner) = namespace.conflict(request.labels.as_ref(), held.labels.as_ref(), held.id.as_deref()) {
-        return Ok(Some(owner));
-    }
-    let enable_ipv6 = request.enable_ipv6.filter(|_| namespace.value(held.labels.as_ref(), Label::Ipv4Only).is_none());
-    let wanted = serde_json::to_value(NetworkCreateRequest { labels: None, enable_ipv6, ..request.clone() })?;
-    let held = serde_json::to_value(held)?;
-    let fields = wanted.as_object().into_iter().flatten();
-    let differing = fields.filter(|(field, value)| held.get(field).is_some_and(|held| !agrees(value, held))).map(|(field, _)| field.clone()).collect();
-    Ok(NEVec::try_from_vec(differing).map(ConflictReason::Settings))
+pub fn labels(namespace: &Namespace, request: &NetworkCreateRequest) -> Result<HashMap<String, String>, DockerError> {
+    let settings = record(object(&NetworkCreateRequest { labels: None, ..request.clone() })?)?;
+    Ok(request.labels.clone().into_iter().flatten().chain(namespace.keyed([(Label::ConfigHash, settings)])).collect())
 }
 
-pub(crate) fn members<'listed>(listed: &'listed [ContainerSummary], id: &str, name: &str) -> impl Iterator<Item = (String, &'listed ContainerSummary)> {
+pub(crate) fn conflict(namespace: &Namespace, request: &NetworkCreateRequest, held: &Network) -> Result<Option<ConflictReason>, DockerError> {
+    let (stated, recorded) = (labels(namespace, request)?, held.labels.as_ref());
+    let differing = || NEVec::try_from_vec(differing(namespace, &stated, recorded)).map(ConflictReason::Settings);
+    Ok(namespace.conflict(request.labels.as_ref(), recorded, held.id.as_deref()).or_else(differing))
+}
+
+pub(crate) fn members<'held>(listed: &'held [ContainerSummary], id: &'held str, name: &'held str) -> impl Iterator<Item = (&'held str, &'held ContainerSummary)> {
     let joins = move |held: &&ContainerSummary| {
         let mut joined = held.network_settings.iter().flat_map(|settings| settings.networks.iter().flatten());
         joined.any(|(stated, endpoint)| [id, name].contains(&endpoint.network_id.as_deref().filter(|known| !known.is_empty()).unwrap_or(stated)))
     };
-    listed.iter().filter(joins).filter_map(|held| Some((held.id.clone()?, held)))
+    listed.iter().filter(joins).filter_map(|held| Some((held.id.as_deref()?, held)))
 }
 
 // --- [LIFECYCLE]
@@ -116,7 +116,7 @@ impl Docker {
 
     pub async fn remove_network(&self, name: &str, id: &str) -> Result<(), DockerError> {
         let listed = self.containers(filters("network", [name, id].map(str::to_owned).into())).await?;
-        let attached = members(&listed, id, name).map(|(member, _)| Conflict { resource: Resource::Network(name.to_owned()), reason: ConflictReason::User(member) });
+        let attached = members(&listed, id, name).map(|(member, _)| Conflict { resource: Resource::Network(name.to_owned()), reason: ConflictReason::User(member.to_owned()) });
         reject_conflicts(attached.collect())?;
         allow_missing(self.api().remove_network(id).await).map(drop)
     }
@@ -124,19 +124,14 @@ impl Docker {
 
 impl ProjectClient {
     pub async fn ensure_network(&self, request: NetworkCreateRequest) -> Result<String, DockerError> {
-        match self.standing_network(&request).await? {
-            Some(id) => Ok(id),
-            None => self.create_network(request).await,
+        if let Some(id) = self.standing_network(&request).await? {
+            return Ok(id);
         }
-    }
-
-    async fn create_network(&self, request: NetworkCreateRequest) -> Result<String, DockerError> {
-        let name = &request.name;
-        let created = match self.api().create_network(request.clone()).await {
+        let (name, labels) = (&request.name, Some(labels(&self.project.namespace, &request)?));
+        let created = match self.api().create_network(NetworkCreateRequest { labels: labels.clone(), ..request.clone() }).await {
             Err(Error::DockerResponseServerError { message, .. }) if message.contains("Cannot read IPv6 setup for bridge") => {
                 tracing::warn!(network = name, "the kernel of this host has no IPv6, so the network has IPv4 addresses alone");
-                let labels = request.labels.iter().flatten().map(|(label, value)| (label.clone(), value.clone())).chain(self.project.namespace.keyed([(Label::Ipv4Only, "true")]));
-                self.api().create_network(NetworkCreateRequest { enable_ipv6: Some(false), labels: Some(labels.collect()), ..request.clone() }).await
+                self.api().create_network(NetworkCreateRequest { enable_ipv6: Some(false), labels, ..request.clone() }).await
             }
             created => created,
         };
@@ -173,8 +168,6 @@ impl Container {
         assigned.filter_map(|(address, length)| IpNet::new(address.as_deref()?.parse().ok()?, length?.try_into().ok()?).ok()).map(|subnet| subnet.trunc())
     }
 
-    fn sole_network(&self, namespace: &Namespace) -> Option<(String, EndpointSettings)> { decode("network of a container", namespace.value(self.labels(), Label::Network)?.as_bytes()).ok() }
-
     pub(crate) fn gateways(&self) -> impl Iterator<Item = IpAddr> {
         endpoints(self).flat_map(|(_, endpoint)| endpoint.gateway.iter().chain(&endpoint.ipv6_gateway)).filter_map(|address| address.parse().ok())
     }
@@ -190,16 +183,6 @@ pub(crate) fn joined(container: &Container) -> impl Iterator<Item = (String, End
 pub(crate) fn aliased(container: &Container) -> BTreeMap<String, EndpointSettings> { joined(container).filter(|(_, endpoint)| !aliases(endpoint).is_empty()).collect() }
 
 fn is_on(container: &Container, network: &str) -> bool { endpoints(container).any(|(name, endpoint)| name == network || endpoint.network_id.as_deref() == Some(network)) }
-
-fn named(namespace: &Namespace, endpoint: &EndpointSettings) -> EndpointSettings {
-    let former = namespace.value(endpoint.driver_opts.as_ref(), Label::Endpoint).and_then(|former| decode("former endpoint", former.as_bytes()).ok());
-    former.unwrap_or_else(|| endpoint.clone())
-}
-
-fn is_labelled(namespace: &Namespace, container: &Container, target: Option<&EndpointSettings>) -> bool {
-    let sole = container.sole_network(namespace).zip(endpoints(container).exactly_one().ok());
-    sole.is_some_and(|((network, stated), (name, current))| network == *name && target.into_iter().chain([current]).any(|endpoint| is_joined_as(&stated, &named(namespace, endpoint))))
-}
 
 fn aliases(endpoint: &EndpointSettings) -> BTreeSet<&String> { endpoint.aliases.iter().flatten().collect() }
 
@@ -223,15 +206,8 @@ fn assigned(endpoint: &EndpointSettings) -> EndpointIpamConfig {
 }
 
 impl ProjectClient {
-    pub async fn set_aliases(&self, container: &str, network: &str, aliases: &BTreeSet<String>) -> Result<(), DockerError> {
-        let container = self.rejoined(container).await?.ok_or_else(|| DockerError::missing(container))?;
-        let endpoint = joined(&container).find_map(|(name, endpoint)| (name == network).then_some(endpoint)).unwrap_or_default();
-        let named = EndpointSettings { aliases: Some(aliases.iter().cloned().collect()), ..endpoint };
-        self.attach_aliases(&container, &BTreeMap::from([(network.to_owned(), named)])).await
-    }
-
-    pub(crate) async fn change_networks(&self, id: &str, Membership { joins, leaves }: &Membership) -> Result<(), DockerError> {
-        let container = self.rejoined(id).await?.ok_or_else(|| DockerError::missing(id))?;
+    pub async fn change_networks(&self, id: &str, Membership { joins, leaves }: &Membership) -> Result<(), DockerError> {
+        let container = self.rejoined(id).await?;
         self.attach_aliases(&container, joins).await?;
         for network in leaves {
             allow_missing(self.api().disconnect_network(network, NetworkDisconnectRequest { container: id.to_owned(), force: None }).await)?;
@@ -241,21 +217,21 @@ impl ProjectClient {
 
     pub(crate) async fn attach_aliases(&self, container: &Container, networks: &BTreeMap<String, EndpointSettings>) -> Result<(), DockerError> {
         let current = endpoints(container).collect::<BTreeMap<_, _>>();
-        for (network, stated) in networks {
-            let joined = current.get(network).copied();
-            if joined.is_some_and(|joined| is_joined_as(stated, joined)) {
-                continue;
-            }
-            let keeps_address = container.removes_itself() || aliases(stated).is_empty();
-            let in_use = joined.filter(|_| container.is_running()).and_then(|joined| if keeps_address { Some(assigned(joined)) } else { joined.ipam_config.clone() });
-            Box::pin(self.rejoin(container, network, stated, reserved(stated).cloned().or(in_use))).await?;
+        for (network, stated) in networks.iter().filter(|(network, stated)| current.get(network).is_none_or(|joined| !is_joined_as(stated, joined))) {
+            let in_use = current.get(network).filter(|_| container.is_running()).and_then(|joined| {
+                let keeps_address = container.removes_itself() || aliases(stated).is_empty();
+                if keeps_address { Some(assigned(joined)) } else { joined.ipam_config.clone() }
+            });
+            let target = stated.network_id.clone().filter(|id| !id.is_empty()).unwrap_or_else(|| network.clone());
+            let endpoint = EndpointSettings { ipam_config: reserved(stated).cloned().or(in_use), ..stated.clone() };
+            if is_on(container, network) { self.rejoin(container, target, stated, endpoint).boxed().await? } else { self.join(&container.id, &target, endpoint).await? }
         }
         Ok(())
     }
 
     pub(crate) async fn withdraw_aliases(&self, container: &str) -> Result<(), DockerError> {
-        let Some(container) = self.rejoined(container).await?.filter(Container::is_running) else { return Ok(()) };
-        let unnamed = aliased(&container).into_iter().map(|(network, endpoint)| {
+        let container = self.rejoined(container).await?;
+        let unnamed = aliased(&container).into_iter().filter(|_| container.is_running()).map(|(network, endpoint)| {
             let former = (self.project.namespace.key(Label::Endpoint), serde_json::to_string(&endpoint)?);
             let driver_opts = endpoint.driver_opts.into_iter().flatten().chain([former]).collect();
             Ok::<_, DockerError>((network, EndpointSettings { aliases: None, driver_opts: Some(driver_opts), ..endpoint }))
@@ -275,17 +251,14 @@ impl ProjectClient {
 // --- [CHANGES]
 
 impl ProjectClient {
-    pub(crate) async fn rejoin(&self, container: &Container, network: &str, stated: &EndpointSettings, addresses: Option<EndpointIpamConfig>) -> Result<(), DockerError> {
-        let (id, target) = (container.id.clone(), stated.network_id.clone().filter(|id| !id.is_empty()).unwrap_or_else(|| network.to_owned()));
-        let endpoint = EndpointSettings { ipam_config: addresses, ..stated.clone() };
-        if !is_on(container, network) {
-            return self.join(&id, &target, endpoint).await;
-        }
-        let is_recorded = is_labelled(&self.project.namespace, container, Some(stated));
-        let record = (!is_recorded).then(|| recorded(&self.project.namespace, container, &Rejoining { container: id.clone(), network: target.clone(), endpoint: stated.clone() })).transpose()?;
-        let (docker, stated) = (self.clone(), stated.clone());
+    async fn rejoin(&self, container: &Container, target: String, stated: &EndpointSettings, endpoint: EndpointSettings) -> Result<(), DockerError> {
+        let (docker, namespace, id, stated) = (self.clone(), &self.project.namespace, container.id.clone(), stated.clone());
+        let rejoining = serde_json::to_string(&Rejoining { container: id.clone(), network: target.clone(), endpoint: stated.clone() })?;
+        let owner = Project { owner: Owner::read(namespace, container.labels()), ..Project::helper(namespace.clone()) };
+        let labels = Some(owner.labels().into_iter().chain(namespace.keyed([(Label::Endpoint, rejoining)])).collect());
+        let record = VolumeCreateRequest { name: Some(format!("{}.{}", namespace.key(Label::Endpoint), Uuid::new_v4().simple())), labels, ..VolumeCreateRequest::default() };
         let changing = async move {
-            let record = OptionFuture::from(record.map(|record| docker.api().create_volume(record))).await.transpose()?;
+            let record = docker.api().create_volume(record).await?;
             let leaving = NetworkDisconnectRequest { container: id.clone(), force: None };
             docker.api().disconnect_network(&target, leaving).await.map_err(DockerError::operation("disconnect", &id))?;
             let docker = docker.unfenced();
@@ -293,7 +266,7 @@ impl ProjectClient {
                 Err(refused) if refused.status().is_some() => docker.join(&id, &target, stated).await?,
                 joined => joined?,
             }
-            OptionFuture::from(record.map(async |record| docker.remove_volume(&record.name).await)).await.unwrap_or(Ok(()))
+            docker.remove_volume(&record.name).await
         };
         self.finishing(Box::pin(changing)).await
     }
@@ -303,38 +276,18 @@ impl ProjectClient {
         self.api().connect_network(network, joining).await.map_err(DockerError::operation("connect", container))
     }
 
-    pub(crate) async fn rejoined(&self, container: &str) -> Result<Option<Container>, DockerError> {
-        let (namespace, Some(current)) = (&self.project.namespace, self.container(container).await?) else { return Ok(None) };
-        if is_labelled(namespace, &current, None) {
-            return Ok(Some(current));
+    pub(crate) async fn rejoined(&self, container: &str) -> Result<Container, DockerError> {
+        let (namespace, current) = (&self.project.namespace, self.container(container).await?.ok_or_else(|| DockerError::missing(container))?);
+        for Volume { name, labels, .. } in self.volumes(filters("label", vec![namespace.key(Label::Endpoint)])).await? {
+            let Some(recorded) = namespace.value(Some(&labels), Label::Endpoint) else { continue };
+            let Ok(Rejoining { container, network, endpoint }) = decode(&name, recorded.as_bytes()) else { continue };
+            match self.container(&container).await? {
+                Some(other) if other.id != current.id => continue,
+                Some(own) if !is_on(&own, &network) => self.join(&own.id, &network, endpoint).await?,
+                Some(_) | None => (),
+            }
+            self.remove_volume(&name).await?;
         }
-        let records = self.volumes(filters("label", vec![namespace.key(Label::Endpoint)])).await?;
-        let begun = records.iter().filter_map(|record| {
-            let recorded = namespace.value(Some(&record.labels), Label::Endpoint)?;
-            Some((record.name.as_str(), decode::<Rejoining>(&record.name, recorded.as_bytes()).ok()?))
-        });
-        let (own, others): (Vec<_>, Vec<_>) = begun.partition(|(_, rejoining)| rejoining.container == current.id);
-        for (record, Rejoining { container, .. }) in others {
-            let is_gone = self.container(&container).await?.is_none();
-            OptionFuture::from(is_gone.then(|| self.remove_volume(record))).await.unwrap_or(Ok(()))?;
-        }
-        match (own.as_slice(), current.sole_network(namespace).filter(|_| endpoints(&current).next().is_none())) {
-            ([], None) => return Ok(Some(current)),
-            ([], Some((network, endpoint))) => self.join(&current.id, &network, endpoint).await?,
-            ([_, ..], _) => (),
-        }
-        for (record, Rejoining { container, network, endpoint }) in own {
-            let has_left = !is_on(&current, &network);
-            OptionFuture::from(has_left.then(|| self.join(&container, &network, endpoint))).await.unwrap_or(Ok(()))?;
-            self.remove_volume(record).await?;
-        }
-        self.container(&current.id).await
+        self.container(&current.id).await?.ok_or_else(|| DockerError::missing(current.name))
     }
-}
-
-fn recorded(namespace: &Namespace, container: &Container, rejoining: &Rejoining) -> Result<VolumeCreateRequest, DockerError> {
-    let project = Project { owner: Owner::read(namespace, container.labels()), ..Project::helper(namespace.clone()) };
-    let labels = project.labels().into_iter().chain(namespace.keyed([(Label::Endpoint, serde_json::to_string(rejoining)?)])).collect();
-    let name = format!("{}.{}", namespace.key(Label::Endpoint), Uuid::new_v4().simple());
-    Ok(VolumeCreateRequest { name: Some(name), labels: Some(labels), ..VolumeCreateRequest::default() })
 }

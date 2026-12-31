@@ -1,25 +1,31 @@
 use core::cell::{Cell, RefCell};
 use core::error::Error;
 use core::net::Ipv4Addr;
-use core::{assert_matches, future::pending, mem::DropGuard, num::NonZero, pin::pin, time::Duration};
+use core::{assert_matches, future::pending, iter, mem::DropGuard, num::NonZero, pin::pin, time::Duration};
 use std::panic::resume_unwind;
 
+use futures::future::{FutureExt, join};
 use opentelemetry::global::set_text_map_propagator;
 use opentelemetry::trace::{TraceContextExt, TraceId, TracerProvider};
 use opentelemetry_sdk::{propagation::TraceContextPropagator, trace::SdkTracerProvider};
+use proptest::collection::vec;
+use proptest::prelude::{Just, ProptestConfig, Strategy, any, prop_assert, prop_oneof};
+use proptest::{option, property_test, test_runner::TestCaseError};
 use rstest::rstest;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
-use tokio::time::{Instant, advance, pause, sleep, timeout};
+use tokio::task::yield_now;
+use tokio::time::{Instant, advance, pause, sleep, sleep_until, timeout};
 use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
-use zirbana_faults::cancel_after;
+use zirbana_faults::{block_on_paused, cancel_after};
 use zirbana_jobs::postgres::schema::Schema;
-use zirbana_jobs::{CancellationReason, DeadLetterCause, JobStatus, JobsError, MemoryQueue, NewJob, Outcome, PositiveDuration, Postgres, WorkerConfig};
+use zirbana_jobs::{CancellationReason, DeadLetterCause, JobStatus, JobsError, MemoryQueue, NewJob, Outcome, PositiveDuration, Postgres, RetryPolicy, WorkerConfig};
 use zirbana_jobs_tests::work;
 
+use crate::delivery::ended;
 use crate::{GRACE, LEASE, ONE_SLOT, queued_job, seconds, settle, worker_config};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -29,6 +35,137 @@ enum HandlerFailure {
     Retry,
     Panic,
     Timeout,
+}
+
+// --- [ENDINGS]
+
+const UNEVEN_LEASE: PositiveDuration = PositiveDuration::new(Duration::from_millis(10_200)).unwrap();
+const MOMENT: PositiveDuration = PositiveDuration::new(Duration::from_millis(1)).unwrap();
+
+#[derive(Debug, Clone)]
+struct Attempt {
+    deadline: Option<Duration>,
+    timeout: Option<Duration>,
+    stops: Vec<Duration>,
+    cancelled: Option<Duration>,
+    acts: Duration,
+    returns: Duration,
+    sleeps: bool,
+    observes: bool,
+    yields: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Ending {
+    at: Duration,
+    told: Option<Duration>,
+    refusal: Option<CancellationReason>,
+    job: Option<Result<(), DeadLetterCause>>,
+    next: Option<u32>,
+}
+
+impl Attempt {
+    fn drawn() -> impl Strategy<Value = Self> {
+        let second = || (0_u64..9).prop_map(Duration::from_secs);
+        let limit = || option::of((1_u64..9).prop_map(Duration::from_secs));
+        let handler = (second(), prop_oneof![Just(Duration::ZERO), second()], any::<bool>(), any::<bool>(), 0_usize..3);
+        (limit(), limit(), vec(second(), 0..3), option::of(second()), handler).prop_map(|(deadline, timeout, stops, cancelled, (acts, stays, sleeps, observes, yields))| {
+            let cancelled = cancelled.map(|second| second + Duration::from_millis(500)).filter(|at| *at < acts);
+            Self { deadline, timeout, stops, cancelled, acts, returns: acts + stays, sleeps, observes, yields }
+        })
+    }
+
+    async fn run(&self) -> Result<Ending, TestCaseError> {
+        let (queue, opened, told) = (MemoryQueue::new(PositiveDuration::week()), Instant::now(), Cell::new(None));
+        let retry = RetryPolicy { initial: MOMENT, ..RetryPolicy::default() };
+        let config = WorkerConfig { lease: UNEVEN_LEASE, timeout: self.timeout.and_then(PositiveDuration::new), retry, ..worker_config() };
+        let id = queue.send(self.deadline.and_then(PositiveDuration::new).into_iter().fold(NewJob::new(&1)?, NewJob::with_deadline));
+        let worker = queue.worker(config.clone());
+        let reach = async |moment: Duration| {
+            sleep_until(opened + moment).await;
+            for _ in 0..self.yields {
+                yield_now().await;
+            }
+        };
+        let handling = work(&worker).await?.handle(async |delivery| {
+            let cancellation = self.observes.then(|| delivery.cancellation());
+            let listening = async {
+                if let Some(cancellation) = &cancellation {
+                    cancellation.cancelled().await;
+                    told.set(Some(opened.elapsed()));
+                }
+                pending().await
+            };
+            let working = async {
+                reach(self.acts).await;
+                if self.sleeps {
+                    drop(delivery.sleep(MOMENT.get()).await);
+                } else if self.returns > self.acts {
+                    drop(delivery.complete(Outcome::Completed).await);
+                }
+                reach(self.returns).await;
+            };
+            tokio::select! { () = working => (), () = listening => () }
+        });
+        let stopping = async {
+            for wait in &self.stops {
+                sleep(*wait).await;
+                worker.shutdown();
+            }
+        };
+        let cancelling = async {
+            if let Some(moment) = self.cancelled {
+                sleep_until(opened + moment).await;
+                _ = queue.cancel(id);
+            }
+        };
+        let answer = tokio::select! {
+            biased;
+            answer = handling => answer,
+            answer = async { join(stopping, cancelling).then(|_| pending()).await } => answer,
+        };
+        let refusal = match answer {
+            Ok(()) => None,
+            Err(JobsError::Revoked { reason, .. }) => Some(reason),
+            Err(failure) => return Err(failure.into()),
+        };
+        worker.shutdown();
+        prop_assert!(worker.poll(1).await?.is_none(), "a worker that ends handed the job over");
+        let (at, job) = (opened.elapsed(), ended(queue.status(id).as_ref()));
+        let next = if job.is_none() { Some(work(&queue.worker(config)).await?.envelope().lease.attempt.get()) } else { None };
+        Ok(Ending { at, told: told.get().filter(|told| *told < at), refusal, job, next })
+    }
+
+    fn ending(&self, is_handler_first: bool) -> Ending {
+        let renewal = UNEVEN_LEASE.get() / 2;
+        let deadline = self.deadline.map(|at| (at, CancellationReason::Expired));
+        let limit = iter::chain(deadline, self.timeout.map(|at| (at, CancellationReason::Timeout))).min_by_key(|(at, _)| *at);
+        let stopped = self.stops.first().map(|&at| (at, CancellationReason::Shutdown));
+        let lost = self.cancelled.map(|at| (renewal * (1 + u32::from(at > renewal)), CancellationReason::Lost));
+        let grace = |&(at, reason): &(Duration, CancellationReason)| (self.observes || reason == CancellationReason::Shutdown).then_some(at + GRACE);
+        let over = |told: &[(Duration, CancellationReason)]| told.iter().map(|told| grace(told).unwrap_or(told.0)).min().unwrap_or(Duration::MAX);
+        let mut told = iter::chain(limit, stopped).chain(lost).collect::<Vec<_>>();
+        let has_acted = self.acts < over(&told) || is_handler_first && self.acts == over(&told);
+        let refused = lost.map(|(_, reason)| reason).or(self.sleeps.then_some(CancellationReason::Suspended)).filter(|_| has_acted);
+        let is_answered = !self.sleeps || told.iter().filter_map(grace).all(|end| end != self.acts);
+        told.extend(refused.filter(|_| is_answered).map(|reason| (self.acts, reason)));
+        let at = self.returns.min(over(&told));
+        let strongest = told.iter().filter(|(told, _)| *told <= at).map(|(_, reason)| *reason).max();
+        let is_completed = has_acted && refused.is_none();
+        let is_lost = self.cancelled.is_some_and(|cancelled| cancelled < at);
+        let is_taken_back = has_acted || self.observes || stopped.is_some_and(|(stopped, _)| stopped + GRACE <= at);
+        let refusal = if is_taken_back { strongest } else { is_lost.then_some(CancellationReason::Lost) };
+        let failure = if is_lost { Some(DeadLetterCause::Cancelled) } else { self.deadline.filter(|deadline| *deadline <= at).map(|_| DeadLetterCause::Expired) };
+        let job = if is_completed { Some(Ok(())) } else { failure.map(Err) };
+        let is_free = has_acted || strongest == Some(CancellationReason::Shutdown);
+        Ending {
+            at,
+            told: told.iter().map(|(told, _)| *told).min().filter(|told| self.observes && *told < at),
+            refusal: refusal.filter(|_| !is_completed),
+            job,
+            next: job.is_none().then_some(if is_free { 1 } else { 2 }),
+        }
+    }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -81,43 +218,10 @@ async fn slots_limit_concurrent_handlers_and_activity_counts_them() -> Result<()
 
 // --- [ENDINGS]
 
-#[rstest]
-#[case::finishing_after_its_timeout([Some(2), None], CancellationReason::Timeout, 1, 3, None)]
-#[case::finishing_after_its_deadline([None, Some(2)], CancellationReason::Expired, 1, 3, None)]
-#[case::finishing_after_a_shutdown([None, None], CancellationReason::Shutdown, 1, 1, None)]
-#[case::finishing_after_its_lease_was_lost([None, None], CancellationReason::Lost, 1, 6, None)]
-#[case::outstaying_its_timeout([Some(2), None], CancellationReason::Timeout, 60, 6, Some(Ok(2)))]
-#[case::outstaying_its_deadline([None, Some(2)], CancellationReason::Expired, 60, 6, Some(Err(DeadLetterCause::Expired)))]
-#[case::outstaying_a_shutdown([None, None], CancellationReason::Shutdown, 60, 4, Some(Ok(1)))]
-#[case::outstaying_a_shutdown_and_its_timeout([Some(2), None], CancellationReason::Shutdown, 60, 4, Some(Ok(2)))]
-#[tokio::test(start_paused = true)]
-async fn a_cancelled_handler_may_finish_within_its_grace_period(
-    #[case] limits: [Option<u64>; 2],
-    #[case] reason: CancellationReason,
-    #[case] needs: u64,
-    #[case] ends: u64,
-    #[case] next: Option<Result<u32, DeadLetterCause>>,
-) -> Result<(), Box<dyn Error>> {
-    let (queue, [timeout, deadline]) = (MemoryQueue::new(PositiveDuration::week()), limits.map(|limit| limit.map(seconds)));
-    let id = queue.send(deadline.into_iter().fold(NewJob::new(&1)?, NewJob::with_deadline));
-    let (cancelled, started, ended, opened) = (Cell::new(None), Notify::new(), Notify::new(), Instant::now());
-    let stop = if reason == CancellationReason::Shutdown { &started } else { &ended };
-    let run = queue.worker(WorkerConfig { timeout, ..worker_config() }).run(ONE_SLOT, stop.notified(), async |delivery| {
-        let _ending = DropGuard::new(&ended, Notify::notify_one);
-        started.notify_one();
-        (reason == CancellationReason::Lost).then(|| assert!(queue.cancel(id), "the job of this handler is open"));
-        cancelled.set(Some(delivery.cancellation().cancelled().await));
-        sleep(Duration::from_secs(needs)).await;
-    });
-    run.await?;
-    assert_eq!((cancelled.get(), opened.elapsed()), (Some(reason), Duration::from_secs(ends)), "the reason, and the end of the worker");
-    let left = match queue.status(id) {
-        Some(JobStatus::Pending { .. }) => Some(Ok(work(&queue.worker(worker_config())).await?.envelope().lease.attempt.get())),
-        Some(JobStatus::Failed { cause, .. }) => Some(Err(cause)),
-        Some(JobStatus::Completed { .. } | JobStatus::Cancelled { .. }) | None => None,
-    };
-    assert_eq!(left, next, "the next attempt, or the cause that ended the job");
-    Ok(())
+#[property_test(config = ProptestConfig::with_cases(4_096))]
+fn an_attempt_ends_with_its_handler_or_by_the_strongest_of_its_limits(#[strategy = Attempt::drawn()] attempt: Attempt) {
+    let (ending, right) = (block_on_paused(attempt.run())??, [true, false].map(|is_handler_first| attempt.ending(is_handler_first)));
+    prop_assert!(right.contains(&ending), "{ending:?} where only {right:?} are right");
 }
 
 #[rstest]
@@ -133,56 +237,6 @@ async fn a_delivery_dropped_without_an_outcome_ends_its_attempt(#[case] drains: 
     drop(delivery);
     let next = work(&queue.worker(worker_config())).await?.envelope().lease.attempt.get();
     assert_eq!((next, opened.elapsed()), (attempt, Duration::from_secs(after)), "the next attempt, and when it starts");
-    Ok(())
-}
-
-#[rstest]
-#[case::until_it_returns(3, false, 3)]
-#[case::until_its_timeout(60, false, 5)]
-#[case::until_the_grace_period_of_a_drain_ends(60, true, 4)]
-#[tokio::test(start_paused = true)]
-async fn a_handler_that_completed_its_job_goes_on(#[case] needs: u64, #[case] drains: bool, #[case] ends: u64) -> Result<(), Box<dyn Error>> {
-    let ((queue, id), opened) = (queued_job()?, Instant::now());
-    let (completed, ended, is_finished) = (Notify::new(), Notify::new(), Cell::new(false));
-    let stop = if drains { &completed } else { &ended };
-    let run = queue.worker(WorkerConfig { timeout: Some(seconds(5)), ..worker_config() }).run(ONE_SLOT, stop.notified(), async |delivery| {
-        let _ending = DropGuard::new(&ended, Notify::notify_one);
-        delivery.complete(Outcome::Completed).await?;
-        completed.notify_one();
-        sleep(Duration::from_secs(needs)).await;
-        is_finished.set(true);
-        Ok::<_, JobsError>(())
-    });
-    run.await?;
-    assert_eq!((is_finished.get(), opened.elapsed()), (needs == ends, Duration::from_secs(ends)), "whether the handler reached its end, and when it was over");
-    assert_matches!(queue.status(id), Some(JobStatus::Completed { .. }));
-    Ok(())
-}
-
-#[rstest]
-#[case::settled(Some(1), 1)]
-#[case::unsettled(None, 4)]
-#[tokio::test(start_paused = true)]
-async fn repeated_shutdown_keeps_the_first_grace_deadline(#[case] settles: Option<u64>, #[case] ends: u64) -> Result<(), Box<dyn Error>> {
-    let (queue, _) = queued_job()?;
-    let (worker, opened) = (queue.worker(worker_config()), Instant::now());
-    let held = work(&worker).await?;
-    worker.shutdown();
-    let settling = async {
-        sleep(Duration::from_secs(settles.unwrap_or(2))).await;
-        worker.shutdown();
-        match settles {
-            Some(_) => held.complete(Outcome::Completed).await.map(|()| None),
-            None => Ok(Some(held)),
-        }
-    };
-    let ending = async {
-        assert!(worker.poll(1).await?.is_none(), "a draining worker handed out another job");
-        Ok::<_, JobsError>(opened.elapsed().as_secs())
-    };
-    let (settled, ended) = tokio::join!(settling, ending);
-    drop(settled?);
-    assert_eq!(ended?, ends, "seconds until the worker ended");
     Ok(())
 }
 

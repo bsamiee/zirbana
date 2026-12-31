@@ -32,8 +32,6 @@ text! {
     );
 }
 
-crate::Rewrite! { ProviderName }
-
 impl Deref for ProviderName {
     type Target = str;
 
@@ -57,14 +55,38 @@ pub enum Admission {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Offering<'machine> {
     pub(crate) scope: ProviderScope<'machine>,
-    pub(crate) launches: bool,
-    pub(crate) lacks: Option<&'static str> = None,
-    pub(crate) login: Login = Login::Any,
-    pub(crate) unattached: bool = false,
-    pub(crate) subnet: Option<&'machine str> = None,
-    pub(crate) private: bool = false,
+    pub(crate) launch: Option<LaunchTerms<'machine>>,
+    pub(crate) boot: BootDiskOption,
     pub(crate) assets: &'static [Kind] = &[Kind::Disk, Kind::Snapshot, Kind::Address, Kind::Image],
     pub(crate) options: &'static [AssetOption] = &[],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LaunchTerms<'machine> {
+    pub(crate) lacks: Option<&'static str> = None,
+    pub(crate) login: Login = Login::Any,
+    pub(crate) attachment: Attachment<'machine> = Attachment::Default,
+    pub(crate) private: Option<bool> = Some(false),
+    pub(crate) withheld: Option<&'static str> = None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumTryAs)]
+pub(crate) enum Attachment<'machine> {
+    Default,
+    Interface,
+    Missing,
+    Network(&'machine str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+pub(crate) enum BootDiskOption {
+    #[display("the provider fixes the boot disk from the machine size")]
+    Nothing,
+    #[display("the Incus storage pool fixes the boot disk type")]
+    Size,
+    #[display("Azure fixes the IOPS and throughput of a boot disk from its type")]
+    Kind,
+    Speed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,58 +132,53 @@ pub(crate) enum AssetOption {
     Ipv6,
 }
 
-// --- [LOCATIONS]
+// --- [SCOPES]
 
 #[expect(clippy::module_name_repetitions, reason = "`Scope` alone is a trait of accounts where readers import both")]
 #[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct ProviderScope<'declared> {
     pub credential: Option<&'declared VariableName>,
-    pub location: ProviderLocation<'declared>,
+    pub account: ProviderAccount<'declared>,
+    pub region: Option<&'declared str> = None,
+    pub zone: Option<&'declared str> = None,
     pub placement: Option<&'declared str> = None,
 }
 
 impl ProviderScope<'_> {
     pub const fn without_placement(self) -> Self { Self { placement: None, ..self } }
 
+    pub fn shares_place(self, other: Self) -> bool { self.shares_region(other) && self.zone.zip(other.zone).is_none_or(|(zone, other)| zone == other) && self.placement == other.placement }
+
     pub fn shares_region(self, other: Self) -> bool {
-        self.credential == other.credential
-            && match (self.location, other.location) {
-                (ProviderLocation::Aws { region, .. }, ProviderLocation::Aws { region: other, .. }) => region == other,
-                (ProviderLocation::Azure { subscription, region, .. }, ProviderLocation::Azure { subscription: account, region: other, .. }) =>
-                    subscription.eq_ignore_ascii_case(account) && region.zip(other).is_some_and(|(region, other)| region.eq_ignore_ascii_case(other)),
-                (ProviderLocation::Digitalocean { region }, ProviderLocation::Digitalocean { region: other }) => region.zip(other).is_none_or(|(region, other)| region == other),
-                (ProviderLocation::Google { project, .. }, ProviderLocation::Google { project: other, .. }) => project == other,
-                (ProviderLocation::Hostinger { data_center }, ProviderLocation::Hostinger { data_center: other }) => data_center.zip(other).is_none_or(|(center, other)| center == other),
-                (ProviderLocation::Incus { .. }, ProviderLocation::Incus { .. }) => self.location == other.location,
-                _ => false,
-            }
+        let is_one_account = match (self.account, other.account) {
+            (ProviderAccount::Cloudflare { account }, ProviderAccount::Cloudflare { account: other })
+            | (ProviderAccount::Neon { organization: account }, ProviderAccount::Neon { organization: other }) => account.zip(other).is_none_or(|(account, other)| account == other),
+            (ProviderAccount::Hostinger { data_center }, ProviderAccount::Hostinger { data_center: other }) => data_center.zip(other).is_none_or(|(center, other)| center == other),
+            (account, other) => account == other,
+        };
+        is_one_account && self.credential == other.credential && self.region.zip(other.region).is_none_or(|(region, other)| region == other)
     }
 }
 
-#[expect(clippy::module_name_repetitions, reason = "`Location` alone names no supplier where readers import it")]
+#[expect(clippy::module_name_repetitions, reason = "`Account` alone is the client of a supplier where readers import both")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
-pub enum ProviderLocation<'declared> {
-    Aws { region: &'declared str, zone: Option<&'declared str> },
-    Azure { subscription: &'declared str, region: Option<&'declared str>, zone: Option<&'declared str> },
+pub enum ProviderAccount<'declared> {
+    Aws,
+    Azure { subscription: &'declared str },
     Cloudflare { account: Option<&'declared str> },
-    Digitalocean { region: Option<&'declared str> },
-    Google { project: &'declared str, region: Option<&'declared str>, zone: Option<&'declared str> },
+    Digitalocean,
+    Google { project: &'declared str },
     Hostinger { data_center: Option<NonZero<u64>> },
     Incus { endpoint: &'declared incus::Endpoint, project: &'declared str },
-    Neon { organization: Option<&'declared str>, region: &'declared str },
+    Neon { organization: Option<&'declared str> },
     Netbird { endpoint: &'declared HttpsEndpoint },
     Tailscale { tailnet: &'declared str },
 }
 
-impl<'declared> ProviderLocation<'declared> {
-    pub const fn zone(self) -> Option<&'declared str> {
-        match self {
-            Self::Aws { zone, .. } | Self::Azure { zone, .. } | Self::Google { zone, .. } => zone,
-            Self::Cloudflare { .. } | Self::Digitalocean { .. } | Self::Hostinger { .. } | Self::Incus { .. } | Self::Neon { .. } | Self::Netbird { .. } | Self::Tailscale { .. } => None,
-        }
-    }
+impl<'declared> ProviderAccount<'declared> {
+    pub(crate) const fn scope(self, credential: Option<&'declared VariableName>, region: Option<&'declared str>) -> ProviderScope<'declared> { ProviderScope { credential, account: self, region, .. } }
 }
 
 // --- [STORES]
@@ -211,30 +228,27 @@ impl Store {
     pub fn credential_scope(&self) -> Option<&VariableName> { self.place().credential }
 
     pub fn shares_bucket(&self, other: &Self) -> bool {
-        let is_one_service = match (self.place().service, other.place().service) {
-            (Some(Service::Cloudflare(account)), Some(Service::Cloudflare(owner))) => account.zip(owner).is_none_or(|(account, owner)| account == owner),
-            (Some(Service::Azure(account)), Some(Service::Azure(owner))) => account.eq_ignore_ascii_case(owner),
-            (Some(service), Some(held)) => service == held,
-            (None, _) | (_, None) => false,
-        };
-        is_one_service && self.name() == other.name()
+        let (own, other) = (self.place(), other.place());
+        let is_one_account = own.account.zip(other.account).is_none_or(|(account, other)| account == other);
+        own.service.is_some() && (own.service, own.name) == (other.service, other.name) && is_one_account
     }
 
     fn place(&self) -> Place<'_> {
         match self {
-            Self::Aws(aws::S3 { bucket, credential, .. }) => Place { service: Some(Service::Amazon), name: bucket, credential: credential.as_ref() },
-            Self::Cloudflare(AccountBucket { bucket, credential }) => Place { service: Some(Service::Cloudflare(None)), name: bucket, credential: credential.as_ref() },
-            Self::Backblaze(AccountBucket { bucket, credential }) => Place { service: Some(Service::Backblaze), name: bucket, credential: credential.as_ref() },
-            Self::Google(AccountBucket { bucket, credential }) => Place { service: Some(Service::Google), name: bucket, credential: credential.as_ref() },
-            Self::Azure(azure::Blob { account, container, credential }) => Place { service: Some(Service::Azure(account)), name: container, credential: credential.as_ref() },
-            Self::Compatible(store) => Place { service: Some(store.service()), name: &store.bucket, credential: store.credential.as_ref() },
-            Self::Postgres(PostgresStore { url, credential }) => Place { service: None, name: url.database(), credential: credential.as_ref() },
+            Self::Aws(aws::S3 { bucket, credential, .. }) => Place { service: Some(Service::Amazon), name: bucket, credential: credential.as_ref(), .. },
+            Self::Cloudflare(AccountBucket { bucket, credential }) => Place { service: Some(Service::Cloudflare), name: bucket, credential: credential.as_ref(), .. },
+            Self::Backblaze(AccountBucket { bucket, credential }) => Place { service: Some(Service::Backblaze), name: bucket, credential: credential.as_ref(), .. },
+            Self::Google(AccountBucket { bucket, credential }) => Place { service: Some(Service::Google), name: bucket, credential: credential.as_ref(), .. },
+            Self::Azure(azure::Blob { account, container, credential }) => Place { service: Some(Service::Azure), account: Some(account), name: container, credential: credential.as_ref() },
+            Self::Compatible(store) => store.place(),
+            Self::Postgres(PostgresStore { url, credential }) => Place { service: None, name: url.database(), credential: credential.as_ref(), .. },
         }
     }
 }
 
 struct Place<'store> {
     service: Option<Service<'store>>,
+    account: Option<&'store str> = None,
     name: &'store str,
     credential: Option<&'store VariableName>,
 }
@@ -242,10 +256,10 @@ struct Place<'store> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Service<'store> {
     Amazon,
+    Azure,
     Backblaze,
+    Cloudflare,
     Google,
-    Azure(&'store str),
-    Cloudflare(Option<&'store str>),
     Server { host: &'store str, port: Option<u16>, path: &'store str },
 }
 
@@ -262,17 +276,23 @@ pub struct CompatibleBucket {
 }
 
 impl CompatibleBucket {
-    fn service(&self) -> Service<'_> {
+    fn place(&self) -> Place<'_> {
         let (url, bucket): (&Url, &str) = (self.endpoint.as_ref(), &self.bucket);
         let host = url.host_str().unwrap_or_default().trim_end_matches('.');
         let host = host.strip_prefix(bucket).and_then(|server| server.strip_prefix('.')).unwrap_or(host);
         let path = url.path().trim_matches('/');
         let path = path.strip_suffix(bucket).filter(|above| above.is_empty() || above.ends_with('/')).unwrap_or(path).trim_end_matches('/');
         let above = |domain: &str| host.strip_suffix(domain).filter(|above| above.is_empty() || above.ends_with('.'));
-        let global = [("amazonaws.com", Service::Amazon), ("amazonaws.com.cn", Service::Amazon), ("backblazeb2.com", Service::Backblaze), ("storage.googleapis.com", Service::Google)];
-        let global = global.into_iter().find(|(domain, _)| above(domain).is_some()).map(|(_, service)| service);
-        let account = || above("r2.cloudflarestorage.com").map(|account| Service::Cloudflare(Some(account)));
-        global.or_else(account).unwrap_or(Service::Server { host, port: url.port(), path })
+        let suppliers = [
+            ("amazonaws.com", Service::Amazon),
+            ("amazonaws.com.cn", Service::Amazon),
+            ("backblazeb2.com", Service::Backblaze),
+            ("r2.cloudflarestorage.com", Service::Cloudflare),
+            ("storage.googleapis.com", Service::Google),
+        ];
+        let supplier = suppliers.into_iter().find_map(|(domain, service)| Some((service, above(domain)?)));
+        let (service, account) = supplier.unwrap_or((Service::Server { host, port: url.port(), path }, host));
+        Place { service: Some(service), account: (service == Service::Cloudflare).then_some(account), name: bucket, credential: self.credential.as_ref() }
     }
 }
 
@@ -364,13 +384,6 @@ macro_rules! zones {
                     Self::External { .. } => None,
                 }
             }
-
-            pub(crate) const fn tag(&self) -> &'static str {
-                match self {
-                    $(Self::$provider(_) => $tag,)+
-                    Self::External { .. } => $external,
-                }
-            }
         }
     };
 }
@@ -386,19 +399,19 @@ zones! {
 
 impl DnsZone {
     pub fn provider_scope(&self) -> Option<ProviderScope<'_>> {
-        let (credential, location, placement) = match self {
+        Some(match self {
             Self::External { .. } => return None,
-            Self::Aws(Zone { at, credential, .. }) => (credential, ProviderLocation::Aws { region: at.region.as_deref().unwrap_or("us-east-1"), zone: None }, None),
-            Self::Azure(Zone { at, credential, .. }) => (credential, ProviderLocation::Azure { subscription: &at.subscription, region: None, zone: None }, Some(&*at.resource_group)),
-            Self::Cloudflare(Zone { at, credential, .. }) => (credential, ProviderLocation::Cloudflare { account: at.account.as_deref() }, None),
-            Self::Digitalocean(Zone { credential, .. }) => (credential, ProviderLocation::Digitalocean { region: None }, None),
-            Self::Google(Zone { at, credential, .. }) => (credential, ProviderLocation::Google { project: &at.project, region: None, zone: None }, None),
-        };
-        Some(ProviderScope { credential: credential.as_ref(), location, placement })
+            Self::Aws(Zone { at, credential, .. }) => ProviderAccount::Aws.scope(credential.as_ref(), Some(at.region.as_deref().unwrap_or("us-east-1"))),
+            Self::Azure(Zone { at: azure::Zone { subscription, resource_group }, credential, .. }) =>
+                ProviderScope { placement: Some(resource_group), ..ProviderAccount::Azure { subscription }.scope(credential.as_ref(), None) },
+            Self::Cloudflare(Zone { at, credential, .. }) => ProviderAccount::Cloudflare { account: at.account.as_deref() }.scope(credential.as_ref(), None),
+            Self::Digitalocean(Zone { credential, .. }) => ProviderAccount::Digitalocean.scope(credential.as_ref(), None),
+            Self::Google(Zone { at, credential, .. }) => ProviderAccount::Google { project: &at.project }.scope(credential.as_ref(), None),
+        })
     }
 }
 
-#[record(PartialOrd, Ord)]
+#[record(managed, PartialOrd, Ord)]
 #[schemars(rename = "{At}")]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub struct Zone<At = ()> {
@@ -406,8 +419,4 @@ pub struct Zone<At = ()> {
     #[serde(flatten)]
     pub at: At,
     pub credential: Option<VariableName> = None,
-    #[serde(flatten)]
-    pub origin: Origin = Origin::Create,
-    #[serde(flatten)]
-    pub options: ResourceOptions = ResourceOptions { .. },
 }

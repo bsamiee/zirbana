@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
 use email_address::{EmailAddress, Options};
-use heck::{AsShoutySnakeCase, AsSnakeCase};
+use heck::AsShoutySnakeCase;
 use http::uri::PathAndQuery;
 use itertools::Itertools;
 use percent_encoding::percent_decode_str;
@@ -13,7 +13,8 @@ use serde_with::DeserializeFromStr;
 use sha2::{Digest, Sha256};
 use url::{Position, Url};
 
-use crate::{errors::InvalidValue, reference::Kind};
+use crate::errors::InvalidValue;
+use crate::reference::{Definition, Kind};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -31,10 +32,12 @@ macro_rules! text {
     (@named($expected:literal, $text:ident)) => { $crate::errors::InvalidValue::new($expected, $text) };
     (@verbatim($expected:literal, $text:ident)) => { $crate::errors::InvalidValue { expected: $expected.into(), found: Some($text.to_owned()) } };
     (@withheld($expected:literal, $text:ident)) => { $crate::errors::InvalidValue::withheld($expected) };
-    ($($name:ident($found:ident $expected:literal $(, $pattern:expr $(, $longest:expr)?)?) $(like $example:literal)? $(where $held:expr)?;)+) => {$(
+    ($($name:ident $(in $owner:ident)? ($found:ident $expected:literal $(, $pattern:expr $(, $longest:expr)?)?) $(where $held:expr)?;)+) => {$(
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde_with::DeserializeFromStr, serde_with::SerializeDisplay, derive_more::AsRef, derive_more::Display)]
         #[as_ref(str)]
         pub struct $name(String);
+
+        $crate::Rewrite! { $($owner:)? $name }
 
         impl $name {
             pub fn try_new(text: impl Into<String>) -> Result<Self, $crate::errors::InvalidValue> {
@@ -67,7 +70,9 @@ macro_rules! text {
             fn schema_name() -> std::borrow::Cow<'static, str> { stringify!($name).into() }
 
             fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-                schemars::json_schema!({ "type": "string" $(, "pattern": $crate::names::pattern($pattern).as_str() $(, "maxLength": $longest)?)? $(, "examples": [$example])? })
+                let mut schema = schemars::json_schema!({ "type": "string" $(, "pattern": $crate::names::pattern($pattern).as_str() $(, "maxLength": $longest)?)? });
+                $crate::schema::exemplify(&mut schema, $expected);
+                schema
             }
         }
     )+};
@@ -76,7 +81,7 @@ macro_rules! text {
 pub(crate) use text;
 
 text! {
-    Name(named "a name such as `shop-api`: a lowercase letter, then lowercase letters, digits and single hyphens between them, at most 63 characters", NAME, 63);
+    Name in Definition (named "a name such as `shop-api`: a lowercase letter, then lowercase letters, digits and single hyphens between them, at most 63 characters", NAME, 63);
     Domain(named "a domain such as `shop.example.com`: lowercase letters, digits and inner hyphens, at most 63 between two dots, with no port, path or final dot, and no number last", &domain(), 253)
         where |domain: &str| !domain.rsplit('.').next().is_some_and(is_number);
     Hostname(named "a hostname such as `shop.example.com`, or `*.example.com` for every name one level below `example.com`", &format!(r"(?:\*\.)?{}", domain()), 253);
@@ -89,7 +94,7 @@ text! {
     Platform(named "a platform such as `linux/amd64` or `linux/arm64/v8`, in lowercase", "[a-z0-9]+(?:/[a-z0-9]+){1,2}")
         where |platform: &str| platform.split('/').all(|part| part.parse::<Kind>().is_err());
     VariableName(withheld "a variable name such as `LOG_LEVEL`: ASCII letters, digits and `_`, with no digit first", "[A-Za-z_][A-Za-z0-9_]*");
-    TailscaleTag(named "a Tailscale tag such as `tag:server`: `tag:`, an ASCII letter, then ASCII letters, digits and hyphens", "tag:[A-Za-z][A-Za-z0-9-]*") like "tag:server";
+    TailscaleTag(named "a Tailscale tag such as `tag:server`: `tag:`, an ASCII letter, then ASCII letters, digits and hyphens", "tag:[A-Za-z][A-Za-z0-9-]*");
     HeaderName(named "an HTTP header name such as `x-api-key`: ASCII letters, digits, `-` and `_`", "[A-Za-z0-9_-]+");
     ContainerVariable(withheld "a container's variable name such as `LOG_LEVEL`: any text without `=` and NUL", r"[^=\x00]+");
     Folder(withheld "a path such as `./apps/web`: relative, with no `..`, `://` or NUL", r"(?:[^/\x00][^\x00]*)?")
@@ -214,37 +219,6 @@ impl BuildkitEndpoint {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub fn python_identifier(word: &str) -> String {
-    const RESERVED: &str = "and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with \
-        yield";
-    identifier(AsSnakeCase(word).to_string(), RESERVED)
-}
-
-pub fn csharp_identifier(name: String) -> String {
-    const KEYWORDS: &str = "abstract as base bool break byte case catch char checked class const continue decimal default delegate do double else enum event explicit extern false finally fixed float \
-        for foreach goto if implicit in int interface internal is lock long namespace new null object operator out override params private protected public readonly ref return sbyte sealed short \
-        sizeof stackalloc static string struct switch this throw true try typeof uint ulong unchecked unsafe ushort using virtual void volatile while";
-    match name {
-        name if KEYWORDS.split(' ').any(|word| word == name) => format!("@{name}"),
-        name if name.starts_with(char::is_alphabetic) => name,
-        name => format!("_{name}"),
-    }
-}
-
-pub fn javascript_identifier(name: String) -> String {
-    const RESERVED: &str = "arguments await break case catch class const continue debugger default delete do else enum eval export extends false finally for function if implements import in \
-        instanceof interface let new null package private protected public return static super switch this throw true try typeof var void while with yield";
-    identifier(name, RESERVED)
-}
-
-fn identifier(name: String, reserved: &str) -> String {
-    match name {
-        name if reserved.split(' ').any(|word| word == name) => format!("{name}_"),
-        name if name.starts_with(char::is_alphabetic) => name,
-        name => format!("_{name}"),
-    }
-}
 
 #[expect(clippy::expect_used, reason = "The origin, path and names of an address are an address")]
 pub fn redacted_url(url: &Url) -> Url {

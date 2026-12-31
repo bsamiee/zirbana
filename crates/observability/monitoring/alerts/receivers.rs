@@ -1,7 +1,7 @@
 use core::{convert::identity, fmt, time::Duration};
 use std::io::ErrorKind;
 
-use itertools::{Either, Itertools};
+use itertools::Either;
 use jiff::Timestamp;
 use lettre::message::{Mailbox, header::ContentType};
 use lettre::transport::smtp;
@@ -25,19 +25,22 @@ use crate::probes::connections::http_client;
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod pagerduty;
+mod slack;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(derive_more::Debug)]
+#[derive(Clone, derive_more::Debug)]
 pub struct Receiver {
     pub(super) id: Uuid,
     pub(super) name: String,
     pub(super) minimum: Severity,
+    pub(super) delay: Duration,
+    pub(super) timeout: Duration,
     #[debug(skip)]
     transport: Transport,
-    pub(super) timeout: Duration,
 }
 
+#[derive(Clone)]
 enum Transport {
     Webhook { http: Http, headers: HeaderMap },
     Slack(Http),
@@ -45,11 +48,13 @@ enum Transport {
     Mail(Box<Mail>),
 }
 
+#[derive(Clone)]
 struct Http {
     client: Client,
     url: Url,
 }
 
+#[derive(Clone)]
 struct Mail {
     client: AsyncSmtpTransport<Tokio1Executor>,
     from: Mailbox,
@@ -59,13 +64,6 @@ struct Mail {
 // --- [NOTIFICATIONS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct Notice {
-    pub severity: Severity,
-    pub evidence: Value,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Notification {
     pub delivery: Uuid,
     pub occurrence: Uuid,
@@ -73,17 +71,8 @@ pub struct Notification {
     pub firing: bool,
     pub since: Timestamp,
     pub through: Timestamp,
-    #[serde(flatten)]
-    pub notice: Notice,
-}
-
-pub(super) struct Receipt {
-    pub(super) text: String,
-    pub(super) is_last: bool,
-}
-
-impl From<String> for Receipt {
-    fn from(text: String) -> Self { Self { text, is_last: true } }
+    pub severity: Severity,
+    pub evidence: Value,
 }
 
 // --- [FAILURES]
@@ -118,15 +107,16 @@ impl DeliveryError {
         match self {
             Self::Message(_) => ErrorKind::InvalidInput,
             Self::Request(source) if source.is_builder() => ErrorKind::InvalidInput,
+            Self::Request(source) if source.is_connect() || source.is_dns() => ErrorKind::NotConnected,
             Self::Request(source) if source.is_timeout() => ErrorKind::TimedOut,
             Self::Http { status, .. } => match *status {
                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ErrorKind::PermissionDenied,
-                StatusCode::REQUEST_TIMEOUT => ErrorKind::TimedOut,
-                StatusCode::CONFLICT | StatusCode::TOO_EARLY | StatusCode::TOO_MANY_REQUESTS => ErrorKind::ResourceBusy,
-                status if status.is_client_error() => ErrorKind::InvalidInput,
+                StatusCode::REQUEST_TIMEOUT | StatusCode::CONFLICT | StatusCode::TOO_EARLY | StatusCode::TOO_MANY_REQUESTS => ErrorKind::ResourceBusy,
+                status if status.is_redirection() || status.is_client_error() => ErrorKind::InvalidInput,
                 _ => ErrorKind::Other,
             },
             Self::Smtp(source) if source.is_permanent() => ErrorKind::InvalidInput,
+            Self::Smtp(source) if source.is_transient() => ErrorKind::ResourceBusy,
             Self::Timeout(_) => ErrorKind::TimedOut,
             Self::Unrecorded { source, .. } => source.as_ref().map_or(ErrorKind::Interrupted, StoreError::kind),
             Self::Request(_) | Self::Smtp(_) => ErrorKind::Other,
@@ -135,15 +125,7 @@ impl DeliveryError {
 
     pub fn is_refusal(&self) -> bool { !matches!(self, Self::Unrecorded { .. }) && matches!(self.kind(), ErrorKind::InvalidInput | ErrorKind::PermissionDenied) }
 
-    pub(super) fn leaves_doubt(&self) -> bool {
-        match self {
-            Self::Message(_) => false,
-            Self::Request(source) => !(source.is_builder() || source.is_connect() || source.is_dns()),
-            Self::Http { status, .. } => status.is_server_error() || status.is_success(),
-            Self::Smtp(source) => source.status().is_none(),
-            Self::Timeout(_) | Self::Unrecorded { .. } => true,
-        }
-    }
+    pub(super) fn leaves_doubt(&self) -> bool { matches!(self.kind(), ErrorKind::TimedOut | ErrorKind::Other) }
 
     pub(super) const fn retry_after(&self) -> Option<Duration> { if let Self::Http { retry_after, .. } = self { *retry_after } else { None } }
 }
@@ -153,7 +135,7 @@ impl DeliveryError {
 // --- [RECEIVERS]
 
 impl Receiver {
-    fn new(id: Uuid, name: &str, transport: Transport, timeout: Duration) -> Self { Self { id, name: name.to_owned(), minimum: Severity::Info, transport, timeout } }
+    fn new(id: Uuid, name: &str, transport: Transport, timeout: Duration) -> Self { Self { id, name: name.to_owned(), minimum: Severity::Info, delay: Duration::ZERO, timeout, transport } }
 
     pub fn webhook(name: &str, endpoint: Url, headers: HeaderMap, timeout: Duration) -> Result<Self, InvalidSetting> {
         let http = Http::new(endpoint)?;
@@ -182,6 +164,8 @@ impl Receiver {
 
     pub fn with_minimum(self, minimum: Severity) -> Self { Self { minimum, ..self } }
 
+    pub fn with_delay(self, delay: Duration) -> Self { Self { delay, ..self } }
+
     pub fn name(&self) -> &str { &self.name }
 
     pub(super) const fn deduplicates(&self) -> bool { !matches!(self.transport, Transport::Slack(_)) }
@@ -193,16 +177,19 @@ impl Receiver {
         }
     }
 
-    pub(super) async fn send(&self, notification: &Notification, completed_parts: u32) -> Result<Receipt, DeliveryError> {
+    pub(super) async fn send(&self, notification: &Notification) -> Result<String, DeliveryError> {
         let sending = async {
             match &self.transport {
                 Transport::Webhook { http, headers } => {
                     let request = http.post().header("idempotency-key", notification.delivery.to_string()).headers(headers.clone()).json(notification);
-                    accepted(request).await.map(|response| response.status().to_string().into())
+                    accepted(request).await.map(|response| response.status().to_string())
                 }
-                Transport::Slack(http) => http.post_part(notification, completed_parts).await,
-                Transport::PagerDuty(pagerduty) => pagerduty.send(notification).await.map(Receipt::from),
-                Transport::Mail(mail) => mail.send(notification).await.map(Receipt::from),
+                Transport::Slack(http) => {
+                    let is_posted = |status: StatusCode, reply: &str| (status == StatusCode::OK && reply == "ok").then(|| reply.to_owned());
+                    confirmed(http.post().json(&slack::Message::from(notification)), is_posted).await
+                }
+                Transport::PagerDuty(pagerduty) => pagerduty.send(notification).await,
+                Transport::Mail(mail) => mail.send(notification).await,
             }
         };
         timeout(self.timeout, sending).await?
@@ -218,7 +205,7 @@ impl Mail {
             .message_id(Some(message_id.clone()))
             .subject(notification.summary().to_string().replace(['\r', '\n'], " "))
             .header(ContentType::TEXT_PLAIN)
-            .body(format!("{}\nOccurrence {}", notification.message(), notification.occurrence))?;
+            .body(notification.message(usize::MAX))?;
         Ok(format!("{} {message_id}", self.client.send(message).await?.code()))
     }
 }
@@ -229,22 +216,6 @@ impl Http {
     fn new(url: Url) -> Result<Self, InvalidSetting> { Ok(Self { client: http_client("alert receiver", &url, &[], &[], identity)?, url }) }
 
     fn post(&self) -> RequestBuilder { self.client.post(self.url.clone()) }
-
-    async fn post_part(&self, notification: &Notification, completed_parts: u32) -> Result<Receipt, DeliveryError> {
-        #[derive(Serialize)]
-        struct Post<'part> {
-            text: Option<&'part str>,
-            mrkdwn: bool = false,
-            unfurl_links: bool = false,
-            unfurl_media: bool = false,
-        }
-
-        let parts = notification.parts();
-        let mut remaining = parts.iter().skip(completed_parts as usize);
-        let request = self.post().json(&Post { text: remaining.next().map(String::as_str), .. });
-        let text = confirmed(request, |status, reply| (status == StatusCode::OK && reply == "ok").then(|| reply.to_owned())).await?;
-        Ok(Receipt { text, is_last: remaining.next().is_none() })
-    }
 }
 
 async fn accepted(request: RequestBuilder) -> Result<Response, DeliveryError> {
@@ -278,27 +249,14 @@ async fn opening(mut response: Response) -> Result<String, DeliveryError> {
 // --- [MESSAGES]
 
 impl Notification {
-    fn summary(&self) -> impl fmt::Display { fmt::from_fn(|out| write!(out, "{} {} alert {}", if self.firing { "Firing" } else { "Recovered" }, self.notice.severity, self.alert)) }
+    fn summary(&self) -> impl fmt::Display { fmt::from_fn(|out| write!(out, "{} {} alert {}", if self.firing { "Firing" } else { "Recovered" }, self.severity, self.alert)) }
 
-    fn message(&self) -> String { format!("{}\nSince {}\nEvaluated {}\n\n{}", self.summary(), self.since, self.through, self.notice.evidence) }
-
-    fn parts(&self) -> Vec<String> {
-        const LIMIT: usize = 4_000;
-        let suffix = format!("\nOccurrence {}", self.occurrence);
-        let escaped = |character| match character {
-            '&' => "&amp;".to_owned(),
-            '<' => "&lt;".to_owned(),
-            '>' => "&gt;".to_owned(),
-            other => other.to_string(),
-        };
-        let message = self.message();
-        let parts = message.chars().map(escaped).coalesce(|mut part, next| {
-            if part.len() + next.len() + suffix.len() > LIMIT {
-                return Err((part, next));
-            }
-            part.push_str(&next);
-            Ok(part)
-        });
-        parts.map(|part| format!("{part}{suffix}")).collect()
+    fn message(&self, limit: usize) -> String {
+        const NOTE: usize = 100;
+        let whole = format!("{}\nSince {}\nEvaluated {}\nOccurrence {}\n\n{}", self.summary(), self.since, self.through, self.occurrence, self.evidence);
+        let ends = |characters| whole.char_indices().nth(characters).map(|(end, _)| end);
+        let excerpt = ends(limit).and_then(|_| whole.split_at_checked(ends(limit.saturating_sub(NOTE))?));
+        let excerpt = excerpt.map(|(shown, left)| format!("{shown}…\n\nThe monitor has {} more characters of this alert.", left.chars().count()));
+        excerpt.unwrap_or(whole)
     }
 }

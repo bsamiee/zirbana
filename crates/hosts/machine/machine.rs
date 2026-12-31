@@ -6,10 +6,11 @@ use std::{borrow::Cow, error::Report, ffi::OsString, path::PathBuf, sync::Arc};
 
 use async_trait::async_trait;
 use backon::{ExponentialBuilder, Retryable};
-use futures::future::{OptionFuture, join_all};
+use futures::future::join_all;
 use futures::{StreamExt, stream};
 use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
+use tokio::process::Command;
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 use zirbana_terminal::process::Process;
@@ -62,31 +63,64 @@ impl Forward {
 
 #[async_trait]
 pub trait Connection: Any + Debug + Send + Sync {
-    fn host(&self) -> &str;
+    fn host(&self) -> Cow<'_, str>;
 
     fn is_root(&self) -> bool;
 
-    fn is_closed(&self) -> bool;
+    fn is_closed(&self) -> bool { false }
 
     fn is_same_host(&self, other: &dyn Connection) -> bool;
 
-    fn keepalive(&self) -> Option<(Duration, Duration)>;
+    fn keepalive(&self) -> Option<(Duration, Duration)> { None }
 
     fn keep_open(&self) -> Option<Box<dyn Send + Sync>> { None }
 
-    async fn current(&self) -> Result<Arc<dyn Connection>, MachineError>;
+    async fn current(&self) -> Result<Option<Arc<dyn Connection>>, MachineError> { Ok(None) }
 
-    async fn reconnect(&self) -> Result<Arc<dyn Connection>, MachineError>;
+    async fn reconnect(&self) -> Result<Option<Arc<dyn Connection>>, MachineError> { Ok(None) }
 
     async fn open(&self, name: String, command: Vec<OsString>) -> Result<Process<MachineError>, MachineError>;
 
-    async fn hold(&self, name: String, command: Vec<OsString>) -> Result<Process<MachineError>, MachineError>;
+    async fn hold(&self, name: String, command: Vec<OsString>) -> Result<Process<MachineError>, MachineError> { self.open(name, command).await }
 
     async fn connect(&self, endpoint: Endpoint) -> Result<Box<dyn Duplex>, MachineError>;
 
     async fn expose(&self, target: SocketAddr) -> Result<Forward, MachineError> {
-        Err(MachineError::Failed { host: self.host().to_owned(), operation: format!("reach {target} of this computer"), source: None })
+        Err(MachineError::Failed { host: self.host().into_owned(), operation: format!("reach {target} of this computer"), source: None })
     }
+}
+
+#[derive(Debug)]
+struct ThisComputer;
+
+#[async_trait]
+impl Connection for ThisComputer {
+    fn host(&self) -> Cow<'_, str> { rustix::system::uname().nodename().to_string_lossy().into_owned().into() }
+
+    fn is_root(&self) -> bool { rustix::process::geteuid().is_root() }
+
+    fn is_same_host(&self, other: &dyn Connection) -> bool {
+        let other: &dyn Any = other;
+        other.is::<Self>()
+    }
+
+    async fn open(&self, name: String, command: Vec<OsString>) -> Result<Process<MachineError>, MachineError> {
+        let operation = format!("run `{name}`");
+        let failed = move |source: io::Error| match source.downcast() {
+            Ok(source) => MachineError::Command { host: Self.host().into_owned(), source },
+            Err(source) => Machine::LOCAL.failed(operation.clone(), Some(source.into())),
+        };
+        let [program, arguments @ ..] = command.as_slice() else { return Err(failed(ErrorKind::InvalidInput.into())) };
+        let mut command = Command::new(program);
+        command.args(arguments);
+        Ok(Process::<io::Error>::spawn(command).map_err(&failed)?.named(name).map_err(failed))
+    }
+
+    async fn connect(&self, endpoint: Endpoint) -> Result<Box<dyn Duplex>, MachineError> {
+        endpoint.open().await.map_err(|source| Machine::LOCAL.failed(format!("connect to {endpoint}"), Some(source.into())))
+    }
+
+    async fn expose(&self, target: SocketAddr) -> Result<Forward, MachineError> { Ok(Forward::new(target, ())) }
 }
 
 // --- [MACHINES]
@@ -99,62 +133,46 @@ pub enum Privilege {
 
 #[derive(Debug, Clone)]
 pub struct Machine {
-    pub(crate) connection: Option<Arc<dyn Connection>>,
+    remote: Option<Arc<dyn Connection>>,
     pub(crate) privilege: Privilege,
 }
 
 impl<C: Connection> From<C> for Machine {
-    fn from(connection: C) -> Self { Self { connection: Some(Arc::new(connection)), privilege: Privilege::User } }
+    fn from(connection: C) -> Self { Self { remote: Some(Arc::new(connection)), privilege: Privilege::User } }
 }
 
 impl Machine {
-    pub const LOCAL: Self = Self { connection: None, privilege: Privilege::User };
+    pub const LOCAL: Self = Self { remote: None, privilege: Privilege::User };
+
+    pub(crate) fn connection(&self) -> &dyn Connection { self.remote.as_deref().unwrap_or(&ThisComputer) }
 
     // --- [PRIVILEGE]
 
     pub fn root(&self) -> Self { self.with_privilege(Privilege::Root) }
 
-    pub fn with_privilege(&self, privilege: Privilege) -> Self {
-        let is_root = self.connection.as_ref().map_or_else(|| rustix::process::geteuid().is_root(), |connection| connection.is_root());
-        Self { connection: self.connection.clone(), privilege: if is_root { Privilege::User } else { privilege } }
-    }
+    pub fn with_privilege(&self, privilege: Privilege) -> Self { Self { remote: self.remote.clone(), privilege: if self.connection().is_root() { Privilege::User } else { privilege } } }
 
-    pub(crate) const fn is_this_process(&self) -> bool { self.is_local() && matches!(self.privilege, Privilege::User) }
+    pub const fn is_this_process(&self) -> bool { self.is_local() && matches!(self.privilege, Privilege::User) }
 
     // --- [REACH]
 
-    pub const fn is_local(&self) -> bool { self.connection.is_none() }
+    pub const fn is_local(&self) -> bool { self.remote.is_none() }
 
-    pub fn is_beside(&self, other: &Self) -> bool {
-        match (&self.connection, &other.connection) {
-            (Some(connection), Some(other)) => connection.is_same_host(&**other),
-            (connection, other) => connection.is_none() && other.is_none(),
-        }
-    }
+    pub fn is_beside(&self, other: &Self) -> bool { self.connection().is_same_host(other.connection()) }
 
-    pub fn host(&self) -> Cow<'_, str> { self.connection.as_ref().map_or_else(|| rustix::system::uname().nodename().to_string_lossy().into_owned().into(), |connection| connection.host().into()) }
+    pub fn host(&self) -> Cow<'_, str> { self.connection().host() }
 
-    pub fn is_disconnected(&self) -> bool { self.connection.as_ref().is_some_and(|connection| connection.is_closed()) }
+    pub fn is_disconnected(&self) -> bool { self.connection().is_closed() }
 
-    pub async fn current(&self) -> Result<Self, MachineError> {
-        let connection = OptionFuture::from(self.connection.as_ref().map(|connection| connection.current())).await.transpose()?;
-        Ok(Self { connection, ..*self })
-    }
+    pub async fn current(&self) -> Result<Self, MachineError> { Ok(self.succeeded(self.connection().current().await?)) }
 
-    pub async fn reconnect(&self) -> Result<Self, MachineError> {
-        let connection = OptionFuture::from(self.connection.as_ref().map(|connection| connection.reconnect())).await.transpose()?;
-        Ok(Self { connection, ..*self })
-    }
+    pub async fn reconnect(&self) -> Result<Self, MachineError> { Ok(self.succeeded(self.connection().reconnect().await?)) }
 
-    pub fn keep_open(&self) -> Option<Box<dyn Send + Sync>> { self.connection.as_ref()?.keep_open() }
+    fn succeeded(&self, successor: Option<Arc<dyn Connection>>) -> Self { Self { remote: successor.or_else(|| self.remote.clone()), ..*self } }
 
-    pub async fn connect(&self, endpoint: impl Into<Endpoint>) -> Result<Box<dyn Duplex>, MachineError> {
-        let endpoint = endpoint.into();
-        match &self.connection {
-            Some(connection) => connection.connect(endpoint).await,
-            None => endpoint.open().await.map_err(|source| self.failed(format!("connect to {endpoint}"), Some(source.into()))),
-        }
-    }
+    pub fn keep_open(&self) -> Option<Box<dyn Send + Sync>> { self.connection().keep_open() }
+
+    pub async fn connect(&self, endpoint: impl Into<Endpoint>) -> Result<Box<dyn Duplex>, MachineError> { self.connection().connect(endpoint.into()).await }
 
     pub async fn unreachable(&self, endpoints: &BTreeSet<SocketAddr>, within: Duration) -> Result<BTreeMap<SocketAddr, MachineError>, MachineError> {
         let dialing = endpoints.iter().map(async |&endpoint| match timeout(within, self.connect(endpoint)).await {
@@ -172,7 +190,7 @@ impl Machine {
 
     pub async fn forward(&self, endpoint: impl Into<Endpoint>) -> Result<Forward, MachineError> {
         let (machine, endpoint) = (self.clone(), endpoint.into());
-        if let (None, &Endpoint::Tcp(address)) = (&self.connection, &endpoint) {
+        if let (true, &Endpoint::Tcp(address)) = (self.is_local(), &endpoint) {
             return Ok(Forward::new(address, ()));
         }
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -200,12 +218,7 @@ impl Machine {
         Ok(Forward::new(address, serving))
     }
 
-    pub async fn expose(&self, target: SocketAddr) -> Result<Forward, MachineError> {
-        match &self.connection {
-            Some(connection) => connection.expose(target).await,
-            None => Ok(Forward::new(target, ())),
-        }
-    }
+    pub async fn expose(&self, target: SocketAddr) -> Result<Forward, MachineError> { self.connection().expose(target).await }
 
     // --- [ERRORS]
 
@@ -216,23 +229,23 @@ impl Machine {
     pub fn failed(&self, operation: impl Into<String>, source: Option<Box<dyn Error + Send + Sync>>) -> MachineError {
         MachineError::Failed { host: self.host().into_owned(), operation: operation.into(), source }
     }
-}
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+    // --- [WAITING]
 
-pub(crate) async fn poll<T, Attempt: Future<Output = Result<T, MachineError>>>(
-    host: String,
-    operation: &str,
-    within: Duration,
-    attempt: impl FnMut() -> Attempt,
-    is_pending: impl Fn(&MachineError) -> bool,
-) -> Result<T, MachineError> {
-    let mut pending = None;
-    let pauses = ExponentialBuilder::default().with_min_delay(Duration::from_millis(250)).with_max_delay(Duration::from_secs(10)).with_jitter().without_max_times();
-    let polling = attempt.retry(pauses).when(is_pending).notify(|failure, _| pending = Some(Report::new(failure).to_string()));
-    let settled = timeout(within, polling).await;
-    settled.unwrap_or_else(|_| {
-        let operation = pending.map_or_else(|| operation.to_owned(), |pending| format!("{operation}, last with {pending}"));
-        Err(MachineError::Timeout { host, operation })
-    })
+    pub(crate) async fn poll<T, Attempt: Future<Output = Result<T, MachineError>>>(
+        &self,
+        operation: &str,
+        within: Duration,
+        attempt: impl FnMut() -> Attempt,
+        is_pending: impl Fn(&MachineError) -> bool,
+    ) -> Result<T, MachineError> {
+        let mut pending = None;
+        let pauses = ExponentialBuilder::default().with_min_delay(Duration::from_millis(250)).with_max_delay(Duration::from_secs(10)).with_jitter().without_max_times();
+        let polling = attempt.retry(pauses).when(is_pending).notify(|failure, _| pending = Some(Report::new(failure).to_string()));
+        let settled = timeout(within, polling).await;
+        settled.unwrap_or_else(|_| {
+            let operation = pending.map_or_else(|| operation.to_owned(), |pending| format!("{operation}, last with {pending}"));
+            Err(MachineError::Timeout { host: self.host().into_owned(), operation })
+        })
+    }
 }

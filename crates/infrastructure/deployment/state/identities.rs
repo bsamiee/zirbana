@@ -1,9 +1,8 @@
 use core::ops::ControlFlow;
 
 use zirbana::reference::{Address, Origin};
-use zirbana_accounts::{Lookup, ObjectReference, Observation, Provider, ProviderError, Resource, Supplier};
+use zirbana_accounts::{ObjectReference, Provider};
 use zirbana_provisioning::execution::Step;
-use zirbana_provisioning::supplier;
 
 use super::Snapshot;
 use super::work::Infrastructure;
@@ -31,6 +30,8 @@ impl<'step> Identities<'step> {
         }
     }
 
+    pub(crate) fn id(self, address: &Address) -> Option<String> { self.object(address).map(|object| object.identity.id.clone()).or_else(|| self.step.is_none().then(|| address.to_string())) }
+
     pub(crate) fn current(self, address: &Address) -> Option<&'step ObjectReference> {
         self.step.and_then(|step| step.earlier(address).value()?.values.object()).or_else(|| self.state.object(address))
     }
@@ -49,33 +50,5 @@ impl<'step> Identities<'step> {
             None if step.change.inputs.contains(address) || step.change.dependencies.contains_key(address) => ControlFlow::Break(None),
             None => ControlFlow::Continue(()),
         }
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) async fn find_supplied<T: Resource>(supplier: &dyn Supplier<T>, recorded: Option<&ObjectReference>, declared: Option<&str>) -> Result<Option<Observation<T>>, ProviderError> {
-    match (recorded, declared) {
-        (Some(object), _) => supplier.recorded(object).await,
-        (None, Some(id)) => supplier.read(Lookup::Id(id)).await,
-        (None, None) => Ok(None),
-    }
-}
-
-impl Snapshot {
-    pub(crate) async fn obtain<T: Resource>(
-        &self,
-        supplier: &dyn Supplier<T>,
-        declared: &Origin,
-        step: &mut Step<'_, Infrastructure, DeploymentError>,
-        create: impl AsyncFnOnce(&mut Step<'_, Infrastructure, DeploymentError>) -> Result<(ObjectReference, Observation<T>), DeploymentError>,
-    ) -> Result<(ObjectReference, Observation<T>), DeploymentError> {
-        let current = self.acquired(&step.change.address, declared, Some(supplier.provider()))?;
-        let origin = match declared {
-            Origin::Create => supplier::Origin::Create,
-            Origin::Adopt { id, mark } => supplier::Origin::Adopt { id, owner: *mark },
-            Origin::Existing(id) => supplier::Origin::Existing(id),
-        };
-        step.obtain(supplier, origin, current, create).await
     }
 }

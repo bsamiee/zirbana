@@ -1,4 +1,4 @@
-use core::{num::NonZero, time::Duration};
+use core::{convert, iter, num::NonZero, time::Duration};
 use std::error::Report;
 use std::io::{self, ErrorKind};
 use std::path::PathBuf;
@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use backon::{ExponentialBuilder, Retryable};
 use serde::{Deserialize, Serialize};
-use strum::VariantArray;
 use tokio::task;
 use zirbana_filesystem::locks::{Access, Lock, LockFile};
 use zirbana_filesystem::{existing, replace, replacement::Content};
@@ -23,22 +22,16 @@ pub enum Stage {
     Ready,
     Withdrawn,
     Started,
-    Ended(Outcome<String>),
+    Ended(Outcome<Result<String, String>>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display, VariantArray)]
+#[derive(derive_more::Display)]
 #[display(rename_all = "lowercase")]
 enum Mark {
     Outcome,
     Started,
     Withdrawn,
     Ready,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Receipt {
-    container: String,
-    outcome: Outcome<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,28 +42,16 @@ pub struct Run {
 }
 
 impl Run {
-    fn path(&self, mark: Mark) -> PathBuf { self.folder.join(mark.to_string()) }
+    fn path(&self, mark: &Mark) -> PathBuf { self.folder.join(mark.to_string()) }
 
     // --- [CONTROL]
 
     pub async fn stage(&self, machine: &Machine, privilege: Privilege) -> Result<Stage, MachineError> {
-        let marks = Mark::VARIANTS.iter().map(|mark| (*mark, self.path(*mark))).collect::<Vec<_>>();
-        let mut files = machine.with_privilege(privilege).contents::<Vec<u8>>(marks.iter().map(|(_, path)| path.as_path())).await?;
-        let Some((mark, contents)) = marks.into_iter().find_map(|(mark, path)| Some((mark, files.remove(&path)?))) else { return Ok(Stage::Absent) };
-        let (container, stage) = match mark {
-            Mark::Outcome => {
-                let Receipt { container, outcome } = machine.decode("outcome of a container", &contents)?;
-                (container.into_bytes(), Stage::Ended(outcome))
-            }
-            Mark::Started => (contents, Stage::Started),
-            Mark::Withdrawn => (contents, Stage::Withdrawn),
-            Mark::Ready => (contents, Stage::Ready),
-        };
-        (container == self.container.as_bytes()).then_some(stage).ok_or_else(|| {
-            let owner = String::from_utf8_lossy(&container);
-            let foreign = format!("`{}` keeps the run of container `{owner}`, expected `{}`", self.folder.display(), self.container);
-            io::Error::new(ErrorKind::InvalidData, foreign).into()
-        })
+        let [ended, decided @ ..] = [Mark::Outcome, Mark::Started, Mark::Withdrawn, Mark::Ready].map(|mark| self.path(&mark));
+        let files = machine.with_privilege(privilege).contents::<Vec<u8>>(iter::once(&ended).chain(&decided)).await?;
+        let outcome = files.get(&ended).map(|outcome| machine.decode("outcome of a container", outcome).map(Stage::Ended)).transpose()?;
+        let decision = decided.iter().zip([Stage::Started, Stage::Withdrawn, Stage::Ready]).find(|(path, _)| files.contains_key(*path));
+        Ok(outcome.or(decision.map(|(_, stage)| stage)).unwrap_or(Stage::Absent))
     }
 
     pub async fn prepare(&self, machine: &Machine, privilege: Privilege, dispatch: Dispatch) -> Result<Stage, MachineError> {
@@ -79,20 +60,15 @@ impl Run {
             Dispatch::Retire => (Mark::Started, Stage::Started),
         };
         match self.stage(machine, privilege).await? {
-            Stage::Absent => machine.with_privilege(privilege).place([(self.path(mark), Content::file(self.container.as_bytes(), 0o600))]).await.map(|_| stage),
+            Stage::Absent => machine.with_privilege(privilege).place([(self.path(&mark), Content::file(Vec::new(), 0o600))]).await.map(|_| stage),
             recorded => Ok(recorded),
         }
     }
 
     pub async fn withdraw(&self, machine: &Machine, privilege: Privilege) -> Result<Stage, MachineError> {
+        let moved = machine.with_privilege(privilege).exec([PathBuf::from("mv"), self.path(&Mark::Ready), self.path(&Mark::Withdrawn)]).await;
         match self.stage(machine, privilege).await? {
-            Stage::Ready => {
-                let moved = machine.with_privilege(privilege).exec([PathBuf::from("mv"), self.path(Mark::Ready), self.path(Mark::Withdrawn)]).await;
-                match self.stage(machine, privilege).await? {
-                    stage @ (Stage::Absent | Stage::Ready) => moved.map(|_| stage),
-                    decided => Ok(decided),
-                }
-            }
+            Stage::Ready => moved.map(|_| Stage::Ready),
             decided => Ok(decided),
         }
     }
@@ -111,42 +87,41 @@ impl Run {
 
     pub async fn supervise(&self, docker: &Docker, limit: Option<Duration>, each_end: NonZero<usize>) -> Result<(), DockerError> {
         let Some(lock) = existing(LockFile::existing(&self.folder).try_lock(Access::Exclusive))?.flatten().map(Arc::new) else { return Ok(()) };
-        let retries = || ExponentialBuilder::default().with_jitter();
-        let is_awaited = |failure: &DockerError| failure.is_transient() || matches!(failure, DockerError::Missing { .. });
-        let Some(outcome) = (|| self.follow(&lock, docker, limit, each_end)).retry(retries()).when(is_awaited).await? else { return Ok(()) };
-        let receipt = Arc::<[u8]>::from(serde_json::to_vec(&Receipt { container: self.container.clone(), outcome })?);
+        let retries = ExponentialBuilder::default().with_jitter();
+        let Some(outcome) = (|| self.follow(&lock, docker, limit, each_end)).retry(retries).when(DockerError::is_transient).await? else { return Ok(()) };
+        let outcome = Arc::<[u8]>::from(serde_json::to_vec(&outcome)?);
         let save = || {
-            let (lock, path, receipt) = (Arc::clone(&lock), self.path(Mark::Outcome), Arc::clone(&receipt));
-            async move {
-                let saving = task::spawn_blocking(move || {
-                    let _lock = lock;
-                    replace(&path, Some(0o600), &*receipt)
-                });
-                saving.await?
-            }
+            let (path, outcome) = (self.path(&Mark::Outcome), Arc::clone(&outcome));
+            holding(&lock, move |_| replace(&path, Some(0o600), &*outcome))
         };
-        Ok(save.retry(retries()).await?)
+        Ok(save.retry(retries).await?)
     }
 
-    async fn follow(&self, lock: &Arc<Lock>, docker: &Docker, limit: Option<Duration>, each_end: NonZero<usize>) -> Result<Option<Outcome<String>>, DockerError> {
-        let dispatch = match self.stage(&Machine::LOCAL, Privilege::User).await.map_err(io::Error::other)? {
+    async fn follow(&self, lock: &Arc<Lock>, docker: &Docker, limit: Option<Duration>, each_end: NonZero<usize>) -> Result<Option<Outcome<Result<String, String>>>, DockerError> {
+        let dispatch = match self.stage(&Machine::LOCAL, Privilege::User).await? {
             Stage::Ready => Dispatch::Start,
             Stage::Started => Dispatch::Retire,
             Stage::Absent | Stage::Withdrawn | Stage::Ended(_) => return Ok(None),
         };
-        let decide = async || match dispatch {
-            Dispatch::Retire => Ok(dispatch),
-            Dispatch::Start => {
-                let (lock, [ready, started]) = (Arc::clone(lock), [Mark::Ready, Mark::Started].map(|mark| self.path(mark)));
-                let starting = task::spawn_blocking(move || {
+        let decide = async || {
+            if dispatch == Dispatch::Start {
+                let [ready, started] = [Mark::Ready, Mark::Started].map(|mark| self.path(&mark));
+                let starting = holding(lock, move |folder| {
                     existing(fs_err::rename(ready, started))?.ok_or(ErrorKind::Interrupted)?;
-                    fs_err::File::open(lock.path())?.sync_all()
+                    fs_err::File::open(folder.path())?.sync_all()
                 });
-                starting.await.map_err(io::Error::from).flatten()?;
-                Ok::<_, DockerError>(dispatch)
+                starting.await?;
             }
+            Ok::<_, DockerError>(dispatch)
         };
         let outcome = docker.supervise(&self.container, limit, each_end, decide).await?;
-        Ok(Some(outcome.map_output(|unread| Report::new(unread).to_string())))
+        Ok(Some(outcome.map(|output| output.map_err(|unread| Report::new(unread).to_string()), convert::identity)))
     }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn holding(lock: &Arc<Lock>, change: impl FnOnce(&Lock) -> io::Result<()> + Send + 'static) -> io::Result<()> {
+    let lock = Arc::clone(lock);
+    task::spawn_blocking(move || change(&lock)).await?
 }

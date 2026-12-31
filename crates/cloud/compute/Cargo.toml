@@ -35,7 +35,7 @@ aws-smithy-types-convert = { workspace = true, optional = true }
 azure_core = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 bytesize.workspace = true
-derive_more.workspace = true
+derive_more = { workspace = true, features = ["from"] }
 futures = { workspace = true, features = ["async-await"] }
 google-cloud-compute-v1 = { workspace = true, features = ["disks", "images", "machine-types", "projects", "region-disks", "regions", "reservations", "snapshots", "zones"], optional = true }
 google-cloud-monitoring-v3 = { workspace = true, optional = true }
@@ -52,7 +52,6 @@ serde.workspace = true
 serde_json.workspace = true
 serde_with = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
-thiserror.workspace = true
 uuid = { workspace = true, features = ["serde"] }
 zirbana-accounts.workspace = true
 zirbana-costs = { workspace = true, features = ["accounts"] }

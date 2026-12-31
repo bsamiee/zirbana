@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use crate::execution::{Execution, Unfinished};
 use crate::graph::{Action, Change, Graph, Reason};
@@ -10,7 +9,7 @@ use crate::resources::Resources;
 #[derive(Debug)]
 struct Attempt<Work, E> {
     work: Work,
-    refusal: Option<Arc<E>>,
+    refusal: Option<E>,
 }
 
 #[derive(Debug)]
@@ -20,12 +19,12 @@ impl<R: Resources, E> Default for History<R, E> {
     fn default() -> Self { Self(BTreeMap::new()) }
 }
 
-impl<R: Resources, E> History<R, E> {
+impl<R: Resources, E: Clone> History<R, E> {
     pub fn completed(&self, address: &R::Address) -> Option<&R::Work> { self.0.get(address).filter(|attempt| attempt.refusal.is_none()).map(|attempt| &attempt.work) }
 
     pub fn retain(&mut self, keeps: impl Fn(&R::Address) -> bool) { self.0.retain(|address, _| keeps(address)); }
 
-    pub fn resume(&mut self, graph: Graph<R>, is_repeated: impl Fn(&R::Address) -> bool) -> (Graph<R>, BTreeMap<R::Address, Arc<E>>) {
+    pub fn resume(&mut self, graph: Graph<R>, is_repeated: impl Fn(&R::Address) -> bool) -> (Graph<R>, BTreeMap<R::Address, E>) {
         let is_attempted = |change: &Change<R>| self.0.get(&change.address).is_some_and(|attempt| attempt.work == change.work && (attempt.refusal.is_some() || !is_pending(change)));
         let mut followers = BTreeMap::<_, Vec<_>>::new();
         for change in graph.iter().filter(|change| !is_repeated(&change.address)) {
@@ -40,25 +39,17 @@ impl<R: Resources, E> History<R, E> {
             }
         }
         self.0.retain(|address, _| !changed.contains(address) && !is_repeated(address));
-        let mut refused = BTreeMap::new();
-        let resumed = graph.into_iter().map(|change| match self.0.get(&change.address) {
-            Some(Attempt { refusal: None, .. }) => Change { action: Action::Keep, ..change },
-            Some(Attempt { refusal: Some(refusal), .. }) => {
-                refused.insert(change.address.clone(), Arc::clone(refusal));
-                change
-            }
-            None => change,
-        });
-        let graph = Graph(resumed.collect());
-        (graph, refused)
+        let refused = graph.iter().filter_map(|change| Some((change.address.clone(), self.0.get(&change.address)?.refusal.clone()?))).collect();
+        let resumed = graph.into_iter().map(|change| if self.completed(&change.address).is_some() { Change { action: Action::Keep, ..change } } else { change });
+        (Graph(resumed.collect()), refused)
     }
 
-    pub fn record(&mut self, works: BTreeMap<R::Address, R::Work>, Execution { completed, unfinished }: &Execution<R, Arc<E>>, is_lasting: impl Fn(&E) -> bool) {
+    pub fn record(&mut self, works: BTreeMap<R::Address, R::Work>, Execution { completed, unfinished }: &Execution<R, E>, is_lasting: impl Fn(&E) -> bool) {
         for (address, work) in works {
             match unfinished.get(&address) {
                 None if completed.contains_key(&address) => drop(self.0.insert(address, Attempt { work, refusal: None })),
-                Some(Unfinished::Failed(refusal)) if is_lasting(refusal) => drop(self.0.insert(address, Attempt { work, refusal: Some(Arc::clone(refusal)) })),
-                Some(Unfinished::Failed(_) | Unfinished::Pending(_)) => drop(self.0.remove(&address)),
+                Some(Unfinished::Failed(refusal)) if is_lasting(refusal) => drop(self.0.insert(address, Attempt { work, refusal: Some(refusal.clone()) })),
+                Some(Unfinished::Failed(_)) => drop(self.0.remove(&address)),
                 Some(Unfinished::Withheld(_)) | None => (),
             }
         }

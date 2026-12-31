@@ -1,4 +1,4 @@
-use core::{fmt, iter, str::FromStr};
+use core::{fmt, iter};
 use std::{borrow::Cow, collections::BTreeMap};
 
 use itertools::Itertools;
@@ -11,7 +11,7 @@ use serde_path_to_error::Track;
 use serde_untagged::UntaggedEnumVisitor;
 use serde_with::DeserializeAs;
 
-use crate::errors::{InvalidValue, prefixed};
+use crate::errors::prefixed;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -192,9 +192,9 @@ pub(crate) fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserialize
     UntaggedEnumVisitor::new().expecting("an object").map(|fields| T::deserialize(MapAccessDeserializer::new(fields))).deserialize(deserializer)
 }
 
-pub(crate) fn variables<'de, D: Deserializer<'de>, Name: FromStr<Err = InvalidValue> + Ord, V: Deserialize<'de>>(deserializer: D) -> Result<BTreeMap<Name, V>, D::Error> {
+pub(crate) fn entries<'de, D: Deserializer<'de>, K: DeserializeOwned + Ord, V: Deserialize<'de>>(deserializer: D) -> Result<BTreeMap<K, V>, D::Error> {
     let stated = BTreeMap::<String, V>::deserialize(deserializer)?;
-    stated.into_iter().map(|(name, value)| Ok((name.parse().map_err(Error::custom)?, value))).collect()
+    stated.into_iter().map(|(key, value)| K::deserialize(key.into_deserializer()).map(|key| (key, value))).collect()
 }
 
 pub fn read<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>> {

@@ -11,7 +11,6 @@ pub mod forwarding;
 pub mod host_keys;
 mod pool;
 mod sessions;
-mod terminal;
 mod transport;
 
 // --- [EXPORTS] -------------------------------------------------------------------------

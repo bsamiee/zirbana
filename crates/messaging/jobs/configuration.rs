@@ -1,33 +1,30 @@
-use core::{num::NonZero, time::Duration};
+use core::{cmp::Ordering, num::NonZero, time::Duration};
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::value::to_raw_value;
 
 use crate::errors::JobsError;
-use crate::job::Lease;
+use crate::job::{DeadLetterCause, Lease};
 use crate::message::MessageSchema;
-use crate::schedule::{PositiveDuration, Schedule, truncate_interval};
+use crate::operation::truncate_interval;
+use crate::schedule::{PositiveDuration, Schedule};
+use crate::store::DeliveryChange;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default, Deserialize)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkerConfig {
     pub message: Option<MessageSchema>,
-    #[cfg_attr(feature = "bindings", schemars(with = "Option<crate::schedule::Microseconds>"))]
     pub timeout: Option<PositiveDuration>,
     pub retry: RetryPolicy,
     pub version: Option<String>,
     pub origin: Option<WorkerOrigin>,
     pub replica: Option<String>,
     pub schedules: Vec<Schedule>,
-    #[cfg_attr(feature = "bindings", schemars(with = "crate::schedule::Microseconds"))]
     pub lease: PositiveDuration = const { PositiveDuration::new(Duration::from_secs(30)).unwrap() },
-    #[cfg_attr(feature = "bindings", schemars(with = "crate::schedule::Microseconds"))]
     pub poll_interval: PositiveDuration = const { PositiveDuration::new(Duration::from_secs(1)).unwrap() },
-    #[cfg_attr(feature = "bindings", schemars(with = "crate::schedule::Microseconds"))]
     pub grace_period: PositiveDuration = const { PositiveDuration::new(Duration::from_secs(8)).unwrap() },
 }
 
@@ -42,29 +39,28 @@ impl WorkerConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerOrigin {
     pub process: String,
     pub release: String,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct RetryPolicy {
     pub attempts: NonZero<u32> = const { NonZero::new(5).unwrap() },
-    #[cfg_attr(feature = "bindings", schemars(with = "crate::schedule::Microseconds"))]
     pub cap: PositiveDuration = const { PositiveDuration::new(Duration::from_mins(5)).unwrap() },
-    #[cfg_attr(feature = "bindings", schemars(with = "crate::schedule::Microseconds"))]
     pub initial: PositiveDuration = const { PositiveDuration::new(Duration::from_secs(1)).unwrap() },
     pub jitter: bool,
 }
 
 impl RetryPolicy {
-    pub(crate) fn delay(&self, lease: &Lease, requested: Option<Duration>) -> Option<Duration> {
-        (lease.attempt < self.attempts).then(|| truncate_interval(requested.unwrap_or_else(|| self.backoff(lease))))
+    pub(crate) fn change(&self, lease: &Lease, delay: Option<Duration>, reason: Option<String>, exhausted: DeadLetterCause) -> DeliveryChange {
+        match lease.attempt.cmp(&self.attempts) {
+            Ordering::Less => DeliveryChange::Retry { delay: truncate_interval(delay.unwrap_or_else(|| self.backoff(lease))), reason },
+            Ordering::Equal | Ordering::Greater => DeliveryChange::Dead { cause: exhausted, reason },
+        }
     }
 
     fn backoff(&self, lease: &Lease) -> Duration {

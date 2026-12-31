@@ -1,12 +1,11 @@
-use core::{fmt, num::NonZero};
-use std::collections::BTreeMap;
+use core::{fmt, mem, num::NonZero};
+use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::OptionFuture;
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana::reference::{Address, Renames};
-use zirbana_state::records::Draft;
-use zirbana_state::{Holder, Scope, Snapshot, StateFailure};
+use zirbana_state::{Scope, Snapshot, StateFailure};
 
 use super::timeline::RETAINED_RUNS;
 use crate::DeploymentError;
@@ -15,47 +14,36 @@ use crate::state::invocations::{Entry, Invocation, Key, Ledger, Receipt, Section
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub(super) struct Journal<'root> {
-    claim: zirbana_state::Claim<Key, Entry>,
-    root: Option<&'root Claim>,
+pub(super) struct Runs<'held> {
+    pub(super) claim: &'held zirbana_state::Claim<Key, Entry>,
+    pub(super) root: Option<&'held Claim>,
+    pub(super) workload: Address,
 }
 
-impl<'root> Journal<'root> {
-    pub(super) async fn open(ledger: &Ledger, scope: Scope, holder: &Holder, root: Option<&'root Claim>) -> Result<Self, StateFailure> { Ok(Self { claim: ledger.claim(scope, holder).await?, root }) }
+impl<'held> Runs<'held> {
+    pub(super) fn all(claim: &'held zirbana_state::Claim<Key, Entry>) -> Vec<Self> {
+        claim.state().iter().filter(|(_, entry)| entry.timeline().is_some()).map(|(key, _)| Self { claim, root: None, workload: key.workload.clone() }).collect()
+    }
 
-    pub(super) const fn runs(&self, workload: Address) -> Runs<'_> { Runs { journal: self, workload } }
+    pub(super) fn timeline(&self) -> Timeline { self.claim.state().get(&active(&self.workload)).and_then(Entry::timeline).cloned().unwrap_or_default() }
 
-    pub(super) fn workloads(&self) -> Vec<Runs<'_>> { self.claim.found().iter().filter(|(_, entry)| entry.timeline().is_some()).map(|(key, _)| self.runs(key.workload.clone())).collect() }
+    pub(super) fn find(&self, id: Uuid) -> Option<WorkloadRun> { recorded(&self.claim.state(), &self.workload, id) }
 
     pub(super) async fn admit(&self) -> Result<(), DeploymentError> {
         OptionFuture::from(self.root.map(Claim::require_current)).await.transpose()?;
         Ok(self.claim.require_current().await?)
     }
 
-    pub(super) async fn close<T>(self, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> { self.claim.during(async |_| result).await }
-}
-
-pub(super) struct Runs<'journal> {
-    journal: &'journal Journal<'journal>,
-    pub(super) workload: Address,
-}
-
-impl Runs<'_> {
-    pub(super) fn timeline(&self) -> Timeline { self.journal.claim.state().get(&active(&self.workload)).and_then(Entry::timeline).cloned().unwrap_or_default() }
-
-    pub(super) fn find(&self, id: Uuid) -> Option<WorkloadRun> { recorded(&self.journal.claim.state(), &self.workload, id) }
-
-    pub(super) async fn admit(&self) -> Result<(), DeploymentError> { self.journal.admit().await }
-
     pub(super) async fn revise<T>(&self, change: impl FnOnce(&mut Timeline) -> T) -> Result<T, DeploymentError> {
         self.admit().await?;
-        let revising = self.journal.claim.update(|draft| {
+        let revising = self.claim.update(|entries| {
             let key = active(&self.workload);
-            let mut timeline = draft.get(&key).and_then(Entry::timeline).cloned().unwrap_or_default();
+            let mut timeline = entries.get(&key).and_then(Entry::timeline).cloned().unwrap_or_default();
             let output = change(&mut timeline);
-            retain(draft, &self.workload, timeline.take_receipts())?;
-            draft.set(key, timeline.is_used().then_some(Entry::Active(timeline)))?;
-            Ok::<_, StateFailure>(output)
+            retain(entries, &self.workload, mem::take(&mut timeline.receipts));
+            let is_used = timeline.calendar.is_some() || !timeline.runs.is_empty();
+            entries.set(key, is_used.then_some(Entry::Active(timeline)));
+            output
         });
         Ok(revising.await?)
     }
@@ -73,36 +61,32 @@ fn active(workload: &Address) -> Key { Key { workload: workload.clone(), run: No
 
 // --- [RECEIPTS]
 
-impl Receipt {
-    fn execution(&self) -> Option<(u64, Uuid)> { self.batch.map(|batch| (batch, self.run.id)) }
-
-    fn archived(&self) -> Option<Entry> { self.run.due.is_none().then(|| Entry::Archived(WorkloadRun { status: self.run.status.without_output(), ..self.run.clone() })) }
-}
-
-fn retain(draft: &mut Draft<'_, Key, Entry>, workload: &Address, finished: Vec<WorkloadRun>) -> Result<(), StateFailure> {
-    if finished.is_empty() {
-        return Ok(());
-    }
-    let prior = Snapshot::clone(draft);
-    let recorded = prior.iter().filter_map(|(key, entry)| match entry {
+fn receipts<'held>(held: &'held Snapshot<Key, Entry>, workload: &Address) -> Vec<&'held Receipt> {
+    let receipts = held.iter().filter_map(|(key, entry)| match entry {
         Entry::Completed(receipt) if key.workload == *workload => Some(receipt),
         Entry::Completed(_) | Entry::Active(_) | Entry::Archived(_) => None,
     });
-    let recorded = recorded.collect::<Vec<_>>();
-    let batch = recorded.iter().filter_map(|receipt| receipt.batch).max().unwrap_or_default().checked_add(1);
-    let batch = batch.ok_or_else(|| StateFailure::conflict(&active(workload), "has exhausted its execution sequence"))?;
-    let received = |run: WorkloadRun| {
-        let batch = run.status.has_run().then_some(batch);
-        Receipt { run, batch }
+    receipts.collect()
+}
+
+fn retain(held: &mut Snapshot<Key, Entry>, workload: &Address, finished: Vec<WorkloadRun>) {
+    let key = |id: Uuid| Key { workload: workload.clone(), run: Some(id) };
+    let next = receipts(held, workload).iter().filter_map(|receipt| receipt.batch).max().map_or(0, |batch| batch + 1);
+    for run in finished {
+        let batch = run.status.has_run().then_some(next);
+        held.set(key(run.id), Some(Entry::Completed(Receipt { run, batch })));
+    }
+    let expired = {
+        let receipts = receipts(held, workload);
+        let newest = receipts.iter().k_largest_by_key(RETAINED_RUNS, |receipt| receipt.run.chronology());
+        let executed = receipts.iter().filter_map(|receipt| Some((receipt.batch?, receipt.run.id))).k_largest(RETAINED_RUNS);
+        let retained = newest.map(|receipt| receipt.run.id).chain(executed.map(|(_, id)| id)).collect::<BTreeSet<_>>();
+        receipts.iter().map(|receipt| &receipt.run).filter(|run| !retained.contains(&run.id)).cloned().collect::<Vec<_>>()
     };
-    let added = finished.into_iter().map(received).collect::<Vec<_>>();
-    let receipts = || recorded.iter().copied().chain(&added);
-    let oldest = receipts().map(|receipt| receipt.run.chronology()).k_largest(RETAINED_RUNS).next_back();
-    let oldest_execution = receipts().filter_map(Receipt::execution).k_largest(RETAINED_RUNS).next_back();
-    let is_expired = |receipt: &Receipt| Some(receipt.run.chronology()) < oldest && receipt.execution().is_none_or(|execution| Some(execution) < oldest_execution);
-    let expired = recorded.iter().copied().filter(|receipt| is_expired(receipt)).map(|receipt| (receipt.run.id, receipt.archived()));
-    let entries = added.into_iter().map(|receipt| (receipt.run.id, if is_expired(&receipt) { receipt.archived() } else { Some(Entry::Completed(receipt)) }));
-    expired.chain(entries).try_for_each(|(id, entry)| draft.set(Key { workload: workload.clone(), run: Some(id) }, entry))
+    for run in expired {
+        let archived = run.due.is_none().then(|| Entry::Archived(WorkloadRun { status: run.status.without_output(), ..run.clone() }));
+        held.set(key(run.id), archived);
+    }
 }
 
 fn recorded(journal: &Snapshot<Key, Entry>, workload: &Address, id: Uuid) -> Option<WorkloadRun> {

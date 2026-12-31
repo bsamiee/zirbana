@@ -16,13 +16,13 @@ use core::num::NonZero;
 use core::time::Duration;
 
 use uuid::Uuid;
-use zirbana_firewall::{Admission, Change, Firewall, FirewallError, HostPolicy, Policy, Protocol};
+use zirbana_firewall::{Change, Firewall, FirewallError, HostPolicy, IngressRule, Policy, Protocol};
 use zirbana_machine::Machine;
 
 async fn protect(machine: &Machine, owner: Uuid, office: ipnet::IpNet) -> Result<bool, FirewallError> {
     const SSH: NonZero<u16> = NonZero::new(22).unwrap();
     const HTTPS: NonZero<u16> = NonZero::new(443).unwrap();
-    let operators = [Admission::new(office, Protocol::Tcp, SSH)].into();
+    let operators = [IngressRule { protocol: Protocol::Tcp(SSH.into()), source: office }].into();
     let host = HostPolicy { ssh: [SSH].into(), public: [HTTPS].into(), admissions: operators, ..HostPolicy::default() };
     Firewall { machine, owner }.reconcile(Change::Set, &Policy { host: Some(host), ..Policy::NONE }, Duration::from_mins(2)).await?;
     Ok(Firewall::observe(machine).await?.is_some_and(|installed| installed.ruleset.is_current()))
@@ -50,16 +50,18 @@ async fn protect(machine: &Machine, owner: Uuid, office: ipnet::IpNet) -> Result
 |  [02]   | `HostPolicy`        | What follows, and no other connection to this host or a port it publishes          |
 |  [03]   | `ssh`               | Open connections at these ports, and no new one                                    |
 |  [04]   | `public`            | Everybody, at a TCP port of the host or one it publishes                           |
-|  [05]   | `admissions`        | Range of TCP or UDP ports on the host for one source, such as SSH for operators    |
+|  [05]   | `admissions`        | One source over a protocol and ports of the host, such as SSH for operators        |
 |  [06]   | `forwarded`         | Connections of a source to translated addresses, such as those of pods to services |
 
 - Without a `HostPolicy` in any policy, the rules concern the published ports alone, and every other port stays as it was
+- `Policy::publishing` takes the sockets that listen and the openings of a [`Path`](../../networking/reachability/README.md)
 - `published` has the port callers dial, whoever answers: a container behind Docker's address translation, Docker's proxy or a process of the host
 - Programs on the host itself always reach a published port
 - `0.0.0.0` and `::` stand for every address of their family
 - Ports that Docker picks have to be known before the rule
 - Traffic of a `Source` with an `interface` has to arrive there. Docker answers on a mesh address for neighbors on every other interface too
 - Ports in more than one policy admit the sources of each
+- `Protocol::Icmp` changes nothing, as every policy lets ICMP in. `Protocol::Any` admits a source to every port of the host
 - Open connections stay when a policy closes their port
 - With a `HostPolicy`, every UDP port that Docker publishes is closed
 - Drops in any table win, so firewalld or ufw would refuse what a `HostPolicy` admits

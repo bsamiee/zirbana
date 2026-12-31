@@ -12,23 +12,23 @@ use zirbana::provider::Store;
 use zirbana::reference::{Address, ComputeTarget, EnvironmentAddress, Id, Kind, RecordedName};
 use zirbana::resource::Copies;
 use zirbana::resource::postgres::TablePattern;
-use zirbana_backup::Subject;
+use zirbana_backup::{Archive, Subject};
 use zirbana_jobs::postgres::schema::Discarded;
 use zirbana_object_storage::BucketRestore;
-use zirbana_postgres::backup::ExcludedExtension;
-use zirbana_postgres::docker::{self, ArchiveReader};
+use zirbana_postgres::backup::{ExcludedExtension, InventoryDifference};
+use zirbana_postgres::docker::{self, RecoveredServer, RestoredCopy, Successor};
 use zirbana_postgres::pgbackrest::Recovery;
 use zirbana_provisioning::procedure::{Cause, Undo, Withdrawal};
-use zirbana_provisioning::record::Request;
-use zirbana_service_manager::ServiceId;
+use zirbana_provisioning::record::{Request, State};
+use zirbana_service_manager::{Control, ServiceId};
 use zirbana_valkey::Engine;
-use zirbana_valkey::container::Capacity;
+use zirbana_valkey::container::{self, Capacity};
 
 use super::{Infrastructure, stored};
 use crate::definition::disclosure::Withheld;
 use crate::state::Snapshot;
 use crate::state::availability::{AwaitedArchive, AwaitedSource};
-use crate::state::copies::{CopiedResource, PublishedCopy};
+use crate::state::copies::{CopiedResource, DataCopy};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -51,6 +51,7 @@ pub enum Data {
         writable: bool,
     },
     Volume(Address),
+    Server(RecordedName),
 }
 
 #[stored(PartialOrd, Ord, schemars::JsonSchema, derive_more::Display)]
@@ -93,7 +94,7 @@ pub struct Copying {
 #[stored]
 pub struct Load {
     pub resources: Vec<Resource> = Vec::new(),
-    pub published: PublishedCopy,
+    pub published: DataCopy,
 }
 
 impl Load {
@@ -101,9 +102,9 @@ impl Load {
 
     pub(crate) fn overwritten(&self) -> impl Iterator<Item = &Resource> { self.resources.iter().filter(|resource| resource.restoration.is_none()) }
 
-    pub(crate) fn published(&self, cleared: &BTreeMap<Address, Cleared>) -> PublishedCopy {
+    pub(crate) fn published(&self, cleared: &BTreeMap<Address, Cleared>) -> DataCopy {
         let resources = self.published.resources.iter().map(|(owner, resource)| (owner.clone(), CopiedResource { cleared: cleared.get(owner).cloned(), ..resource.clone() }));
-        PublishedCopy { resources: resources.collect(), ..self.published.clone() }
+        DataCopy { resources: resources.collect(), ..self.published.clone() }
     }
 }
 
@@ -125,7 +126,7 @@ pub enum Omission {
 pub enum LoadStage {
     Loading { overwritten: usize },
     Exchanging,
-    Forgetting { databases: BTreeMap<Address, docker::Restoration<docker::Installed>>, cleared: BTreeMap<Address, Cleared> },
+    Forgetting { cleared: BTreeMap<Address, Cleared> },
     Undoing { overwritten: usize, reason: String },
 }
 
@@ -139,11 +140,11 @@ impl LoadStage {
     }
 
     pub(super) fn effect(&self, _: &Address, request: &Request<Infrastructure>) -> Option<impl FnOnce(&mut Snapshot)> {
-        let (load, result) = (request.work_of::<Load>()?, &request.outcome.as_ref()?.result);
-        let has_ended = matches!((self, result), (Self::Forgetting { .. }, Ok(_)) | (Self::Undoing { .. }, Err(_)));
+        let load = request.work_of::<Load>()?;
+        let has_ended = matches!((self, &request.state), (Self::Forgetting { .. }, State::Completed { .. }) | (Self::Undoing { .. }, State::Rejected { .. }));
         has_ended.then_some(move |state: &mut Snapshot| match self {
-            Self::Forgetting { cleared, .. } => state.publish_copy(load.published(cleared)),
-            Self::Undoing { overwritten, .. } => state.abandon_copy(&load.overwritten().take(*overwritten).map(|resource| resource.owner.clone()).collect()),
+            Self::Forgetting { cleared } => state.publish_copy(load.published(cleared)),
+            Self::Undoing { overwritten, .. } => state.abandon_copy(load.overwritten().take(*overwritten).map(|resource| resource.owner.clone()).collect()),
             Self::Loading { .. } | Self::Exchanging => (),
         })
     }
@@ -160,17 +161,8 @@ pub struct Cleared {
 
 // --- [RECOVERY]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RestorePhase {
-    pub has_paused: bool = false,
-    pub finishes_alone: bool = false,
-    pub begins_unclaimed: bool = false,
-}
-
-pub(crate) trait RecoveryStage: Clone + PartialEq {
+pub(crate) trait RecoveryStage: Clone {
     const FIRST: Self;
-
-    fn phase(&self) -> RestorePhase;
 
     fn undo<E: Error>(self, cause: Cause<'_, E>) -> Undo<Self>;
 
@@ -181,12 +173,6 @@ pub(crate) trait RecoveryStage: Clone + PartialEq {
             Undo::Irreversible => None,
         }
     }
-}
-
-pub(super) fn exclusion(stage: &impl RecoveryStage, environment: &Name) -> Option<String> {
-    let RestorePhase { has_paused, finishes_alone, .. } = stage.phase();
-    let next = if finishes_alone { "A controller finishes it. Without one, repeat" } else { "Repeat" };
-    has_paused.then(|| format!("{next} its `backup restore` command, apply its saved plan, or give it up. `backup restore {environment} --withdraw` says what that leaves"))
 }
 
 // --- [RESTORES]
@@ -205,6 +191,14 @@ pub struct Restoration {
     pub entries: Vec<RestoredData>,
 }
 
+impl Restoration {
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (usize, &RestoredData)> { self.entries.iter().enumerate() }
+
+    pub(crate) fn with(&self, writes: &BTreeMap<usize, Write>, outcome: RestoreOutcome) -> impl Iterator<Item = (usize, &RestoredData)> {
+        self.entries().filter(move |(index, entry)| entry.outcome(writes.get(index)) == outcome)
+    }
+}
+
 #[stored(schemars::JsonSchema, derive_more::Display)]
 pub enum RestoreScope {
     Selected(Selector),
@@ -220,44 +214,34 @@ pub enum RestoreScope {
 #[schemars(rename = "Entry")]
 pub struct RestoredData {
     pub data: Data,
-    pub source: RestoreSource,
+    pub on: ComputeTarget,
+    pub archive: Option<Archive> = None,
     pub owners: BTreeSet<Address>,
     pub borrowers: BTreeSet<EnvironmentAddress> = BTreeSet::new(),
-    pub recovery: Option<Uuid>,
+    pub reservation: Option<Uuid> = None,
     pub change: DataChange,
     pub space: Option<RequiredSpace> = None,
     pub former_archives: Vec<FormerArchive> = Vec::new(),
+}
+
+impl RestoredData {
+    pub(crate) const fn machine(&self) -> Option<&Id<{ Kind::Machine }>> { self.on.try_as_machine_ref() }
+
+    pub(crate) const fn outcome(&self, write: Option<&Write>) -> RestoreOutcome {
+        match write {
+            None => RestoreOutcome::Undone,
+            Some(Write::Begun) if self.change.is_staged() => RestoreOutcome::Undecided,
+            Some(Write::Begun) => RestoreOutcome::Lost,
+            Some(Write::Completed(_)) => RestoreOutcome::Restored,
+            Some(Write::Unreached(_)) => RestoreOutcome::Unreached,
+        }
+    }
 }
 
 #[stored(Copy, schemars::JsonSchema)]
 pub struct RequiredSpace {
     pub bytes: u64,
     pub available: Option<u64> = None,
-}
-
-#[stored(schemars::JsonSchema)]
-#[serde(tag = "kind")]
-pub enum RestoreSource {
-    Archive { archive: zirbana_backup::Archive, on: ComputeTarget },
-    Continuous { recovery: Recovery, machine: Id<{ Kind::Machine }> },
-}
-
-impl RestoreSource {
-    pub(crate) const fn archive(&self) -> Option<&zirbana_backup::Archive> { if let Self::Archive { archive, .. } = self { Some(archive) } else { None } }
-
-    pub(crate) fn target(&self) -> ComputeTarget {
-        match self {
-            Self::Archive { on, .. } => on.clone(),
-            Self::Continuous { machine, .. } => machine.clone().into(),
-        }
-    }
-
-    pub(crate) const fn machine(&self) -> Option<&Id<{ Kind::Machine }>> {
-        match self {
-            Self::Archive { on: ComputeTarget::Machine(machine), .. } | Self::Continuous { machine, .. } => Some(machine),
-            Self::Archive { on: ComputeTarget::Cluster(_), .. } => None,
-        }
-    }
 }
 
 #[stored(Copy, schemars::JsonSchema)]
@@ -274,17 +258,23 @@ pub enum DataChange {
     Postgres {
         restoration: docker::Restoration,
         source_system: u64,
-        reader: ArchiveReader,
+        major: u16,
         bytes: u64,
         required_bytes: u64,
         #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
         excluded: BTreeSet<ExcludedExtension>,
-        objects: Vec<ObjectDifference>,
+        objects: Vec<InventoryDifference>,
     },
     Recovery {
         restoration: docker::Restoration,
+        recovery: Recovery,
+    },
+    Server {
+        #[schemars(with = "Value")]
+        successor: Successor,
     },
     KeyValue {
+        restoration: container::Restoration,
         engine: Engine,
         volume: String,
         #[schemars(with = "Option<String>")]
@@ -301,6 +291,10 @@ pub enum DataChange {
         #[schemars(with = "Option<String>")]
         created: Option<Timestamp>,
     },
+    Disk {
+        volume: String,
+        directory: Uuid,
+    },
     Claim {
         cluster: Id<{ Kind::Cluster }>,
         claim: String,
@@ -308,11 +302,23 @@ pub enum DataChange {
     },
 }
 
-#[stored(schemars::JsonSchema)]
-pub struct ObjectDifference {
-    pub object: String,
-    pub archive: Value,
-    pub current: Value,
+impl DataChange {
+    pub(crate) const fn is_staged(&self) -> bool {
+        match self {
+            Self::Postgres { .. } | Self::Recovery { .. } | Self::Server { .. } | Self::KeyValue { .. } | Self::Disk { .. } | Self::Claim { .. } => true,
+            Self::Bucket { .. } | Self::Volume { .. } => false,
+        }
+    }
+
+    pub(crate) const fn restoration(&self) -> Option<&docker::Restoration> { if let Self::Postgres { restoration, .. } | Self::Recovery { restoration, .. } = self { Some(restoration) } else { None } }
+
+    pub(crate) const fn recovery(&self) -> Option<&Recovery> {
+        match self {
+            Self::Recovery { recovery, .. } => Some(recovery),
+            Self::Server { successor } => Some(successor.recovery()),
+            Self::Postgres { .. } | Self::KeyValue { .. } | Self::Bucket { .. } | Self::Volume { .. } | Self::Disk { .. } | Self::Claim { .. } => None,
+        }
+    }
 }
 
 #[stored(stage)]
@@ -324,47 +330,61 @@ pub enum RestoreStage {
     Exchanging { pause: Pause, writes: BTreeMap<usize, Write> },
     Resuming { pause: Pause, writes: BTreeMap<usize, Write>, withdrawn: Option<String> },
     Activating { owners: BTreeSet<Address>, completed: CompletedRestore },
-    Undoing { pause: Option<Pause>, reason: String },
+    Ending(CompletedRestore),
 }
 
 impl RecoveryStage for RestoreStage {
     const FIRST: Self = Self::Reserving;
 
-    fn phase(&self) -> RestorePhase {
-        match self {
-            Self::Reserving | Self::Loading { .. } => RestorePhase { .. },
-            Self::Pausing(_) | Self::Sealing(_) | Self::Exchanging { .. } => RestorePhase { has_paused: true, .. },
-            Self::Resuming { .. } | Self::Undoing { pause: Some(_), .. } => RestorePhase { has_paused: true, finishes_alone: true, .. },
-            Self::Activating { .. } | Self::Undoing { pause: None, .. } => RestorePhase { finishes_alone: true, .. },
-        }
-    }
-
     fn undo<E: Error>(self, cause: Cause<'_, E>) -> Undo<Self> {
+        let reason = || Some(cause.to_string());
         match (self, &cause) {
-            (Self::Reserving | Self::Loading { .. }, _) => Undo::Stage(Self::Undoing { pause: None, reason: cause.to_string() }),
-            (Self::Pausing(pause) | Self::Sealing(pause), _) => Undo::Stage(Self::Undoing { pause: Some(pause), reason: cause.to_string() }),
-            (Self::Resuming { pause, writes, withdrawn: Some(reason) }, Cause::Withdrawn(_)) =>
-                Undo::Stage(Self::Resuming { pause: Pause { writers: BTreeMap::new(), ..pause }, writes, withdrawn: Some(reason) }),
-            (Self::Exchanging { pause, writes } | Self::Resuming { pause, writes, withdrawn: None }, Cause::Withdrawn(_)) =>
-                Undo::Stage(Self::Resuming { pause, writes, withdrawn: Some(cause.to_string()) }),
-            (Self::Activating { completed, .. }, Cause::Withdrawn(_)) => {
-                let withdrawn = completed.withdrawn.or_else(|| Some(cause.to_string()));
-                Undo::Stage(Self::Activating { owners: BTreeSet::new(), completed: CompletedRestore { withdrawn, ..completed } })
-            }
-            (Self::Undoing { pause: Some(_), reason }, Cause::Withdrawn(_)) => Undo::Stage(Self::Undoing { pause: None, reason }),
-            (Self::Undoing { pause: None, .. }, Cause::Withdrawn(_)) => Undo::Nothing,
-            (Self::Exchanging { .. } | Self::Resuming { .. } | Self::Activating { .. } | Self::Undoing { .. }, Cause::Failed(_)) => Undo::Irreversible,
+            (Self::Reserving | Self::Loading { .. }, _) => Undo::Stage(Self::Ending(CompletedRestore { withdrawn: reason(), .. })),
+            (Self::Pausing(Pause { writers, .. }) | Self::Sealing(Pause { writers, .. }), _) =>
+                Undo::Stage(Self::Resuming { pause: Pause { writers, .. }, writes: BTreeMap::new(), withdrawn: reason() }),
+            (Self::Exchanging { .. } | Self::Resuming { .. } | Self::Activating { .. } | Self::Ending(_), Cause::Failed(_)) => Undo::Irreversible,
+            (Self::Exchanging { pause, writes } | Self::Resuming { pause, writes, withdrawn: None }, Cause::Withdrawn(_)) => Undo::Stage(Self::Resuming { pause, writes, withdrawn: reason() }),
+            (Self::Resuming { pause: Pause { deploys, .. }, writes, withdrawn }, Cause::Withdrawn(_)) => Undo::Stage(Self::Resuming { pause: Pause { deploys, .. }, writes, withdrawn }),
+            (Self::Ending(CompletedRestore { writes, withdrawn: Some(_), .. }), Cause::Withdrawn(_)) if writes.is_empty() => Undo::Nothing,
+            (Self::Activating { completed, .. } | Self::Ending(completed), Cause::Withdrawn(_)) =>
+                Undo::Stage(Self::Ending(CompletedRestore { withdrawn: completed.withdrawn.or_else(reason), ..completed })),
         }
     }
 }
 
 impl RestoreStage {
+    pub(crate) const fn written(&self) -> Option<&BTreeMap<usize, Write>> {
+        match self {
+            Self::Exchanging { writes, .. } | Self::Resuming { writes, .. } | Self::Activating { completed: CompletedRestore { writes, .. }, .. } | Self::Ending(CompletedRestore { writes, .. }) =>
+                Some(writes),
+            Self::Reserving | Self::Loading { .. } | Self::Pausing(_) | Self::Sealing(_) => None,
+        }
+    }
+
+    pub(crate) const fn has_paused(&self) -> bool {
+        match self {
+            Self::Pausing(_) | Self::Sealing(_) | Self::Exchanging { .. } | Self::Resuming { .. } => true,
+            Self::Reserving | Self::Loading { .. } | Self::Activating { .. } | Self::Ending(_) => false,
+        }
+    }
+
+    pub(crate) const fn finishes_alone(&self) -> bool {
+        match self {
+            Self::Resuming { .. } | Self::Activating { .. } | Self::Ending(_) => true,
+            Self::Reserving | Self::Loading { .. } | Self::Pausing(_) | Self::Sealing(_) | Self::Exchanging { .. } => false,
+        }
+    }
+
+    pub(super) fn exclusion(&self, environment: &Name) -> Option<String> {
+        let next = if self.finishes_alone() { "A controller finishes it. Without one, repeat" } else { "Repeat" };
+        self.has_paused().then(|| format!("{next} its `backup restore` command, apply its saved plan, or give it up. `backup restore {environment} --withdraw` says what that leaves"))
+    }
+
     #[expect(clippy::unused_self, reason = "the table of kinds asks every stage for its effect")]
     pub(super) fn effect(&self, _: &Address, request: &Request<Infrastructure>) -> Option<impl FnOnce(&mut Snapshot)> {
         let (restoration, completed) = (request.work_of::<Restoration>()?, request.outputs_of::<Restoration>()?);
-        let lost = completed.outcomes.iter().filter(|(_, outcome)| **outcome == RestoreOutcome::Lost).filter_map(|(&index, _)| restoration.entries.get(index));
-        let lost = lost.filter_map(|entry| Some((entry, entry.source.archive()?, entry.source.machine()?.clone())));
-        let lost = NEVec::try_from_vec(lost.collect::<Vec<_>>())?;
+        let lost = restoration.with(&completed.writes, RestoreOutcome::Lost);
+        let lost = NEVec::try_from_vec(lost.filter_map(|(_, entry)| Some((entry, entry.archive.as_ref()?, entry.machine()?.clone()))).collect::<Vec<_>>())?;
         Some(move |state: &mut Snapshot| {
             lost.into_iter().for_each(|(RestoredData { data, owners, .. }, archive, machine)| {
                 let awaited = AwaitedArchive { reservation: request.id, store: restoration.store.clone(), source: AwaitedSource::Archive(archive.clone()), owners: owners.clone() };
@@ -383,8 +403,18 @@ pub struct Pause {
 #[stored]
 pub enum Write {
     Begun,
-    Completed(Option<Box<docker::Restoration<docker::Installed>>>),
-    Unreached,
+    Completed(Option<Proof>),
+    Unreached(Option<Proof>),
+}
+
+impl Write {
+    pub(crate) const fn proof(&self) -> Option<&Proof> { if let Self::Completed(proof) | Self::Unreached(proof) = self { proof.as_ref() } else { None } }
+}
+
+#[stored(derive_more::From, strum::EnumTryAs)]
+pub enum Proof {
+    Copy(Box<RestoredCopy>),
+    Server(Box<RecoveredServer>),
 }
 
 #[stored(Default)]
@@ -397,21 +427,13 @@ pub struct PausedWriters {
 
 #[stored]
 pub struct PausedService {
-    pub control: Option<ControlMode> = None,
-    pub enabled: bool = false,
+    pub resuming: Vec<Control>,
     pub owner: Address,
-}
-
-#[stored(Copy)]
-pub enum ControlMode {
-    Activation,
-    Service,
 }
 
 #[stored(Default)]
 pub struct CompletedRestore {
-    pub outcomes: BTreeMap<usize, RestoreOutcome> = BTreeMap::new(),
-    pub databases: BTreeMap<usize, docker::Restoration<docker::Installed>> = BTreeMap::new(),
+    pub writes: BTreeMap<usize, Write> = BTreeMap::new(),
     pub unrelayed: BTreeSet<Database> = BTreeSet::new(),
     pub withdrawn: Option<String> = None,
 }
@@ -424,7 +446,7 @@ pub enum RestoreOutcome {
     Undone,
     #[display("was partly overwritten, and its programs stay stopped until it is restored again")]
     Lost,
-    #[display("was being exchanged, and ends with the contents its server has then")]
+    #[display("was being exchanged, and ends whole, with its former contents or the restored ones")]
     Undecided,
     #[display("is on a lost machine, which the restore could not reach")]
     Unreached,
@@ -439,6 +461,6 @@ pub struct FormerData {
 
 zirbana::Rewrite! {
     Infrastructure:
-    ArchiveReader, BucketRestore, Capacity, Discarded, Engine, ExcludedExtension, Recovery, Subject, Withheld<Store>,
-    docker::Cleared, docker::Restoration, docker::Restoration<docker::Installed>, zirbana_backup::Archive,
+    Archive, BucketRestore, Capacity, Control, Discarded, Engine, ExcludedExtension, InventoryDifference, RecoveredServer, Recovery, RestoredCopy, Subject, Successor,
+    Withheld<Store>, docker::Cleared, docker::Restoration, container::Restoration,
 }

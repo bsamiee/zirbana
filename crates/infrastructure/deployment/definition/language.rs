@@ -17,11 +17,10 @@ use zirbana_filesystem::locks::{Access, Lock, LockFile};
 use zirbana_terminal::console::Console;
 use zirbana_terminal::process::{self, CommandError, ExitStatus, line};
 
-use self::{csharp::CSharp, python::Python, rust::Rust, typescript::TypeScript};
 use super::starter::Starter;
 use super::{EvaluationError, unread};
 use crate::host::Host;
-use crate::{DeploymentError, FailureClass};
+use crate::{DeploymentError, FailureClass, during};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -49,18 +48,18 @@ impl fmt::Display for Language {
 }
 
 impl Language {
-    pub(super) const fn runtime(self) -> &'static dyn Runtime {
+    pub(super) const fn runtime(self) -> &'static Runtime {
         match self {
-            Self::TypeScript => &TypeScript,
-            Self::Python => &Python,
-            Self::CSharp => &CSharp,
-            Self::Rust => &Rust,
+            Self::TypeScript => &typescript::RUNTIME,
+            Self::Python => &python::RUNTIME,
+            Self::CSharp => &csharp::RUNTIME,
+            Self::Rust => &rust::RUNTIME,
         }
     }
 
-    pub fn file(self) -> &'static str { self.runtime().file() }
+    pub const fn file(self) -> &'static str { self.runtime().file }
 
-    pub(crate) fn sdk_variable(self) -> &'static str { self.runtime().sdk_variable() }
+    pub(crate) const fn sdk_variable(self) -> &'static str { self.runtime().sdk_variable }
 
     // --- [STARTERS]
 
@@ -69,18 +68,14 @@ impl Language {
             Content::Application(Application { ecosystem: Ecosystem::Python { .. }, .. }) => Self::Python,
             Content::Application(Application { ecosystem: Ecosystem::Dotnet { .. }, .. }) => Self::CSharp,
             Content::Application(Application { ecosystem: Ecosystem::Rust { .. }, .. }) => Self::Rust,
-            Content::Application(Application { ecosystem: Ecosystem::Node { .. }, .. }) | Content::Dockerfile(_) | Content::Files { .. } => Self::TypeScript,
+            Content::Application(Application { ecosystem: Ecosystem::Node { .. }, .. }) | Content::Dockerfile(_) | Content::Files(_) => Self::TypeScript,
         }
     }
-
-    pub(super) fn starter(self, starter: &Starter, folder: &Path) -> String { self.runtime().starter(starter, folder) }
-
-    pub(super) fn exclude(self, folder: &Path) -> io::Result<BTreeSet<PathBuf>> { self.runtime().exclude(folder) }
 
     // --- [PROJECTS]
 
     pub async fn project_at(directory: &Path) -> Result<(PathBuf, Option<Self>), DeploymentError> {
-        let directory = fs_err::tokio::canonicalize(directory).await.map_err(|source| DeploymentError::from(source).during("resolve the project directory"))?;
+        let directory = fs_err::tokio::canonicalize(directory).await.map_err(during("resolve the project directory"))?;
         for folder in directory.ancestors() {
             if let Some(language) = Self::in_folder(folder).await? {
                 return Ok((folder.to_owned(), Some(language)));
@@ -103,26 +98,17 @@ impl Language {
 
 // --- [RUNTIMES]
 
-pub(super) trait Runtime: Sync {
-    fn file(&self) -> &'static str;
-
-    fn program(&self) -> &'static str;
-
-    fn sdk_variable(&self) -> &'static str;
-
-    fn evaluator(&self, output: &Path) -> Command;
-
-    fn starter(&self, starter: &Starter, folder: &Path) -> String;
-
-    fn exclude(&self, _: &Path) -> io::Result<BTreeSet<PathBuf>> { Ok(BTreeSet::new()) }
-
-    fn installer(&self, project: &Path) -> Result<Option<Installer>, DeploymentError>;
-
-    fn install_state(&self, _: &Host) -> Vec<PathBuf> { Vec::new() }
-
-    fn install_locks(&self, _: &Host) -> Vec<PathBuf> { Vec::new() }
-
-    fn build_lock(&self, _: &Path) -> Option<PathBuf> { None }
+pub(super) struct Runtime {
+    file: &'static str,
+    pub(super) program: &'static str,
+    sdk_variable: &'static str,
+    pub(super) evaluator: fn(&Path) -> Command,
+    pub(super) starter: fn(&Starter, &Path) -> String,
+    pub(super) exclude: fn(&Path) -> io::Result<BTreeSet<PathBuf>> = |_| Ok(BTreeSet::new()),
+    installer: fn(&Path) -> Result<Option<Installer>, DeploymentError>,
+    pub(super) install_state: fn(&Host) -> Vec<PathBuf> = |_| Vec::new(),
+    install_locks: fn(&Host) -> Vec<PathBuf> = |_| Vec::new(),
+    build_lock: fn(&Path) -> Option<PathBuf> = |_| None,
 }
 
 pub(super) struct Installer {
@@ -130,18 +116,18 @@ pub(super) struct Installer {
     programs: Option<PathBuf> = None,
 }
 
-impl dyn Runtime {
+impl Runtime {
     pub(super) async fn ready(&self, host: &Host) -> Result<Option<Lock>, DeploymentError> {
-        for path in self.install_locks(host) {
+        for path in (self.install_locks)(host) {
             let install = LockFile::existing(&path);
             if install.is_locked()? {
-                tracing::info!(definition = self.file(), lock = %path.display(), "an install is changing the packages of the definition, so its evaluation waits");
+                tracing::info!(definition = self.file, lock = %path.display(), "an install is changing the packages of the definition, so its evaluation waits");
             }
-            existing(install.lock_async(Access::Shared).await).map_err(|source| DeploymentError::from(source).during("wait for the install of the definition's packages"))?;
+            existing(install.lock_async(Access::Shared).await).map_err(during("wait for the install of the definition's packages"))?;
         }
-        let Some(output) = self.build_lock(&host.root) else { return Ok(None) };
+        let Some(output) = (self.build_lock)(&host.root) else { return Ok(None) };
         let building = LockFile::existing(output).lock_async(Access::Exclusive).await;
-        existing(building).map_err(|source| DeploymentError::from(source).during("wait for another evaluation of the definition"))
+        existing(building).map_err(during("wait for another evaluation of the definition"))
     }
 }
 
@@ -155,23 +141,23 @@ pub(super) fn repository_folders(project: &Path) -> Vec<&Path> {
 
 pub(crate) async fn install(host: Host, withheld: &[&str]) -> Result<Host, DeploymentError> {
     let (runtime, project) = (Language::detect(&host.root).await?.runtime(), host.root.clone());
-    let installer = spawn_blocking(move || runtime.installer(&project)).await.map_err(io::Error::from)??;
+    let installer = spawn_blocking(move || (runtime.installer)(&project)).await.map_err(io::Error::from)??;
     let Some(Installer { mut command, programs }) = installer else {
-        tracing::warn!(definition = runtime.file(), "no definition lockfile in the commit, using installed packages");
+        tracing::warn!(definition = runtime.file, "no definition lockfile in the commit, using installed packages");
         return Ok(host);
     };
     let path = env::join_paths(iter::chain(programs, env::split_paths(&host.path)));
-    let path = path.map_err(|source| DeploymentError::foreign(FailureClass::Refused, source).during("add the installed packages to PATH"))?;
+    let path = path.map_err(|source| DeploymentError::reported(FailureClass::Refused, source).during("add the installed packages to PATH"))?;
     let words = line(iter::chain([command.as_std().get_program()], command.as_std().get_args()));
     withheld.iter().for_each(|variable| {
         command.env_remove(variable);
     });
     command.current_dir(&host.root).env("PATH", &host.path);
-    let ended = process::run(command, Some(Console::new(stderr(), stderr())), Duration::ZERO, pending::<!>()).await.map_err(|source| DeploymentError::foreign(FailureClass::Unavailable, source));
+    let ended = process::run(command, Some(Console::new(stderr(), stderr())), Duration::ZERO, pending::<!>()).await.map_err(|source| DeploymentError::reported(FailureClass::Unavailable, source));
     let installed = ended.and_then(|Ok(status)| match status {
         ExitStatus::Exited(0) => Ok(()),
-        ExitStatus::Exited(_) | ExitStatus::Signalled(_) => Err(DeploymentError::foreign(FailureClass::Refused, CommandError { command: words, status, diagnostic: String::new() })),
+        ExitStatus::Exited(_) | ExitStatus::Signalled(_) => Err(DeploymentError::reported(FailureClass::Refused, CommandError { command: words, status, diagnostic: String::new() })),
     });
-    installed.map_err(|error| error.during("install the packages of the definition"))?;
+    installed.map_err(during("install the packages of the definition"))?;
     Ok(Host { path, ..host })
 }

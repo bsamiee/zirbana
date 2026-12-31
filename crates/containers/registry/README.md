@@ -53,7 +53,7 @@ Signatures, attestations and SBOMs of cosign 2 stand under the tags `sha256-<dig
 
 ## [03]-[SIGN_IN]
 
-`AuthConfig::user` reads `DOCKER_AUTH_CONFIG` and the file that `docker login` writes. Registries on `localhost` or a loopback address are reached over HTTP, and all others over HTTPS. State one that differs by the host its images name:
+`Client::default` has no login and reads what is public. `AuthConfig::user` reads `DOCKER_AUTH_CONFIG` and the file that `docker login` writes. Registries on `localhost` or a loopback address are reached over HTTP, and all others over HTTPS. State one that differs by the host its images name:
 
 ```rust
 use std::collections::BTreeMap;
@@ -68,15 +68,17 @@ fn connect(home: &Path) -> Result<Client, InvalidHost> {
 }
 ```
 
-`Connection::Http` sends the login unencrypted. `Connection::Authority` takes the PEM certificates of the authority that signed the registry's own. It trusts them for that registry and its token service alone, beside the authorities of the system.
+`Client::connections` holds them for others who have to reach the same registries, such as the [Docker of a machine](../docker/README.md#072-registries). `Connection::Http` sends the login unencrypted. `docker login` refuses a registry over HTTP that `daemon.json` does not list under `insecure-registries`, so add its login to `config.json` by hand: `{ "auths": { "registry.internal:5000": { "auth": "<base64 of user:password>" } } }`.
 
-Reads start without a login. The client looks one up when the registry refuses or limits a read (401, 403 and 429), or asks for one before a write or deletion:
+`Connection::Authority` takes the PEM certificates of the authority that signed the registry's own. It trusts them for that registry and its token service alone, beside the authorities of the system.
+
+Requests start without a login. The client looks one up when the registry refuses or limits a request (401, 403 and 429):
 1. Nobody has signed in, and the request goes out as it is
-2. Where the registry names a token service, that one gives a token without a login. Writes go on with the login when there is one
+2. Where the registry names a token service, that one gives a token without a login
 3. When this is refused as well, the login signs in
 4. When the login is refused, the client looks it up again and signs in with another one
 
-Tokens that have ended are renewed for the same login first, so a transfer outlasts both. Reading needs the right to pull, writing to push and pull. Many token services stand at another address. Only a registry over HTTP may name one over HTTP. From an encrypted registry, that is the error `RegistryError::UnencryptedTokenService`.
+Later requests to that repository go on with what the last one needed. Tokens that have ended or allow too little are renewed for the same login first, so a transfer outlasts both. Reading needs the right to pull, writing to push and pull. Many token services stand at another address. Only a registry over HTTP may name one over HTTP. From an encrypted registry, that is the error `RegistryError::UnencryptedTokenService`.
 
 `Host` reads a name or an IP address with an optional port, such as `images.acme.test`, `192.0.2.7:5000`, `::1` and `[::1]:5000`. Image names in text cannot hold an IPv6 address, as their grammar has no brackets. For a registry at one, build the reference from its parts: `Reference::with_tag("[::1]:5000".to_owned(), "acme/shop".to_owned(), "1.4.0".to_owned())`.
 
@@ -118,7 +120,7 @@ async fn issue(host: &Host) -> Result<String, CredentialError> {
 fn connect() -> Client { Client::new(Issued) }
 ```
 
-`Credential` has no `Serialize`, so a report or log cannot contain a login by accident. `Client::login` tells which login an image needs, for a program that pulls it by itself, as [`zirbana-docker`](../docker/README.md) does.
+`Credential` has no `Serialize`, so a report or log cannot contain a login by accident. `Client::login` tells which login an image needs, for a program that pulls it by itself, such as a cluster.
 
 ## [04]-[REMOVE]
 
@@ -194,14 +196,36 @@ async fn publish(client: &Client, reference: &Reference, program: PathBuf) -> Re
 
 Registries can hide a repository behind a 404, so `None` from `find` does not prove that a private image is absent.
 
-## [07]-[LIMITS]
+## [07]-[MIRRORS_AND_COPIES]
+
+What a digest names is read from the registry of the image first. When that fails, the client asks a mirror of the registry and then a repository with copies. When these fail too, you get the error of the registry.
+
+- `Client::with_copies` names a repository of your own that may hold copies of images, each under its digest. It is asked after any failure
+- `Client::with_mirrors` names a mirror of your own for any registry, such as a pull-through cache. `mirror.gcr.io` is the one of Docker Hub
+- Mirrors learn the name of the image, so they are asked only when the registry limits its requests or cannot answer
+- When the registry refuses the login or lacks the image, that answer counts
+- Tags, lists of artifacts and removals come from the registry alone
+
+`Client::pull` takes an engine that pulls by itself through the same places, each with its login, as [`zirbana-docker`](../docker/README.md) does. It asks what kind each failure is:
+
+```rust
+use oci_spec::distribution::Reference;
+use zirbana_registry::{Client, Credential, PinnedImage, RegistryError};
+
+async fn preload(client: &Client, image: &PinnedImage) -> Result<(), RegistryError> {
+    client.pull(image, RegistryError::kind, |place, login| copy_to_edge(place.reference, login)).await
+}
+
+async fn copy_to_edge(image: Reference, login: Option<Credential>) -> Result<(), RegistryError> {
+    println!("pulling {image} {}", if login.is_some() { "with its login" } else { "without a login" });
+    Ok(())
+}
+```
+
+## [08]-[LIMITS]
 
 - Requests that were interrupted or came too often are repeated up to 3 times within some seconds, or after the pause the registry asks for
 - When it asks for more than a minute, the call ends with that error
-- Manifests and blobs on Docker Hub come by digest from `mirror.gcr.io` when Docker Hub is unavailable or limits requests
-- `Client::with_mirrors` names a mirror of your own for any registry, such as a pull-through cache
-- `Client::with_copies` names a repository with copies of the images you list by digest. It is asked for these when their own registry fails
-- `Docker` with this client pulls from mirrors and copies too, with their login
 - Reads end after 2 minutes without an answer, and each part of an upload after 10
 - Each registry gets up to 16 requests and 4 uploads at once. Layers go in parts of 4 MiB
 - Docker credential lookup times out after 2 minutes. Blocking helpers can keep running after timeout or cancellation

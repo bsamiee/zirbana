@@ -1,4 +1,4 @@
-use core::{cmp::Reverse, error::Error, fmt, ops::RangeInclusive, time::Duration};
+use core::{borrow::Borrow, cmp::Reverse, error::Error, fmt, ops::RangeInclusive, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 
@@ -8,7 +8,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 
-use super::{Lsn, Member, MemberName, Position, Quorum, Role, SWITCHOVER, Standby};
+use super::{Lsn, Member, MemberName, Position, Quorum, Role, SWITCHOVER, Standby, control_file, recorded_position};
 use crate::errors::PostgresError;
 use crate::installation::ADMINISTRATOR;
 use crate::server::{execute, milliseconds, poll};
@@ -45,27 +45,17 @@ impl LastPosition {
     pub const fn observed(position: Position, at: Timestamp) -> Self { Self { position, observed: Some(at) } }
 
     pub fn of_shutdown(control_data: &str) -> Result<Self, PostgresError> {
-        let facts = control_data.lines().filter_map(|line| line.split_once(':')).map(|(name, value)| (name, value.trim())).collect::<BTreeMap<_, _>>();
-        let fact = |name: &str| facts.get(name).copied().unwrap_or_default();
+        let facts = control_file(control_data);
         let refused = |reason: fmt::Arguments<'_>| PostgresError::refused("control file", reason);
-        let state = fact("Database cluster state");
+        let state = facts.get("Database cluster state").copied().unwrap_or_default();
         (state == "shut down").ok_or_else(|| refused(format_args!("is that of a server whose state is `{state}`. Only one that was `shut down` has sent all its WAL")))?;
-        let position = ["Database system identifier", "Latest checkpoint's TimeLineID", "Latest checkpoint location"].map(fact).join("-");
-        position.parse().map(|position| Self { position, observed: None }).map_err(|invalid| refused(format_args!("has no checkpoint: {invalid}")))
+        let position = recorded_position(&facts, "Latest checkpoint's TimeLineID", "Latest checkpoint location");
+        position.map(|position| Self { position, observed: None }).map_err(|invalid| refused(format_args!("has no checkpoint: {invalid}")))
     }
 
-    pub fn heard_by(member: &Member) -> Option<Self> {
-        match &member.role {
-            Role::Writer { .. } => Some(Self::observed(member.position, member.time)),
-            Role::Standby(Standby { writer, saved, .. }) => {
-                let received = writer.map(|writer| Self::observed(Position { lsn: writer.lsn, ..member.position }, writer.time));
-                Self::latest(chain!(received, *saved))
-            }
-        }
-    }
-
-    pub fn latest(positions: impl IntoIterator<Item = Self>) -> Option<Self> {
-        positions.into_iter().max_by_key(|&Self { position: Position { timeline, lsn, .. }, observed }| (timeline, observed.is_none(), lsn, observed))
+    pub fn latest(positions: impl IntoIterator<Item: Borrow<Self>>) -> Option<Self> {
+        let positions = positions.into_iter().map(|position| *position.borrow());
+        positions.max_by_key(|&Self { position: Position { timeline, lsn, .. }, observed }| (timeline, observed.is_none(), lsn, observed))
     }
 
     pub const fn position(&self) -> Position { self.position }
@@ -80,26 +70,6 @@ impl LastPosition {
             (None, bytes) => Loss::Exactly { bytes, until },
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Contact {
-    pub time: Timestamp,
-    pub is_streaming: bool,
-    pub heard_at: Option<Timestamp>,
-}
-
-impl Contact {
-    pub fn silence(&self) -> Option<Duration> {
-        let since = |heard| Duration::try_from(self.time.duration_since(heard)).unwrap_or_default();
-        if self.is_streaming { Some(Duration::ZERO) } else { self.heard_at.map(since) }
-    }
-}
-
-impl Sample for Contact {
-    const QUERY: &'static str = "SELECT jsonb_build_object('time', statement_timestamp(), 'is_streaming', EXISTS (SELECT FROM pg_stat_wal_receiver
-            WHERE status = 'streaming' AND last_msg_receipt_time > statement_timestamp() - 2 * current_setting('wal_receiver_timeout')::interval),
-        'heard_at', (pg_stat_file('last_position.json', true)).modification)";
 }
 
 // --- [LOSS]
@@ -144,7 +114,7 @@ pub struct Election {
     position: Position,
     former: MemberName,
     last: LastPosition,
-    ineligible: BTreeMap<MemberName, Ineligible>,
+    ineligible: BTreeMap<MemberName, Objection>,
 }
 
 impl Election {
@@ -171,7 +141,7 @@ impl Election {
 
     pub const fn loss(&self) -> Loss { self.last.loss(self.position.lsn) }
 
-    pub const fn ineligible(&self) -> &BTreeMap<MemberName, Ineligible> { &self.ineligible }
+    pub const fn ineligible(&self) -> &BTreeMap<MemberName, Objection> { &self.ineligible }
 }
 
 impl Former<'_> {
@@ -215,8 +185,7 @@ impl Former<'_> {
         let fork = |from: u32| relatives.values().find_map(|member| member.fork(from, timeline)).or_else(|| self.ancestors.get(&from).copied());
         let end = |member: &Member| {
             let Position { timeline: own, lsn, .. } = member.position;
-            let leads_to_it = own == timeline || own < timeline && fork(own).is_some_and(|fork| lsn <= fork);
-            leads_to_it.then_some(lsn).or_else(|| member.ancestors.get(&timeline).copied())
+            member.end_of(timeline).or_else(|| (own < timeline && fork(own).is_some_and(|fork| lsn <= fork)).then_some(lsn))
         };
         let furthest = relatives.values().filter_map(|member| end(member)).max();
         let known = furthest.map_or(last.lsn, |lsn| lsn.max(last.lsn));
@@ -224,23 +193,23 @@ impl Former<'_> {
             Some(lsn) => LastPosition { position: Position { lsn, ..last }, observed: None },
             None => LastPosition { position: Position { lsn: known, ..last }, ..self.last },
         };
-        let judge = |member: &Member| -> Result<Position, Ineligible> {
-            (member.position.system == system).ok_or(Ineligible::System(member.position.system))?;
-            let Role::Standby(Standby { is_paused, .. }) = member.role else { return Err(Ineligible::Writing) };
-            (!is_paused).ok_or(Ineligible::Paused)?;
-            member.is_settled(timeline).ok_or(Ineligible::Unsettled)?;
-            let held = end(member).ok_or(Ineligible::Timeline(member.position.timeline))?;
+        let judge = |member: &Member| -> Result<Position, Objection> {
+            (member.position.system == system).ok_or(Objection::Foreign(member.position.system))?;
+            let Role::Standby(Standby { is_paused, .. }) = member.role else { return Err(Objection::Writing) };
+            (!is_paused).ok_or(Objection::Paused)?;
+            member.is_settled(timeline).ok_or(Objection::Replaying)?;
+            let held = end(member).ok_or(Objection::Timeline(member.position.timeline))?;
             let loss = written.loss(held);
-            loss.is_within(limit).ok_or(Ineligible::Loss(loss)).map(|()| member.position)
+            loss.is_within(limit).ok_or(Objection::Loss(loss)).map(|()| member.position)
         };
         let (eligible, refused) = answers.iter().filter(|(name, _)| *name != former).partition_map::<Vec<_>, BTreeMap<_, _>, _, _, _>(|(name, answer)| {
-            match answer.as_ref().map_err(|failure| Ineligible::Silent(Report::new(failure).to_string())).and_then(judge) {
+            match answer.as_ref().map_err(|failure| Objection::Silent(Report::new(failure).to_string())).and_then(judge) {
                 Ok(position) => Either::Left((name, position)),
                 Err(reason) => Either::Right((name.clone(), reason)),
             }
         });
         let voters = self.quorum.into_iter().flat_map(|quorum| quorum.policy().voters());
-        let unasked = voters.filter(|name| *name != former && !answers.contains_key(*name)).map(|name| (name.clone(), Ineligible::Unasked));
+        let unasked = voters.filter(|name| *name != former && !answers.contains_key(*name)).map(|name| (name.clone(), Objection::Unasked));
         let ineligible = chain!(refused, unasked).collect();
         let elected = match promoted {
             Some((name, position)) => {
@@ -259,30 +228,32 @@ impl Former<'_> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
 #[serde(rename_all = "camelCase")]
-pub enum Ineligible {
+pub enum Objection {
     #[display("was not asked")]
     Unasked,
     #[display("did not answer: {_0}")]
     Silent(String),
     #[display("belongs to another cluster, with the system identifier {_0}")]
-    System(u64),
+    Foreign(u64),
     #[display("holds WAL of timeline {_0} that is no part of what the former writer had")]
     Timeline(u32),
     #[display("still writes on a former timeline")]
     Writing,
     #[display("has paused its replay")]
     Paused,
-    #[display("still reads the WAL it holds")]
-    Unsettled,
+    #[display("still replays the WAL it holds")]
+    Replaying,
+    #[display("is held by another writer or an election")]
+    Held,
     #[display("would lose {_0}")]
     Loss(Loss),
 }
 
-impl Ineligible {
+impl Objection {
     pub const fn is_transient(&self) -> bool {
         match self {
-            Self::Unasked | Self::Silent(_) | Self::Paused | Self::Unsettled => true,
-            Self::System(_) | Self::Timeline(_) | Self::Writing | Self::Loss(_) => false,
+            Self::Unasked | Self::Silent(_) | Self::Paused | Self::Replaying | Self::Held => true,
+            Self::Foreign(_) | Self::Timeline(_) | Self::Writing | Self::Loss(_) => false,
         }
     }
 }
@@ -298,7 +269,7 @@ pub enum ElectionError {
     #[error("{member} was promoted already and has lost {loss}, which is more than allowed")]
     Promoted { member: MemberName, loss: Loss },
     #[error("no member can take over: {}", _0.iter().format_with(", ", |(name, reason), out| out(&format_args!("{name} {reason}"))))]
-    NoCandidate(BTreeMap<MemberName, Ineligible>),
+    NoCandidate(BTreeMap<MemberName, Objection>),
     #[error("{member} was elected at {elected} and stands at {found} now. Elect again")]
     Outdated { member: MemberName, elected: Position, found: Position },
 }
@@ -307,7 +278,7 @@ impl ElectionError {
     pub fn is_transient(&self) -> bool {
         match self {
             Self::Held(_) | Self::Outdated { .. } | Self::Superseded { .. } => true,
-            Self::NoCandidate(members) => members.values().any(Ineligible::is_transient),
+            Self::NoCandidate(members) => members.values().any(Objection::is_transient),
             Self::Writing(_) | Self::Promoted { .. } => false,
         }
     }
@@ -318,7 +289,6 @@ impl ElectionError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Promotion {
     pub member: MemberName,
-    pub former: MemberName,
     pub end: Position,
     pub position: Position,
     pub loss: Loss,
@@ -379,7 +349,7 @@ impl Election {
         let position = promoted.position;
         let end = promoted.fork_of(elected.timeline).map(|lsn| Position { lsn, ..elected });
         let end = end.ok_or_else(|| refused(format_args!("writes on timeline {}, which does not begin where that of {elected} ends. Start it as a standby and elect again", position.timeline)))?;
-        Ok(Promotion { member, former, end, position, loss: last.loss(held.unwrap_or(end.lsn)) })
+        Ok(Promotion { member, end, position, loss: last.loss(held.unwrap_or(end.lsn)) })
     }
 }
 

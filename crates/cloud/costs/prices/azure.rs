@@ -11,7 +11,7 @@ use zirbana_accounts::{
     http::{self, pages},
 };
 
-use super::{Measure, Price, PriceList, Product, Query, Tier, lists::day};
+use super::{Measure, PriceList, Product, Query, Tier, UnitPrice, lists::day};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -92,16 +92,11 @@ impl PriceList for azure::Client {
 fn product(tiers: &[Meter]) -> Option<Product> {
     let Meter { product_name, sku_name, sku_id, name, id, arm_sku_name, region, .. } = tiers.first()?;
     let attributes = [("productName", product_name), ("skuName", sku_name), ("meterName", name), ("armSkuName", arm_sku_name)];
-    let tiers = tiers.iter().map(|Meter { tier_minimum_units: from, retail_price: amount, currency_code, unit_of_measure, .. }| Tier {
-        from: *from,
-        amount: *amount,
-        currency: currency_code.clone(),
-        unit: unit_of_measure.clone(),
-        monthly_cap: None,
-    });
+    let rows = tiers.iter().map(|tier| (Tier { from: tier.tier_minimum_units, amount: tier.retail_price, .. }, tier.currency_code.as_str(), tier.unit_of_measure.as_str()));
     Some(Product {
+        name: format!("{product_name} / {sku_name} / {name} ({sku_id}, meter {id})"),
         attributes: attributes.map(|(name, value)| (name.to_owned(), value.clone())).into(),
         regions: (!matches!(region.as_str(), "" | "Global")).then(|| [region.clone()].into()),
-        price: Price::listed(format!("{product_name} / {sku_name} / {name} ({sku_id}, meter {id})"), Measure::Gibibyte, tiers),
+        unit_price: UnitPrice::listed(Measure::Gibibyte, rows),
     })
 }

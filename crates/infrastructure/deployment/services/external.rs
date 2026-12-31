@@ -1,7 +1,6 @@
-use core::{net::IpAddr, num::NonZero, time::Duration};
+use core::{mem, net::IpAddr, num::NonZero, time::Duration};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
 
 use futures::future::OptionFuture;
 use secrecy::{ExposeSecret, SecretString};
@@ -12,28 +11,28 @@ use zirbana::errors::{Refusal, Site};
 use zirbana::names::Key;
 use zirbana::overrides::{ExternalEndpoint, SchemaAuthority};
 use zirbana::program::Destination;
-use zirbana::reference::{Address, Segment};
+use zirbana::reference::{Address, Origin, Segment};
 use zirbana::resource::Request;
 use zirbana::resource::connection::Property;
-use zirbana::resource::postgres::Postgres;
+use zirbana::resource::postgres::{Limits, Postgres};
 use zirbana::values::{Supplier, View};
 use zirbana_docker::ProjectClient;
 use zirbana_placement::catalog::postgres_image;
 use zirbana_placement::postgres::installation;
+use zirbana_placement::services::{DatabaseShare, Share, ShareKind};
 use zirbana_postgres::connection::Tls;
-use zirbana_postgres::docker::{self, EndpointPlan, EndpointSpec, Evaluation};
-use zirbana_postgres::schema::Declaration;
+use zirbana_postgres::databases::{Acquisition, Contents, DatabasePlan, Prepared, UndeclaredSettings};
+use zirbana_postgres::installation::RoleNames;
 use zirbana_postgres::schema::catalog::Compatibility;
-use zirbana_postgres::{Connection, Hosting, PostgresError};
-use zirbana_provisioning::desired::{Desired, ObservedState};
+use zirbana_postgres::schema::execution::Review;
+use zirbana_postgres::{Connection, DatabaseSpec, Hosting, PostgresError, ServerSpec};
+use zirbana_provisioning::desired::Desired;
 use zirbana_provisioning::graph::Action;
 use zirbana_registry::PinnedImage;
-use zirbana_valkey::{Server, ValkeyError};
+use zirbana_valkey::{Login, Server, ValkeyError};
 
-use super::postgres::schemas::{DeclaredSchema, SchemaInput, SchemaInputs, applied, former, needed};
-use super::postgres::{RESERVED_SCHEMAS, attributed, requested_extensions, server, unfit_version, written};
-use crate::DeploymentError;
-use crate::changes::comparison::Field;
+use super::postgres::schemas::{DeclaredSchema, SchemaInput, SchemaInputs};
+use super::postgres::{DatabaseRequest, attributed, server, unfit_version};
 use crate::changes::observation::ResourceObservation;
 use crate::containers::pinned;
 use crate::definition::values::Suppliers;
@@ -41,8 +40,9 @@ use crate::errors::refused;
 use crate::host::progress::{Account, Current, External, Progress};
 use crate::operator::Context;
 use crate::state::Snapshot;
-use crate::state::work::databases::{DeclaredDatabase, Endpoint, EndpointConnection};
+use crate::state::work::databases::{Endpoint, EndpointConnection};
 use crate::state::work::{Infrastructure, observed};
+use crate::{DeploymentError, during};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -64,11 +64,11 @@ pub(crate) struct ExternalRequest<'run> {
 }
 
 impl<'run> ExternalRequest<'run> {
-    pub(crate) fn declared(view: View<'run>) -> impl Iterator<Item = Self> {
+    pub(crate) fn declared(view: &View<'run>) -> impl Iterator<Item = Self> {
         view.apps().flat_map(move |app| {
             app.resources.iter().filter(|(_, request)| !matches!(request, Request::Process(_))).filter_map(move |(key, request)| {
                 let (at, endpoint) = view.endpoint(app, key)?;
-                Some(Self { address: app.address(key)?, view, app, key, request, endpoint, at })
+                Some(Self { address: app.address(key)?, view: view.clone(), app, key, request, endpoint, at })
             })
         })
     }
@@ -79,7 +79,17 @@ impl<'run> ExternalRequest<'run> {
 
     pub(crate) fn schema(&self) -> Option<DeclaredSchema<'run>> {
         let structure = Cow::Owned(self.app.structure(self.reconciled()?)?);
-        Some(DeclaredSchema { owner: self.address.clone(), instance: None, database: self.key.as_ref(), structure, image: self.image() })
+        Some(DeclaredSchema { owner: self.address.clone(), database: self.key.as_ref(), structure, image: self.image() })
+    }
+
+    fn database(&self) -> Option<DatabaseShare> {
+        let ordered = DatabaseShare::ordered(self.app, self.reconciled()?);
+        Some(DatabaseShare { max_staleness: None, limits: Limits { .. }, ..ordered })
+    }
+
+    fn share(&self, database: &str) -> Option<Share> {
+        let kind = ShareKind::Database(self.database()?);
+        Some(Share { owner: self.address.clone(), native_name: database.to_owned(), origin: Origin::Create, kind, replicas: 0 })
     }
 
     fn image(&self) -> Result<PinnedImage, DeploymentError> {
@@ -101,18 +111,10 @@ impl<'run> ExternalRequest<'run> {
         })
     }
 
-    // --- [CHANGES]
-
     pub(crate) fn change(&self, shown: Option<&External>, schemas: &SchemaInputs) -> Desired<Infrastructure> {
         let ExternalEndpoint { owner, account, .. } = self.endpoint;
-        let declared = self.reconciled().map(|database| DeclaredDatabase {
-            extensions: database.extensions.clone(),
-            settings: database.settings.clone(),
-            structure: self.app.structure(database),
-            schema: schemas.at_endpoint(&self.address).map(SchemaInput::digest),
-        });
         let connection = shown.map(|External { endpoint, login, .. }| EndpointConnection { endpoint: endpoint.clone(), login: login.clone() });
-        let work = Endpoint { connection, owner: owner.clone(), account: account.clone(), declared };
+        let work = Endpoint { connection, owner: owner.clone(), account: account.clone(), declared: self.database(), schema: schemas.get(&self.address).map(SchemaInput::digest) };
         Desired { work: work.into(), ..Desired::<Infrastructure>::step(self.address.clone(), Action::Check) }.needing(self.producers())
     }
 
@@ -122,7 +124,7 @@ impl<'run> ExternalRequest<'run> {
         let producers = inputs.flat_map(|input| input.content.fields()).filter_map(|field| match field.supplier {
             Supplier::Connection { app, key, .. } => app.address(key),
             Supplier::Process(address) | Supplier::Container(address) => Some(address.clone()),
-            Supplier::Machine(_) | Supplier::Route(_) | Supplier::Granted(_) => None,
+            Supplier::Machine(_) | Supplier::Computer | Supplier::Route(_) | Supplier::Granted(_) => None,
         });
         producers.collect()
     }
@@ -185,7 +187,7 @@ impl ResolvedEndpoint<'_> {
         match self.text(Property::Authority).map(|file| (file, self.certificates.get(file))) {
             None => Ok(None),
             Some((_, Some(certificate))) => Ok(Some(certificate.clone())),
-            Some((file, None)) => fs_err::tokio::read_to_string(file).await.map(Some).map_err(|source| DeploymentError::from(source).during(format!("read `{file}`"))),
+            Some((file, None)) => fs_err::tokio::read_to_string(file).await.map(Some).map_err(during(format_args!("read `{file}`"))),
         }
     }
 
@@ -211,14 +213,6 @@ impl ResolvedEndpoint<'_> {
         work(Connection { host: &host, port, tls: &tls, user, password: self.required(Property::Password)?, database, .. }).await
     }
 
-    async fn with_database<T>(&self, docker: &ProjectClient, work: impl AsyncFnOnce(docker::Endpoint<'_>) -> Result<T, PostgresError>) -> Result<T, DeploymentError> {
-        let image = self.request.image()?;
-        let evaluation = Evaluation { docker, image: &image };
-        let working =
-            async |login: Connection<'_>| work(docker::Endpoint { login, evaluation, reserved_schemas: RESERVED_SCHEMAS }).await.map_err(|failure| attributed(failure, &self.request.address));
-        self.with_login(working).await
-    }
-
     async fn connect(&self) -> Result<Option<String>, DeploymentError> {
         match self.request.request {
             Request::Postgres(_) => self.with_login(async |login| Ok(login.with_session(async |_| Ok(None)).await?)).await,
@@ -229,8 +223,8 @@ impl ResolvedEndpoint<'_> {
                     (true, None) => zirbana_valkey::Tls::Platform,
                     (true, Some(authority)) => zirbana_valkey::Tls::Authority(authority),
                 };
-                let login = (self.required(Property::User)?.expose_secret(), self.required(Property::Password)?);
-                let server = Server::connect(&zirbana_valkey::Endpoint { host, port, tls }, login.into(), CONNECT_TIMEOUT).await?;
+                let login = Login { user: self.required(Property::User)?.expose_secret(), password: self.required(Property::Password)? };
+                let server = Server::connect(&zirbana_valkey::Endpoint { host, port, tls }, login, CONNECT_TIMEOUT).await?;
                 match server.check_prefix(self.text(Property::Prefix).unwrap_or_default()).await {
                     Err(ValkeyError::Prefix { prefix, .. }) => Ok(Some(prefix)),
                     checked => Ok(checked.map(|()| None)?),
@@ -242,38 +236,38 @@ impl ResolvedEndpoint<'_> {
 
     // --- [SCHEMA]
 
-    pub(crate) async fn compare(&self, docker: &ProjectClient, schemas: &SchemaInputs, state: &Snapshot) -> Result<(EndpointPlan, ResourceObservation), DeploymentError> {
+    async fn reconcile(
+        &self,
+        docker: &ProjectClient,
+        schemas: &SchemaInputs,
+        state: &Snapshot,
+        admit: Option<&dyn Fn(&DatabasePlan<'_>) -> Result<(), DeploymentError>>,
+    ) -> Result<ResourceObservation, DeploymentError> {
         let address = &self.request.address;
-        let Some(Postgres { extensions, settings, structure, .. }) = self.request.reconciled() else { return Ok((EndpointPlan::default(), ObservedState::Current.into())) };
-        let input = schemas.at_endpoint(address);
-        let needed_versions = needed(state, address).into_iter().chain(input.and_then(SchemaInput::returning).cloned()).collect::<BTreeSet<_>>();
-        let (former_versions, extensions, settings) = (former(state, address), requested_extensions(extensions), written(settings));
-        let captured = input.and_then(SchemaInput::captured);
-        let schema = captured.map(|captured| Declaration { needed_versions: &needed_versions, former_versions: &former_versions, ..captured.declared() });
-        let spec = EndpointSpec { extensions: &extensions, settings: &settings, schema };
-        let plan = self.with_database(docker, async |database| database.plan(&spec).await).await?;
-        let compatibility = match &plan.schema {
-            Some(approved) => approved.compatibility.clone(),
-            None if needed_versions.is_empty() => BTreeMap::new(),
-            None => self.compatibility(&needed_versions).await?,
+        let reconciling = async |login: Connection<'_>| {
+            let share = self.request.share(login.database);
+            let declared = share.as_ref().and_then(|share| DatabaseRequest::new(share, state)).ok_or_else(|| refused(address, "declares nothing that this environment may change"))?;
+            let request = DatabaseRequest { roles: RoleNames::single(login.user), schema: schemas.get(address), ..declared };
+            let contents = Contents { undeclared_settings: UndeclaredSettings::Keep, ..request.contents(Some(docker)) };
+            let database = DatabaseSpec { name: login.database, roles: &request.roles, acquisition: Acquisition::Contents(contents), .. };
+            let spec = ServerSpec { databases: vec![database], credentials: BTreeMap::from([(login.user, login.password)]), .. };
+            let server = administered(login);
+            let mut plan = server.plan(&spec).await?;
+            let settled = |failures: BTreeMap<_, _>| DeploymentError::all(failures.into_values().map(|failure| attributed(failure, address)));
+            settled(mem::take(&mut plan.refused))?;
+            let observation = request.observation(&plan, request.compatibility(&server, &plan).await?);
+            if let Some((admit, planned)) = admit.zip(plan.databases.values().find(|planned| !planned.is_empty())) {
+                admit(planned)?;
+                let observer = self.context.run.schema_observer(address);
+                settled(server.apply_with(&plan, async |_: &str, prepared: Result<Prepared<'_>, PostgresError>| prepared?.change_schema(&observer).await).await)?;
+            }
+            Ok(observation)
         };
-        let proposal = plan.schema.as_ref().filter(|proposal| proposal.has_changes());
-        let differs = [("extensions", !plan.extensions.is_empty()), ("settings", plan.settings.is_some()), ("schema", proposal.is_some())];
-        let differs = differs.into_iter().filter(|(_, is_changed)| *is_changed).map(|(part, _)| part.to_owned()).collect::<BTreeSet<_>>();
-        let schema = (!differs.is_empty()).then(|| observed::Schema::Changes {
-            first: None,
-            readers: None,
-            preparation: plan.preparation(),
-            limitations: plan.schema.iter().flat_map(|approved| &approved.limitations).map(ToString::to_string).collect(),
-            change: plan.schema.as_deref().cloned().map(Box::new),
-        });
-        let catalog = proposal.and_then(|proposal| {
-            let recorded = (applied(state, address) == Some(proposal.version.as_str())).then_some(&proposal.target);
-            Field::of("schema.catalog", &proposal.target, recorded, &proposal.live)
-        });
-        let is_upgraded = plan.extensions.iter().any(|change| change.installed.is_some());
-        let observation = ResourceObservation::of_database(differs.into(), observed::Database { schema, compatibility, ..observed::Database::default() });
-        Ok((plan, observation.with_effects(structure.as_ref(), is_upgraded).with_fields(catalog)))
+        self.with_login(reconciling).await
+    }
+
+    pub(crate) async fn compare(&self, docker: &ProjectClient, schemas: &SchemaInputs, state: &Snapshot) -> Result<ResourceObservation, DeploymentError> {
+        self.reconcile(docker, schemas, state, None).await
     }
 
     pub(crate) async fn compatibility(&self, versions: &BTreeSet<String>) -> Result<BTreeMap<String, Compatibility>, DeploymentError> {
@@ -284,9 +278,15 @@ impl ResolvedEndpoint<'_> {
         self.with_login(async |login| unfit_version(&administered(login), &self.request.address, login.database, version).await.map_or(Ok(()), Err)).await
     }
 
-    pub(crate) async fn apply(&self, docker: &ProjectClient, plan: &EndpointPlan) -> Result<(), DeploymentError> {
-        let observer = self.context.run.schema_observer(&self.request.address);
-        self.with_database(docker, async |database| database.apply(plan, &observer).await).await
+    pub(crate) async fn apply(&self, docker: &ProjectClient, mut schemas: SchemaInputs, state: &Snapshot, planned: Option<&observed::Schema>) -> Result<(), DeploymentError> {
+        let address = &self.request.address;
+        let (statements, change) = if let Some(observed::Schema::Changes { preparation, change, .. }) = planned { (preparation.as_slice(), change.as_ref()) } else { (&[][..], None) };
+        schemas.review(|owner| Ok((owner == address).then(|| change.cloned().map_or(Review::Unchanged, Review::Changes))))?;
+        let admit = |planned: &DatabasePlan<'_>| {
+            let unplanned = planned.preparation.iter().find(|statement| !statements.contains(statement));
+            unplanned.map_or(Ok(()), |statement| Err(refused(address, format!("needs `{statement}` since it was planned. Run `apply` again"))))
+        };
+        self.reconcile(docker, &schemas, state, Some(&admit)).await.map(drop)
     }
 
     // --- [CONNECTION]
@@ -297,12 +297,13 @@ impl ResolvedEndpoint<'_> {
         let current = External { account, denied_prefix: self.connect().await?, ..current };
         let report = |current| self.context.run.progressed(Progress::Current { address: self.request.address.clone(), current: Current::External(current) });
         if self.request.reconciled().is_some() {
-            let docker = docker.ok_or(DeploymentError::Unresolved("a local Docker engine, which compares the declared schema"))?;
-            let (plan, _) = self.compare(docker, schemas, state).await?;
-            if !plan.is_empty() {
-                report(External { changes: plan.statements().collect(), ..current.clone() });
-                self.apply(docker, &plan).await?;
-            }
+            let docker = docker.ok_or(DeploymentError::unresolved("a local Docker engine, which compares the declared schema"))?;
+            let announce = |planned: &DatabasePlan<'_>| {
+                let changes = planned.preparation.iter().cloned().chain(planned.schema.iter().flat_map(|schema| schema.statements())).collect();
+                report(External { changes, ..current.clone() });
+                Ok(())
+            };
+            self.reconcile(docker, schemas, state, Some(&announce)).await?;
         }
         report(current);
         Ok(())
@@ -311,7 +312,7 @@ impl ResolvedEndpoint<'_> {
     async fn confirmed(&self, account: Account) -> Result<Account, DeploymentError> {
         let Ok((host, _)) = self.server() else { return Ok(account) };
         let holder = self.context.accounts.holder(&host, &account.name).await.unwrap_or_else(|failure| {
-            tracing::warn!(error = %Report::new(failure), %host, "cannot look up the account behind this endpoint");
+            tracing::warn!(error = %failure, %host, "cannot look up the account behind this endpoint");
             None
         });
         match holder {

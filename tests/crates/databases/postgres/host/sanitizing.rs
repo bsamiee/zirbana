@@ -1,5 +1,4 @@
 use core::error::Error;
-use core::net::IpAddr;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::io::Cursor;
@@ -65,9 +64,9 @@ fn preparation(files: &[(&str, &str)], omit: &[&str]) -> Preparation {
 
 async fn places(server: &SharedServer, archive: &[u8]) -> Result<BTreeSet<&'static str>, Box<dyn Error>> {
     const PRINT: &str = r#"cat "$0"/*/manifest.json && pg_restore --file=- "$0"/* && rm -r "$0""#;
-    let (container, folder) = (server.server("tests").container(), format!("/tmp/{}", unique("archive")));
+    let (docker, folder) = (server.server("tests").container().docker, format!("/tmp/{}", unique("archive")));
     server.output(ADMINISTRATOR, &["mkdir", &folder]).await?;
-    container.docker.upload_archive(&container.docker.project.container_name(container.name), &folder, Cursor::new(archive.to_vec())).await?;
+    docker.upload_archive(&server.container(), &folder, Cursor::new(archive.to_vec())).await?;
     let text = server.output(ADMINISTRATOR, &["sh", "-c", PRINT, &folder]).await?;
     Ok(PLACES.into_iter().filter(|place| text.contains(place)).collect())
 }
@@ -101,11 +100,6 @@ impl Shop {
     }
 }
 
-struct Copies {
-    excluded: [Result<BTreeSet<ExcludedExtension>, PostgresError>; 4],
-    archives: [Vec<u8>; 2],
-}
-
 struct Hosted {
     database: Database,
     host: Host,
@@ -126,14 +120,9 @@ impl Hosted {
         );
         database.execute(contents).await?;
         server.output(ADMINISTRATOR, &["rm", "-r", &folder]).await?;
-        let container = server.server("tests").container();
-        let inspected = container.docker.container(&container.docker.project.container_name(container.name)).await?;
-        let networks = inspected.and_then(|held| held.inspection.network_settings?.networks).unwrap_or_default();
-        let address = networks.into_values().find_map(|network| network.ip_address?.parse::<IpAddr>().ok()).ok_or("the server has no address on the bridge")?;
-        let host = match address {
-            IpAddr::V4(address) => Host::Ipv4(address),
-            IpAddr::V6(address) => Host::Ipv6(address),
-        };
+        let running = server.server("tests").container().docker.container(&server.container()).await?.ok_or("the shared server is gone")?;
+        let address = running.addresses("bridge").next().ok_or("the server has no address on the bridge")?;
+        let host = Host::parse(&address.to_string())?;
         Ok(Self { database, host, administrator })
     }
 
@@ -142,20 +131,6 @@ impl Hosted {
     fn copy(&self) -> ServerCopy<'_> {
         let connection = Connection { host: &self.host, port: PORT, user: &self.administrator, password: self.database.server.password, database: &self.database.name, .. };
         ServerCopy { connection, captured: Timestamp::UNIX_EPOCH }
-    }
-
-    async fn copies(&self, target: &str) -> Result<Copies, Box<dyn Error>> {
-        let (direct, copy, image, unchanged) = (self.direct(), self.copy(), image("postgres")?, preparation(&[], &[]));
-        let (docker, [mut whole, mut dumped, mut sanitized]) = (direct.container().docker, [const { Vec::new() }; 3]);
-        let captured = Box::pin(direct.dump(&self.database.name, &mut whole)).await?;
-        assert_eq!(captured.excluded, BTreeSet::new(), "what an archive of the server that has the extension leaves out");
-        let excluded = [
-            Box::pin(direct.recover(Cursor::new(whole.clone()), target)).await.map(|restored| restored.excluded),
-            Box::pin(rehearse(docker, &captured.image, Cursor::new(whole))).await.map(|restored| restored.excluded),
-            Box::pin(copy.connection.dump(docker, &image, &mut dumped)).await.map(|snapshot| snapshot.excluded),
-            Box::pin(copy.sanitize(docker, &image, &unchanged, &mut sanitized)).await.map(|(snapshot, _)| snapshot.excluded),
-        ];
-        Ok(Copies { excluded, archives: [dumped, sanitized] })
     }
 }
 
@@ -213,7 +188,7 @@ async fn sql_that_fails_is_reported_by_place_and_reason_and_quotes_no_row() -> R
 #[tokio::test]
 async fn labels_of_the_anonymizer_are_a_way_to_sanitize() -> Result<(), Box<dyn Error>> {
     let settings = Installation::requested([("shop", ["anon"])])?.parameters(&BTreeMap::<String, String>::new())?;
-    let own = OwnServer::start(image("postgres")?, &settings).await?;
+    let own = OwnServer::with("postgres", settings).await?;
     let (server, [mut original, mut archive]) = (own.server(), [Vec::new(), Vec::new()]);
     own.execute(ADMINISTRATOR, &["CREATE DATABASE shop"]).await?;
     let labelled = "CREATE EXTENSION anon; CREATE TABLE person AS SELECT id, 'ali.row' AS name FROM generate_series(1, 40) id;
@@ -247,31 +222,36 @@ async fn an_administrator_who_is_no_superuser_can_have_a_hosted_database_sanitiz
     Ok(())
 }
 
+#[rstest]
+#[case::and_nothing_needs(
+    "INSERT INTO schedule.job VALUES (1, 'ali.row')",
+    Ok([ExcludedExtension { name: "scheduler".to_owned(), version: "1.6".to_owned(), tables: ["schedule.job".to_owned()].into() }].into())
+)]
+#[case::and_two_objects_need(
+    "CREATE TABLE people.visit (planned schedule.state); CREATE TABLE schedule.extra (id int)",
+    Err(["table column people.visit.planned", "table schedule.extra"].map(str::to_owned).into())
+)]
 #[tokio::test]
-async fn an_extension_the_image_lacks_and_nothing_needs_stays_behind_with_its_rows() -> Result<(), Box<dyn Error>> {
-    let hosted = Hosted::new("INHERIT TRUE", "CREATE EXTENSION scheduler; INSERT INTO schedule.job VALUES (1, 'ali.row')").await?;
-    let [first, second] = ["first", "second"].map(|copy| format!("{}_{copy}", hosted.database.name));
-    let Copies { excluded, archives: [dumped, _] } = hosted.copies(&first).await?;
-    let scheduler = ExcludedExtension { name: "scheduler".to_owned(), version: "1.6".to_owned(), tables: ["schedule.job".to_owned()].into() };
-    let left_out = excluded.into_iter().collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(left_out, vec![BTreeSet::from([scheduler]); 4], "what a restore, a rehearsal, a hosted capture and a sanitized server leave out");
-    Box::pin(hosted.direct().recover(Cursor::new(dumped), &second)).await?;
-    let counts = "(SELECT count(*) FROM people.person WHERE name = 'ali.row'), (SELECT count(*) FROM pg_namespace WHERE nspname = 'schedule')";
-    assert_eq!(counted(&hosted.database.server, &second, counts).await?, [40, 0], "people and schemas of the extension in a copy from the hosted capture");
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_extension_the_image_lacks_is_refused_by_the_objects_that_need_it() -> Result<(), Box<dyn Error>> {
-    let needing = "CREATE EXTENSION scheduler; CREATE TABLE people.visit (planned schedule.state); CREATE TABLE schedule.extra (id int)";
-    let hosted = Hosted::new("INHERIT TRUE", needing).await?;
-    let Copies { excluded, archives } = hosted.copies(&format!("{}_copy", hosted.database.name)).await?;
-    let objects = excluded.into_iter().map(|answer| match answer {
-        Err(PostgresError::Extensions(needed)) => Ok(needed.into_iter().flat_map(|needed| needed.objects).collect::<Vec<_>>()),
-        other => Err(format!("{other:?} for an extension that objects need")),
+async fn an_extension_the_image_lacks_stays_behind_with_its_rows_or_is_refused_by_what_needs_it(
+    #[case] contents: &str,
+    #[case] expected: Result<BTreeSet<ExcludedExtension>, Vec<String>>,
+) -> Result<(), Box<dyn Error>> {
+    let hosted = Hosted::new("INHERIT TRUE", &format!("CREATE EXTENSION scheduler; {contents}")).await?;
+    let (direct, copy, image, target) = (hosted.direct(), hosted.copy(), image("postgres")?, format!("{}_copy", hosted.database.name));
+    let (docker, [mut whole, mut dumped, mut sanitized]) = (direct.container().docker, [const { Vec::new() }; 3]);
+    let captured = Box::pin(direct.dump(&hosted.database.name, &mut whole)).await?;
+    assert_eq!(captured.excluded, BTreeSet::new(), "what an archive of the server that has the extension leaves out");
+    let outcomes = [
+        Box::pin(direct.recover(Cursor::new(whole.clone()), &target)).await.map(|restored| restored.excluded),
+        Box::pin(rehearse(docker, &captured.image, Cursor::new(whole))).await.map(|restored| restored.excluded),
+        Box::pin(copy.connection.dump(docker, &image, &mut dumped)).await.map(|snapshot| snapshot.excluded),
+        Box::pin(copy.sanitize(docker, &image, &Preparation::default(), &mut sanitized)).await.map(|(snapshot, _)| snapshot.excluded),
+    ];
+    let left_out = outcomes.into_iter().map(|outcome| match outcome {
+        Err(PostgresError::Extensions(needed)) => Ok(Err(needed.into_iter().flat_map(|needed| needed.objects).collect::<Vec<_>>())),
+        outcome => outcome.map(Ok),
     });
-    let refused = ["table column people.visit.planned", "table schedule.extra"].map(str::to_owned).to_vec();
-    assert_eq!(objects.collect::<Result<Vec<_>, _>>()?, vec![refused; 4], "why a restore, a rehearsal, a hosted capture and a sanitized server are refused");
-    assert_eq!(archives, [const { Vec::<u8>::new() }; 2], "archives that were begun");
+    assert_eq!([dumped, sanitized].map(|archive| archive.is_empty()), [expected.is_err(); 2], "whether an archive was not begun");
+    assert_eq!(left_out.collect::<Result<Vec<_>, _>>()?, vec![expected; 4], "what a restore, a rehearsal, a hosted capture and a sanitized server leave out or name");
     Ok(())
 }

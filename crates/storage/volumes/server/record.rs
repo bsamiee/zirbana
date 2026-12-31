@@ -1,11 +1,11 @@
 use core::{fmt, iter, net::IpAddr};
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::ffi::OsStrExt;
+use std::ffi::OsString;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use itertools::Itertools;
 use nonempty_collections::NEBTreeSet;
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_machine::commands::shell;
@@ -41,32 +41,36 @@ impl Disk {
 
     fn exclusions(&self) -> PathBuf { self.mount.join(".nfsd/exclusions.json") }
 
-    pub(super) async fn attached<'disk>(root: &Machine, disks: impl IntoIterator<Item = &'disk Self>) -> Result<BTreeSet<Self>, MachineError> {
-        const FIND: &str = r#"
+    pub(super) async fn attached<'disk>(root: &Machine, disks: impl IntoIterator<Item = &'disk Self>) -> Result<BTreeMap<Self, DiskRecords>, MachineError> {
+        const READ: &str = r#"
             while test "$#" -gt 0; do
                 timeout -s KILL 5 stat -- "$1/." >/dev/null 2>&1
                 mounted=$(findmnt --noheadings --types noautofs --output UUID --mountpoint "$1" | tail -n 1)
-                test "$mounted" != "$2" || printf '%s\0%s\0' "$1" "$2"
+                test "$mounted" != "$2" || {
+                    scope=$(cat -- "$1/.nfsd/clients/scope" 2>/dev/null)
+                    exclusions=$(test ! -e "$1/.nfsd/exclusions.json" || cat -- "$1/.nfsd/exclusions.json") || exit
+                    printf '%s\0%s\0%s\0%s\0' "$1" "$2" "$scope" "$exclusions"
+                }
                 shift 2
             done"#;
-        let disks = disks.into_iter().collect::<BTreeSet<_>>();
-        let arguments = disks.iter().flat_map(|disk| [disk.mount.clone().into_os_string(), disk.filesystem.to_string().into()]);
-        let mounted = root.records::<2>("disks its NFS server exports", shell(FIND).args(arguments)).await?;
-        Ok(disks.into_iter().filter(|disk| mounted.contains(&[disk.mount.as_os_str().as_bytes().to_vec(), disk.filesystem.to_string().into_bytes()])).cloned().collect())
+        let arguments = disks.into_iter().flat_map(|disk| [disk.mount.clone().into_os_string(), disk.filesystem.to_string().into()]);
+        let attached = root.records::<4>("disks its NFS server exports", shell(READ).args(arguments)).await?.into_iter().map(|[mount, filesystem, scope, exclusions]| {
+            let filesystem = Uuid::try_parse_ascii(&filesystem).map_err(|source| root.malformed("filesystem of an exported disk", Some(source.into())))?;
+            let exclusions = Some(exclusions).filter(|exclusions| !exclusions.is_empty()).map(|exclusions| root.decode("excluded clients of its NFS server", &exclusions)).transpose()?;
+            Ok((Self { mount: OsString::from_vec(mount).into(), filesystem }, DiskRecords { scope: Uuid::try_parse_ascii(scope.trim_ascii()).ok(), exclusions }))
+        });
+        attached.collect()
     }
 
-    pub(super) async fn excluded<'disk>(root: &Machine, disks: impl IntoIterator<Item = &'disk Self>) -> Result<BTreeMap<Uuid, Exclusion>, MachineError> {
-        let files = disks.into_iter().map(Self::exclusions).collect::<Vec<_>>();
-        let contents = root.contents::<Vec<u8>>(files.iter().map(PathBuf::as_path)).await?;
-        contents.into_values().map(|content| root.decode::<BTreeMap<Uuid, Exclusion>>("excluded clients of its NFS server", &content)).flatten_ok().collect()
-    }
-
-    pub(super) fn exclude(&self, root: &Machine, exclusions: &BTreeMap<Uuid, Exclusion>) -> Result<(PathBuf, Content), MachineError> {
-        Ok((self.exclusions(), Content::file(encoded(root, exclusions)?, 0o600)))
-    }
+    pub(super) fn exclude(&self, root: &Machine, exclusions: &[Exclusion]) -> Result<(PathBuf, Content), MachineError> { Ok((self.exclusions(), Content::file(encoded(root, &exclusions)?, 0o600))) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct DiskRecords {
+    scope: Option<Uuid>,
+    pub(super) exclusions: Option<Vec<Exclusion>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ClientRecords {
     pub(super) disk: Disk,
@@ -74,73 +78,40 @@ pub(super) struct ClientRecords {
 }
 
 impl ClientRecords {
-    async fn find<'disk>(root: &Machine, disks: impl IntoIterator<Item = &'disk Disk>) -> Result<Option<Self>, MachineError> {
-        let disks = disks.into_iter().map(|disk| (disk.scope(), disk)).collect::<Vec<_>>();
-        let mut scopes = root.contents::<Vec<u8>>(disks.iter().map(|(file, _)| file.as_path())).await?;
-        Ok(disks.into_iter().find_map(|(file, disk)| Some(Self { disk: disk.clone(), scope: Uuid::try_parse_ascii(scopes.remove(&file)?.trim_ascii()).ok()? })))
-    }
-
     pub(super) fn scope(&self) -> (PathBuf, Content) { (self.disk.scope(), Content::file(self.scope.to_string(), 0o600)) }
 }
 
 // --- [EXCLUSIONS]
 
-#[must_use]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Exclusion {
-    pub(super) request: Uuid,
-    pub(super) filesystem: Uuid,
-    pub(super) directory: PathBuf,
-    #[schemars(with = "BTreeSet<IpAddr>")]
-    pub(super) clients: NEBTreeSet<IpAddr>,
-}
-
-impl Exclusion {
-    pub const fn request(&self) -> Uuid { self.request }
-
-    pub const fn filesystem(&self) -> Uuid { self.filesystem }
-
-    pub fn directory(&self) -> &Path { &self.directory }
-
-    pub const fn clients(&self) -> &NEBTreeSet<IpAddr> { &self.clients }
-
-    fn applies_to(&self, Row { directory, client, disk, .. }: &Row<'_>) -> bool {
-        self.filesystem == disk.filesystem && self.clients.contains(client) && directory.strip_prefix(&disk.mount).is_ok_and(|directory| overlap(directory, &self.directory))
-    }
+pub(super) struct Exclusion {
+    pub(super) owner: Uuid,
+    pub(super) client: String,
+    pub(super) addresses: NEBTreeSet<IpAddr>,
 }
 
 // --- [EXPORTS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Exported {
-    pub(super) authentication: Option<Authentication>,
-    pub(super) directories: BTreeMap<PathBuf, Directory>,
-}
-
-impl Exported {
-    pub(super) fn clients(&self) -> BTreeSet<IpAddr> { self.directories.values().flat_map(|directory| directory.clients.keys()).copied().collect() }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Directory {
+    pub(super) owner: Uuid,
     pub(super) disk: Disk,
+    pub(super) authentication: Option<Authentication>,
     pub(super) clients: BTreeMap<IpAddr, Access>,
 }
 
 pub(super) struct Row<'record> {
-    pub(super) directory: &'record Path,
+    pub(super) path: &'record Path,
+    pub(super) directory: &'record Directory,
     pub(super) client: IpAddr,
-    pub(super) authentication: Option<Authentication>,
     access: Access,
-    disk: &'record Disk,
 }
 
 impl Row<'_> {
     pub(super) fn rights(&self) -> BTreeSet<String> {
-        let Self { authentication, access: Access { write, root }, disk, .. } = self;
+        let Self { directory: Directory { disk, authentication, .. }, access: Access { write, root }, .. } = self;
         let access = [if *write { "rw" } else { "ro" }, if *root { "no_root_squash" } else { "root_squash" }].map(str::to_owned);
         access.into_iter().chain([format!("fsid={}", disk.filesystem)]).chain(authentication.map(|authentication| format!("xprtsec={authentication}"))).collect()
     }
@@ -148,58 +119,73 @@ impl Row<'_> {
 
 impl fmt::Display for Row<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { directory, client, disk, .. } = self;
-        write!(formatter, "{} {client}({},no_subtree_check,mountpoint={})", escaped(directory), self.rights().iter().format(","), escaped(&disk.mount))
+        let Self { path, directory, client, .. } = self;
+        write!(formatter, "{} {client}({},no_subtree_check,mountpoint={})", escaped(path), self.rights().iter().format(","), escaped(&directory.disk.mount))
     }
 }
 
 // --- [RECORDS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Record {
     pub(super) clients: ClientRecords,
-    pub(super) owners: BTreeMap<Uuid, Exported>,
-    pub(super) exclusions: BTreeMap<Uuid, Exclusion>,
+    pub(super) directories: BTreeMap<PathBuf, Directory>,
+    pub(super) exclusions: BTreeMap<Uuid, Vec<Exclusion>>,
 }
 
 impl Record {
-    pub(super) async fn read(root: &Machine) -> Result<Option<Self>, MachineError> { root.read(Path::new(RECORD)).await?.map(|record| root.decode("exports of its NFS server", &record)).transpose() }
+    pub(super) async fn read(root: &Machine) -> Result<Option<Self>, MachineError> { root.read(RECORD).await?.map(|record| root.decode("exports of its NFS server", &record)).transpose() }
 
-    pub(super) async fn derive(root: &Machine, former: Option<&Self>, owners: BTreeMap<Uuid, Exported>) -> Result<(Self, BTreeSet<Disk>), ServerError> {
-        let disks = owners.values().flat_map(|exported| exported.directories.values()).map(|directory| directory.disk.clone()).collect::<BTreeSet<_>>();
+    pub(super) async fn derive(root: &Machine, former: Option<&Self>, directories: BTreeMap<PathBuf, Directory>) -> Result<(Self, BTreeSet<Disk>), ServerError> {
+        let disks = directories.values().map(|directory| &directory.disk).collect::<BTreeSet<_>>();
         let records = former.map(|former| &former.clients);
-        let attached = Disk::attached(root, iter::chain(&disks, records.map(|records| &records.disk))).await?;
-        let clients = match (records, disks.intersection(&attached).next()) {
-            (Some(records), None) => records.clone(),
-            (Some(records), Some(_)) if disks.contains(&records.disk) => records.clone(),
-            (Some(records), Some(disk)) if attached.contains(&records.disk) => ClientRecords { disk: disk.clone(), ..records.clone() },
-            (Some(_) | None, Some(disk)) => ClientRecords::find(root, disks.intersection(&attached)).await?.unwrap_or_else(|| ClientRecords { disk: disk.clone(), scope: Uuid::new_v4() }),
-            (None, None) => return Err(ServerError::Detached { mount: disks.first().map_or_default(|disk| disk.mount.clone()), owners: owners.keys().copied().collect() }),
+        let attached = Disk::attached(root, iter::chain(disks.iter().copied(), records.map(|records| &records.disk))).await?;
+        let served = attached.iter().filter(|(disk, _)| disks.contains(disk)).collect::<Vec<_>>();
+        let clients = match (records, served.as_slice()) {
+            (Some(records), []) => records.clone(),
+            (Some(records), _) if disks.contains(&records.disk) => records.clone(),
+            (Some(records), [(disk, _), ..]) if attached.contains_key(&records.disk) => ClientRecords { disk: (*disk).clone(), ..records.clone() },
+            (_, [(first, _), ..]) => {
+                let former = served.iter().find_map(|(disk, records)| Some(ClientRecords { disk: (*disk).clone(), scope: records.scope? }));
+                former.unwrap_or_else(|| ClientRecords { disk: (*first).clone(), scope: Uuid::new_v4() })
+            }
+            (None, []) =>
+                return Err(ServerError::Detached { mount: disks.first().map_or_default(|disk| disk.mount.clone()), owners: directories.values().map(|directory| directory.owner).collect() }),
         };
-        let current = Disk::excluded(root, &attached).await?;
-        let recorded = former.into_iter().flat_map(|former| former.exclusions.clone()).filter(|(_, exclusion)| !attached.iter().any(|disk| disk.filesystem == exclusion.filesystem));
-        Ok((Self { clients, owners, exclusions: recorded.chain(current).collect() }, attached))
+        let recorded = former.map_or_default(|former| former.exclusions.clone());
+        let exclusions = iter::chain(recorded, attached.iter().filter_map(|(disk, records)| Some((disk.filesystem, records.exclusions.clone()?)))).collect();
+        Ok((Self { clients, directories, exclusions }, attached.into_keys().collect()))
     }
 
-    pub(super) fn directory(&self, directory: &Path) -> Option<&Directory> { self.owners.values().find_map(|exported| exported.directories.get(directory)) }
-
     pub(super) fn detached(&self, disk: &Disk) -> ServerError {
-        let owners = self.owners.iter().filter(|(_, exported)| exported.directories.values().any(|directory| directory.disk == *disk));
-        ServerError::Detached { mount: disk.mount.clone(), owners: owners.map(|(owner, _)| *owner).collect() }
+        let owners = self.directories.values().filter(|directory| directory.disk == *disk).map(|directory| directory.owner);
+        ServerError::Detached { mount: disk.mount.clone(), owners: owners.collect() }
+    }
+
+    pub(super) fn exported_by(&self, owner: Uuid) -> impl Iterator<Item = (&PathBuf, &Directory)> { self.directories.iter().filter(move |(_, directory)| directory.owner == owner) }
+
+    pub(super) fn excluded_by(&self, owner: Uuid) -> BTreeMap<String, NEBTreeSet<IpAddr>> {
+        let own = self.exclusions.values().flatten().filter(|exclusion| exclusion.owner == owner);
+        own.map(|exclusion| (exclusion.client.clone(), exclusion.addresses.clone())).collect()
     }
 
     pub(super) fn rows(&self) -> impl Iterator<Item = Row<'_>> {
-        let directories = self.owners.values().flat_map(|Exported { authentication, directories }| directories.iter().map(move |(path, directory)| (*authentication, path, directory)));
-        let rows = directories.flat_map(|(authentication, path, Directory { disk, clients })| {
-            clients.iter().map(move |(client, access)| Row { directory: path, client: *client, authentication, access: *access, disk })
-        });
-        rows.filter(|row| !self.exclusions.values().any(|exclusion| exclusion.applies_to(row)))
+        let rows = self.directories.iter().flat_map(|(path, directory)| directory.clients.iter().map(move |(client, access)| Row { path, directory, client: *client, access: *access }));
+        rows.filter(move |row| !self.is_excluded(row))
+    }
+
+    fn is_excluded(&self, Row { path, directory, client, .. }: &Row<'_>) -> bool {
+        let excluding = self.exclusions.get(&directory.disk.filesystem).into_iter().flatten().filter(|exclusion| exclusion.addresses.contains(client));
+        excluding.flat_map(|exclusion| self.exported_by(exclusion.owner)).any(|(closed, _)| overlap(closed, path))
     }
 
     // --- [FILES]
 
-    pub(super) fn file(&self, root: &Machine) -> Result<(PathBuf, Content), MachineError> { Ok((RECORD.into(), Content::file(encoded(root, self)?, 0o600))) }
+    pub(super) fn file(&self, root: &Machine) -> Result<(PathBuf, Content), MachineError> {
+        let content = if self.directories.is_empty() { Content::Absent } else { Content::file(encoded(root, self)?, 0o600) };
+        Ok((RECORD.into(), content))
+    }
 
     pub(super) fn exports(&self) -> (PathBuf, Content) { (EXPORTS.into(), Content::file(format!("{}\n", self.rows().format("\n")), 0o644)) }
 
@@ -212,9 +198,9 @@ impl Record {
     pub(super) fn drop_ins(&self) -> [DropIn; 2] {
         let [server, tracker] = [SERVER, TRACKER].map(service);
         let records = BTreeSet::from([self.clients.disk.mount.clone()]);
-        let mounts = self.owners.values().flat_map(|exported| exported.directories.values()).map(|directory| directory.disk.mount.clone()).collect();
+        let mounts = self.directories.values().map(|directory| directory.disk.mount.clone()).collect();
         let options = UnitOptions { requires: [tracker.clone()].into(), after: [tracker.clone(), service("tlshd")].into(), requires_mounts_for: records.clone(), wants_mounts_for: mounts, .. };
-        [DropIn { unit: server, options, .. }, DropIn { unit: tracker, options: UnitOptions { requires_mounts_for: records, .. }, .. }]
+        [(server, options), (tracker, UnitOptions { requires_mounts_for: records, .. })].map(|(unit, options)| DropIn { name: env!("CARGO_PKG_NAME").to_owned(), unit, options, .. })
     }
 }
 

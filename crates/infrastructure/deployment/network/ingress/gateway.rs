@@ -1,6 +1,6 @@
 use core::{iter, time::Duration};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::error::Report;
 
 use bollard::errors::Error;
@@ -10,12 +10,12 @@ use bollard::models::{
 use bollard::query_parameters::KillContainerOptions;
 use futures::future::OptionFuture;
 use ipnet::IpNet;
-use nonempty_collections::{NEBTreeSet, nev};
+use nonempty_collections::NEBTreeSet;
 use secrecy::SecretSlice;
 use tokio::time::{Instant, sleep, timeout};
 use zirbana::names::Hostname;
 use zirbana::reference::{Id, Kind};
-use zirbana::route::{Acme, Addressed, Ingress};
+use zirbana::route::{Acme, Ingress};
 use zirbana_certificates::{ExternalAccountKey, SubjectName};
 use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::containers::{self, Signal};
@@ -29,15 +29,15 @@ use zirbana_provisioning::graph::{DataEffect, Interruption};
 use zirbana_registry::PinnedImage;
 use zirbana_reverse_proxy::traefik::docker::Container;
 use zirbana_reverse_proxy::traefik::startup::{Authority, EntryPoint, Metrics, Profile, Resolver, Shutdown, Startup};
-use zirbana_reverse_proxy::traefik::{Administration, Endpoint, LoadedConfiguration, Proxy, Routes};
+use zirbana_reverse_proxy::traefik::{Endpoint, LoadedConfiguration, Proxy, Routes};
 
 use super::exposure::Entry;
 use super::tls::CertificateFiles;
-use super::{LOADS_WITHIN, edge, is_own, preview};
+use super::{LOADS_WITHIN, edge, is_own};
 use crate::DeploymentError;
 use crate::changes::observation::ResourceObservation;
 use crate::errors::refused;
-use crate::host::ownership::{Component, NAMESPACE, ingress_project, labelled};
+use crate::host::ownership::{Component, NAMESPACE, labelled};
 use crate::host::paths::RESOURCE_PREFIX;
 use crate::network::connectivity::private_routes::private_only;
 use crate::operator::Operator;
@@ -51,52 +51,44 @@ const PROFILE_LIFETIME: Duration = Duration::from_hours(6 * 24);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub(crate) struct Settings<'definition> {
-    pub exposure: Exposure,
-    public: Option<&'definition Ingress>,
-    account: Option<(&'definition Acme, Option<ExternalAccountKey>)>,
-    private: BTreeSet<&'definition Hostname>,
-}
-
-impl<'definition> Operator<'definition> {
-    pub(crate) async fn proxy_settings(&self, routes: &'definition [Addressed], exposure: Exposure) -> Result<Settings<'definition>, DeploymentError> {
-        let public = self.environment.public_ingress(routes);
-        let account = public.and_then(|public| public.certificates.as_ref());
-        let external = account.and_then(|account| account.authority.as_ref()?.external_account.as_ref()).map(|declared| self.accounts.external_account(declared));
-        let external = OptionFuture::from(external).await.transpose()?;
-        Ok(Settings { exposure, public, account: account.map(|account| (account, external)), private: private_only(routes).map(|routed| &routed.hostname).collect() })
-    }
-}
-
-impl Settings<'_> {
-    fn endpoint(&self, name: Option<&str>) -> EndpointSettings {
-        let aliases = iter::chain(name.map(str::to_owned), self.private.iter().map(ToString::to_string));
-        EndpointSettings { aliases: Some(aliases.collect()), ..EndpointSettings::default() }
-    }
-}
-
 pub(crate) struct Gateway<'deployment> {
     docker: &'deployment ProjectClient,
     pub(super) owner: &'deployment Id<{ Kind::Machine }>,
     name: String,
     frontend: Cow<'deployment, ProjectClient>,
     observed: Cow<'deployment, projects::Observation>,
-    desired: Cow<'deployment, Desired>,
+    pub(super) exposure: Exposure,
+    public: Option<&'deployment Ingress>,
+    account: Option<(&'deployment Acme, Option<ExternalAccountKey>)>,
+    private: BTreeSet<&'deployment Hostname>,
 }
 
-impl<'deployment> Gateway<'deployment> {
-    pub(crate) async fn observe(
+impl Operator<'_> {
+    pub(crate) async fn gateway<'deployment>(
+        &'deployment self,
         docker: &'deployment ProjectClient,
         owner: &'deployment Id<{ Kind::Machine }>,
         observed: &'deployment projects::Observation,
-        desired: &'deployment Desired,
-    ) -> Result<Self, DeploymentError> {
-        let frontend = frontend(docker);
-        let (observed, desired) = match &frontend {
-            Cow::Borrowed(_) => (Cow::Borrowed(observed), Cow::Borrowed(desired)),
-            Cow::Owned(shared) => (Cow::Owned(shared.observe().await?), Cow::Owned(Desired { keeps_undeclared: true, admits_foreign_endpoints: true, .. })),
+        exposure: Exposure,
+    ) -> Result<Gateway<'deployment>, DeploymentError> {
+        let frontend = frontend(docker, &self.entrance());
+        let observed = match &frontend {
+            Cow::Borrowed(_) => Cow::Borrowed(observed),
+            Cow::Owned(shared) => Cow::Owned(shared.observe().await?),
         };
-        Ok(Self { docker, owner, name: proxy_name(&frontend.project), frontend, observed, desired })
+        let public = self.public_ingress();
+        let account = public.and_then(|public| public.certificates.as_ref());
+        let external = account.and_then(|account| account.authority.as_ref()?.external_account.as_ref()).map(|declared| self.accounts.external_account(declared));
+        let external = OptionFuture::from(external).await.transpose()?;
+        let private = private_only(self.view.routes()).map(|routed| &routed.hostname).collect();
+        Ok(Gateway { docker, owner, name: proxy_name(&frontend.project), frontend, observed, exposure, public, account: account.map(|account| (account, external)), private })
+    }
+}
+
+impl Gateway<'_> {
+    fn endpoint(&self, name: Option<&str>) -> EndpointSettings {
+        let aliases = iter::chain(name.map(str::to_owned), self.private.iter().map(ToString::to_string));
+        EndpointSettings { aliases: Some(aliases.collect()), ..EndpointSettings::default() }
     }
 
     const fn shared(&self) -> Option<&ProjectClient> {
@@ -114,24 +106,21 @@ impl<'deployment> Gateway<'deployment> {
         self.shared().is_some_and(|frontend| bridges(proxy, &frontend.project).iter().any(|name| *name != self.docker.project.network().name))
     }
 
+    fn kept(&self, keeps: bool) -> Option<&containers::Container> { self.installed().filter(|proxy| proxy.is_running() && (keeps || self.public.is_none() && self.serves_others(proxy))) }
+
     // --- [CONTAINERS]
 
-    pub(super) async fn open(&self, settings: &Settings<'_>, account: Option<&SecretSlice<u8>>, keeps: bool) -> Result<(Proxy<Container>, LoadedConfiguration), DeploymentError> {
+    pub(super) async fn open(&self, account: Option<&SecretSlice<u8>>, keeps: bool) -> Result<(Proxy<Container>, LoadedConfiguration), DeploymentError> {
         let installed = self.installed();
-        let is_kept = |proxy: &&containers::Container| proxy.is_running() && (keeps || settings.public.is_none() && self.serves_others(proxy));
-        let converged = match installed.filter(is_kept).map(|proxy| proxy.id.clone()) {
+        let converged = match self.kept(keeps).map(|proxy| proxy.id.clone()) {
             Some(id) => Ok(id),
-            None => Box::pin(self.converge(settings)).await,
+            None => Box::pin(self.converge()).await,
         };
         let before = installed.map(|proxy| &proxy.id);
-        let replaced = match &converged {
-            Ok(id) => Some(id).filter(|id| before != Some(*id)),
-            Err(_) => before,
-        }
-        .cloned();
+        let replaced = converged.as_ref().map_or(before, |id| Some(id).filter(|id| before != Some(*id))).cloned();
         let answering = async {
             let proxy = serving(self.docker, converged?);
-            if let Some(account) = account.filter(|_| self.shared().is_none() && settings.account.is_some())
+            if let Some(account) = account.filter(|_| self.shared().is_none() && self.account.is_some())
                 && proxy.account().await?.is_none()
             {
                 proxy.import_account(account).await?;
@@ -139,7 +128,7 @@ impl<'deployment> Gateway<'deployment> {
             let current = installed.filter(|container| container.id == proxy.host.id);
             let is_joining = self.shared().is_some() && current.is_none_or(|container| !self.is_joined(container));
             let answer = async || Ok::<_, DeploymentError>(proxy.answering(LOADS_WITHIN).await?);
-            let loaded = if is_joining { self.joined(&proxy.host.id, settings, answer).await } else { answer().await }?;
+            let loaded = if is_joining { self.joined(&proxy.host.id, answer).await } else { answer().await }?;
             Ok::<_, DeploymentError>((proxy, loaded))
         };
         match Box::pin(answering).await {
@@ -151,16 +140,16 @@ impl<'deployment> Gateway<'deployment> {
         }
     }
 
-    async fn joined<T>(&self, proxy: &str, settings: &Settings<'_>, work: impl AsyncFnOnce() -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+    async fn joined<T>(&self, proxy: &str, work: impl AsyncFnOnce() -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         let network = self.docker.ensure_network(self.docker.project.network()).await?;
-        self.docker.api().connect_network(&network, NetworkConnectRequest { container: proxy.to_owned(), endpoint_config: Some(settings.endpoint(None)) }).await?;
+        self.docker.api().connect_network(&network, NetworkConnectRequest { container: proxy.to_owned(), endpoint_config: Some(self.endpoint(None)) }).await?;
         match work().await {
             Ok(done) => Ok(done),
             Err(error) => DeploymentError::cleaned(Err(error), leave(self.docker, &network, proxy).await),
         }
     }
 
-    async fn converge(&self, settings: &Settings<'_>) -> Result<String, DeploymentError> {
+    async fn converge(&self) -> Result<String, DeploymentError> {
         let volume = state_volume(&self.name);
         if !self.observed.volumes.iter().any(|existing| existing.name == volume && owns_state(&self.frontend.project, existing, &self.name)) {
             self.installed().is_none().ok_or_else(|| refused(&self.owner.into(), format!("retained ingress state {volume} is missing")))?;
@@ -169,7 +158,7 @@ impl<'deployment> Gateway<'deployment> {
             self.docker.ensure_volume(VolumeCreateRequest { name: Some(volume.clone()), labels: Some(labels), ..VolumeCreateRequest::default() }).await?;
         }
         self.docker.ensure_network(NetworkCreateRequest { name: edge_network(&self.frontend.project), ..self.frontend.project.network() }).await?;
-        let plan = self.plan(settings, &self.edge_ranges().await?)?;
+        let plan = self.plan(&self.edge_ranges().await?)?;
         let mut started = self.frontend.apply(plan, at_once).await.into_result()?;
         started.remove(&Resource::Container(self.name.clone())).ok_or_else(|| refused(&self.owner.into(), format!("proxy {} did not start", self.name)))
     }
@@ -179,19 +168,20 @@ impl<'deployment> Gateway<'deployment> {
         Ok(network.and_then(|network| network.ipam?.config).into_iter().flatten().filter_map(|assigned| assigned.subnet?.parse().ok()).collect())
     }
 
-    fn plan(&self, settings: &Settings<'_>, edge: &[IpNet]) -> Result<Plan, DeploymentError> {
-        let plan = self.frontend.plan(&Desired { containers: vec![nev![self.spec(settings, edge)]], ..Desired::clone(&self.desired) }, &self.observed)?;
+    fn plan(&self, edge: &[IpNet]) -> Result<Plan, DeploymentError> {
+        let ended = self.installed().filter(|proxy| self.shared().is_none() && proxy.has_ended() && !proxy.is_completed());
+        let desired = Desired { restarting: ended.map(|proxy| proxy.id.clone()).into_iter().collect(), keeps_undeclared: true, ..self.spec(edge).into() };
+        let plan = self.frontend.plan(&desired, &self.observed)?;
         let conflicts = self.installed().is_some_and(|proxy| self.serves_others(proxy)) && plan.installed().next().is_some();
         (!conflicts)
             .then_some(plan)
             .ok_or_else(|| refused(&self.owner.into(), "the active previews on this machine use a different ingress configuration. Keep the same ports and ACME account or retire them first"))
     }
 
-    pub(crate) async fn planned(&self, settings: &Settings<'_>, files: &CertificateFiles<'_>) -> Result<ResourceObservation, DeploymentError> {
+    pub(crate) async fn planned(&self, files: &CertificateFiles<'_>) -> Result<ResourceObservation, DeploymentError> {
         let installed = self.installed();
-        let is_reused = settings.public.is_none() && installed.is_some_and(|proxy| proxy.is_running() && self.serves_others(proxy));
         let edge = self.edge_ranges().await?;
-        let plan = (!is_reused).then(|| self.plan(settings, &edge)).transpose()?;
+        let plan = self.kept(false).is_none().then(|| self.plan(&edge)).transpose()?;
         let steps = plan.map_or_default(|plan| plan.steps);
         let is_renamed = steps.iter().flat_map(Step::adjustments).any(|adjustment| matches!(adjustment, Adjustment::Networks(_)));
         let replacing = steps.iter().map(Step::members).find(|members| !members.is_empty());
@@ -201,7 +191,7 @@ impl<'deployment> Gateway<'deployment> {
             (Some(_), Some(members)) => (members.iter().flat_map(|member| &member.reasons).map(ToString::to_string).collect::<BTreeSet<_>>().into(), Interruption::Service),
             (Some(proxy), None) if !self.is_joined(proxy) => (ObservedState::Absent, Interruption::None),
             (Some(_), None) if is_renamed => (ObservedState::Differs(NEBTreeSet::new("hostnames".to_owned())), Interruption::Connections),
-            (Some(_), None) if settings.account.is_none() && files.is_empty() => (ObservedState::Current, Interruption::None),
+            (Some(_), None) if self.account.is_none() && files.is_empty() => (ObservedState::Current, Interruption::None),
             (Some(proxy), None) => {
                 let compared = files.compare(&serving(self.docker, proxy.id.clone())).await;
                 compared.unwrap_or_else(|unanswered| (ObservedState::Unread(Report::new(unanswered).to_string()), Interruption::Unknown))
@@ -210,8 +200,8 @@ impl<'deployment> Gateway<'deployment> {
         Ok(ResourceObservation { state, effects: Some((interruption, DataEffect::Retained)), .. })
     }
 
-    fn spec(&self, settings: &Settings<'_>, edge: &[IpNet]) -> ContainerSpec {
-        let Settings { exposure, public, account, .. } = settings;
+    fn spec(&self, edge: &[IpNet]) -> ContainerSpec {
+        let Self { exposure, public, account, .. } = self;
         let open = [public.map(|_| Entry::Public), public.and_then(|public| public.certificates.as_ref()).map(|_| Entry::Tls)].into_iter().flatten().collect::<Vec<_>>();
         let tunnel = EntryPoint { forwarded_headers: edge, ..Entry::Edge.point() };
         let entry_points = [Entry::Private, Entry::PrivateTls].iter().chain(&open).map(|entry| entry.opened(*public)).chain([tunnel]).collect::<Vec<_>>();
@@ -224,7 +214,7 @@ impl<'deployment> Gateway<'deployment> {
         });
         let startup = Startup { directory: DIRECTORY, entry_points: &entry_points, resolver: resolver.as_ref(), metrics: Some(Metrics { .. }), .. };
         let named = EndpointSettings { aliases: Some(vec![self.name.clone()]), ..EndpointSettings::default() };
-        let own = self.shared().map_or_else(|| settings.endpoint(Some(&self.name)), |_| named.clone());
+        let own = self.shared().map_or_else(|| self.endpoint(Some(&self.name)), |_| named.clone());
         let networks = HashMap::from([(self.frontend.project.network().name, own), (edge_network(&self.frontend.project), EndpointSettings { gw_priority: Some(-1), ..named })]);
         let body = ContainerCreateBody {
             cmd: Some(startup.command().into()),
@@ -254,18 +244,15 @@ impl<'deployment> Gateway<'deployment> {
 
 // --- [CERTIFICATES]
 
-pub(crate) async fn account(docker: &ProjectClient) -> Result<Option<SecretSlice<u8>>, DeploymentError> {
-    let Some(proxy) = installed(&frontend(docker)).await? else { return Ok(None) };
+pub(crate) async fn account(docker: &ProjectClient, entrance: &Project) -> Result<Option<SecretSlice<u8>>, DeploymentError> {
+    let Some(proxy) = installed(&frontend(docker, entrance)).await? else { return Ok(None) };
     Ok(serving(docker, proxy.id).account().await?)
 }
 
 // --- [PROXIES]
 
-fn frontend(docker: &ProjectClient) -> Cow<'_, ProjectClient> {
-    match ingress_project(&docker.project) {
-        Cow::Borrowed(_) => Cow::Borrowed(docker),
-        Cow::Owned(project) => Cow::Owned(docker.project(&project, docker.concurrency)),
-    }
+fn frontend<'docker>(docker: &'docker ProjectClient, entrance: &Project) -> Cow<'docker, ProjectClient> {
+    if entrance.name == docker.project.name { Cow::Borrowed(docker) } else { Cow::Owned(docker.project(entrance, docker.concurrency)) }
 }
 
 fn bridges<'container>(container: &'container containers::Container, frontend: &Project) -> BTreeSet<&'container str> {
@@ -278,13 +265,13 @@ async fn installed(frontend: &ProjectClient) -> Result<Option<containers::Contai
     let container = frontend.container(&name).await?;
     let is_own = |container: &containers::Container| frontend.project.owns(container.labels()) && Component::read(container.labels()) == Some(Component::Ingress);
     let is_confirmed = container.as_ref().is_none_or(is_own);
-    is_confirmed.then_some(container).ok_or_else(|| DeploymentError::Destination { name, reason: "the native ingress identity could not be confirmed".to_owned() })
+    is_confirmed.then_some(container).ok_or_else(|| DeploymentError::refused(name, "the native ingress identity could not be confirmed"))
 }
 
 fn owns_state(frontend: &Project, volume: &Volume, name: &str) -> bool { frontend.owns_volume(volume, None) && labelled(Some(&volume.labels), Label::Name) == Some(name) }
 
-pub(super) async fn close(docker: &ProjectClient, machine: &Id<{ Kind::Machine }>, names: &BTreeSet<SubjectName>, within: Duration) -> Result<(), DeploymentError> {
-    let frontend = frontend(docker);
+pub(super) async fn close(operator: &Operator<'_>, docker: &ProjectClient, machine: &Id<{ Kind::Machine }>, names: &BTreeSet<SubjectName>, within: Duration) -> Result<(), DeploymentError> {
+    let frontend = frontend(docker, &operator.entrance());
     let (name, network) = (proxy_name(&frontend.project), docker.project.network().name);
     let shared = match &frontend {
         Cow::Owned(previews) => installed(previews).await?,
@@ -297,7 +284,7 @@ pub(super) async fn close(docker: &ProjectClient, machine: &Id<{ Kind::Machine }
     let started = Instant::now();
     let left = || within.saturating_sub(started.elapsed());
     edge::end_connectors(docker, |_, _| true, left()).await?;
-    detach(docker).await?;
+    detach(operator, docker).await?;
     match serving_others {
         Some(proxy) if bridges(&proxy, &frontend.project).contains(network.as_str()) => {
             answered(docker, &proxy, &network, left()).await?;
@@ -318,12 +305,12 @@ pub(super) async fn close(docker: &ProjectClient, machine: &Id<{ Kind::Machine }
     }
 }
 
-pub(crate) async fn detach(docker: &ProjectClient) -> Result<(), DeploymentError> {
-    let (project, Some(proxy)) = (&docker.project, running_proxy(docker).await?) else { return Ok(()) };
+pub(crate) async fn detach(operator: &Operator<'_>, docker: &ProjectClient) -> Result<(), DeploymentError> {
+    let Some(proxy) = running_proxy(docker, &operator.entrance()).await? else { return Ok(()) };
     let (loaded, nothing) = (proxy.answering(LOADS_WITHIN).await?, Routes::default());
-    let own = loaded.files().filter(|file| is_own(preview(project), file));
+    let own = loaded.files().filter(|file| is_own(operator.preview(), file));
     proxy.install(own.map(|file| (file, &nothing)), LOADS_WITHIN).await?;
-    Ok(CertificateFiles::new(project, BTreeMap::new(), None).install(&proxy, true).await?)
+    Ok(CertificateFiles::new(operator.preview(), iter::empty(), None).install(&proxy, true).await?)
 }
 
 pub(crate) async fn finish(docker: &Docker, container: &str, within: Duration, is_idle: impl AsyncFn() -> bool) -> Result<(), DeploymentError> {
@@ -336,7 +323,7 @@ pub(crate) async fn finish(docker: &Docker, container: &str, within: Duration, i
     Ok(docker.kill(container).await?)
 }
 
-async fn answered(docker: &Docker, proxy: &containers::Container, network: &str, within: Duration) -> Result<(), DeploymentError> {
+async fn answered(docker: &ProjectClient, proxy: &containers::Container, network: &str, within: Duration) -> Result<(), DeploymentError> {
     let ranges = proxy.subnets().filter(|range| proxy.addresses(network).any(|address| range.contains(&address))).collect::<Vec<_>>();
     let is_quiet = async || Ok::<_, DeploymentError>(!docker.tcp_peers(&proxy.id).await?.iter().any(|peer| ranges.iter().any(|range| range.contains(&peer.ip()))));
     until(within, is_quiet).await
@@ -382,13 +369,13 @@ pub(crate) fn edge_network(frontend: &Project) -> String { frontend.container_na
 
 pub(super) fn proxy_name(project: &Project) -> String { format!("{RESOURCE_PREFIX}{project}.ingress.proxy") }
 
-pub(crate) async fn running_proxy(docker: &ProjectClient) -> Result<Option<Proxy<Container>>, DeploymentError> {
-    Ok(installed(&frontend(docker)).await?.filter(containers::Container::is_active).map(|proxy| serving(docker, proxy.id)))
+pub(crate) async fn running_proxy(docker: &ProjectClient, entrance: &Project) -> Result<Option<Proxy<Container>>, DeploymentError> {
+    Ok(installed(&frontend(docker, entrance)).await?.filter(containers::Container::is_active).map(|proxy| serving(docker, proxy.id)))
 }
 
-pub(crate) async fn live_endpoints(docker: &ProjectClient) -> Result<BTreeSet<Endpoint>, DeploymentError> {
-    let proxy = running_proxy(docker).await?;
+pub(crate) async fn live_endpoints(docker: &ProjectClient, entrance: &Project) -> Result<BTreeSet<Endpoint>, DeploymentError> {
+    let proxy = running_proxy(docker, entrance).await?;
     Ok(OptionFuture::from(proxy.as_ref().map(Proxy::loaded)).await.transpose()?.map_or_default(|loaded| loaded.endpoints()))
 }
 
-fn serving(docker: &ProjectClient, id: String) -> Proxy<Container> { Proxy { host: Container { docker: docker.clone(), id }, administration: Administration { .. }, directory: DIRECTORY.to_owned() } }
+fn serving(docker: &ProjectClient, id: String) -> Proxy<Container> { Proxy { host: Container { docker: docker.clone(), id }, directory: DIRECTORY.to_owned(), .. } }

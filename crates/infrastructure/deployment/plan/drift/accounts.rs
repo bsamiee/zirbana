@@ -1,7 +1,6 @@
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
-use std::sync::Arc;
 
 use futures::{StreamExt, future::OptionFuture, stream};
 use itertools::Itertools;
@@ -11,17 +10,14 @@ use serde_json::{Value, json};
 use zirbana::names::Name;
 use zirbana::network::Mesh;
 use zirbana::reference::{Address, Kind, Segment};
-use zirbana_accounts::{Holder, Identity, Location, Observation, Provider, Resource, Scope, Supplier, Survey, Surveyed};
+use zirbana_accounts::{Holder, Identity, Location, Observation, Provider, Resource, Supplier, Survey, Surveyed};
 use zirbana_dns::zones::Content;
-use zirbana_placement::services::ServicePlacement;
 
 use super::Unread;
 use crate::definition::disclosure::disclosed;
-use crate::definition::target::placement;
 use crate::host::each;
 use crate::network::ingress::dns;
 use crate::operator::Operator;
-use crate::plan::inventory::Unresolved;
 use crate::plan::inventory::holdings::{Holdings, Surveying, Visitor};
 use crate::state::Snapshot;
 use crate::state::work::steps::StepKind;
@@ -109,11 +105,7 @@ struct Account<'scope> {
     state: &'scope Snapshot,
 }
 
-impl<'scope> Account<'scope> {
-    async fn open(scope: &dyn Scope, state: &'scope Snapshot) -> Result<Self, DeploymentError> {
-        Ok(Self { provider: scope.provider(), id: scope.account().await?, location: scope.location().clone(), parent: None, state })
-    }
-
+impl Account<'_> {
     fn matched<T>(&self, found: &Observation<T>, declared: Option<&(Address, String)>) -> Option<Address> {
         let (address, id) = declared?;
         let same = self.state.object(address).is_none_or(|held| {
@@ -121,18 +113,6 @@ impl<'scope> Account<'scope> {
             superseded || held.scope.as_ref().is_none_or(|scope| scope.contains(self.provider, &self.location)) && held.matches(self.provider, self.id.as_deref(), found)
         });
         same.then(|| address.clone())
-    }
-
-    async fn objects<T: Resource>(&self, supplier: &dyn Supplier<T>, kind: Kind, declared: &[(Address, String)]) -> Vec<Result<Object, DeploymentError>> {
-        supplier
-            .discover()
-            .map(|found| {
-                let found = found?;
-                let address = self.matched(&found, declared.iter().find(|(_, id)| found.identity.id.eq_ignore_ascii_case(id)));
-                Ok(Object::observed(self, &kind, &found, address, None)?)
-            })
-            .collect()
-            .await
     }
 }
 
@@ -153,7 +133,7 @@ impl<'account> Observer<'account> {
 impl Visitor for Observer<'_> {
     fn visit<T: Resource>(&mut self, kind: Kind, survey: &Survey<T>) {
         let (account, declared) = (&self.account, &self.declared);
-        let resources = survey.resources.iter().map(|Surveyed { found, holder, requested, .. }| {
+        let resources = survey.resources.iter().map(|Surveyed { found, holder, requested }| {
             let native = found.observed.native_account().map(|id| Account { id: Some(id.to_owned()), ..account.clone() });
             let scope = native.as_ref().unwrap_or(account);
             let address = declared.iter().find(|(address, id)| address.kind() == kind && (requested.as_ref() == Some(id) || found.identity.id.eq_ignore_ascii_case(id)));
@@ -170,7 +150,7 @@ impl Operator<'_> {
     pub async fn account_objects(&self, undeclared: bool) -> Result<(Inventory, Option<DeploymentError>), DeploymentError> {
         let mut inventory = self.run.observing(async || Box::pin(self.survey_accounts()).await).await?;
         inventory.objects.retain(|object| !undeclared || object.address.is_none());
-        let unresolved = (!inventory.unread.is_empty()).then_some(DeploymentError::Unresolved("account inventory"));
+        let unresolved = (!inventory.unread.is_empty()).then_some(DeploymentError::unresolved("account inventory"));
         Ok((inventory, unresolved))
     }
 
@@ -178,32 +158,10 @@ impl Operator<'_> {
         fn key(object: &Object) -> impl Ord + '_ { (&object.provider, &object.account, &object.region, &object.zone, &object.parent, &object.kind, &object.identity) }
 
         let (state, environment) = (self.state().await?, self.environment);
-        let intent = placement(self.document, environment, &state.native())?;
+        let intent = state.intent(self)?;
         let accounts = &self.accounts;
-        let instances = &intent.resources.instances;
-        let databases = instances.iter().filter_map(|instance| Some((instance.address(), crate::services::hosted::managed(instance)?))).collect();
-        let holdings = Surveying { operator: self, state: &state, databases, all: true };
+        let holdings = Surveying { operator: self, state: &state, instances: &intent.resources.instances, all: true };
         let zones = dns::declared(environment).unique_by(|(address, ..)| address.clone());
-        let bucket_accounts = instances.iter().filter_map(|instance| {
-            let offering = instance.hosting.provider()?;
-            let declared = instance.shares.iter().filter(|share| share.owner.kind() == Kind::Bucket).map(|share| (share.owner.clone(), share.object().to_owned())).collect::<Vec<_>>();
-            (!declared.is_empty()).then_some((offering, declared))
-        });
-        let bucket_accounts = zirbana::errors::grouped::<_, _, Vec<_>>(bucket_accounts);
-        let buckets = each(bucket_accounts, self.run.parallel, async |(offering, declared)| {
-            let supplier = accounts.service_storage(offering).await?;
-            let objects = async |storage: Arc<dyn Supplier<zirbana_object_storage::buckets::Bucket>>| {
-                let account = Account::open(&*storage, &state).await?;
-                Ok::<_, DeploymentError>(account.objects(&*storage, Kind::Bucket, &declared).await)
-            };
-            Ok::<_, DeploymentError>(OptionFuture::from(supplier.map(objects)).await.transpose()?.unwrap_or_default())
-        });
-        let tunnels = each(crate::network::ingress::edge::tunnels(environment), self.run.parallel, async |(address, (zone, tunnel))| {
-            let client = accounts.edge(zone, tunnel).await?;
-            let account = Account::open(&client, &state).await?;
-            let declared = state.acquired(&address, &tunnel.origin, Some(account.provider))?.map(|held| held.identity.id).or_else(|| tunnel.origin.id().map(str::to_owned)).map(|id| (address, id));
-            Ok::<_, DeploymentError>(account.objects::<zirbana_edge::Tunnel>(&client, Kind::Tunnel, declared.as_slice()).await)
-        });
         let records = each(zones, self.run.parallel, async |(address, zone, origin)| {
             let zone = accounts.zone_client(zone).await?;
             let scope =
@@ -223,7 +181,7 @@ impl Operator<'_> {
                 let key = &found.observed.key;
                 let name = key.name.to_ascii();
                 let route = names.get(name.trim_end_matches('.'));
-                let claimed = zone_matches && route.and_then(|(_, known)| *known).is_some_and(|known| known.claims(&zone, &found));
+                let claimed = zone_matches && route.and_then(|(_, known)| *known).is_some_and(|known| state.announces(known, &zone, &found));
                 let route_address = route.map(|(address, _)| address.clone());
                 let (owner, related) = if claimed { (route_address, None) } else { (None, route_address) };
                 let record_error = match &found.observed.content {
@@ -244,7 +202,7 @@ impl Operator<'_> {
         });
         let peers = OptionFuture::from(controlled.map(async |(mesh, provider, id)| {
             let account = Account { provider, id: Some(id), location: Location::default(), parent: None, state: &state };
-            let members = state.memberships().map(|(machine, mesh, joined)| (&joined.membership.member.identity, Address::from(StepKind::Membership(machine, &mesh)))).collect::<BTreeMap<_, _>>();
+            let members = state.joined_meshes().map(|(machine, mesh, _, joined)| (&joined.membership.member.identity, Address::from(StepKind::Membership(machine, &mesh)))).collect::<BTreeMap<_, _>>();
             let network = accounts.mesh(mesh).await?;
             let listed = stream::iter(network.peers()).flat_map(<dyn Supplier<_>>::discover);
             let objects = listed.map(|peer| {
@@ -253,11 +211,11 @@ impl Operator<'_> {
             });
             Ok::<_, DeploymentError>(objects.collect::<Vec<_>>().await)
         }));
-        let ((holdings, errors), buckets, tunnels, records, peers) = tokio::join!(holdings.read(|_| true), buckets, tunnels, records, peers);
-        let others = buckets.into_iter().chain(tunnels).chain(records).chain(peers).flatten_ok().map(Result::flatten).chain(errors.into_iter().map(Err));
+        let ((holdings, errors), records, peers) = tokio::join!(holdings.read(|_| true), records, peers);
+        let others = records.into_iter().chain(peers).flatten_ok().map(Result::flatten).chain(errors.into_iter().map(Err));
         let others = others.flat_map(|read| match read {
             Ok(object) => vec![Ok(object)],
-            Err(error) => Unresolved::of(&error).into_iter().map(|unresolved| Err(unresolved.into())).collect(),
+            Err(error) => error.causes().map(|cause| Err(Unread::from(cause))).collect(),
         });
         let (mut objects, unread): (Vec<_>, BTreeSet<_>) = holdings.into_iter().flat_map(|held| Observer::observed(held, &state)).chain(others).partition_result();
         objects.sort_by(|left, right| (key(left), left.address.is_none()).cmp(&(key(right), right.address.is_none())));

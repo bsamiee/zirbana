@@ -40,6 +40,7 @@ rstest.workspace = true
 rustix = { workspace = true, features = ["process"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "test-util"] }
+zirbana-faults.workspace = true
 
 [lints]
 workspace = true

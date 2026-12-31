@@ -1,10 +1,9 @@
 use core::error::Error;
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
 
 use bollard::models::ContainerStateStatusEnum;
-use itertools::{Itertools, chain, iproduct};
+use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use zirbana::machine::{Retirement, StorageDisposition};
 use zirbana::names::Name;
@@ -14,12 +13,11 @@ use zirbana_compute::machines::{DiskRetention, Lifecycle, MachineDisk, PowerStat
 use zirbana_dns::records::RecordSet;
 use zirbana_state::records::Fingerprint;
 
-use super::{Difference, RemovalError};
-use crate::DeploymentError;
 use crate::continuity::recovery::Retention;
 use crate::machines::removal::Uninstall;
 use crate::state::volumes::Volumes;
 use crate::state::work::steps::StepKind;
+use crate::{Classified, DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -43,121 +41,85 @@ pub enum Target {
 
 impl Target {
     pub(super) const fn resource(&self) -> Option<&Address> { if let Self::Resource(address) = self { Some(address) } else { None } }
+
+    pub(super) fn id(&self) -> Option<&str> { if let Self::Container { id, .. } | Self::Network { id, .. } = self { Some(id) } else { None } }
+
+    pub(super) fn place(&self) -> Option<Address> {
+        match self {
+            Self::Resource(address) => address.on_machine().0.map(|machine| StepKind::Machine(machine).into()).filter(|machine| machine != address),
+            Self::Container { machine, .. } | Self::Network { machine, .. } | Self::Volume { machine, .. } => Some(machine.into()),
+            Self::Program { cluster, .. } => Some(cluster.into()),
+        }
+    }
+
+    pub(super) fn step(&self, effect: &Effect) -> Address {
+        match self {
+            Self::Resource(address) => address.clone(),
+            Self::Container { machine, .. } if effect.is_service() => StepKind::Services(machine.name()).into(),
+            Self::Container { machine, .. } => StepKind::MachineRelease(machine.name()).into(),
+            Self::Network { machine, .. } | Self::Volume { machine, .. } => StepKind::Runtime(machine.name()).into(),
+            Self::Program { cluster, .. } => StepKind::ClusterRelease(cluster.name()).into(),
+        }
+    }
 }
 
 // --- [REMOVALS]
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Removals {
-    pub docker: Vec<DockerRemoval>,
-    pub programs: Vec<ProgramRemoval>,
-    pub resources: BTreeMap<Address, Effect>,
+pub struct Removal {
+    pub target: Target,
+    pub effect: Effect,
+    #[schemars(description = "Step of the run that removes it")]
+    pub step: Address,
+    #[schemars(description = "Steps that end before this one begins")]
+    pub after: BTreeSet<Address>,
 }
 
-impl Removals {
-    pub(super) fn steps(&self) -> impl Iterator<Item = (Target, Address)> {
-        chain!(
-            self.docker.iter().map(|removal| (removal.target(), removal.step())),
-            self.programs.iter().map(|removal| (removal.target(), removal.step())),
-            self.resources.keys().map(|address| (address.clone().into(), address.clone())),
-        )
-    }
-
-    pub(super) fn targets(&self) -> BTreeSet<Target> { self.steps().map(|(target, _)| target).collect() }
-
-    pub(super) fn difference(&self, current: &Self) -> Option<Difference> {
-        let resources = self.resources.iter().filter_map(|(address, reviewed)| Some((reviewed, current.resources.get(address)?)));
-        let replaced = resources.clone().flat_map(|(reviewed, current)| reviewed.replaced_volumes(current)).collect::<BTreeSet<_>>();
-        let is_confirmed = resources.clone().all(|(reviewed, current)| reviewed.is_confirmed(current))
-            && iproduct!(&self.docker, &current.docker).all(|(reviewed, current)| reviewed.id != current.id || reviewed.is_confirmed(current))
-            && iproduct!(&self.programs, &current.programs).all(|(reviewed, current)| reviewed.target() != current.target() || reviewed.is_confirmed(current));
-        match (replaced.is_empty(), is_confirmed) {
-            (false, _) => Some(Difference::Volume(replaced)),
-            (true, false) => Some(Difference::Observed),
-            (true, true) => None,
-        }
-    }
+impl fmt::Display for Removal {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { write!(out, "{}: {}", self.target, self.effect) }
 }
 
-impl fmt::Display for Removals {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.docker.iter().try_for_each(|removal| writeln!(out, "  {removal}"))?;
-        self.programs.iter().try_for_each(|removal| writeln!(out, "  {}: {}", removal.target(), removal.program))?;
-        self.resources.iter().try_for_each(|(address, effect)| writeln!(out, "  {address}: {effect}"))
-    }
-}
+// --- [EFFECTS]
 
-// --- [DOCKER]
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
-pub enum Stage {
-    Workload,
-    ServiceFrontend,
-    Service,
-    Network,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct DockerRemoval {
-    pub machine: Id<{ Kind::Machine }>,
-    pub name: String,
-    pub id: String,
-    pub stage: Stage,
-    #[schemars(description = "Containers that end first, as they use this container or network")]
-    pub before: BTreeSet<String>,
-    pub owner: Option<Address> = None,
-    #[schemars(with = "Option<String>")]
-    pub status: Option<ContainerStateStatusEnum> = None,
-    pub volumes: BTreeSet<String> = BTreeSet::new(),
-}
-
-impl DockerRemoval {
-    pub(super) fn target(&self) -> Target {
-        let (machine, name, id) = (self.machine.clone(), self.name.clone(), self.id.clone());
-        match self.stage {
-            Stage::Workload | Stage::ServiceFrontend | Stage::Service => Target::Container { machine, name, id },
-            Stage::Network => Target::Network { machine, name, id },
-        }
-    }
-
-    pub(super) fn step(&self) -> Address {
-        Address::from(match self.stage {
-            Stage::Workload => StepKind::MachineRelease(self.machine.name()),
-            Stage::ServiceFrontend | Stage::Service => StepKind::Services(self.machine.name()),
-            Stage::Network => StepKind::Runtime(self.machine.name()),
-        })
-    }
-
-    fn is_confirmed(&self, current: &Self) -> bool {
-        self.owner == current.owner
-            && self.stage == current.stage
-            && (self.status == current.status || current.status != Some(ContainerStateStatusEnum::RUNNING))
-            && current.before.is_subset(&self.before)
-            && current.volumes.is_subset(&self.volumes)
-    }
-}
-
-impl fmt::Display for DockerRemoval {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(out, "{}: remove it", self.target())?;
-        self.status.iter().filter(|status| **status != ContainerStateStatusEnum::EMPTY).try_for_each(|status| write!(out, " ({status})"))?;
-        if self.stage != Stage::Network {
-            out.write_str(" and discard its writable layer")?;
-        }
-        self.volumes.iter().try_for_each(|volume| write!(out, " and its volume {volume}"))
-    }
-}
-
-// --- [PROGRAMS]
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ProgramRemoval {
-    pub cluster: Id<{ Kind::Cluster }>,
-    pub name: String,
-    pub owner: Option<Address>,
-    pub program: Program,
+pub enum Effect {
+    Container {
+        owner: Option<Address>,
+        #[schemars(description = "Containers that end first, as they use this one")]
+        before: BTreeSet<String>,
+        #[schemars(with = "Option<String>")]
+        status: Option<ContainerStateStatusEnum>,
+        volumes: BTreeSet<String>,
+    },
+    Network(BTreeSet<String>),
+    Volume,
+    Program {
+        owner: Option<Address>,
+        program: Program,
+    },
+    Units,
+    Server(ServerRemoval),
+    Host {
+        engine: Uninstall,
+        settings: BTreeSet<HostSetting>,
+    },
+    Records(BTreeSet<RecordSet>),
+    Object(Option<String>),
+    Release(String),
+    Storage {
+        deleted: BTreeMap<Name, Volumes>,
+        forgotten: Volumes,
+        data: BTreeSet<Address>,
+        identities: BTreeSet<(String, Fingerprint)>,
+    },
+    Claim {
+        cluster: Id<{ Kind::Cluster }>,
+        name: String,
+        uid: String,
+    },
+    Forgotten(Forgotten),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
@@ -170,35 +132,8 @@ pub enum Program {
     Task { uid: String, progress: String },
 }
 
-impl ProgramRemoval {
-    pub(super) fn target(&self) -> Target { Target::Program { cluster: self.cluster.clone(), name: self.name.clone() } }
-
-    pub(super) fn step(&self) -> Address { StepKind::ClusterRelease(self.cluster.name()).into() }
-
-    fn is_confirmed(&self, current: &Self) -> bool {
-        self.owner == current.owner
-            && match (&self.program, &current.program) {
-                (Program::Version { .. }, Program::Version { .. }) => true,
-                (Program::Task { uid, .. }, Program::Task { uid: current, .. }) => uid == current,
-                (Program::Version { .. } | Program::Task { .. }, _) => false,
-            }
-    }
-}
-
-// --- [RESOURCES]
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-pub enum Effect {
-    Units,
-    Server(ServerRemoval),
-    Host { engine: Uninstall, settings: BTreeSet<HostSetting> },
-    Records(BTreeSet<RecordSet>),
-    Object(Option<String>),
-    Release(String),
-    Storage { deleted: BTreeMap<Name, Volumes>, forgotten: Volumes, data: BTreeSet<Address>, identities: BTreeSet<(String, Fingerprint)> },
-    Claim { cluster: Id<{ Kind::Cluster }>, name: String, uid: String },
-    Forgotten(Forgotten),
+impl Program {
+    fn uid(&self) -> Option<&str> { if let Self::Task { uid, .. } = self { Some(uid) } else { None } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
@@ -278,16 +213,26 @@ impl fmt::Display for ServerRemoval {
 }
 
 impl Effect {
+    pub(super) const fn owner(&self) -> Option<&Address> { if let Self::Container { owner, .. } | Self::Program { owner, .. } = self { owner.as_ref() } else { None } }
+
+    pub(super) fn users(&self) -> impl Iterator<Item = &str> {
+        let users = if let Self::Container { before, .. } | Self::Network(before) = self { Some(before) } else { None };
+        users.into_iter().flatten().map(String::as_str)
+    }
+
+    pub(super) fn is_service(&self) -> bool { self.owner().is_some_and(|owner| owner.kind() == Kind::Instance) }
+
     pub(super) fn is_recorded(&self, step: &Address) -> bool {
-        match self {
-            Self::Units | Self::Host { .. } => false,
-            Self::Forgotten(Forgotten::Machine(machine)) => machine != step,
-            Self::Server(_) | Self::Records(_) | Self::Object(_) | Self::Release(_) | Self::Storage { .. } | Self::Claim { .. } | Self::Forgotten(Forgotten::Namespace | Forgotten::Cluster(_)) => true,
-        }
+        let is_observed = matches!(self, Self::Container { .. } | Self::Network(_) | Self::Volume | Self::Program { .. } | Self::Units | Self::Host { .. });
+        !is_observed && *self != Self::Forgotten(Forgotten::Machine(step.clone()))
     }
 
     pub(super) fn is_confirmed(&self, current: &Self) -> bool {
         match (self, current) {
+            (Self::Container { owner, before, status, volumes }, Self::Container { owner: holder, before: users, status: now, volumes: left }) =>
+                owner == holder && (status == now || *now != Some(ContainerStateStatusEnum::RUNNING)) && users.is_subset(before) && left.is_subset(volumes),
+            (Self::Network(members), Self::Network(current)) => current.is_subset(members),
+            (Self::Program { owner, program }, Self::Program { owner: holder, program: current }) => (owner, program.uid()) == (holder, current.uid()),
             (Self::Server(reviewed), Self::Server(current)) => reviewed.is_confirmed(current),
             (Self::Host { engine, settings }, Self::Host { engine: current, settings: left }) => left.is_subset(settings) && engine.is_confirmed(current),
             (Self::Records(reviewed), Self::Records(current)) => current.is_subset(reviewed),
@@ -295,14 +240,6 @@ impl Effect {
             (Self::Storage { deleted, forgotten, data, identities }, Self::Storage { deleted: removed, forgotten: lost, data: left, identities: current }) =>
                 (deleted, forgotten) == (removed, lost) && left.is_subset(data) && current.is_subset(identities),
             (reviewed, current) => reviewed == current,
-        }
-    }
-
-    fn replaced_volumes(&self, current: &Self) -> BTreeSet<String> {
-        if let (Self::Storage { identities, .. }, Self::Storage { identities: current, .. }) = (self, current) {
-            (current - identities).into_iter().map(|(name, _)| name).collect()
-        } else {
-            BTreeSet::new()
         }
     }
 
@@ -315,7 +252,16 @@ impl Effect {
             Self::Release(_) => Settlement::Released,
             Self::Forgotten(_) => Settlement::Forgotten,
             Self::Storage { deleted, .. } if deleted.is_empty() => Settlement::Forgotten,
-            Self::Units | Self::Server(_) | Self::Records(_) | Self::Object(Some(_)) | Self::Storage { .. } | Self::Claim { .. } => Settlement::Removed,
+            Self::Container { .. }
+            | Self::Network(_)
+            | Self::Volume
+            | Self::Program { .. }
+            | Self::Units
+            | Self::Server(_)
+            | Self::Records(_)
+            | Self::Object(Some(_))
+            | Self::Storage { .. }
+            | Self::Claim { .. } => Settlement::Removed,
         }
     }
 }
@@ -323,6 +269,15 @@ impl Effect {
 impl fmt::Display for Effect {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Container { status, volumes, .. } => {
+                out.write_str("remove it")?;
+                status.iter().filter(|status| **status != ContainerStateStatusEnum::EMPTY).try_for_each(|status| write!(out, " ({status})"))?;
+                out.write_str(" and discard its writable layer")?;
+                volumes.iter().try_for_each(|volume| write!(out, " and its volume {volume}"))
+            }
+            Self::Network(_) => out.write_str("remove it"),
+            Self::Volume => out.write_str("delete it with everything on it"),
+            Self::Program { program, .. } => program.fmt(out),
             Self::Units => out.write_str("stop and remove what the supervisor runs for it"),
             Self::Server(server) => server.fmt(out),
             Self::Host { engine, settings } => {
@@ -358,28 +313,12 @@ pub enum Reason {
     Declared,
     #[display("it holds the data of {}, which stays until `destroy --delete` names it", _0.iter().format(", "))]
     Data(BTreeSet<Address>),
-    #[display("it holds what {_0} stored. Name {_0} with `--delete`")]
-    Stored(Address),
-    #[display("no record names an owner of its data{}", _0.as_ref().map_or_default(|container| format!(", which {container} stored")))]
-    Unrecorded(Option<String>),
     #[display("owned by a development session")]
     Session,
-    #[display("an ingress controller owns its traffic. Apply a definition without its route first")]
-    Ingress,
-    #[display("the ingress controller goes with `destroy --workloads`, or when `apply` withdraws its last route")]
-    IngressOwner,
     #[display("a rollback or an unfinished release needs it")]
     Recovery,
-    #[display("its replacement is unfinished. `apply` finishes it")]
-    Transition,
-    #[display("its labels name no process, service or container of a definition. Remove it with Docker")]
-    Unidentified,
-    #[display("it was started with `--rm`, so Docker would delete its anonymous volumes when it stops")]
-    AutoRemove,
     #[display("{} still uses it", _0.iter().format(", "))]
     Attached(BTreeSet<String>),
-    #[display("containers of {_0} are still on it. A later `destroy` removes it once they are gone")]
-    Shared(String),
     #[display("its archives stay in {store} under `{prefix}`, and nothing expires them now. `backup list` and `backup remove` reach them only while the environment is declared")]
     Archived { store: Box<str>, prefix: Box<str> },
     #[display("{_0} is protected. Declare it with `protect` set to `false` and apply that before it can go")]
@@ -390,26 +329,20 @@ pub enum Reason {
     Restoring(Box<Address>, Retention),
     #[display("its provider no longer has its server. Drop it from `machines`, and list a server this environment created in `retireMachines` for `destroy` to forget it")]
     Vanished,
-    #[display("the definition dropped it, so nothing on it was read. Declare it again to remove what still runs there")]
-    Undeclared,
-    #[display("the definition dropped it while it holds {}. Declare it again to move or delete them, or forget its data with `destroy --delete`", _0.iter().format(", "))]
-    Holding(BTreeSet<Address>),
-    #[display("{} can only be reached through it. Remove or forget what is behind it first, or in the same command", _0.iter().format(", "))]
-    Crossed(BTreeSet<Address>),
     #[display("the definition dropped it, and the next `apply` starts {} on another machine", _0.iter().format(", "))]
     Moving(BTreeSet<Address>),
-    #[display("the definition dropped it and its server {_0} stays. List it in `retireMachines` for `destroy` to retire it")]
-    Unretired(String),
-    #[display("the definition dropped it and the order of its server has no result yet. Declare it again for `apply` to settle the order")]
-    Ordered,
+    #[display("{_0}")]
+    Blocked(String),
     #[display("{_0}")]
     Unnamed(String),
     #[display("{_0}")]
     Stated(String),
 }
 
-impl From<Reason> for DeploymentError {
-    fn from(reason: Reason) -> Self { RemovalError::Kept(Box::new(reason)).into() }
+impl Error for Reason {}
+
+impl Classified for Reason {
+    fn class(&self) -> FailureClass { FailureClass::Refused }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -425,36 +358,15 @@ pub enum Settlement {
 }
 
 impl Settlement {
-    pub(super) fn unavailable(error: impl Error) -> Self { Self::Unavailable(Report::new(error).to_string()) }
+    pub(super) fn unavailable(error: impl fmt::Display) -> Self { Self::Unavailable(error.to_string()) }
+}
 
-    const fn blocks_retirement(&self) -> bool {
-        matches!(
-            self,
-            Self::Unavailable(_)
-                | Self::Kept(
-                    Reason::Ingress
-                        | Reason::Transition
-                        | Reason::Unidentified
-                        | Reason::AutoRemove
-                        | Reason::Attached(_)
-                        | Reason::Holding(_)
-                        | Reason::Crossed(_)
-                        | Reason::Moving(_)
-                        | Reason::Unretired(_)
-                        | Reason::Ordered
-                )
-        )
-    }
+impl From<Reason> for Settlement {
+    fn from(reason: Reason) -> Self { Self::Kept(reason) }
 }
 
 impl From<DeploymentError> for Settlement {
-    fn from(error: DeploymentError) -> Self {
-        match error.into_source() {
-            Ok(RemovalError::Kept(reason)) => Self::Kept(*reason),
-            Ok(refusal) => Self::unavailable(refusal),
-            Err(error) => Self::unavailable(error),
-        }
-    }
+    fn from(error: DeploymentError) -> Self { error.only::<Reason>().cloned().map_or_else(|| Self::unavailable(&error), Self::Kept) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -466,11 +378,9 @@ pub struct Outcome {
 impl Outcome {
     pub(super) fn kept(target: impl Into<Target>, reason: Reason) -> Self { Self { target: target.into(), settlement: Settlement::Kept(reason) } }
 
-    pub(super) const fn blocks_retirement(&self) -> bool { self.settlement.blocks_retirement() }
+    pub(super) const fn blocks_retirement(&self) -> bool { matches!(self.settlement, Settlement::Unavailable(_) | Settlement::Kept(Reason::Blocked(_) | Reason::Attached(_) | Reason::Moving(_))) }
 
-    pub(super) const fn is_unresolved(&self) -> bool {
-        matches!(self.settlement, Settlement::Kept(Reason::Unnamed(_))) || self.blocks_retirement() && !matches!(self.settlement, Settlement::Kept(Reason::Moving(_)))
-    }
+    pub(super) const fn is_unresolved(&self) -> bool { matches!(self.settlement, Settlement::Unavailable(_) | Settlement::Kept(Reason::Blocked(_) | Reason::Attached(_) | Reason::Unnamed(_))) }
 
     pub(super) fn blocks_provider(&self, retiring: &BTreeMap<Address, &Retirement>) -> bool {
         let is_retiring = self.target.resource().is_some_and(|address| retiring.contains_key(address));

@@ -1,23 +1,20 @@
-use core::{error::Error, mem, num::NonZero, ops::Deref, time::Duration};
+use core::{error::Error, mem, ops::Deref, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::{path::PathBuf, sync::Arc};
 
-use futures::future::OptionFuture;
-use sqlx::Connection;
-use zirbana_docker::{Docker, Host, ProjectClient};
-use zirbana_docker_tests::Proxy;
+use sqlx::{Connection, PgConnection};
+use zirbana_docker_tests::{Call, intercepted};
 use zirbana_faults::{Failpoint, wire};
-use zirbana_postgres::databases::{Acquisition, Applied};
+use zirbana_postgres::databases::{Acquisition, Contents, Prepared};
 use zirbana_postgres::docker::{Container, Instance};
-use zirbana_postgres::hazards::{Hazard, Renames};
+use zirbana_postgres::hazards::{Hazard, HazardKind, InvalidRenames, Renamed, Renames};
 use zirbana_postgres::installation::{QualifiedName, RoleNames};
 use zirbana_postgres::partitions::Partitioning;
-use zirbana_postgres::schema::execution::{Approved, Limits, Progress, Review};
+use zirbana_postgres::schema::catalog::{Id, Kind};
+use zirbana_postgres::schema::execution::{Limits, Progress, Proposal, Review};
 use zirbana_postgres::schema::{Declaration, Desired};
 use zirbana_postgres::{DatabaseSpec, Hosting, PostgresError, Server, ServerPlan, ServerSpec};
 use zirbana_postgres_tests::{Database, PASSWORD, SharedServer, sqlstate};
-
-use crate::fixtures::database_spec;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -26,9 +23,7 @@ mod changes;
 mod copies;
 mod declared;
 mod execution;
-mod extensions;
 mod installation;
-mod logins;
 mod maintenance;
 mod pgbouncer;
 mod point_in_time;
@@ -102,15 +97,23 @@ impl App {
 
     // --- [REQUESTS]
 
-    fn spec(&self) -> DatabaseSpec<'_> { DatabaseSpec { extensions: &self.extensions, settings: &self.settings, ..database_spec(&self.roles) } }
+    const fn contents(&self) -> Contents<'_> { Contents { extensions: &self.extensions, settings: &self.settings, .. } }
 
-    fn with<'spec>(&'spec self, folder: &'spec Folder) -> DatabaseSpec<'spec> {
-        DatabaseSpec { schema: Some(Desired::Declared { declaration: folder.declaration(), evaluation: self.database.server.evaluation() }), ..self.spec() }
+    const fn declared<'spec>(&'spec self, folder: &'spec Folder) -> Contents<'spec> {
+        Contents { schema: Some(Desired::Declared { declaration: folder.declaration(), evaluation: self.database.server.evaluation() }), ..self.contents() }
     }
 
-    fn adopting(&self) -> DatabaseSpec<'_> { DatabaseSpec { acquisition: Acquisition::Adopt, ..self.spec() } }
+    const fn acquiring<'spec>(&'spec self, acquisition: Acquisition<'spec>) -> DatabaseSpec<'spec> { DatabaseSpec { name: self.database.name.as_str(), roles: &self.roles, acquisition, .. } }
 
-    fn reading<'spec>(&'spec self, host: &'spec Self) -> DatabaseSpec<'spec> { DatabaseSpec { name: &host.name, acquisition: Acquisition::Read, ..self.spec() } }
+    const fn creating<'spec>(&'spec self, contents: Contents<'spec>) -> DatabaseSpec<'spec> { self.acquiring(Acquisition::Create(contents)) }
+
+    const fn spec(&self) -> DatabaseSpec<'_> { self.creating(self.contents()) }
+
+    const fn with<'spec>(&'spec self, folder: &'spec Folder) -> DatabaseSpec<'spec> { self.creating(self.declared(folder)) }
+
+    const fn adopting(&self) -> DatabaseSpec<'_> { self.acquiring(Acquisition::Adopt(self.contents())) }
+
+    fn reading<'spec>(&'spec self, host: &'spec Self) -> DatabaseSpec<'spec> { DatabaseSpec { name: &host.name, ..self.acquiring(Acquisition::Read) } }
 
     fn server_spec<'spec>(&'spec self, database: DatabaseSpec<'spec>) -> ServerSpec<'spec> {
         ServerSpec { databases: vec![database], credentials: self.roles.iter().map(|role| (role, self.database.server.password)).collect(), .. }
@@ -122,22 +125,22 @@ impl App {
 
     fn server(&self) -> Server<'_> {
         let server = *self.database.server.server(self.owner);
-        let supplied = |user| Server { administrator: zirbana_postgres::Connection { user, ..server.administrator }, hosting: Hosting::Managed, container: None, ..server };
-        self.administrator.as_deref().map_or(server, supplied)
+        let Some(user) = self.administrator.as_deref() else { return server };
+        let database = if self.roles.owner == user { self.name.as_str() } else { server.administrator.database };
+        Server { administrator: zirbana_postgres::Connection { user, database, ..server.administrator }, hosting: Hosting::Managed, container: None, ..server }
     }
 
     async fn reconcile(&self, database: DatabaseSpec<'_>) -> Result<(), PostgresError> { self.server().reconcile(&self.server_spec(database)).await }
 
     async fn left(&self, database: DatabaseSpec<'_>) -> Result<Option<String>, PostgresError> { left(&self.server(), &self.server_spec(database)).await }
 
-    async fn proposed(&self, database: DatabaseSpec<'_>) -> Result<Option<Approved>, PostgresError> {
-        Ok(planned(&self.server(), &self.server_spec(database)).await?.databases.into_values().find_map(|database| database.schema))
+    async fn proposed(&self, database: DatabaseSpec<'_>) -> Result<Option<Proposal>, PostgresError> {
+        Ok(planned(&self.server(), &self.server_spec(database)).await?.databases.values().find_map(|database| database.schema.as_deref().cloned()))
     }
 
     async fn apply(&self, plan: &ServerPlan<'_>, report: impl Fn(Progress<'_>) + Sync) -> Result<(), PostgresError> {
-        let Applied::<PostgresError> { poolers, failures } = self.server().apply_with(plan, async |_| Ok(()), |_, progress| report(progress), async |_, applied| applied).await;
-        failures.into_values().next().map_or(Ok(()), Err)?;
-        self.server().follow(poolers).await
+        let failures = self.server().apply_with(plan, async |_: &str, prepared: Result<Prepared<'_>, PostgresError>| prepared?.change_schema(&report).await).await;
+        failures.into_values().next().map_or(Ok(()), Err)
     }
 
     async fn drop_databases(&self) -> Result<Vec<String>, PostgresError> {
@@ -154,10 +157,17 @@ impl App {
     // --- [SESSIONS]
 
     async fn admits(&self, role: &str) -> Result<bool, sqlx::Error> {
+        match self.enter(role).await? {
+            Some(session) => session.close().await.map(|()| true),
+            None => Ok(false),
+        }
+    }
+
+    async fn enter(&self, role: &str) -> Result<Option<PgConnection>, sqlx::Error> {
         match self.login(role).await {
-            Ok(session) => session.close().await.map(|()| true),
+            Ok(session) => Ok(Some(session)),
             refused => match sqlstate(refused)?.as_deref() {
-                Some("28000" | "28P01" | "42501") => Ok(false),
+                Some("28000" | "28P01" | "42501" | "53300") => Ok(None),
                 other => Err(sqlx::Error::Protocol(format!("{other:?} in place of an answer about the rights of {role}"))),
             },
         }
@@ -192,17 +202,29 @@ impl Folder {
     fn version(&self) -> BTreeSet<String> { BTreeSet::from([self.declaration().digest()]) }
 }
 
+fn id(kind: Kind, path: &str) -> Id { Id { kind, path: path.to_owned() } }
+
+pub(super) fn hazards(named: &[(HazardKind, &str)]) -> BTreeSet<Hazard> { named.iter().map(|&(kind, path)| Hazard { kind, path: path.to_owned() }).collect() }
+
+pub(super) fn renames(entries: &[(&str, Renamed)]) -> Result<Renames, InvalidRenames> {
+    entries.iter().map(|(former, renamed)| ((*former).to_owned(), renamed.clone())).collect::<BTreeMap<_, _>>().try_into()
+}
+
+pub(super) fn same(to: &str) -> Renamed { Renamed::Same(to.to_owned()) }
+
+fn converted(to: &str, up: &str, down: &str) -> Renamed { Renamed::Converted { to: to.to_owned(), up: up.to_owned(), down: down.to_owned() } }
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn planned<'spec>(server: &Server<'_>, spec: &'spec ServerSpec<'spec>) -> Result<ServerPlan<'spec>, PostgresError> {
-    let mut plan = server.plan(spec, server.observe(spec).await?).await;
+    let mut plan = server.plan(spec).await?;
     plan.databases.retain(|_, database| !database.is_empty());
     mem::take(&mut plan.refused).into_values().next().map_or(Ok(plan), Err)
 }
 
 async fn left(server: &Server<'_>, spec: &ServerSpec<'_>) -> Result<Option<String>, PostgresError> {
     let plan = planned(server, spec).await?;
-    Ok((!plan.is_empty()).then(|| format!("{:?}, {:?}, {:?}", plan.roles, plan.databases, plan.logins)))
+    Ok((!plan.is_empty()).then(|| format!("{:?}, {:?}", plan.roles, plan.databases)))
 }
 
 fn unapproved<T>(answer: Result<T, PostgresError>) -> Result<BTreeSet<Hazard>, PostgresError> {
@@ -215,21 +237,10 @@ fn unapproved<T>(answer: Result<T, PostgresError>) -> Result<BTreeSet<Hazard>, P
 
 // --- [INTERRUPTIONS]
 
-fn intercepted(docker: &ProjectClient, point: &Arc<Failpoint>, is_effect: impl Fn(&str, &str) -> bool + Clone + Send + Sync + 'static) -> Result<(ProjectClient, Proxy), Box<dyn Error>> {
-    let proxy = Proxy::new(docker.host().local_socket().ok_or("Docker has no local socket")?, point, move |method, uri| is_effect(method.as_str(), uri.path()))?;
-    Ok((ProjectClient { docker: Docker::connect(Host::socket(&proxy.socket))?, ..docker.clone() }, proxy))
-}
-
 async fn interrupted<T>(server: &Instance<'_>, point: &Arc<Failpoint>, change: impl AsyncFnOnce(Instance<'_>) -> Result<T, PostgresError>) -> Result<Option<Result<T, PostgresError>>, Box<dyn Error>> {
     let container = server.container();
-    let (docker, _commands) = intercepted(container.docker, point, |method, _| method != "GET" && method != "HEAD")?;
-    let relayed = async |port: NonZero<u16>| {
-        let (port, relay) = wire::postgres(format!("127.0.0.1:{port}"), point).await?;
-        Ok::<_, Box<dyn Error>>((NonZero::try_from(port)?, relay))
-    };
-    let (port, _answers) = relayed(server.administrator.port).await?;
-    let pooler = OptionFuture::from(server.hosting.pooler().map(relayed)).await.transpose()?;
-    let hosting = Hosting::SelfHosted { pooler: pooler.as_ref().map(|(port, _)| *port) };
-    let cut = Server { administrator: zirbana_postgres::Connection { port, ..server.administrator }, hosting, ..**server };
+    let (docker, _commands) = intercepted(container.docker, point, Call::is_write)?;
+    let (port, _answers) = wire::postgres(format!("127.0.0.1:{}", server.administrator.port), point).await?;
+    let cut = Server { administrator: zirbana_postgres::Connection { port: port.try_into()?, ..server.administrator }, ..**server };
     Ok(point.run(Box::pin(change(Container { docker: &docker, ..container }.server(cut)))).await)
 }

@@ -2,15 +2,21 @@
 
 #![cfg_attr(rustfmt, rustfmt::skip)]
 
+use crate::declaration::Body;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+crate::declaration::types! {
+    Project by project;
+}
+
+impl Project {
+    /// Variable holding the Doppler token. Omit to read `DOPPLER_TOKEN`.
+    pub fn token(self, token: impl Into<String>) -> Self { Self(self.0.with("token", token)) }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-crate::declaration::handle! {
-    /// Secret values of an existing Doppler project and config.
-    pub fn project(project: String, config: String) -> Project {
-        kind { tag: "doppler.project" }
-        options {
-            /// Variable holding the Doppler token. Omit to read `DOPPLER_TOKEN`.
-            token: String;
-        }
-    }
-}
+/// Secret values of an existing Doppler project and config.
+#[track_caller]
+pub fn project(project: impl Into<String>, config: impl Into<String>) -> Project { Project(Body::declared("project", Some("doppler.project"), None).with("project", project).with("config", config)) }

@@ -1,10 +1,12 @@
 use core::time::Duration;
-use std::{collections::BTreeMap, sync::Arc, sync::nonpoison::Mutex};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, nonpoison::Mutex};
 
 use async_trait::async_trait;
-use futures::{StreamExt, TryStreamExt, future::OptionFuture, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
-use tokio::time::{Instant, sleep};
+use serde_json::Value;
+use tokio::time::Instant;
 use uuid::Uuid;
 use zirbana_accounts::{
     Comparison, Condition, Difference, Discovery, Guarantees, Idempotency, ObjectReference, Observation, Operation, Owner, Ownership, Progress, Provider, ProviderError, Refusal, Resource, Scope,
@@ -12,14 +14,23 @@ use zirbana_accounts::{
 };
 use zirbana_faults::Failpoint;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(super) const PROVIDER: Provider = Provider::Digitalocean;
+
+pub(super) const NO_CAPACITY: &str = "no capacity";
+
+pub(super) const SIGNATURE: &str = "a signature";
+
+// --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [SERVERS]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Server {
     pub(super) size: u32,
-    pub(super) running: bool,
+    pub(super) running: bool = true,
+    pub(super) has_agent: bool = true,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -31,11 +42,10 @@ pub(super) enum Update {
 }
 
 impl Server {
-    pub(super) const fn new(size: u32) -> Self { Self { size, running: true } }
-
-    pub(super) const fn updated(self, update: Update) -> Self {
+    const fn updated(self, update: Update) -> Self {
         match update {
-            Update::Stop | Update::ForceStop => Self { running: false, ..self },
+            Update::Stop => Self { running: self.running && !self.has_agent, ..self },
+            Update::ForceStop => Self { running: false, ..self },
             Update::Resize(size) => Self { size, ..self },
             Update::Start => Self { running: true, ..self },
         }
@@ -49,198 +59,207 @@ impl Resource for Server {
     const KIND: &'static str = "server";
 
     fn compare(found: &Observation<Self>, update: &Update, (): ()) -> Comparison {
-        let updated = found.observed.updated(*update);
-        let refusal = (matches!(update, Update::Resize(_)) && updated != found.observed && found.observed.running).then_some(Refusal::State("stop the server before resizing"));
-        let differences = [
-            (updated.size != found.observed.size).then(|| Difference::new("size", updated.size, found.observed.size)),
-            (updated.running != found.observed.running).then(|| Difference::new("running", updated.running, found.observed.running)),
-        ];
-        Comparison { refusal, differences: differences.into_iter().flatten().collect(), ..Comparison::default() }
+        let (observed, desired) = (found.observed, Self { has_agent: true, ..found.observed }.updated(*update));
+        let refusal = (desired.size != observed.size && observed.running).then_some(Refusal::State("stop the server before resizing"));
+        let fields = [Difference::new("size", desired.size, observed.size), Difference::new("running", desired.running, observed.running)];
+        Comparison { refusal, differences: fields.into_iter().filter(|field| field.desired != field.observed).collect(), ..Comparison::default() }
+    }
+}
+
+// --- [ACCOUNT]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Answer {
+    Done,
+    After(Duration),
+    Refused,
+    Failed,
+    Ignored,
+    Expired,
+    Awaiting(Duration),
+    Vanishing(Duration),
+}
+
+struct Held {
+    server: Observation<Server>,
+    ordered: Instant,
+    answer: Answer,
+}
+
+impl Held {
+    fn observed(&self) -> Option<Observation<Server>> {
+        let age = self.ordered.elapsed();
+        let condition = match self.answer {
+            Answer::Awaiting(delay) if age < delay / 2 => return None,
+            Answer::Vanishing(delay) if age >= delay => return None,
+            Answer::After(delay) | Answer::Awaiting(delay) if age < delay => Condition::Pending,
+            Answer::Vanishing(_) => Condition::Pending,
+            Answer::Done | Answer::After(_) | Answer::Refused | Answer::Failed | Answer::Ignored | Answer::Expired | Answer::Awaiting(_) => self.server.condition.clone(),
+        };
+        Some(Observation { condition, ..self.server.clone() })
+    }
+}
+
+#[derive(Default)]
+struct Account {
+    held: BTreeMap<String, Held>,
+    created: usize,
+    capacity: Option<u32>,
+    answers: VecDeque<Answer>,
+    orders: Vec<(Instant, Answer)>,
+    history: Vec<Vec<(String, Server)>>,
+}
+
+impl Account {
+    fn has_room(&self, size: u32) -> bool { self.capacity.is_none_or(|capacity| size <= capacity) }
+
+    fn insert(&mut self, size: u32, owner: Option<Owner>, answer: Answer) -> ObjectReference {
+        self.created += 1;
+        let id = format!("object-{}", self.created);
+        let condition = if self.has_room(size) && answer != Answer::Failed { Condition::Ready } else { Condition::Failed(NO_CAPACITY.to_owned()) };
+        let server = Observation::new(id.clone(), format!("{id}-first"), owner, condition, Server { size, .. });
+        let reference = ObjectReference::new::<Server>(server.identity.clone(), server.owning_request());
+        self.held.insert(id, Held { server, ordered: Instant::now(), answer });
+        reference
+    }
+
+    fn note(&mut self) {
+        let servers = self.held.iter().map(|(id, held)| (id.clone(), held.server.observed)).collect();
+        if self.history.last() != Some(&servers) {
+            self.history.push(servers);
+        }
     }
 }
 
 // --- [SUPPLIER]
 
-#[derive(Default)]
-struct Inventory {
-    objects: BTreeMap<String, (Observation<Server>, Instant)>,
-    created: usize,
-    failing: usize,
-    sent: Vec<Instant>,
-    read_error: Option<Refusal>,
-    outcome: Option<(Progress, bool)>,
-    remaining_reads: Option<usize>,
-}
-
-impl Inventory {
-    fn observations(&self) -> Vec<Observation<Server>> {
-        let now = Instant::now();
-        let condition = |found: &Observation<Server>, ready_at: Instant| if found.is_ready() && now < ready_at { Condition::Pending } else { found.condition.clone() };
-        self.objects.values().map(|(found, ready_at)| Observation { condition: condition(found, *ready_at), ..found.clone() }).collect()
-    }
-
-    fn insert(&mut self, server: Server, owner: Option<Owner>) -> ObjectReference {
-        self.created += 1;
-        let id = format!("object-{}", self.created);
-        let found = Observation::new(id.clone(), format!("{id}-first"), owner, Condition::Ready, server);
-        let recorded = ObjectReference::new::<Server>(found.identity.clone(), found.owning_request());
-        self.objects.insert(id, (found, Instant::now()));
-        recorded
-    }
-}
-
 #[derive(Clone, derive_more::Debug)]
 #[debug("Servers")]
 pub(super) struct Servers {
-    pub(super) idempotency: Idempotency,
-    ownership: Ownership,
-    reply_delay: Duration,
-    completion_delay: Duration,
-    update: fn(Server, Update) -> Result<Server, Refusal>,
-    inventory: Arc<Mutex<Inventory>>,
+    pub(super) guarantees: Guarantees,
+    account: Arc<Mutex<Account>>,
     point: Arc<Failpoint>,
 }
 
 impl Servers {
-    pub(super) fn new(idempotency: Idempotency) -> Self {
-        Self {
-            idempotency,
-            ownership: Ownership::Writable,
-            reply_delay: Duration::ZERO,
-            completion_delay: Duration::ZERO,
-            update: |server, update| Ok(server.updated(update)),
-            inventory: Arc::default(),
-            point: Failpoint::off(),
-        }
-    }
+    pub(super) fn new(guarantees: Guarantees) -> Self { Self { guarantees, account: Arc::default(), point: Failpoint::off() } }
 
     pub(super) fn behind(&self, point: &Arc<Failpoint>) -> Self { Self { point: Arc::clone(point), ..self.clone() } }
 
-    pub(super) fn delayed(&self, reply_delay: Duration, completion_delay: Duration) -> Self { Self { reply_delay, completion_delay, ..self.clone() } }
+    // --- [SETTINGS]
 
-    pub(super) fn unmarked(&self) -> Self { Self { ownership: Ownership::Unrecorded, ..self.clone() } }
+    pub(super) fn answer(&self, answers: impl IntoIterator<Item = Answer>) { self.account.lock().answers = answers.into_iter().collect(); }
 
-    pub(super) fn with_update(&self, update: fn(Server, Update) -> Result<Server, Refusal>) -> Self { Self { update, ..self.clone() } }
+    pub(super) fn limit(&self, size: u32) { self.account.lock().capacity = Some(size); }
 
-    pub(super) fn objects(&self) -> Vec<Observation<Server>> { self.inventory.lock().observations() }
+    pub(super) fn insert(&self, owner: Option<Owner>) -> ObjectReference { self.account.lock().insert(1, owner, Answer::Done) }
 
-    pub(super) fn first_order(&self) -> usize { usize::from(self.ownership != Ownership::Unrecorded) }
-
-    pub(super) fn sent(&self) -> Vec<Instant> { self.inventory.lock().sent.clone() }
-
-    pub(super) fn refuse_reads(&self, refusal: Option<Refusal>) { self.inventory.lock().read_error = refusal; }
-
-    pub(super) fn set_outcome(&self, progress: Progress, takes_effect: bool) { self.inventory.lock().outcome = Some((progress, takes_effect)); }
-
-    pub(super) fn fail_creations(&self, count: usize) { self.inventory.lock().failing = count; }
-
-    pub(super) fn vanish_after(&self, reads: usize) { self.inventory.lock().remaining_reads = Some(reads); }
-
-    pub(super) fn insert(&self, server: Server, owner: Option<Owner>) -> ObjectReference { self.inventory.lock().insert(server, owner) }
-
-    pub(super) fn alter(&self, id: &str, change: impl FnOnce(&mut Observation<Server>)) {
-        if let Some((found, _)) = self.inventory.lock().objects.get_mut(id) {
-            change(found);
-        }
+    pub(super) fn alter(&self, change: impl FnMut(&mut Observation<Server>)) {
+        let mut account = self.account.lock();
+        account.held.values_mut().map(|held| &mut held.server).for_each(change);
+        account.note();
     }
 
-    async fn send<T: Send>(&self, effect: impl FnOnce() -> Result<T, Refusal> + Send) -> Result<(Option<T>, Operation), ProviderError> {
-        let (takes_effect, operation) = {
-            let mut inventory = self.inventory.lock();
-            let is_followed = inventory.outcome.is_some() || !self.completion_delay.is_zero();
-            let operation = if is_followed { Operation::new(inventory.sent.len()) } else { Operation::default() };
-            inventory.sent.push(Instant::now());
-            (inventory.outcome.as_ref().is_none_or(|(_, applies)| *applies), operation)
+    // --- [OBSERVATIONS]
+
+    pub(super) fn objects(&self) -> Vec<Observation<Server>> { self.account.lock().held.values().filter_map(Held::observed).collect() }
+
+    pub(super) fn observed(&self) -> Vec<Server> { self.objects().into_iter().map(|found| found.observed).collect() }
+
+    pub(super) fn sent(&self) -> Vec<Instant> { self.account.lock().orders.iter().map(|(at, _)| *at).collect() }
+
+    pub(super) fn history(&self) -> Vec<Vec<(String, Server)>> { self.account.lock().history.clone() }
+
+    // --- [ORDERS]
+
+    async fn send(&self, effect: impl FnOnce(&mut Account, Answer) -> Result<Option<String>, ProviderError> + Send) -> Result<Submission, ProviderError> {
+        let receipt = {
+            let mut account = self.account.lock();
+            account.orders.push((Instant::now(), Answer::Done));
+            account.orders.len() - 1
         };
-        let request = async {
-            let result = takes_effect.then(effect).transpose().map_err(|refusal| self.provider().refuse("the order", refusal))?;
-            OptionFuture::from((!self.reply_delay.is_zero()).then(|| sleep(self.reply_delay))).await;
-            Ok((result, operation))
+        let arriving = async {
+            let mut account = self.account.lock();
+            let answer = account.answers.pop_front().unwrap_or(Answer::Done);
+            account.orders.get_mut(receipt).into_iter().for_each(|order| order.1 = answer);
+            let id = match answer {
+                Answer::Refused => return Err(refused()),
+                Answer::Ignored | Answer::Expired => None,
+                Answer::Done | Answer::After(_) | Answer::Failed | Answer::Awaiting(_) | Answer::Vanishing(_) => effect(&mut account, answer)?,
+            };
+            account.note();
+            Ok(Submission { id, operation: if answer == Answer::Done { Operation::default() } else { Operation::new(receipt) } })
         };
-        self.point.call(request, || lost_reply().unconfirmed()).await
+        self.point.call(arriving, || lost().unconfirmed()).await
     }
 }
 
 #[async_trait]
 impl Scope for Servers {
-    fn provider(&self) -> Provider { Provider::Digitalocean }
+    fn provider(&self) -> Provider { PROVIDER }
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(None) }
 
-    async fn progress(&self, receipt: &serde_json::Value) -> Result<Progress, ProviderError> {
-        let poll = async {
-            let index = self.provider().decode::<usize>(receipt)?;
-            let inventory = self.inventory.lock();
-            let remaining = inventory.sent.get(index).map_or(Duration::ZERO, |sent| (*sent + self.reply_delay + self.completion_delay).saturating_duration_since(Instant::now()));
-            Ok(match &inventory.outcome {
-                Some((progress, _)) => progress.clone(),
-                None if remaining.is_zero() => Progress::Finished,
-                None => Progress::Pending { after: Some(remaining) },
+    async fn progress(&self, receipt: &Value) -> Result<Progress, ProviderError> {
+        let asking = async {
+            let index = PROVIDER.decode::<usize>(receipt)?;
+            let (at, answer) = self.account.lock().orders.get(index).copied().ok_or_else(lost)?;
+            Ok(match answer {
+                Answer::After(delay) if at.elapsed() < delay => Progress::Pending { after: delay.checked_sub(at.elapsed()) },
+                Answer::Awaiting(delay) if at.elapsed() < delay => Progress::Awaiting(SIGNATURE.to_owned()),
+                Answer::Failed => Progress::Failed { reason: NO_CAPACITY.to_owned() },
+                Answer::Expired => Progress::Expired,
+                Answer::Done | Answer::After(_) | Answer::Refused | Answer::Ignored | Answer::Awaiting(_) | Answer::Vanishing(_) => Progress::Finished,
             })
         };
-        self.point.call(poll, lost_reply).await
+        self.point.call(asking, lost).await
     }
 }
 
 #[async_trait]
 impl Supplier<Server> for Servers {
-    fn guarantees(&self) -> Guarantees { Guarantees { ownership: self.ownership, idempotency: self.idempotency } }
+    fn guarantees(&self) -> Guarantees { self.guarantees }
 
     fn list(&self) -> Discovery<'_, Server> {
-        let read = async {
-            let mut inventory = self.inventory.lock();
-            inventory.read_error.map_or(Ok(()), |refusal| Err(self.provider().refuse("the listing", refusal)))?;
-            let is_marked = self.ownership != Ownership::Unrecorded;
-            let found = inventory.observations().into_iter().map(|found| Observation { owner: found.owner.filter(|_| is_marked), ..found }).collect::<Vec<_>>();
-            inventory.remaining_reads = inventory.remaining_reads.map(|left| left.saturating_sub(1));
-            if inventory.remaining_reads == Some(0) {
-                inventory.objects.clear();
-            }
-            Ok(found)
-        };
-        stream::once(self.point.call(read, lost_reply)).map_ok(|found| stream::iter(found.into_iter().map(Ok))).try_flatten().boxed()
+        let is_marked = self.guarantees.ownership != Ownership::Unrecorded;
+        let listing = async move { Ok(self.objects().into_iter().map(move |found| Ok(Observation { owner: found.owner.filter(|_| is_marked), ..found }))) };
+        stream::once(self.point.call(listing, lost)).map_ok(stream::iter).try_flatten().boxed()
     }
 
     async fn create(&self, size: <Server as Resource>::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let create = || {
-            let mut inventory = self.inventory.lock();
-            let existing = match self.idempotency {
-                Idempotency::Name | Idempotency::Token { .. } => inventory.objects.values().find(|(found, _)| found.is_owned_by(owner)).map(|(found, _)| found.identity.id.clone()),
-                Idempotency::None => None,
-            };
-            if let Some(id) = existing {
-                return Ok(id);
-            }
-            let id = inventory.insert(Server::new(size), Some(Owner::Request(owner))).identity.id;
-            let failure = match &inventory.outcome {
-                Some((Progress::Failed { reason }, _)) => Some(reason.clone()),
-                _ => (inventory.failing > 0).then(|| "no capacity".to_owned()),
-            };
-            inventory.failing = inventory.failing.saturating_sub(1);
-            if let Some((found, ready_at)) = inventory.objects.get_mut(&id) {
-                (found.condition, *ready_at) = (failure.map_or(Condition::Ready, Condition::Failed), Instant::now() + self.reply_delay + self.completion_delay);
-            }
-            Ok(id)
+        let is_repeatable = self.guarantees.idempotency != Idempotency::None;
+        let creating = |account: &mut Account, answer| {
+            let known = account.held.iter().find(|(_, held)| is_repeatable && held.server.is_owned_by(owner)).map(|(id, _)| id.clone());
+            Ok(Some(known.unwrap_or_else(|| account.insert(size, Some(Owner::Request(owner)), answer).identity.id)))
         };
-        self.send(create).await.map(|(id, operation)| Submission { id, operation })
+        self.send(creating).await
     }
 
     async fn mark(&self, found: &Observation<Server>, owner: Uuid) -> Result<Operation, ProviderError> {
-        let mark = || {
-            self.alter(&found.identity.id, |server| server.owner = Some(Owner::Request(owner)));
-            Ok(())
+        let marking = |account: &mut Account, _| {
+            account.held.get_mut(&found.identity.id).into_iter().for_each(|held| held.server.owner = (owner != Owner::NOBODY).then_some(Owner::Request(owner)));
+            Ok(None)
         };
-        self.send(mark).await.map(|(_, operation)| operation)
+        self.send(marking).await.map(Operation::from)
     }
 
     async fn apply(&self, found: &Observation<Server>, update: &<Server as Resource>::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
-        let apply = || (self.update)(found.observed, *update).map(|observed| self.alter(&found.identity.id, |server| server.observed = observed));
-        self.send(apply).await.map(|(_, operation)| operation)
+        let updating = |account: &mut Account, _| {
+            let updated = account.held.get(&found.identity.id).map_or(found.observed, |held| held.server.observed).updated(*update);
+            account.has_room(updated.size).ok_or_else(refused)?;
+            account.held.get_mut(&found.identity.id).into_iter().for_each(|held| held.server.observed = updated);
+            Ok(None)
+        };
+        self.send(updating).await.map(Operation::from)
     }
 
     async fn delete(&self, found: &Observation<Server>, _: Uuid) -> Result<Operation, ProviderError> {
-        self.send(|| Ok(self.inventory.lock().objects.remove(&found.identity.id))).await.map(|(_, operation)| operation)
+        self.send(|account, _| Ok(account.held.remove(&found.identity.id).and(None))).await.map(Operation::from)
     }
 }
 
-fn lost_reply() -> ProviderError { Provider::Digitalocean.refuse("the request", "its reply was lost") }
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn lost() -> ProviderError { PROVIDER.refuse("the request", "its reply was lost") }
+
+fn refused() -> ProviderError { PROVIDER.refuse("the order", Refusal::State(NO_CAPACITY)) }

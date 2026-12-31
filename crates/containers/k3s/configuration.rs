@@ -1,7 +1,8 @@
-use core::iter;
 use core::net::{IpAddr, SocketAddr};
-use core::ops::RangeInclusive;
+use core::num::NonZero;
 use core::str::FromStr;
+use core::time::Duration;
+use core::{iter, slice};
 use std::collections::{BTreeMap, BTreeSet};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use strum::VariantArray;
-use zirbana_firewall::{Admission, Forwarding, Protocol};
+use zirbana_firewall::{Forwarding, IngressRule, Ports, Protocol};
 use zirbana_machine::files::Content;
 use zirbana_machine::{Machine, MachineError};
 use zirbana_service_manager::units::{UnitName, UnitType};
@@ -53,12 +54,13 @@ impl Role {
 
 #[derive(Debug, Clone)]
 pub struct Token {
+    pub mut(self) hash: TokenHash,
     pub(crate) authority: Option<String>,
     pub(crate) password: SecretString,
 }
 
 impl PartialEq for Token {
-    fn eq(&self, other: &Self) -> bool { self.authority == other.authority && self.password.expose_secret() == other.password.expose_secret() }
+    fn eq(&self, other: &Self) -> bool { self.hash == other.hash }
 }
 
 impl Eq for Token {}
@@ -71,28 +73,32 @@ impl FromStr for Token {
     type Err = InvalidToken;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let read = |text: &str| match text.strip_prefix("K10") {
-            None => Some(Self { authority: None, password: text.into() }),
+        let text = text.trim_ascii();
+        let read = || match text.strip_prefix("K10") {
+            None => Some((None, text)),
             Some(secured) => {
                 let (authority, credentials) = secured.split_once("::")?;
-                Some(Self { authority: Some(authority.to_owned()), password: credentials.split_once(':')?.1.into() })
+                Some((Some(authority.to_owned()), credentials.split_once(':')?.1))
             }
         };
-        read(text.trim_ascii()).filter(|token| !token.password.expose_secret().is_empty()).ok_or(InvalidToken)
+        let (authority, password) = read().filter(|(_, password)| !password.is_empty()).ok_or(InvalidToken)?;
+        let hash = TokenHash(hex::encode(Sha256::digest(password)).chars().take(12).collect());
+        Ok(Self { hash, authority, password: password.into() })
     }
 }
 
 impl Token {
-    pub fn hash(&self) -> TokenHash { TokenHash(hex::encode(Sha256::digest(self.password.expose_secret())).chars().take(12).collect()) }
-
     pub(crate) fn read(entry: &str) -> Option<Self> { Entry::deserialize(&mut serde_json::Deserializer::from_str(entry)).ok()?.token?.parse().ok() }
+}
 
-    pub(crate) fn file(&self) -> (&'static str, Content) { (TOKEN, private(&json!({ "token": self.password.expose_secret() }))) }
+#[derive(Debug, Clone)]
+pub struct Tokens {
+    pub declared: Token,
+    pub former: Vec<Token> = Vec::new(),
+}
 
-    pub(crate) fn secured(&self, authority: Option<&str>) -> String {
-        let password = self.password.expose_secret();
-        authority.or(self.authority.as_deref()).map_or_else(|| password.to_owned(), |authority| format!("K10{authority}::server:{password}"))
-    }
+impl Tokens {
+    pub fn opening(&self, key: &TokenHash) -> Option<&Token> { iter::once(&self.declared).chain(&self.former).find(|token| token.hash == *key) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, derive_more::Display, derive_more::From)]
@@ -118,7 +124,23 @@ pub struct Node {
     pub name: NodeName,
     pub addresses: NEVec<IpAddr>,
     pub labels: BTreeMap<String, String> = BTreeMap::new(),
+    pub reserved: Reserved = Reserved { .. },
     pub settings: BTreeMap<String, Value> = BTreeMap::new(),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Reserved {
+    pub memory: Option<NonZero<u64>> = None,
+    pub millicpus: Option<NonZero<u32>> = None,
+}
+
+impl Reserved {
+    fn option(self) -> Option<(&'static str, Value)> {
+        let amounts = [self.memory.map(|bytes| format!("memory={bytes}")), self.millicpus.map(|thousandths| format!("cpu={thousandths}m"))];
+        let amounts = amounts.into_iter().flatten().reduce(|memory, cpus| format!("{memory},{cpus}"))?;
+        Some(("kubelet-arg+", json!([format!("system-reserved={amounts}")])))
+    }
 }
 
 // --- [CLUSTERS]
@@ -187,20 +209,37 @@ impl ObjectStorage {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Schedule {
+    pub every: Duration,
+    pub keep: Duration,
+}
+
+impl Schedule {
+    fn options(self) -> [(String, Value); 3] {
+        let every = self.every.as_secs().max(1);
+        let kept = self.keep.as_secs().max(1).div_ceil(every);
+        [("etcd-snapshot-schedule-cron", json!(format!("@every {every}s"))), ("etcd-snapshot-retention", json!(kept)), ("etcd-s3-retention", json!(kept))]
+            .map(|(option, value)| (option.to_owned(), value))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Cluster {
-    pub token: Token,
     pub pods: NEVec<IpNet>,
     pub services: NEVec<IpNet>,
     pub traffic: Traffic = Traffic::WireGuard,
     pub registries: BTreeMap<String, Registry> = BTreeMap::new(),
     pub snapshots: Option<ObjectStorage> = None,
+    pub schedule: Option<Schedule> = None,
     pub settings: BTreeMap<String, Value> = BTreeMap::new(),
+    pub is_founded: bool = false,
 }
 
 impl Cluster {
     pub(crate) fn configuration(&self, node: &Node) -> Result<Configuration, ReservedOption> {
-        const FIXED: [&str; 10] = ["cluster-init", "data-dir", "etcd-snapshot-dir", "flannel-iface", "https-listen-port", "selinux", "server", "token", "token-file", "write-kubeconfig"];
+        const FIXED: [&str; 11] =
+            ["cluster-init", "data-dir", "etcd-snapshot-dir", "flannel-iface", "https-listen-port", "selinux", "server", "system-reserved", "token", "token-file", "write-kubeconfig"];
         let options = [
             ("cluster-cidr", json!(self.pods)),
             ("flannel-backend", json!(self.traffic)),
@@ -210,10 +249,15 @@ impl Cluster {
             ("service-cidr", json!(self.services)),
         ];
         let options = options.into_iter().chain(self.snapshots.iter().flat_map(ObjectStorage::options)).collect::<BTreeMap<_, _>>();
-        let is_reserved = |option: &&String| [option.as_str(), option.trim_end_matches('+')].iter().any(|name| options.contains_key(name) || FIXED.contains(name));
-        self.settings.keys().chain(node.settings.keys()).find(is_reserved).map_or(Ok(()), |option| Err(ReservedOption(option.clone())))?;
+        let stated = iter::chain(&self.settings, &node.settings);
+        let arguments = stated.clone().filter(|(option, _)| option.trim_end_matches('+') == "kubelet-arg").flat_map(|(_, value)| value.as_array().map_or(slice::from_ref(value), Vec::as_slice));
+        let arguments = arguments.filter_map(|argument| argument.as_str()?.split('=').next());
+        let is_reserved = |option: &&str| [*option, option.trim_end_matches('+')].iter().any(|name| options.contains_key(name) || FIXED.contains(name));
+        stated.map(|(option, _)| option.as_str()).chain(arguments).find(is_reserved).map_or(Ok(()), |option| Err(ReservedOption(option.to_owned())))?;
+        let options = options.into_iter().chain(node.reserved.option()).collect::<BTreeMap<_, _>>();
         let components = ("disable".to_owned(), json!(["servicelb", "traefik"]));
-        let settings = [iter::once(components).chain(self.settings.clone()).collect::<BTreeMap<_, _>>(), node.settings.clone()];
+        let usual = iter::once(components).chain(self.schedule.into_iter().flat_map(Schedule::options));
+        let settings = [usual.chain(self.settings.clone()).collect::<BTreeMap<_, _>>(), node.settings.clone()];
         let registries = self.registries();
         let revision = hex::encode(Sha256::digest(json!([settings, options, registries]).to_string()));
         Ok(Configuration { traffic: self.traffic, revision, settings, options, registries })
@@ -230,22 +274,21 @@ impl Cluster {
 
     // --- [TRAFFIC]
 
-    pub(crate) fn admissions<'node>(&self, role: Role, members: impl IntoIterator<Item = (Role, &'node Node)>) -> BTreeSet<Admission> {
-        const KUBELET: RangeInclusive<u16> = 10_250..=10_250;
-        const ETCD: RangeInclusive<u16> = 2379..=2380;
+    pub(crate) fn admissions<'node>(&self, role: Role, members: impl IntoIterator<Item = (Role, &'node Node)>) -> BTreeSet<IngressRule> {
+        const KUBELET: u16 = 10_250;
+        const ETCD: Ports = Ports::new(2379, 2380).unwrap();
         let members = members.into_iter().flat_map(|(other, node)| node.addresses.iter().map(move |&address| (other, address))).collect::<Vec<_>>();
-        let reached = [Some(KUBELET), (role == Role::Server).then_some(PORT..=PORT)];
+        let reached = [Some(KUBELET), (role == Role::Server).then_some(PORT)];
         let sources = members.iter().map(|&(_, address)| address.into()).chain(self.pods.iter().copied());
-        let reached = sources.cartesian_product(reached.into_iter().flatten()).map(|(source, ports)| (source, Protocol::Tcp, ports));
+        let reached = sources.cartesian_product(reached.into_iter().flatten()).map(|(source, port)| IngressRule { protocol: Protocol::Tcp(port.into()), source });
         let between = members.iter().flat_map(|&(other, address)| {
-            let port = self.traffic.port(address);
-            let etcd = (role == Role::Server && other == Role::Server).then_some((address.into(), Protocol::Tcp, ETCD));
-            etcd.into_iter().chain([(address.into(), Protocol::Udp, port..=port)])
+            let etcd = (role == Role::Server && other == Role::Server).then_some(Protocol::Tcp(ETCD));
+            etcd.into_iter().chain([Protocol::Udp(self.traffic.port(address).into())]).map(move |protocol| IngressRule { protocol, source: address.into() })
         });
-        reached.chain(between).map(|(source, protocol, ports)| Admission { source, protocol, first_port: *ports.start(), last_port: *ports.end() }).collect()
+        reached.chain(between).collect()
     }
 
-    pub fn forwarded(&self) -> BTreeSet<Forwarding> {
+    pub(crate) fn forwarded(&self) -> BTreeSet<Forwarding> {
         let pairs = self.pods.iter().cartesian_product(&self.services).filter(|(pods, services)| pods.addr().is_ipv4() == services.addr().is_ipv4());
         pairs.map(|(&source, &destination)| Forwarding { source, destination }).collect()
     }
@@ -260,7 +303,7 @@ pub struct ReservedOption(String);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Join {
     pub server: IpAddr,
-    pub authority: Option<String>,
+    pub authority: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -277,25 +320,23 @@ struct Entry {
 }
 
 impl Phase {
-    pub(crate) fn entry(&self, token: &Token) -> (&'static str, Content) {
-        let content = match self {
+    pub(crate) fn files(&self, token: &Token) -> [(&'static str, Content); 2] {
+        let password = token.password.expose_secret();
+        let entry = match self {
             Self::Founding => private(&json!({ "cluster-init": true })),
-            Self::Joining(Join { server, authority }) => private(&json!({ "server": format!("https://{}", SocketAddr::new(*server, PORT)), "token": token.secured(authority.as_deref()) })),
+            Self::Joining(Join { server, authority }) => private(&json!({ "server": format!("https://{}", SocketAddr::new(*server, PORT)), "token": format!("K10{authority}::server:{password}") })),
             Self::Voting => Content::Absent,
         };
-        (ENTRY, content)
+        [(TOKEN, private(&json!({ "token": password }))), (ENTRY, entry)]
     }
 
     pub(crate) fn read(machine: &Machine, entry: &str) -> Result<Self, MachineError> {
-        let malformed = || machine.malformed(ENTRY, None);
-        match machine.decode::<Entry>(ENTRY, entry.as_bytes())? {
-            Entry { server: Some(server), token } => {
-                let server = server.strip_prefix("https://").and_then(|server| server.parse::<SocketAddr>().ok()).ok_or_else(malformed)?.ip();
-                let Token { authority, .. } = token.and_then(|token| token.parse().ok()).ok_or_else(malformed)?;
-                Ok(Self::Joining(Join { server, authority }))
-            }
-            Entry { server: None, .. } => Ok(Self::Founding),
-        }
+        let Entry { server, token } = machine.decode(ENTRY, entry.as_bytes())?;
+        let join = |server: String| {
+            let server = server.strip_prefix("https://")?.parse::<SocketAddr>().ok()?.ip();
+            Some(Self::Joining(Join { server, authority: token?.parse::<Token>().ok()?.authority? }))
+        };
+        server.map_or(Ok(Self::Founding), |server| join(server).ok_or_else(|| machine.malformed(ENTRY, None)))
     }
 }
 

@@ -6,7 +6,7 @@
             "id": "app:pages",
             "source": { "files": { "folder": "./pages" } },
             "files": { "/public/key": { "refused": "x" } },
-            "processes": { "web": { "files": { "/public/own": { "refused": "x" } }, "api": { "refused": { "openapi": { "document": "openapi.yaml" } } } } }
+            "processes": { "web": { "files": { "/public/own": { "refused": "x" } }, "api": { "refused": { "openapi": { "document": "openapi.yaml" } } }, "develop": { "refused": ["npm", "run", "dev"] } } }
         },
         {
             "id": "app:keys",
@@ -165,6 +165,32 @@
             "resources": { "db": { "postgres": { "queries": { "refused": "./queries" } } } },
             "processes": { "web": { "develop": { "refused": ["npm", "run", "dev"] } } }
         },
+        {
+            "id": "app:bought",
+            "source": { "image": { "reference": "ghcr.io/acme/wiki@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08" } },
+            "processes": { "web": { "port": 3030, "api": { "openapi": { "document": "openapi.json", "print": { "refused": ["node", "describe.ts"] } } }, "develop": { "refused": ["npm", "run", "dev"] } } }
+        },
+        {
+            "id": "app:site",
+            "source": {
+                "dockerfile": {
+                    "path": "./site/Dockerfile",
+                    "contexts": { "theme": { "app": "app:theme" }, "ghost": { "app": { "refused": "app:ghost" } } },
+                    "secrets": { "NPM_TOKEN": { "related": { "secret": {} } }, "PAGES_TOKEN": { "secret": {} } }
+                }
+            }
+        },
+        {
+            "id": "app:theme",
+            "source": {
+                "dockerfile": {
+                    "path": "./theme/Dockerfile",
+                    "secrets": { "NPM_TOKEN": { "refused": { "secret": { "name": "THEME_NPM_TOKEN" } } }, "PAGES_TOKEN": { "secret": { "name": "PAGES_TOKEN" } } }
+                }
+            }
+        },
+        { "id": "app:egg", "source": { "dockerfile": { "path": "./egg/Dockerfile", "contexts": { "hen": { "app": { "refused": "app:hen" } } } } } },
+        { "id": "app:hen", "source": { "dockerfile": { "path": "./hen/Dockerfile", "contexts": { "egg": { "app": { "refused": "app:egg" } } } } } },
         {
             "id": "app:directory",
             "source": { "node": { "path": "./directory" } },

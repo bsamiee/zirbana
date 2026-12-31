@@ -12,7 +12,7 @@ lazy from asyncio import create_task, gather, StreamReader, StreamWriter
 lazy from asyncio.subprocess import create_subprocess_exec, Process
 lazy from importlib.metadata import distribution, PackageNotFoundError
 lazy from json import dumps, loads
-lazy from zirbana.operations import _PROGRESS_PREFIX, Backend, Operation, OperationResult, Progress, RUN_CANCEL, RUN_FOLLOW, RUN_RESUME, RunFollowInput, SuggestedCall
+lazy from zirbana.operations import Backend, Operation, OperationResult, Progress, PROGRESS_PREFIX, RUN_CANCEL, RUN_FOLLOW, RUN_RESUME, RunFollowInput, SuggestedCall
 
 # --- [TYPES] ----------------------------------------------------------------------------
 
@@ -51,7 +51,7 @@ class _ErrorStream:
 
     async def read(self, stream: StreamReader, on_progress: Callable[[Progress], Awaitable[None] | None] | None, /) -> None:
         """Deliver each event, and keep every other line. An event that cannot be read is passed over."""
-        prefix = _PROGRESS_PREFIX.encode()
+        prefix = PROGRESS_PREFIX.encode()
         async for line in stream:
             if on_progress is None or not line.startswith(prefix):
                 self.diagnostics.extend(line)

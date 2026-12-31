@@ -30,7 +30,6 @@ http.workspace = true
 itertools.workspace = true
 nonempty-collections.workspace = true
 percent-encoding = { workspace = true, features = ["alloc"] }
-petgraph = { workspace = true, features = ["graphmap"] }
 prost = { workspace = true, features = ["derive", "std"] }
 prost-build.workspace = true
 prost-types.workspace = true
@@ -48,19 +47,22 @@ tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "s
 toml.workspace = true
 tonic-prost-build.workspace = true
 url.workspace = true
+validated.workspace = true
 walkdir.workspace = true
 zirbana.workspace = true
 zirbana-bindings.workspace = true
 zirbana-filesystem.workspace = true
 zirbana-postgres = { workspace = true, features = ["client"] }
-zirbana-resources.workspace = true
 zirbana-terminal.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
 rstest.workspace = true
 sqlx = { workspace = true, features = ["postgres"] }
+zirbana-declarations.workspace = true
 zirbana-postgres-tests.workspace = true
+zirbana-project-tests.workspace = true
+zirbana-resources.workspace = true
 
 [lints]
 workspace = true

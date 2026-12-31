@@ -1,17 +1,15 @@
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use core::iter;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
-use genco::{lang::rust, quote, tokens::quoted};
 use heck::AsShoutySnakeCase;
+use itertools::Itertools;
 use strum::VariantArray;
-use zirbana::resource::connection::{Encoding, Interface};
-use zirbana_bindings::format_source;
-use zirbana_bindings::rust::{declarations, identifier};
-use zirbana_resources::Module;
+use zirbana::resource::connection::{Attributes, Encoding, Interface};
+use zirbana_bindings::rust::{declarations, documentation, identifier};
 
 use crate::access::{Access, Audience, Connection, Entry, Fixtures, Form, LIBRARY, Library, WHOLE};
-use crate::errors::unwritten;
-use crate::writer::{Content, Files, Layout, Writer};
+use crate::reader::{Files, Layout};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -20,49 +18,28 @@ mod queries;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(crate) const LAYOUT: Layout = Layout {
-    folder: "resources",
-    reader: "mod.rs",
-    beside: &[(Content::Connections, "connections.rs"), (Content::Messages, "messages.rs"), (Content::Queries, "queries.rs"), (Content::Clients, "clients.rs")],
-    copies_fixtures: false,
-};
+pub(crate) const LAYOUT: Layout = Layout { folder: "resources", reader: "mod.rs", library: "zirbana-resources", copies_fixtures: false, sources: || vec![("connections.rs", library())], render };
 
 const ATTRIBUTES: &str = r#"#![cfg_attr(rustfmt, rustfmt::skip)]
 #![allow(elided_lifetimes_in_paths, missing_copy_implementations, missing_debug_implementations, missing_docs, single_use_lifetimes, unnameable_types)]
 #![allow(unreachable_pub, unused, unused_lifetimes, unused_qualifications, unused_results)]
 #![allow(clippy::all, clippy::nursery, clippy::pedantic, clippy::restriction, reason = "an app uses a part of this file and formats none of it")]"#;
 
-// --- [TYPES] ---------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) struct Rust;
-
-impl Writer for Rust {
-    fn layout(&self) -> &'static Layout { &LAYOUT }
-
-    fn library(&self) -> String {
-        let tokens = quote! {
-            $(format!("// {LIBRARY}"))
-            $['\n']
-            use crate::reading::{DatabaseUrl, Secret, record};
-            $['\n']
-            $(records(Interface::VARIANTS.iter().copied(), Audience::Server))
-        };
-        format_source::<rust::Rust>(&tokens)
-    }
-
-    fn write(&self, content: Content, path: PathBuf, access: &Access<'_>) -> Files {
-        let text = match content {
-            Content::Reader => reader(access),
-            Content::Connections => connections(access),
-            Content::Messages => file(access, "Messages", &declarations(&access.messages.types, access.messages.names.values().map(String::as_str))),
-            Content::Queries => queries::render(access).map_err(unwritten)?,
-            Content::Clients => return clients::render(&path, access),
-        };
-        Ok(vec![(path, text)])
-    }
+fn render(path: &Path, access: &Access<'_>) -> Files {
+    let connections = (access.library == Library::Embedded).then(|| {
+        let reading = include_str!("rust/reading.rs").replace("#[macro_export]\n", "").replace("$crate::", "");
+        ("connections.rs", file(access, "Connections", &format!("{reading}\n{}", records(access.interfaces(), access.audience))))
+    });
+    let messages = access.messages.declared().map(|types| ("messages.rs", file(access, "Messages", &declarations(types, access.messages.names.values().map(String::as_str)))));
+    let queries = access.queries.map(|queries| queries::render(access, queries)).transpose()?.map(|text| ("queries.rs", text));
+    let clients = access.clients.as_ref().map(|clients| clients::render(&path.with_file_name("clients.rs"), access, clients)).transpose()?;
+    let beside = iter::chain(connections, messages).chain(queries).map(|(name, text)| (path.with_file_name(name), text));
+    Ok(iter::once((path.to_owned(), reader(access))).chain(beside).chain(clients.into_iter().flatten()).collect())
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+fn library() -> String { format!("// {LIBRARY}\n\nuse crate::reading::{{DatabaseUrl, Secret, record}};\n\n{}", records(Interface::VARIANTS.iter().copied(), Audience::Server)) }
 
 // --- [TEXT]
 
@@ -80,34 +57,21 @@ const fn scalar(encoding: Encoding) -> &'static str {
 
 // --- [CONNECTIONS]
 
-fn connections(access: &Access<'_>) -> String { file(access, "Connections", &format!("{}\n{}", Module::Reading.source(), format_source::<rust::Rust>(&records(access.interfaces(), access.audience)))) }
-
-fn records(interfaces: impl IntoIterator<Item = Interface>, audience: Audience) -> rust::Tokens {
+fn records(interfaces: impl IntoIterator<Item = Interface>, audience: Audience) -> String {
     let records = interfaces.into_iter().map(|interface| {
-        let fields = audience.fields(interface).map(|field| {
-            let value = if field.is_database_url { "DatabaseUrl" } else { scalar(field.encoding) };
-            let annotation = if field.property.is_nullable() { format!("Option<{value}>") } else { value.to_owned() };
-            (field.property.to_string(), field.description, annotation)
+        let fields = audience.fields(interface).map(|(property, Attributes { encoding, description, is_database_url, .. })| {
+            let value = if is_database_url { "DatabaseUrl" } else { scalar(encoding) };
+            let annotation = if property.is_nullable() { format!("Option<{value}>") } else { value.to_owned() };
+            (property.to_string(), description, annotation)
         });
         record(&interface.to_string(), interface.description(), fields)
     });
-    quote! {
-        record! {
-            $(for record in records join ($['\n']) => $record)
-        }
-    }
+    format!("record! {{\n{}}}\n", records.format("\n"))
 }
 
-fn record(name: &str, description: &str, fields: impl IntoIterator<Item = (String, Option<&'static str>, String)>) -> rust::Tokens {
-    quote! {
-        $(format!("/// {description}"))
-        pub struct $name {
-            $(for (property, description, annotation) in fields =>
-                $(description.map(|text| format!("/// {text}")))
-                $(identifier(&property)): $annotation = $(quoted(property)),$['\r']
-            )
-        }
-    }
+fn record(name: &str, description: &str, fields: impl Iterator<Item = (String, Option<&'static str>, String)>) -> String {
+    let fields = fields.map(|(property, description, annotation)| format!("{}        {}: {annotation} = {property:?},\n", documentation("        ", description), identifier(&property)));
+    format!("{}    pub struct {name} {{\n{}    }}\n", documentation("    ", Some(description)), fields.format(""))
 }
 
 // --- [RESOURCES]
@@ -130,65 +94,74 @@ fn annotation(entry: &Entry<'_>) -> String {
 }
 
 fn reader(access: &Access<'_>) -> String {
-    let (app, entries) = (&quote!($(quoted(access.app.as_ref()))), &access.entries);
+    let (app, entries): (&str, _) = (access.app.as_ref(), &access.entries);
     let source = match access.library {
         Library::Embedded => "self::connections",
         Library::Referenced => "zirbana_resources",
     };
-    let request = |entry: &Entry<'_>| {
-        let (lease, fixtures) = entry.connection()?.lease.as_ref().zip(access.fixtures.as_ref())?;
-        Some(format!(".with_request(Request {{ key: {:?}, declaration: {:?}, local: Some({:?}) }})", entry.key.as_ref(), lease.request, fixtures.local))
-    };
+    let modules = [
+        (access.library == Library::Embedded).then_some("mod connections;\n"),
+        access.messages.declared().map(|_| "pub mod messages;\n"),
+        access.queries.map(|_| "pub mod queries;\n"),
+        access.clients.as_ref().map(|_| "pub mod clients;\n"),
+    ];
     let messages = entries.iter().filter_map(|entry| entry.connection()?.message.as_ref()).map(|message| (message.name.as_str(), message.schema.to_string())).collect::<BTreeMap<_, _>>();
-    let tokens: rust::Tokens = quote! {
-        $(if access.library == Library::Embedded => mod connections;)
-        $(if Content::Messages.is_written(access) => pub mod messages;)
-        $(if Content::Queries.is_written(access) => pub mod queries;)
-        $(if Content::Clients.is_written(access) => pub mod clients;)
-        $['\n']
-        pub(crate) use $source::record;
-        $(for interface in access.interfaces() => pub use $source::$(interface.to_string());$['\r'])
-        $(if !messages.is_empty() => pub use $source::{Channel, Message};)
-        $(if access.library == Library::Referenced => pub use $source::Request;)
-        pub use $source::{DatabaseUrl, Fault, Reason, Rejection, Resource, Scalar, Secret, Unset, Value, Variables};
-        $['\n']
-        record! {
-            $(record("Resources", &access.description(), entries.iter().map(|entry| (property(entry), None, annotation(entry)))))
-        }
-        $['\n']
-        $(for (message, schema) in messages =>
-            impl Message for messages::$message {
-                const SCHEMA: &'static str = $(format!("{schema:?}"));
-            }$['\n']
-        )
-        $(format!("/// {WHOLE}"))
-        pub const RESOURCES: Resource<Resources> = Resource::new($app, "ZIRBANA");
-        $['\n']
-        $(for entry in entries =>
-            pub const $(constant(entry)): Resource<$(annotation(entry))$(if request(entry).is_some() { , Request })> = Resource::new($app, $(quoted(entry.variable.as_ref())))$(request(entry));$['\r'])
-        $(access.fixtures.as_ref().map(|declared| fixtures(access, source, declared)))
-    };
-    file(access, "Resources", &format_source(&tokens))
+
+    let shared = ["DatabaseUrl", "Fault", "Reason", "Resource", "Scalar", "Secret", "Unset", "Value"];
+    let channels = messages.first_key_value().map(|_| ["Channel", "Message"]).into_iter().flatten();
+    let leases = access.fixtures.iter().flat_map(|_| ["App", "AppProcess", "Request"]);
+    let names = access.interfaces().iter().map(ToString::to_string).chain(shared.into_iter().chain(channels).chain(leases).map(str::to_owned)).collect::<BTreeSet<_>>();
+
+    let implementations = messages.iter().map(|(message, schema)| format!("impl Message for messages::{message} {{\n    const SCHEMA: &'static str = {schema:?};\n}}\n\n"));
+    let constants = entries.iter().map(|entry| {
+        let leased = entry.connection().and_then(|connection| connection.lease.as_ref()).zip(access.fixtures.as_ref());
+        let (parameter, request) = leased.map_or_default(|(lease, fixtures)| {
+            let key: &str = entry.key.as_ref();
+            (", Request", format!(".with_request(Request {{ key: {key:?}, declaration: {:?}, local: Some({:?}) }})", lease.request, fixtures.local))
+        });
+        let variable: &str = entry.variable.as_ref();
+        format!("pub const {}: Resource<{}{parameter}> = Resource::new({app:?}, {variable:?}){request};\n", constant(entry), annotation(entry))
+    });
+    let body = format!(
+        "{}
+pub(crate) use {source}::record;
+pub use {source}::{{{}}};
+
+record! {{
+{}}}
+
+{}/// {WHOLE}
+pub const RESOURCES: Resource<Resources> = Resource::new({app:?}, \"ZIRBANA\");
+
+{}{}",
+        modules.iter().flatten().format(""),
+        names.iter().format(", "),
+        record("Resources", &access.description(), entries.iter().map(|entry| (property(entry), None, annotation(entry)))),
+        implementations.format(""),
+        constants.format(""),
+        access.fixtures.as_ref().map_or_default(|declared| fixtures(app, source, declared))
+    );
+    file(access, "Resources", &body)
 }
 
-fn fixtures(access: &Access<'_>, source: &str, Fixtures { processes, .. }: &Fixtures<'_>) -> rust::Tokens {
-    let app: &str = access.app.as_ref();
+fn fixtures(app: &str, source: &str, Fixtures { processes, .. }: &Fixtures<'_>) -> String {
     let processes = processes.iter().map(|(name, interface)| {
         let connection = interface.map_or_else(|| "()".to_owned(), |interface| interface.to_string());
-        format!("pub const {}: AppProcess<{connection}> = AppProcess::new({app:?}, {:?});", AsShoutySnakeCase(name.as_ref()), name.as_ref())
+        let name: &str = name.as_ref();
+        format!("    pub const {}: AppProcess<{connection}> = AppProcess::new({app:?}, {name:?});\n", AsShoutySnakeCase(name))
     });
-    quote! {
-        $['\n']
-        pub use $source::{App, AppProcess};
-        $("/// The app with its resources and processes, as a test leases it.")
-        pub const APP: App = App { name: $(quoted(app)) };
-        $['\n']
-        pub mod processes {
-            use $source::{AppProcess, Endpoint};
-            $['\n']
-            $(for process in processes => $process$['\r'])
-        }
-    }
+    format!(
+        "
+/// The app with its resources and processes, as a test leases it.
+pub const APP: App = App {{ name: {app:?} }};
+
+pub mod processes {{
+    use {source}::{{AppProcess, Endpoint}};
+
+{}}}
+",
+        processes.format("")
+    )
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------

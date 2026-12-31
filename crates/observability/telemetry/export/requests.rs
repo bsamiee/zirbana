@@ -6,7 +6,7 @@ use http_body_util::{BodyExt, Limited};
 use jiff::Timestamp;
 use percent_encoding::percent_decode_str;
 use prost::{Message, bytes::Bytes};
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, RETRY_AFTER};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER};
 use reqwest::{Body, Client, Url};
 use tokio::task::spawn_blocking;
 use tokio::time::{Instant, timeout};
@@ -15,22 +15,22 @@ use tonic_types::StatusExt;
 
 use super::{Answer, DeliveryError, Disposition};
 use crate::protocol::encoding::{excerpt, read_json};
-use crate::protocol::exchange::{ExportResponse, STORE_ID};
+use crate::protocol::exchange::{ExportResponse, PROVENANCE, STORE_ID};
 use crate::signals::retry_delay;
-use crate::{Acceptance, Batch, Payload, Protocol, Provenance};
+use crate::{Acceptance, Batch, Payload, Protocol};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub(super) struct Route {
+pub(crate) struct Route {
     pub(super) client: Client,
-    pub(super) endpoint: Url,
+    pub(crate) endpoint: Url,
     pub(super) protocol: Protocol,
     pub(super) headers: HeaderMap,
-    pub(super) timeout: Duration,
+    pub(crate) timeout: Option<Duration>,
     pub(super) request_bytes: usize,
     pub(super) response_bytes: usize,
     pub(super) is_compressed: bool,
-    pub(super) identify_batches: bool,
+    pub(crate) identify_batches: bool,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -39,13 +39,14 @@ impl Route {
     pub(super) async fn deliver(&self, payload: &Payload) -> Result<Acceptance, DeliveryError> {
         let body = self.encode(payload.clone()).await?;
         let mut headers = self.headers.clone();
-        Provenance { identity: payload.provenance.identity.filter(|_| self.identify_batches), ..payload.provenance }.write(&mut headers);
-        let started = Instant::now();
+        let stated = payload.provenance.filter(|_| self.identify_batches).and_then(|provenance| HeaderValue::try_from(serde_json::to_string(&provenance).ok()?).ok());
+        headers.extend(stated.map(|stated| (PROVENANCE, stated)));
+        let (started, limit) = (Instant::now(), self.timeout.unwrap_or(Duration::MAX));
         let attempts = (|| self.attempt(&headers, body.clone())).retry(ExponentialBuilder::default().with_jitter().without_max_times()).adjust(|failure, planned| match failure.disposition() {
-            Disposition::Retryable { after } => planned.map(|delay| delay.max(after)).filter(|delay| started.elapsed().saturating_add(*delay) < self.timeout),
+            Disposition::Retryable { after } => planned.map(|delay| delay.max(after)).filter(|delay| started.elapsed().saturating_add(*delay) < limit),
             Disposition::Refused | Disposition::Waiting => None,
         });
-        timeout(self.timeout, attempts).await?
+        timeout(limit, attempts).await?
     }
 
     async fn encode(&self, Payload { signal, protobuf, .. }: Payload) -> Result<Bytes, DeliveryError> {

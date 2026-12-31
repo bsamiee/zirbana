@@ -27,7 +27,6 @@ checks = [
     "dep:http-body-util",
     "dep:hyper",
     "dep:hyper-util",
-    "dep:jiff",
     "dep:thiserror",
     "dep:tokio",
     "dep:tokio-stream",
@@ -63,7 +62,7 @@ schema = ["dep:schemars", "zirbana-terminal?/schema"]
 async-trait = { workspace = true, optional = true }
 backon = { workspace = true, optional = true }
 croner = { workspace = true, features = ["serde"], optional = true }
-derive_more = { workspace = true, features = ["from"] }
+derive_more = { workspace = true, features = ["debug", "from"] }
 fs-err = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
@@ -71,7 +70,7 @@ http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, features = ["client", "http1", "http2"], optional = true }
 hyper-util = { workspace = true, optional = true }
 itertools.workspace = true
-jiff = { workspace = true, features = ["serde"], optional = true }
+jiff = { workspace = true, features = ["serde"] }
 libc = { workspace = true, optional = true }
 nonempty-collections = { workspace = true, features = ["serde"] }
 petgraph = { workspace = true, features = ["graphmap"], optional = true }

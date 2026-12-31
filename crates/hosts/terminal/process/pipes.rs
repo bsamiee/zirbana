@@ -1,4 +1,4 @@
-use core::future::{pending, poll_fn};
+use core::future::poll_fn;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, ready};
@@ -17,7 +17,7 @@ use tokio_util::task::AbortOnDropHandle;
 use super::supervisor::{Reach, Supervisor};
 use super::{CommandError, CommandOutput, ExitStatus, line};
 use crate::capture::Capture;
-use crate::console::copy_input;
+use crate::console::while_sending;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -60,7 +60,7 @@ impl<Error: From<io::Error> + Send + 'static> Process<Error> {
         refused: impl Fn(CommandError) -> Error + Send + Sync + 'static,
     ) -> Self {
         let (stdin, written) = simplex::new(CAPACITY);
-        let relay = Arc::new(Mutex::new(Some(Box::pin(relay_input_until(Some((written, input)), ended)))));
+        let relay = Arc::new(Mutex::new(Some(Box::pin(relayed((written, input), ended)))));
         let ending = DropGuard::new(relay.clone(), |relay| {
             let left = relay.lock().take();
             drop(left);
@@ -89,11 +89,13 @@ impl<Error: From<io::Error> + Send + 'static> Process<Error> {
             let (status, stderr) = ended.await?;
             Ok(CommandOutput { status, stdout: output, stderr: stderr.finish().into() })
         };
-        relay_input_until(Some((input, stdin)), receiving).await
+        relayed((input, stdin), receiving).await
     }
 }
 
 impl<Error: Send + 'static> Process<Error> {
+    pub fn named(self, command: String) -> Self { Self { command, ..self } }
+
     pub fn map_err<Mapped: 'static>(self, map: impl Fn(Error) -> Mapped + Clone + Send + Sync + 'static) -> Process<Mapped> {
         let failed = map.clone();
         let ended = self.ended.map(|ended| ReusableBoxFuture::new(async move { ended.await.map_err(failed) }));
@@ -156,18 +158,6 @@ async fn copy_output(pipe: impl AsyncRead + AsFd + Unpin, mut output: impl Async
     copy(&mut OutputPipe { reader: pipe.take(u64::MAX), exited: Some(exited) }, &mut output).await.map(drop).inspect_err(|_| supervisor.kill())
 }
 
-pub(super) async fn relay_input_until<Received, Error: From<io::Error>>(
-    sent: Option<(impl AsyncRead, impl AsyncWrite)>,
-    receiving: impl Future<Output = Result<Received, Error>>,
-) -> Result<Received, Error> {
-    let sending = async {
-        let Some((input, writer)) = sent else { return pending().await };
-        copy_input(input, writer).await.map_err(|failure| failure.source)?;
-        pending().await
-    };
-    tokio::select! {
-        biased;
-        received = receiving => received,
-        failed = sending => failed,
-    }
+async fn relayed<Received, Error: From<io::Error>>(sent: (impl AsyncRead, impl AsyncWrite), receiving: impl Future<Output = Result<Received, Error>>) -> Result<Received, Error> {
+    while_sending(Some(sent), receiving).await.map_err(|failure| failure.source)?
 }

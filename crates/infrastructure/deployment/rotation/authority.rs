@@ -5,13 +5,12 @@ use zirbana::reference::Address;
 use zirbana_accounts::http;
 use zirbana_certificates::acme::{Account, AccountCredentials, AccountKey};
 use zirbana_provisioning::outputs::Outputs;
-use zirbana_provisioning::record::Record;
 
 use super::{OpenRotation, Selection};
 use crate::network::certificates::account_address;
 use crate::operator::Claimed;
-use crate::state::work::certificates::{AuthorityAccount, RegisteredAccount};
-use crate::{DeploymentError, FailureClass};
+use crate::state::work::certificates::AuthorityAccount;
+use crate::{Classified, DeploymentError};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -19,7 +18,7 @@ impl Selection<'_> {
     pub(super) async fn account_key(&self) -> Result<(Option<AccountKey>, BTreeMap<Address, String>), DeploymentError> {
         let address = account_address();
         let Some((AuthorityAccount { directory, .. }, _)) = self.state.authority_account().filter(|_| self.includes(&address)) else { return Ok((None, BTreeMap::new())) };
-        if self.state.record(&address).and_then(Record::open).is_some() {
+        if self.state.open(&address).is_some() {
             return Ok((None, [(address, "its last change is not finished, which the next `apply` does".to_owned())].into()));
         }
         Ok(match Account::admits_new_keys(&http::client()?, directory).await {
@@ -36,7 +35,7 @@ pub(super) async fn change_key(claimed: &Claimed<'_>, next: Option<&AccountKey>)
         Some(former) => replace(claimed, former, next).await?,
         None => None,
     };
-    let revising = OpenRotation::revise(claimed.claim, |rotation| {
+    let revising = OpenRotation::revise(claimed.claim, |_, rotation| {
         rotation.credentials.account_key = None;
         rotation.progress.addresses.retain(|changed| kept.is_none() || *changed != address);
         rotation.progress.unsupported.extend(kept.map(|reason| (address, reason)));
@@ -54,12 +53,12 @@ async fn replace(claimed: &Claimed<'_>, former: AccountCredentials, next: &Accou
     match replacing.await? {
         Ok(_) => {
             let recording = claimed.claim.record(&address, |record| {
-                record.outputs_mut().into_iter().for_each(|outputs| *outputs = Outputs::confidential::<AuthorityAccount>(RegisteredAccount { id: id.clone() }, next.clone()));
+                record.outputs_mut().into_iter().for_each(|outputs| *outputs = Outputs::confidential::<AuthorityAccount>(id.clone(), next.clone()));
             });
             recording.await?;
             Ok(None)
         }
-        Err(error) if FailureClass::from(&error).is_transient() => Err(DeploymentError::from(error).during("give the account at the certificate authority its next key").at(address)),
+        Err(error) if error.class().is_transient() => Err(DeploymentError::from(error).during("give the account at the certificate authority its next key").at(address)),
         Err(error) => Ok(Some(format!("its certificate authority refuses the new key, and the former one stays: {}", Report::new(error)))),
     }
 }

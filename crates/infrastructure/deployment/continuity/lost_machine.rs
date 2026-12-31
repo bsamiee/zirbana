@@ -9,21 +9,21 @@ use zirbana::names::Name;
 use zirbana::provider::Store;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_backup::{Repository, Selection};
+use zirbana_compute::fencing;
 use zirbana_placement::services::{Instance, ServicePlacement};
 
+use super::Archives;
 use super::data::{self, Contents, Declared, declared};
 use super::recovery::server::LastReturn;
-use super::refused;
 use crate::DeploymentError;
+use crate::clusters::k3s::member_address;
 use crate::definition::disclosure::Withheld;
-use crate::definition::target::placement;
 use crate::operator::{Claimed, Operator};
 use crate::state::Snapshot;
 use crate::state::availability::{AwaitedArchive, AwaitedSource, Condition, Evidence, Fenced};
 use crate::state::record::{Engine, Location, Member};
 use crate::state::volumes::VolumeEntry;
 use crate::state::work::continuity::{Data, Database, Selector};
-use crate::state::work::duties::ArchiveFolder;
 use crate::state::work::lifecycle::{MachineOperation, OpenOperation, Successor};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -45,16 +45,13 @@ impl<'state> Awaited<'state> {
     fn homes(&self, state: &'state Snapshot) -> impl Iterator<Item = (&'state Address, (&'state Name, &'state str))> { self.owners().filter_map(|owner| Some((owner, state.services.home(owner)?))) }
 
     pub(super) fn includes(&self, data: &Data) -> bool {
-        let is_same_bucket = |awaited: &Data| match (awaited, data) {
-            (Data::Bucket { instance, name, .. }, Data::Bucket { instance: server, name: object, writable: false, .. }) => (instance, name) == (server, object),
-            _ => false,
-        };
-        self.0.keys().any(|awaited| Selector::from(*awaited) == Selector::from(data) || is_same_bucket(awaited))
+        let is_read = matches!(data, Data::Bucket { writable: false, .. });
+        self.0.keys().any(|awaited| Selector::from(*awaited) == Selector::from(data) || is_read && awaited.object() == data.object())
     }
 
     pub(super) fn require_store(&self, environment: &Id<{ Kind::Environment }>, store: Option<&Store>) -> Result<(), DeploymentError> {
         let store = store.map(|store| Withheld::from(store.clone()));
-        self.0.values().all(|awaited| Some(&awaited.store) == store.as_ref()).ok_or_else(|| refused(environment, "restore from the archive store used to replace its machine"))
+        self.0.values().all(|awaited| Some(&awaited.store) == store.as_ref()).ok_or_else(|| DeploymentError::refused(environment, "restore from the archive store used to replace its machine"))
     }
 
     pub(crate) fn databases(&self, state: &Snapshot) -> BTreeSet<Database> {
@@ -63,11 +60,7 @@ impl<'state> Awaited<'state> {
     }
 
     pub(crate) fn addresses(&self, state: &Snapshot) -> BTreeSet<Address> {
-        let lost = self.0.keys().filter_map(|data| match data {
-            Data::Database(Database { instance, name }) | Data::Keys { instance, namespace: name } | Data::Bucket { instance, name, .. } => Some((&instance.0, name.as_str())),
-            Data::KeyValue(_) | Data::Volume(_) => None,
-        });
-        let objects = lost.chain(self.homes(state).map(|(_, object)| object));
+        let objects = self.0.keys().filter_map(|data| data.object()).chain(self.homes(state).map(|(_, object)| object));
         objects.flat_map(|(instance, name)| super::readers(state, instance, name)).chain(self.owners()).cloned().collect()
     }
 }
@@ -84,7 +77,7 @@ pub(crate) struct Selected {
 
 fn storage(state: &Snapshot, server: &Name) -> Address {
     let address = state.services.address(server);
-    let mounted = || state.record(&address.child(Segment::Runtime))?.current.as_ref()?.dependencies.iter().find(|dependency| dependency.kind() == Kind::Volume).cloned();
+    let mounted = || state.current(&address.child(Segment::Runtime))?.dependencies.iter().find(|dependency| dependency.kind() == Kind::Volume).cloned();
     state.service_volumes(server).next().map(VolumeEntry::owner).or_else(mounted).unwrap_or(address)
 }
 
@@ -123,20 +116,21 @@ impl Operator<'_> {
             is_placed && (stored.kind() != Kind::Volume || local.contains(&stored))
         };
         let servers = awaited.0.keys().filter_map(|data| data.instance()).chain(lost).collect::<BTreeSet<_>>();
-        let changed = servers.into_iter().filter(|server| !is_same(server)).map(|server| refused(state.services.address(server), "its lost data needs the same engine and storage as before"));
+        let changed =
+            servers.into_iter().filter(|server| !is_same(server)).map(|server| DeploymentError::refused(state.services.address(server), "its lost data needs the same engine and storage as before"));
         let is_held = |source: &Declared<'_, _>| match (&source.data, source.share) {
             (Data::KeyValue(_), _) | (_, None) => true,
             (_, Some((instance, share))) => state.services.home(&source.owner) == Some((instance.name(), share.object())),
         };
         let sources = data::sources(declared(instances, local.iter().cloned()).filter(|source| !source.is_read() && source.data.covered(state) && is_held(source)));
         let is_kept = |(data, archive): &(&Data, &AwaitedArchive)| sources.get(*data) == Some(&archive.owners) && archive.source.archive().is_none_or(|archive| data.subject(state) == archive.subject);
-        let moved = awaited.iter().filter(|awaited| !is_kept(awaited)).map(|(data, _)| refused(data, "its owners or its archive history changed after its machine was lost"));
+        let moved = awaited.iter().filter(|awaited| !is_kept(awaited)).map(|(data, _)| DeploymentError::refused(data, "its owners or its archive history changed after its machine was lost"));
         DeploymentError::all(changed.chain(moved))?;
         Ok(sources)
     }
 
     fn lost_data(&self, state: &Snapshot, machine: &Name, abandoned: &BTreeSet<Address>) -> Result<BTreeMap<Data, BTreeSet<Address>>, DeploymentError> {
-        let instances = placement(self.document, self.environment, &state.native())?.resources.instances;
+        let instances = state.intent(self)?.resources.instances;
         let is_here = |volume: VolumeEntry<'_>| volume.local_machine() == Some(machine);
         let servers = state.services.instances.iter().filter(|(name, _)| state.loses_data(name, is_here)).map(|(name, held)| (&name.0, held)).collect::<BTreeMap<_, _>>();
         let served = state.services.instances.keys().map(|server| storage(state, server)).collect::<BTreeSet<_>>();
@@ -151,7 +145,7 @@ impl Operator<'_> {
         let read = read.flat_map(|(instance, held)| instance.shares.iter().filter(move |share| share.is_read() && !held.shares.contains_key(share.object())).map(|share| share.owner.clone()));
         let required = servers.iter().flat_map(|(name, held)| held.data(name)).chain(read).chain(volumes.iter().cloned());
         let uncovered = required.filter(|owner| !archived.contains(owner) && !is_abandoned(owner));
-        DeploymentError::all(uncovered.map(|owner| refused(owner, "its data on the lost machine has no archive. Give it up with `--abandon`, or bring the machine back")))?;
+        DeploymentError::all(uncovered.map(|owner| DeploymentError::refused(owner, "its data on the lost machine has no archive. Give it up with `--abandon`, or bring the machine back")))?;
         let awaited = Awaited::of(state);
         let is_lost = |data: &Data| data.instance().map_or_else(|| data.owner().is_some_and(|owner| volumes.contains(owner)), |server| servers.contains_key(server));
         Ok(sources.into_iter().filter(|(data, owners)| is_lost(data) && awaited.archive(data).is_none() && !owners.iter().any(is_abandoned)).collect())
@@ -167,14 +161,15 @@ impl Operator<'_> {
         if data.is_empty() {
             return Ok(None);
         }
-        let policy = self.environment.backup.as_ref().ok_or_else(|| refused(machine, "holds data that no archive has. Give it up with `--abandon`, or bring the machine back"))?;
-        let repository = self.archive_folder(ArchiveFolder::Backups, &policy.store).await?;
-        super::check_lock(&repository, policy).await?;
+        let policy = self.environment.backup.as_ref().ok_or_else(|| DeploymentError::refused(machine, "holds data that no archive has. Give it up with `--abandon`, or bring the machine back"))?;
+        let archives = Archives::new(self, policy);
+        archives.require_lock().await?;
+        let repository = archives.repository().await?;
         let servers = data.keys().filter_map(Data::database).map(|database| database.instance.0.clone()).collect::<BTreeSet<_>>();
         let recoverable = self.newest_recoveries(state, |instance| servers.contains(instance)).await?;
         let selecting = stream::iter(data).map(async |(data, owners)| {
             let subject = data.subject(state);
-            let archive = repository.select(&subject, &Selection::Latest).await?;
+            let archive = repository.find(&subject, &Selection::Latest).await?;
             let recovered = data.database().and_then(|database| {
                 let (newest, until) = recoverable.get(&database.instance.0)?;
                 let last = LastReturn::of(state, &database.instance).filter(|last| newest.timeline() < last.timeline);
@@ -187,16 +182,16 @@ impl Operator<'_> {
                     let engine = data.instance().map(|instance| Ok::<_, DeploymentError>(&state.services.stored(instance)?.ownership()?.engine)).transpose()?;
                     let contents = archive.read_description::<Contents>()?;
                     contents.require(&data)?;
-                    engine.is_none_or(|engine| contents.is_from(engine)).ok_or_else(|| refused(&data, "its latest archive was made by another engine"))?;
+                    engine.is_none_or(|engine| contents.is_from(engine)).ok_or_else(|| DeploymentError::refused(&data, "its latest archive was made by another engine"))?;
                     contents.image().transpose()?;
                     AwaitedSource::Archive(archive)
                 }
-                (None, None) => return Err(refused(&subject, "has no archive that is kept. Give it up with `--abandon`, or bring the machine back")),
+                (None, None) => return Err(DeploymentError::refused(&subject, "has no archive that is kept. Give it up with `--abandon`, or bring the machine back")),
             };
             Ok::<_, DeploymentError>((data, Selected { store: policy.store.clone().into(), source, owners }))
         });
         let selected = selecting.buffered(self.run.parallel.get()).try_collect().await?;
-        Ok(Some((repository, selected)))
+        Ok(Some((repository.clone(), selected)))
     }
 }
 
@@ -205,11 +200,7 @@ impl Claimed<'_> {
         let Some((repository, selected)) = self.select_archives(&self.state(), machine, abandoned).await? else { return Ok(()) };
         self.reserve(selected.values().filter_map(|selected| selected.source.archive()), &repository, reservation).await?;
         let awaited = selected.into_iter().map(|(data, Selected { store, source, owners })| (data, AwaitedArchive { reservation, store, source, owners }));
-        let recording = self.claim.update(|draft| {
-            draft.conditions.entry(machine.clone()).or_default().awaiting.extend(awaited);
-            Ok(())
-        });
-        recording.await
+        Ok(self.claim.update(|draft| draft.conditions.entry(machine.clone()).or_default().awaiting.extend(awaited)).await?)
     }
 
     pub(crate) async fn withdraw_archives(&self, reservation: Uuid) -> Result<(), DeploymentError> {
@@ -217,8 +208,8 @@ impl Claimed<'_> {
         let is_here = |awaited: &AwaitedArchive| policy.is_some_and(|policy| awaited.store == Withheld::from(policy.store.clone()));
         let withdrawn = Awaited::of(&state);
         let (here, elsewhere): (BTreeMap<_, _>, BTreeMap<_, _>) = withdrawn.iter().filter(|(_, awaited)| awaited.reservation == reservation).partition(|(_, awaited)| is_here(awaited));
-        if let Some(policy) = policy.filter(|_| !here.is_empty()) {
-            self.settle_archives(&self.archive_folder(ArchiveFolder::Backups, &policy.store).await?, &here.into_keys().collect()).await?;
+        if !here.is_empty() {
+            self.settle_archives(Archives::open(self)?.repository().await?, &here.into_keys().collect()).await?;
         }
         self.clear_awaited(&elsewhere.into_keys().collect()).await
     }
@@ -231,23 +222,25 @@ impl Claimed<'_> {
     }
 
     async fn clear_awaited(&self, data: &BTreeSet<&Data>) -> Result<(), DeploymentError> {
-        let recording = self.claim.update(|draft| {
-            draft.conditions.values_mut().for_each(|condition| condition.awaiting.retain(|source, _| !data.contains(source)));
-            Ok(())
-        });
-        recording.await
+        Ok(self.claim.update(|draft| draft.conditions.values_mut().for_each(|condition| condition.awaiting.retain(|source, _| !data.contains(source)))).await?)
     }
 
     // --- [SERVER]
 
     pub(crate) async fn forget_server(&self, machine: &Id<{ Kind::Machine }>, successor: Option<&Successor>) -> Result<(), DeploymentError> {
         let (state, name, address) = (self.state(), machine.name(), Address::from(machine));
-        let gone = state.server(machine).map(|server| Fenced { evidence: Evidence::Gone { server: server.identity.id.clone() }, at: Timestamp::now() });
+        let gone = state.server(machine).map(|server| Fenced { evidence: Evidence::Supplier { server: server.identity.id.clone(), reports: fencing::Evidence::Gone }, at: Timestamp::now() });
         let clusters = iter::chain(&self.environment.clusters, state.declared.iter().flat_map(|environment| &environment.clusters)).filter(|cluster| cluster.members().any(|member| member == machine));
-        let fences = clusters.filter_map(|cluster| Some((Address::from(&cluster.id).child(Segment::Machine(name.clone())), gone.clone()?))).collect::<BTreeMap<_, _>>();
+        let fences = clusters.filter_map(|cluster| Some((member_address(&cluster.id, name), gone.clone()?))).collect::<BTreeMap<_, _>>();
         let is_here = |volume: VolumeEntry<'_>| volume.local_machine() == Some(name);
         let services =
             state.services.instances.keys().filter(|instance| state.service_volumes(instance).any(is_here)).map(|instance| (instance, state.loses_data(instance, is_here))).collect::<BTreeMap<_, _>>();
+        let here = Location::from(Some(machine));
+        let leaving = async |claimed: &Claimed<'_>| {
+            let leaving = claimed.claim.update(|draft| draft.services.instances.values_mut().for_each(|held| drop(held.poolers.remove(&here))));
+            Ok::<_, DeploymentError>(leaving.await?)
+        };
+        self.briefly(state.services.pooled_on(name), leaving).await?;
         let forgetting = self.claim.update(|draft| {
             draft.volumes.lose(name);
             draft.hosts.remove(name);
@@ -256,16 +249,15 @@ impl Claimed<'_> {
             draft.conditions.extend(condition.map(|condition| (machine.clone(), condition)));
             draft.records.retain(|recorded, _| !address.contains(recorded));
             draft.forget_mounts(name);
-            draft.services.instances.values_mut().for_each(|held| _ = held.poolers.remove(&Location::from(Some(machine))));
+            draft.services.instances.values_mut().for_each(|held| drop(held.poolers.remove(&here)));
             draft.services.instances.iter_mut().filter_map(|(instance, held)| Some((held, *services.get(instance)?))).for_each(|(instance, is_gone)| {
                 if let Some(Engine::Postgres(cluster)) = instance.ownership.as_deref_mut().map(|held| &mut held.engine).filter(|_| is_gone) {
                     *cluster = None;
                 }
-                instance.members.entry(Location::from(Some(machine))).and_modify(Member::forget_data);
+                instance.members.entry(here.clone()).and_modify(Member::forget_data);
             });
             successor.into_iter().for_each(|successor| successor.take_place(machine, draft));
-            Ok(())
         });
-        forgetting.await
+        Ok(forgetting.await?)
     }
 }

@@ -3,18 +3,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::{error::Report, sync::Arc};
 
 use futures::future::join4;
-use itertools::{Itertools, chain};
+use itertools::chain;
 use reqwest::Method;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
-use zirbana_accounts::neon::{Account, Plan};
+use zirbana_accounts::neon::{Account, PROVIDER, Plan};
 use zirbana_accounts::{ProviderError, Scope, http};
-use zirbana_costs::Gap;
-use zirbana_costs::prices::{Charge, Estimate, Measure, Price};
-use zirbana_costs::rates::{Currency, Period, Rate};
+use zirbana_costs::Partial;
+use zirbana_costs::prices::{Measure, Price, Product, Quantity, Tier, UnitPrice};
 
-use super::{Answer, Autoscaling, PROVIDER};
+use super::{Answer, Autoscaling};
 use crate::offers::{Offer, Restriction, Terms};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -75,7 +74,7 @@ pub(super) async fn find(account: &Account, terms: &Terms<'_>) -> Result<Option<
         high_availability: Some(false),
         replicas: Some(true),
         extensions: listed.filter(|listed| !listed.is_empty()),
-        estimate: features.as_ref().map_or_else(|&failure| Estimate::unknown(failure), |features| estimate(features, plan, most)),
+        estimate: features.as_ref().map_err(|&failure| failure).map(|features| estimate(features, most)).into(),
         notes: chain!(limits, staged, unread).collect(),
         restrictions: restriction.into_iter().collect(),
         ..
@@ -100,27 +99,22 @@ fn rows<'page>(page: &'page str, heading: &str) -> impl Iterator<Item = (Vec<&'p
     })
 }
 
-fn estimate(features: &BTreeMap<&str, &str>, plan: &Plan, most: f64) -> Estimate {
-    let read = |feature: &'static str| match features.get(feature) {
-        Some(cell) if cell.contains('$') => price(feature, cell, most).map(Some).ok_or(feature),
-        Some(_) => Ok(None),
-        None => Err(feature),
-    };
-    let (prices, unread): (Vec<_>, Vec<_>) = ["Price", "Compute", "Storage", "Instant restore"].into_iter().map(read).partition_result();
-    let missing = || Gap::Omitted(format!("The price list of Neon states no price on the {plan} plan for: {}", unread.iter().format(", ")));
-    Estimate { prices: prices.into_iter().flatten().collect(), gaps: (!unread.is_empty()).then(missing).into_iter().collect() }
+fn estimate(features: &BTreeMap<&str, &str>, most: f64) -> Partial<Price> {
+    let units = Decimal::try_from(most).unwrap_or_default();
+    let rows = [
+        ("Price", "Price".to_owned(), Quantity::ONE),
+        ("Compute", format!("Compute at {most} CU"), Quantity::Pieces(units)),
+        ("Storage", "Storage".to_owned(), Quantity::Metered),
+        ("Instant restore", "Instant restore".to_owned(), Quantity::Metered),
+    ];
+    let billed = rows.into_iter().filter(|(feature, ..)| features.get(feature).is_none_or(|cell| cell.contains('$')));
+    billed.map(|(feature, name, quantity)| Product { name, unit_price: features.get(feature).and_then(|cell| unit_price(cell)), .. }.price(quantity)).collect()
 }
 
-fn price(feature: &str, cell: &str, most: f64) -> Option<Price> {
+fn unit_price(cell: &str) -> Option<UnitPrice> {
     let (amount, unit) = cell.strip_prefix('$')?.split_once('/')?;
-    let amount = amount.parse::<Decimal>().ok()?;
-    let (product, amount, measure, period) = match unit.split_whitespace().next()? {
-        "CU-hour" => (format!("{feature} at {most} CU"), amount.checked_mul(Decimal::try_from(most).ok()?)?, None, Period::Hour),
-        "GB-month" => (feature.to_owned(), amount, Some(Measure::Gigabyte), Period::Month),
-        "month" => (feature.to_owned(), amount, None, Period::Month),
-        _ => return None,
-    };
-    Some(Price { product, charge: Charge::Usage { rate: Rate::new(amount, Currency::USD, period).ok()?, measure } })
+    let unit = unit.split_whitespace().next()?;
+    UnitPrice::listed(Measure::Gigabyte, [(Tier { from: Decimal::ZERO, amount: amount.parse().ok()?, .. }, "USD", unit.strip_prefix("CU-").unwrap_or(unit))])
 }
 
 fn extension_names(cells: &[&str]) -> Vec<String> {

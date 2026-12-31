@@ -4,20 +4,18 @@ use std::error::Report;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use bollard::errors::Error;
-use bollard::models::ContainerSummary;
-use bollard::query_parameters::RemoveContainerOptions;
+use bollard::models::{ContainerSummary, ContainerSummaryStateEnum};
 use futures::{future, future::OptionFuture};
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
-use zirbana_filesystem::replacement::{Content, Placement};
+use zirbana_filesystem::replacement::Content;
 use zirbana_filesystem::{entries, existing};
 use zirbana_machine::Machine;
 
 use crate::client::{Docker, filters, run_bounded};
 use crate::containers::{specification::ContainerSpec, summary_id};
-use crate::errors::{DockerError, allow_missing, decode};
+use crate::errors::{DockerError, decode};
 use crate::ownership::{Label, Namespace, Project};
 use crate::projects::Observation;
 
@@ -28,17 +26,15 @@ use crate::projects::Observation;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 #[display("{time}{}", if *renews_on_activity { " after activity" } else { "" })]
 pub struct Lifetime {
-    time: SignedDuration,
-    renews_on_activity: bool,
+    pub time: SignedDuration,
+    pub renews_on_activity: bool,
 }
 
 impl Lifetime {
-    pub fn new(time: SignedDuration, renews_on_activity: bool) -> Result<Self, DockerError> { time.is_positive().then_some(Self { time, renews_on_activity }).ok_or(DockerError::Lifetime { time }) }
-
     fn read(namespace: &Namespace, id: &str, labels: Option<&HashMap<String, String>>) -> Result<Option<Self>, DockerError> {
         let Some(time) = namespace.value(labels, Label::Time) else { return Ok(None) };
         let time = time.parse::<SignedDuration>().map_err(|source| DockerError::malformed(format!("lifetime of container {id}"), source))?;
-        Self::new(time, namespace.value(labels, Label::Renew).is_some()).map(Some)
+        Ok(Some(Self { time, renews_on_activity: namespace.value(labels, Label::Renew).is_some() }))
     }
 
     pub fn after(&self, now: Timestamp) -> Timestamp { now.checked_add(self.time).unwrap_or(Timestamp::MAX) }
@@ -80,7 +76,7 @@ impl Deadlines {
         let ended = lifetimes.iter().map(|(identity, lifetime)| (ended_lifetime(project, identity, folder), (identity, lifetime))).collect::<BTreeMap<_, _>>();
         let current = containers.iter().filter_map(|container| Some((folder.join(&container.id), (container, Lifetime::read(namespace, &container.id, container.labels()).ok()??))));
         let current = current.collect::<BTreeMap<_, _>>();
-        let records = machine.contents::<Vec<u8>>(ended.keys().chain(current.keys()).map(PathBuf::as_path)).await?;
+        let records = machine.contents::<Vec<u8>>(ended.keys().chain(current.keys())).await?;
         let has_ended = |(file, (_, lifetime)): &(PathBuf, (&String, &Lifetime))| records.get(file).is_some_and(|record| *record == lifetime.to_string().into_bytes());
         let ended = ended.into_iter().filter(has_ended).map(|(_, (identity, _))| identity.clone()).collect();
         let current = current.into_iter().filter_map(|(file, (container, lifetime))| {
@@ -158,15 +154,13 @@ impl ContainerSpec {
 
 impl Docker {
     async fn remove_ended_helpers(&self, sweep: &Sweep<'_>) -> Result<(), DockerError> {
+        const STARTING: SignedDuration = SignedDuration::from_mins(10);
         let helpers = self.project(&Project::helper(sweep.namespace.clone()), sweep.bound).summaries().await?;
-        let remove_unless_running = async |helper: &ContainerSummary| {
-            let options = RemoveContainerOptions { force: false, v: true, ..RemoveContainerOptions::default() };
-            match self.api().remove_container(summary_id(helper)?, Some(options)).await {
-                Err(Error::DockerResponseServerError { status_code: 409, .. }) => Ok(()),
-                removal => allow_missing(removal).map(drop),
-            }
+        let is_starting = |helper: &&ContainerSummary| {
+            let created = helper.created.and_then(|at| Timestamp::from_second(at).ok()).filter(|_| helper.state == Some(ContainerSummaryStateEnum::CREATED));
+            created.is_some_and(|created| sweep.now.duration_since(created) < STARTING)
         };
-        run_bounded(helpers.iter().map(remove_unless_running).collect(), sweep.bound).await.map(drop)
+        run_bounded(helpers.iter().filter(|helper| !is_starting(helper)).map(async |helper| self.remove_unless_running(summary_id(helper)?).await).collect(), sweep.bound).await.map(drop)
     }
 
     async fn expire(&self, &Sweep { namespace, deadlines, now, bound, .. }: &Sweep<'_>, container: &ContainerSummary) -> Result<(), DockerError> {
@@ -203,4 +197,4 @@ fn ended_lifetime(project: &Project, identity: &str, deadlines: &Path) -> PathBu
 
 fn file_name(text: &str) -> String { url::form_urlencoded::byte_serialize(text.as_bytes()).collect() }
 
-async fn place(files: impl IntoIterator<Item: Into<Placement>>) -> Result<(), DockerError> { Ok(Machine::LOCAL.place(files).await.map(drop)?) }
+async fn place(files: impl IntoIterator<Item = (impl Into<PathBuf>, Content)>) -> Result<(), DockerError> { Ok(Machine::LOCAL.place(files).await.map(drop)?) }

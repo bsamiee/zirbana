@@ -9,6 +9,7 @@ use reqwest::Url;
 
 use crate::credentials::{AuthConfig, CredentialError, Host};
 use crate::platforms;
+use crate::removal::StoredManifest;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -17,11 +18,14 @@ use crate::platforms;
 pub enum RegistryError {
     #[error("`{image}` is no OCI image reference")]
     Reference { image: String, source: oci_spec::distribution::ParseError },
-    #[error("could not configure the connection to registry `{host}`")]
-    Connection { host: Host, source: reqwest::Error },
+    #[error("could not read {subject}")]
+    Malformed { subject: String, source: Box<dyn Error + Send + Sync> },
     #[error("the registry request for `{reference}` failed")]
     Request { reference: String, source: Box<OciDistributionError> },
-    #[error("registry `{host}` requires a sign-in for `{repository}`. Run `docker login {host}` or state its credential in `{}`", AuthConfig::VARIABLE)]
+    #[error(
+        "registry `{host}` requires a sign-in for `{repository}`. State its credential in `{}` or in Docker's `config.json`, where `docker login {host}` writes it for a registry over HTTPS",
+        AuthConfig::VARIABLE
+    )]
     Unauthorized { host: Host, repository: String },
     #[error("registry `{host}` limits its requests{}", retry_after.map_or_default(|pause| format!(". Ask again in {} seconds", pause.as_secs())))]
     RateLimited { host: Host, retry_after: Option<Duration> },
@@ -31,27 +35,21 @@ pub enum RegistryError {
     UnencryptedTokenService { host: Host, realm: Box<Url> },
     #[error(transparent)]
     Credential(#[from] CredentialError),
-    #[error("`{subject}` states `{found}` where a digest belongs")]
-    Digest { subject: String, found: String, source: oci_spec::OciSpecError },
     #[error("content for `{expected}` has digest `{found}`")]
     Content { expected: Digest, found: Digest },
-    #[error("`{subject}` holds JSON of another shape")]
-    Decode { subject: String, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error("the OCI layout lacks `{entry}`")]
-    Layout { entry: String },
     #[error("the image has no variant that runs on {} among {}", platforms::display(required), available.iter().map(platforms::display).format(", "))]
     Platform { required: Box<Platform>, available: Vec<Platform> },
     #[error("more than one image is for {}", platforms::display(platform))]
     DuplicatePlatform { platform: Box<Platform> },
-    #[error("`{image}` is an index, where a single image or artifact belongs")]
-    Artifact { image: String },
     #[error("{} manifests are left in the repository", left.len())]
-    Removal { left: Vec<Digest>, source: Box<Self> },
+    Removal { removed: Vec<StoredManifest>, left: Vec<Digest>, source: Box<Self> },
     #[error(transparent)]
     Io(#[from] io::Error),
 }
 
 impl RegistryError {
+    pub(crate) fn malformed(subject: impl Into<String>, source: impl Into<Box<dyn Error + Send + Sync>>) -> Self { Self::Malformed { subject: subject.into(), source: source.into() } }
+
     pub(crate) fn refused(subject: &impl Display) -> impl Fn(OciDistributionError) -> Self {
         move |source| {
             let source = match source {
@@ -77,9 +75,8 @@ impl RegistryError {
             },
             Self::RateLimited { .. } => ErrorKind::ResourceBusy,
             Self::Unauthorized { .. } => ErrorKind::PermissionDenied,
-            Self::Content { .. } | Self::Decode { .. } | Self::Digest { .. } | Self::Layout { .. } => ErrorKind::InvalidData,
-            Self::Artifact { .. } | Self::Connection { .. } | Self::DuplicatePlatform { .. } | Self::Platform { .. } | Self::Reference { .. } | Self::UnencryptedTokenService { .. } =>
-                ErrorKind::InvalidInput,
+            Self::Content { .. } | Self::Malformed { .. } => ErrorKind::InvalidData,
+            Self::DuplicatePlatform { .. } | Self::Platform { .. } | Self::Reference { .. } | Self::UnencryptedTokenService { .. } => ErrorKind::InvalidInput,
         }
     }
 }

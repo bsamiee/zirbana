@@ -1,4 +1,4 @@
-use core::net::{IpAddr, Ipv4Addr};
+use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::num::NonZero;
 use std::collections::BTreeSet;
 
@@ -6,22 +6,23 @@ use ipnet::IpNet;
 use itertools::Itertools;
 use nonempty_collections::{NEBTreeMap, NEVec};
 use url::Host;
-use zirbana::filesystem::{self, ExportLocation, SharedFilesystem, Source};
+use zirbana::filesystem::{self, SharedFilesystem, Source};
 use zirbana::machine::Machine;
 use zirbana::machine::assets::Disk;
 use zirbana::network::Vpc;
 use zirbana::reference::{Address, EnvironmentAddress, Id, Kind, Segment};
-use zirbana_reachability::networks::{self, Attachment, Carrier, Interface, Network, NetworkIdentity, Opening, Reach, Topology};
-use zirbana_reachability::paths::{self, Binding, Caller, Namespace, Path, Server, Transport, Unreachable};
-use zirbana_volumes::Export;
+use zirbana_reachability::networks::{self, Attachment, Carrier, Interface, Network, NetworkIdentity, Reach, Topology};
+use zirbana_reachability::paths::{self, Binding, Encryption, Namespace, Path, Server, Transport, Unreachable};
+use zirbana_reachability::rules;
 use zirbana_volumes::server::PORT;
+use zirbana_volumes::{Authentication, Export, Version};
 
 use super::hosts::routes;
-use super::{Connectivity, Position, first};
+use super::{Connectivity, first};
 use crate::DeploymentError;
 use crate::containers::volumes;
 use crate::errors::refused;
-use crate::state::volumes::NamedVolume;
+use crate::state::volumes::{StoredVolume, VolumeEntry};
 use crate::state::work::filesystems::{DiskExport, HostedFilesystem, MountTarget, Security, SubnetReference};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -29,7 +30,7 @@ use crate::state::work::filesystems::{DiskExport, HostedFilesystem, MountTarget,
 #[derive(Debug, Clone)]
 pub(crate) struct MountPath {
     pub path: Path<Address>,
-    pub host: Host,
+    pub export: Option<Export>,
     pub target: Option<Address>,
 }
 
@@ -50,17 +51,17 @@ impl<'run> Connectivity<'run> {
             [volume.shared_filesystem(), current.shared_filesystem()].contains(&Some(filesystem))
         });
         let placed = placed.flat_map(|volume| volume.on.0.keys().cloned());
-        let (named, moves) = (&self.state.volumes.named, &self.state.volumes.moves);
-        let is_there = |volume: &&NamedVolume| volume.shared().is_some_and(|(stated, _)| stated == filesystem);
-        let left = moves.iter().filter(|(_, moving)| is_there(&&moving.beside)).filter_map(|(volume, _)| named.get(volume));
-        let held = named.values().chain(moves.values().map(|moving| &moving.beside)).filter(is_there).chain(left);
-        let machines = placed.chain(held.flat_map(|volume| volume.on.iter().cloned())).filter_map(|target| target.try_as_machine_ref().cloned());
-        machines.filter(|client| self.environment.machines.iter().any(|machine| machine.id == *client)).collect()
+        let volumes = &self.state.volumes;
+        let is_there = |volume: &StoredVolume| volume.shared_filesystem() == Some(filesystem);
+        let has_left = |volume: &VolumeEntry<'_>| volumes.moves.get(volume.key).is_some_and(|moving| is_there(&moving.beside));
+        let held = volumes.places().filter(|volume| is_there(volume)).chain(volumes.iter().filter(has_left));
+        let machines = placed.chain(held.flat_map(|volume| volume.stored.on.iter().cloned())).filter_map(|target| target.try_as_machine_ref().cloned());
+        machines.filter(|client| self.find::<Machine>(client).is_some()).collect()
     }
 
     pub(crate) fn client_addresses(&self, filesystem: &Id<{ Kind::SharedFilesystem }>, client: &Id<{ Kind::Machine }>) -> BTreeSet<IpAddr> {
         let Some(filesystem::Server::Machine(on)) = self.environment.filesystem_server(filesystem) else { return BTreeSet::new() };
-        let sources = self.paths_to_disk(on, client).into_iter().flatten().flat_map(|path| {
+        let sources = self.paths_to_disk(&on, client).into_iter().flatten().flat_map(|path| {
             let local = (path.route.carrier == Carrier::Loopback).then_some(IpAddr::V4(Ipv4Addr::LOCALHOST));
             let single = path.route.from.into_iter().flatten().filter(|source| source.prefix_len() == source.max_prefix_len());
             single.map(|source| source.addr()).chain(local)
@@ -94,10 +95,10 @@ impl<'run> Connectivity<'run> {
     }
 
     fn paths_to_disk(&self, on: &Id<{ Kind::Machine }>, client: &Id<{ Kind::Machine }>) -> Result<NEVec<Path<Address>>, Unreachable> {
-        self.ways(&Position { host: client.into(), namespace: Namespace::Host }, &self.disk_server(on))
+        self.hosts.paths(&self.caller(client.into(), Namespace::Host), &self.disk_server(on))
     }
 
-    pub(super) fn file_openings(&self, server: &Id<{ Kind::Machine }>) -> impl Iterator<Item = (Vec<NonZero<u16>>, BTreeSet<(Opening, NonZero<u16>)>)> {
+    pub(super) fn file_openings(&self, server: &Id<{ Kind::Machine }>) -> impl Iterator<Item = (Vec<NonZero<u16>>, BTreeSet<(SocketAddr, rules::Source)>)> {
         self.served_disks().filter(move |(_, disk)| disk.on == *server).map(move |(filesystem, disk)| {
             let paths = self.mounting(&filesystem.id).into_iter().filter_map(|client| self.paths_to_disk(&disk.on, &client).ok()).flatten().collect_vec();
             (vec![PORT], paths.iter().flat_map(Path::openings).collect())
@@ -115,22 +116,34 @@ impl<'run> Connectivity<'run> {
         let address = Address::from(filesystem);
         match self.environment.filesystem_server(filesystem).ok_or_else(|| refused(&address, "is not declared"))? {
             filesystem::Server::Machine(on) => {
-                let path = self.paths_to_disk(on, client)?.into_iter().min_by_key(|path| path.route.reach() == Reach::Mesh);
+                let path = self.paths_to_disk(&on, client)?.into_iter().min_by_key(|path| path.route.reach() == Reach::Mesh);
                 let host = path.as_ref().and_then(|path| path.endpoints.values().next()?.socket.as_ref()).map(|socket| socket.host.clone());
-                path.zip(host).map(|(path, host)| MountPath { path, host, target: Some(on.into()) }).ok_or_else(|| refused(&address, format!("waits for an address of {on}, which reported none yet")))
+                let (path, host) = path.zip(host).ok_or_else(|| refused(&address, format!("waits for an address of {on}, which reported none yet")))?;
+                let exported = self.state.export(&address).map(|export| {
+                    let transport = match export.work.security {
+                        Security::Mesh => zirbana_volumes::Transport::Plain { network: zirbana_volumes::Network::Mesh },
+                        Security::Mutual => zirbana_volumes::Transport::Rpc { authentication: Authentication::Mutual, authority: None },
+                    };
+                    Export { host, path: export.disk.directory.display().to_string(), version: Version::V4_2, transport, .. }
+                });
+                Ok(MountPath { path, export: exported, target: Some((&on).into()) })
             }
-            filesystem::Server::External(ExportLocation { host, .. }) => {
-                let server = Server::listening(None, [Binding::Internet { admits: None }], &ports(Transport::Plain, Some(host.clone())));
-                Ok(MountPath { path: first(self.ways(&Position { host: client.into(), namespace: Namespace::Host }, &server)?), host: host.clone(), target: None })
+            filesystem::Server::External(location) => {
+                let server = Server::listening(None, [Binding::Internet { admits: None }], &ports(Transport::Plain, Some(location.host.clone())));
+                let path = first(self.hosts.paths(&self.caller(client.into(), Namespace::Host), &server)?);
+                let network = if path.encryption() == Encryption::Mesh { zirbana_volumes::Network::Mesh } else { zirbana_volumes::Network::Open };
+                let transport = zirbana_volumes::Transport::Plain { network };
+                let export = Export { host: location.host.clone(), path: location.path.to_string(), version: Version::Negotiated, transport, .. };
+                Ok(MountPath { path, export: Some(export), target: None })
             }
-            filesystem::Server::Supplier(_) => {
+            filesystem::Server::Supplier => {
                 let machine = self.require::<Machine>(client)?;
                 let targets = self.mount_targets(&address);
                 let reached = targets.iter().filter_map(|target| self.path_to_target(&address, target, machine).ok().map(|path| (target, path)));
-                let zone = machine.capacity.provider_scope().and_then(|scope| scope.location.zone());
+                let zone = machine.capacity.provider_scope().and_then(|scope| scope.zone);
                 let nearest = reached.min_by_key(|(target, path)| (target.export.locality.zone.as_deref() != zone, path.route.reach()));
                 let unreached = || refused(&address.child(Segment::Machine(client.name().clone())), format!("no private network connects it with a recorded address of {address}"));
-                nearest.map(|(target, path)| MountPath { path, host: target.export.host.clone(), target: target.address.clone() }).ok_or_else(unreached)
+                nearest.map(|(target, path)| MountPath { path, export: Some(target.export.clone()), target: target.address.clone() }).ok_or_else(unreached)
             }
         }
     }
@@ -147,18 +160,14 @@ impl<'run> Connectivity<'run> {
                 SubnetReference::Declared { network, cidr } => Some((network, Some(*cidr))),
                 SubnetReference::Existing(_) => None,
             };
-            Some(Target { address: Some(address.clone()), export: &state.outputs::<MountTarget>(address)?.details.export, subnet })
+            Some(Target { address: Some(address.clone()), export: &state.outputs::<MountTarget>(address)?.details, subnet })
         });
         own.chain(recorded).collect()
     }
 
     fn path_to_target(&self, filesystem: &Address, Target { address, export, subnet }: &Target<'_>, client: &Machine) -> Result<Path<Address>, DeploymentError> {
-        let (id, caller) = (address.clone().unwrap_or_else(|| filesystem.clone()), Address::from(&client.id));
-        let ip = match &export.host {
-            Host::Ipv4(address) => IpAddr::V4(*address),
-            Host::Ipv6(address) => IpAddr::V6(*address),
-            Host::Domain(name) => return Err(refused(&id, format!("its supplier names it `{name}` and no address"))),
-        };
+        let (id, caller) = (address.clone().unwrap_or_else(|| filesystem.clone()), self.caller((&client.id).into(), Namespace::Host));
+        let ip = export.address().ok_or_else(|| refused(&id, format!("its supplier names it `{}` and no address", export.host)))?;
         let transport = if matches!(export.transport, zirbana_volumes::Transport::Plain { .. }) { Transport::Plain } else { Transport::Tls(paths::Trust::Public) };
         let (hosts, interface) = match subnet {
             Some((network, range)) => {
@@ -171,18 +180,18 @@ impl<'run> Connectivity<'run> {
             }
             None => {
                 let identity = export.locality.network.as_deref().map(|network| NetworkIdentity::cloud(id.root().to_string(), network));
-                let network = Network { identity, ..Network::new(id.to_string(), String::new()) };
+                let network = Network { name: id.to_string(), declared_by: String::new(), identity, .. };
                 let interface = |ip: IpAddr| Interface::new(network.clone(), Attachment { range: ip.into(), address: Some(ip) });
-                let near = self.hosts.host(&caller).map(|host| {
+                let near = self.hosts.host(&caller.host).map(|host| {
                     let addresses = host.addresses.iter().copied().filter(|address| networks::is_private(*address) && address.is_ipv4() == ip.is_ipv4());
                     networks::Host { interfaces: addresses.map(interface).collect(), ..host.clone() }
                 });
                 (near.into_iter().collect(), interface(ip))
             }
         };
-        let (attachment, target) = (interface.attachment, networks::Host { addresses: [ip].into(), interfaces: vec![interface], ..networks::Host::new(id.clone()) });
+        let (attachment, target) = (interface.attachment, networks::Host { id: id.clone(), addresses: [ip].into(), interfaces: vec![interface], .. });
         let server = Server::listening(Some(id), [Binding::Address { address: attachment, admits: None }], &ports(transport, None));
-        let paths = Topology::new(hosts.into_iter().chain([target])).paths(&Caller { host: &caller, namespace: Namespace::Host, project: &self.own }, &server)?;
+        let paths = Topology::new(hosts.into_iter().chain([target])).paths(&caller, &server)?;
         Ok(first(paths))
     }
 }

@@ -1,7 +1,7 @@
 use core::{future::ready, num::NonZero, time::Duration};
 use std::collections::BTreeMap;
 
-use aws_sdk_s3::types::{DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode, ObjectLockRule};
+use aws_sdk_s3::types::{DefaultRetention, EventHoldDuration, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetentionMode, ObjectLockRule};
 use futures::TryStreamExt;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,7 @@ use serde_with::{DisplayFromStr, serde_as};
 use zirbana_accounts::{Provider, ProviderError, Refusal};
 
 use super::{Document, revise};
+use crate::objects::Object;
 use crate::s3::ObjectStorage;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -18,24 +19,34 @@ pub(super) const SECONDS_PER_DAY: u64 = Duration::from_hours(24).as_secs();
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ObjectLock {
-    pub(super) default_retention: Option<DefaultRetention>,
+#[serde_as]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectLock {
+    pub enabled: bool,
+    #[serde_as(as = "Option<DisplayFromStr>")]
+    #[schemars(with = "Option<String>")]
+    pub mode: Option<ObjectLockRetentionMode>,
+    pub days: Option<i32>,
+    pub event_hold_days: Option<i32>,
 }
 
-struct Rule<'lock> {
-    retention: &'lock DefaultRetention,
-    days: u16,
-    is_owned: bool,
+impl ObjectLock {
+    pub(super) fn in_days(days: Option<i32>, years: Option<i32>) -> Option<i32> { days.or(years.map(|years| years.saturating_mul(365))) }
+
+    fn retention_days(&self) -> Option<u16> {
+        let has_rule = self.mode.is_some() || self.event_hold_days.is_some();
+        has_rule.then(|| self.days.map_or(0, |days| u16::try_from(days).unwrap_or(u16::MAX)))
+    }
 }
 
 #[serde_as]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub(crate) struct RetentionState {
+pub(crate) struct RetentionRecord {
     #[serde(rename = "object-lock-default-days")]
     #[serde_as(as = "Option<DisplayFromStr>")]
-    pub(crate) default_days: Option<u16>,
+    pub(super) default_days: Option<u16>,
     #[serde(rename = "object-lock-retained-days")]
     #[serde_as(as = "Option<DisplayFromStr>")]
     pub(super) version_days: Option<u16>,
@@ -44,133 +55,129 @@ pub(crate) struct RetentionState {
     multipart_cutoff: Option<i64>,
 }
 
-impl RetentionState {
+impl RetentionRecord {
     pub(super) const fn active(days: Option<u16>) -> Self { Self { default_days: days, version_days: days, multipart_cutoff: None } }
 
-    pub(super) fn read(provider: Provider, marks: &BTreeMap<String, String>) -> Result<Self, ProviderError> { provider.decode(json!(marks)) }
+    pub(super) fn marks(self) -> Vec<(String, Option<String>)> {
+        let marks = if let Value::Object(marks) = json!(self) { Some(marks) } else { None };
+        marks.into_iter().flatten().map(|(key, mark)| (key, mark.as_str().map(str::to_owned))).collect()
+    }
+}
 
-    pub(super) fn marks(self) -> impl Iterator<Item = (String, Option<String>)> {
-        let recorded = if let Value::Object(marks) = json!(self) { Some(marks) } else { None };
-        recorded.into_iter().flatten().map(|(key, mark)| (key, mark.as_str().map(str::to_owned)))
+#[derive(Debug)]
+pub(crate) struct Retention {
+    pub(super) lock: ObjectLock,
+    pub(super) recorded: RetentionRecord,
+}
+
+impl Retention {
+    pub(super) const NONE: Self = Self { lock: ObjectLock { enabled: false, mode: None, days: None, event_hold_days: None }, recorded: RetentionRecord::active(None) };
+
+    pub(super) fn read(provider: Provider, lock: ObjectLock, marks: &BTreeMap<String, String>) -> Result<Self, ProviderError> { provider.decode(json!(marks)).map(|recorded| Self { lock, recorded }) }
+
+    pub(crate) fn is_recorded(&self) -> bool { self.recorded != RetentionRecord::default() }
+
+    pub(super) fn is_settled(&self, days: Option<u16>) -> bool { self.merged(days).is_none() && self.recorded.version_days >= days }
+
+    pub(super) fn held_days(&self) -> Option<u16> { self.lock.retention_days().min(self.recorded.version_days) }
+
+    fn owned_days(&self) -> Option<u16> {
+        let is_plain = self.lock.mode == Some(ObjectLockRetentionMode::Governance) && self.lock.event_hold_days.is_none();
+        self.lock.retention_days().filter(|days| is_plain && (self.recorded.version_days..=self.recorded.default_days).contains(&Some(*days)))
     }
 
-    fn rule(self, lock: Option<&ObjectLock>) -> Option<Rule<'_>> {
-        let retention = lock?.default_retention.as_ref().filter(|retention| retention.mode().is_some() || retention.default_event_hold().is_some())?;
-        let days = retention.days().max(retention.years().map(|years| years.saturating_mul(365))).map_or(0, |days| u16::try_from(days).unwrap_or(u16::MAX));
-        let is_ours = retention.mode() == Some(&ObjectLockRetentionMode::Governance) && retention.days().is_some() && retention.default_event_hold().is_none();
-        Some(Rule { retention, days, is_owned: is_ours && (self.version_days..=self.default_days).contains(&Some(days)) })
-    }
-
-    pub(super) fn next(self, lock: Option<&ObjectLock>, days: Option<u16>) -> Option<(Option<DefaultRetention>, Self)> {
-        let rule = self.rule(lock);
-        let is_settled = match (days, &rule) {
-            (None, _) => self == Self::default(),
-            (Some(days), Some(rule)) if rule.is_owned => rule.days == days && self.default_days == Some(days),
-            (Some(days), Some(rule)) => rule.days >= days,
-            (Some(_), None) => false,
+    pub(super) fn merged(&self, days: Option<u16>) -> Option<Self> {
+        let Self { lock, recorded } = self;
+        let current = lock.retention_days();
+        let is_foreign = current != self.owned_days();
+        let is_current = match days {
+            None => !self.is_recorded(),
+            Some(_) if is_foreign => current >= days,
+            Some(_) => current == days && recorded.default_days == days,
         };
-        (!is_settled).then(|| {
-            let foreign = rule.as_ref().filter(|rule| !rule.is_owned);
-            let retention = match days {
-                None => foreign.map(|rule| rule.retention.clone()),
-                Some(days) => {
-                    let mut retention = rule.as_ref().map_or_else(|| DefaultRetention::builder().build(), |rule| rule.retention.clone());
-                    retention.mode = retention.mode.or(Some(ObjectLockRetentionMode::Governance));
-                    (retention.days, retention.years) = (Some(days.into()), None);
-                    Some(retention)
-                }
-            };
-            let version_days = self.version_days.min(rule.as_ref().map(|rule| rule.days)).min(days);
-            (retention, Self { default_days: days.filter(|_| foreign.is_none()), version_days, multipart_cutoff: None })
+        (!is_current).then(|| Self {
+            lock: match days {
+                None if is_foreign => lock.clone(),
+                None => ObjectLock { enabled: lock.enabled, ..ObjectLock::default() },
+                Some(days) => ObjectLock { enabled: true, mode: lock.mode.clone().or(Some(ObjectLockRetentionMode::Governance)), days: Some(days.into()), event_hold_days: lock.event_hold_days },
+            },
+            recorded: RetentionRecord { default_days: days.filter(|_| !is_foreign), version_days: recorded.version_days.min(current).min(days), multipart_cutoff: None },
         })
-    }
-
-    pub(super) fn backfilled(self, days: u16, escaped: Option<i64>) -> Self {
-        match escaped {
-            None => Self { version_days: Some(days), multipart_cutoff: None, ..self },
-            Some(_) => Self { multipart_cutoff: self.multipart_cutoff.or(escaped), ..self },
-        }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Document<ObjectStorage> for Option<ObjectLock> {
+impl Document<ObjectStorage> for ObjectLock {
     async fn read(store: &ObjectStorage, bucket: &str) -> Result<Self, ProviderError> {
         let answer = store.read(store.s3.get_object_lock_configuration().bucket(bucket).send()).await?;
         let enabled = answer.and_then(|answer| answer.object_lock_configuration).filter(|lock| lock.object_lock_enabled == Some(ObjectLockEnabled::Enabled));
-        Ok(enabled.map(|lock| ObjectLock { default_retention: lock.rule.and_then(|rule| rule.default_retention) }))
+        Ok(enabled.map_or_default(|lock| {
+            let retention = lock.rule.and_then(|rule| rule.default_retention).unwrap_or_else(|| DefaultRetention::builder().build());
+            let event_hold_days = retention.default_event_hold.and_then(|hold| Self::in_days(hold.days, hold.years));
+            Self { enabled: true, mode: retention.mode, days: Self::in_days(retention.days, retention.years), event_hold_days }
+        }))
     }
 
     async fn write(self, store: &ObjectStorage, bucket: &str) -> Result<(), ProviderError> {
-        let rule = self.and_then(|lock| lock.default_retention).map(|retention| ObjectLockRule::builder().default_retention(retention).build());
+        let rule = self.retention_days().map(|_| {
+            let event_hold = self.event_hold_days.map(|days| EventHoldDuration::builder().days(days).build());
+            let retention = DefaultRetention::builder().set_mode(self.mode).set_days(self.days).set_default_event_hold(event_hold).build();
+            ObjectLockRule::builder().default_retention(retention).build()
+        });
         let enabled = ObjectLockConfiguration::builder().object_lock_enabled(ObjectLockEnabled::Enabled).set_rule(rule).build();
         store.write(store.s3.put_object_lock_configuration().bucket(bucket).object_lock_configuration(enabled).send()).await
     }
 }
 
 impl ObjectStorage {
-    pub async fn has_object_lock(&self, bucket: &str) -> Result<bool, ProviderError> {
-        Ok(self.capabilities.longest_retention_days.is_some() && Option::<ObjectLock>::read(self, bucket).await?.is_some())
-    }
+    pub async fn has_object_lock(&self, bucket: &str) -> Result<bool, ProviderError> { Ok(self.capabilities.longest_retention_days.is_some() && ObjectLock::read(self, bucket).await?.enabled) }
 
-    async fn retention(&self, bucket: &str) -> Result<RetentionState, ProviderError> { RetentionState::read(self.provider, &BTreeMap::<String, String>::read(self, bucket).await?) }
-
-    pub(super) async fn set_default_retention(&self, bucket: &str, days: Option<u16>) -> Result<(), ProviderError> {
-        let (lock, recorded) = futures::join!(Option::<ObjectLock>::read(self, bucket), self.retention(bucket));
-        let (lock, recorded) = (lock?, recorded?);
-        let Some((_, next)) = recorded.next(lock.as_ref(), days) else { return Ok(()) };
-        let owned = recorded.rule(lock.as_ref()).filter(|rule| rule.is_owned).map(|rule| rule.days);
-        let claim = RetentionState { default_days: next.default_days.max(owned), ..next };
-        if claim != recorded {
-            self.record_retention(bucket, |_| claim).await?;
+    pub(super) async fn set_retention(&self, bucket: &str, days: Option<u16>) -> Result<(), ProviderError> {
+        let (lock, marks) = futures::join!(ObjectLock::read(self, bucket), BTreeMap::<String, String>::read(self, bucket));
+        let current = Retention::read(self.provider, lock?, &marks?)?;
+        let next = current.merged(days).map(|next| next.recorded);
+        if let Some(next) = next {
+            let claim = RetentionRecord { default_days: next.default_days.max(current.owned_days()), ..next };
+            self.tag(bucket, &claim.marks()).await?;
+            let locked = |lock: &ObjectLock| Retention { lock: lock.clone(), recorded: claim }.merged(days).map(|next| next.lock).filter(|next| next != lock);
+            revise(self, bucket, |lock| Ok(locked(lock))).await?;
         }
-        let merged = |current: &Option<ObjectLock>| {
-            let retained = current.as_ref().and_then(|current| current.default_retention.as_ref());
-            let changed = claim.next(current.as_ref(), days).filter(|(retention, _)| retention.as_ref() != retained);
-            Ok(changed.map(|(default_retention, _)| Some(ObjectLock { default_retention })))
+        let holding = async {
+            let (recorded, held) = self.hold_versions(bucket, days, next.unwrap_or(current.recorded)).await?;
+            self.tag(bucket, &recorded.marks()).await?;
+            held
         };
-        revise(self, bucket, merged).await?;
-        if claim == next { Ok(()) } else { self.record_retention(bucket, |_| next).await.map_err(ProviderError::unconfirmed) }
+        holding.await.map_err(|error| if next.is_some() { error.unconfirmed() } else { error })
     }
 
-    async fn record_retention(&self, bucket: &str, next: impl Fn(RetentionState) -> RetentionState) -> Result<(), ProviderError> {
-        let unreadable = Refusal::Invalid("the retention recorded with it is unreadable");
-        self.tag(bucket, |marks| RetentionState::read(self.provider, marks).map(|recorded| next(recorded).marks()).map_err(|_| unreadable)).await
-    }
-
-    pub(super) async fn extend_retention(&self, bucket: &str, days: u16) -> Result<(), ProviderError> {
-        let escaped = self.backfill_retention(bucket, days, self.retention(bucket).await?).await?;
-        self.record_retention(bucket, |recorded| recorded.backfilled(days, escaped.as_ref().map(|(begun, _)| *begun))).await?;
-        escaped.map_or(Ok(()), |(_, refused)| Err(refused))
-    }
-
-    pub(super) async fn backfill_retention(&self, bucket: &str, days: u16, recorded: RetentionState) -> Result<Option<(i64, ProviderError)>, ProviderError> {
+    pub(super) async fn hold_versions(&self, bucket: &str, days: Option<u16>, recorded: RetentionRecord) -> Result<(RetentionRecord, Result<(), ProviderError>), ProviderError> {
+        const CONCURRENT_HOLDS: NonZero<usize> = NonZero::new(64).unwrap();
+        let Some(days) = days.filter(|days| recorded.version_days < Some(*days)) else { return Ok((recorded, Ok(()))) };
         let uploads = self.list_uploads(bucket, "").and_then(|upload| {
             let begun = upload.initiated.map(|begun| begun.secs()).zip(upload.key);
             ready(begun.ok_or_else(|| ProviderError::incomplete(self.provider, format_args!("an unfinished upload of {bucket}"))))
         });
-        let latest = uploads
-            .try_filter(|(begun, _)| ready(recorded.multipart_cutoff.is_none_or(|until| *begun <= until)))
-            .try_fold(None, |latest, upload| ready(Ok(Option::into_iter(latest).chain([upload]).max_by_key(|(begun, _)| *begun))))
-            .await?;
-        self.hold_versions(bucket, days).await?;
-        let escapes = Refusal::State("an upload of it began before the retention rule and escapes it. Finish or abort the upload first");
-        Ok(latest.map(|(begun, key)| (begun, self.provider.refuse(format_args!("{bucket}/{key}"), escapes))))
-    }
+        let earlier = uploads.try_filter(|(begun, _)| ready(recorded.multipart_cutoff.is_none_or(|until| *begun <= until)));
+        let latest = earlier.try_fold(None, |latest, upload| ready(Ok(Ord::max(latest, Some(upload))))).await?;
 
-    async fn hold_versions(&self, bucket: &str, days: u16) -> Result<(), ProviderError> {
-        const CONCURRENT_HOLDS: NonZero<usize> = NonZero::new(64).unwrap();
         let period = SECONDS_PER_DAY.cast_signed() * i64::from(days);
         let holds = self.list_object_versions(bucket, "").try_filter_map(async |version| Ok(version.left())).map_ok(async |version| {
             let until = version.last_modified().and_then(|written| Timestamp::from_second(written.secs() + 1 + period).ok());
             let identified = version.key().zip(version.version_id().filter(|id| !id.is_empty())).zip(until);
             let ((key, id), until) = identified.ok_or_else(|| ProviderError::incomplete(self.provider, format_args!("an object version of {bucket}")))?;
-            match self.retain_until(bucket, key, id, until, &ObjectLockRetentionMode::Governance).await {
+            match (Object { version: Some(id), ..self.object(bucket, key) }).retain_until(until, ObjectLockRetentionMode::Governance).await {
                 Err(error) if error.refusal() == Some(Refusal::Absent) => Ok(()),
                 retained => retained,
             }
         });
-        holds.try_buffer_unordered(CONCURRENT_HOLDS.get()).try_collect().await
+        holds.try_buffer_unordered(CONCURRENT_HOLDS.get()).try_collect::<()>().await?;
+        Ok(match latest {
+            None => (RetentionRecord { version_days: Some(days), multipart_cutoff: None, ..recorded }, Ok(())),
+            Some((begun, key)) => {
+                let escapes = Refusal::State("an upload of it began before the retention rule and escapes it. Finish or abort the upload first");
+                (RetentionRecord { multipart_cutoff: recorded.multipart_cutoff.or(Some(begun)), ..recorded }, Err(self.provider.refuse(format_args!("{bucket}/{key}"), escapes)))
+            }
+        })
     }
 }

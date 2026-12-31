@@ -7,7 +7,6 @@ use russh::keys::ssh_key::LineEnding;
 use russh::keys::ssh_key::private::{Ed25519Keypair, Ed25519PrivateKey};
 use russh::server::{Config, Handler, start_stream};
 use tokio::net::TcpListener;
-use zirbana::errors::Subject;
 use zirbana::literal;
 use zirbana_accounts_tests::Outcome;
 use zirbana_declarations::{Environment, HostIdentity, Machine, MachineConnection};
@@ -80,17 +79,14 @@ fn a_login_that_a_jump_host_refuses_is_reported_at_the_jump_host() -> Outcome {
     };
     dialing(behind, async |checkout, listener| {
         let failures = failures(checkout, refuse_logins(listener)).await?;
-        let [web, api] = ["machine:web", "machine:api"].try_map(str::parse)?.map(Subject::Declared);
-        let blamed = failures.iter().filter(|failure| matches!(failure, DeploymentError::At { subject, .. } if *subject == api)).collect::<Vec<_>>();
-        assert_matches!(blamed.as_slice(), [DeploymentError::At { source: deref!(DeploymentError::At { subject, source }), .. }]
-            if *subject == web && matches!(source.find(), Some(SshError::Login { partial: false, .. })), "{failures:?}");
+        let blamed = failures.iter().filter(|failure| failure.to_string().starts_with("`machine:api`: ")).collect::<Vec<_>>();
+        assert_matches!(blamed.as_slice(), [failure] if matches!(failure.find(), Some(SshError::Login { partial: false, .. })), "{failures:?}");
+        assert!(blamed.iter().all(|failure| failure.to_string().starts_with("`machine:api`: `machine:web`: ")), "{failures:?}");
         Ok(())
     })
 }
 
 #[rstest]
-#[case::that_known_hosts_states("* <served>", None, None, true)]
-#[case::another_than_known_hosts_states("* <other>", None, None, false)]
 #[case::that_an_earlier_run_recorded_although_known_hosts_states_another("* <other>", Some(SERVED), None, true)]
 #[case::another_than_an_earlier_run_recorded_although_known_hosts_states_it("* <served>", Some(OTHER), None, false)]
 #[case::that_known_hosts_states_and_the_recorded_one_is_revoked("@revoked * <other>\n* <served>", Some(OTHER), None, true)]

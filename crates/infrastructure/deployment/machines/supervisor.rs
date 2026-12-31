@@ -1,5 +1,5 @@
-use core::num::NonZero;
 use core::time::Duration;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::error::Report;
 use std::path::{Path, PathBuf};
@@ -9,8 +9,8 @@ use nonempty_collections::NEVec;
 use sd_notify::{NotifyState, notify, watchdog_enabled};
 use serde::{Deserialize, Serialize};
 use tokio::time::interval;
-use zirbana::app::process::{Live, Liveness, Ready};
-use zirbana::daemon::{HostDuty, Readiness};
+use zirbana::app::process::{Live, Ready};
+use zirbana::daemon::{HostDuty, Liveness, Readiness};
 use zirbana::decoding::read;
 use zirbana::reference::{Id, Kind};
 use zirbana_docker::containers::liveness::Containers;
@@ -20,37 +20,39 @@ use zirbana_machine::Machine;
 use zirbana_machine::files::Content;
 use zirbana_placement::placement::Placement;
 use zirbana_service_manager::liveness::{self, Probes, Question, Record, Records, Restarted, Services, Start, Supervised, Watchdog};
-use zirbana_service_manager::supervision::{Restart, Scope};
+use zirbana_service_manager::supervision::{Check, Restart, Scope};
 use zirbana_service_manager::{Service, Trigger};
 
-use super::daemons::{UnitName, settings_path};
+use super::daemons::{UnitName, own_check, settings_path};
 use crate::DeploymentError;
-use crate::containers::volumes::shared::SharedDirectory;
+use crate::containers::volumes::records::Directory;
 use crate::host::Run;
 use crate::host::duty::{Duty, Output};
-use crate::host::ownership::{NAMESPACE, ingress_project};
 use crate::host::paths::{EngineHome, Location};
 use crate::network::ingress::served;
+use crate::operator::Context;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct Settings {
-    pub(crate) project: String,
+    pub(crate) project: Project,
+    pub(crate) entrance: Option<Project>,
     pub(crate) services: BTreeMap<String, Supervised>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) volumes: BTreeMap<PathBuf, SharedDirectory>,
+    pub(crate) volumes: BTreeMap<PathBuf, Directory>,
 }
 
 impl Settings {
-    pub(crate) fn new(project: &Project, placement: &Placement, machine: &Id<{ Kind::Machine }>) -> Option<Self> {
-        let resources = &placement.resources;
+    pub(crate) fn new(context: &Context<'_>, placement: &Placement, machine: &Id<{ Kind::Machine }>) -> Option<Self> {
+        let (project, resources) = (&context.project, &placement.resources);
         let services = resources.daemons.iter().filter(|daemon| daemon.on == *machine).filter_map(|daemon| {
             let Some(Liveness::Probe(live)) = &daemon.keep.live else { return None };
-            let probes = match &daemon.keep.ready {
-                Some(Readiness::Probe(Ready { probe, within })) => Probes { liveness: declared(live), readiness: Some(probe.into()), starts_within: (*within).into() },
-                Some(Readiness::Notify) | None => Probes { liveness: declared(live), starts_within: Ready::within().into(), .. },
+            let (readiness, Ready { within }) = match &daemon.keep.ready {
+                Some(Readiness::Probe(ready)) => (Some(own_check(&ready.probe)), ready.times),
+                Some(Readiness::Notify) | None => (None, Ready::default()),
             };
+            let probes = Probes { liveness: declared(live.times, own_check(&live.probe)), readiness, starts_within: within.into() };
             Some((UnitName::Daemon(daemon.id.clone()).service_name(project), Supervised { user: daemon.user.as_ref().map(ToString::to_string), probes }))
         });
         let services = services.collect::<BTreeMap<_, _>>();
@@ -62,7 +64,8 @@ impl Settings {
             || routed.any(|(machines, _)| machines.contains(&machine))
             || placement.entrances.contains(machine) && !placement.routes.is_empty()
             || resources.volumes.iter().any(|volume| volume.storage.is_some() && volume.on.machines().any(|on| on == machine));
-        is_needed.then(|| Self { project: project.name.clone(), services, volumes: BTreeMap::new() })
+        let entrance = if let Cow::Owned(entrance) = context.entrance() { Some(entrance) } else { None };
+        is_needed.then(|| Self { project: project.clone(), entrance, services, volumes: BTreeMap::new() })
     }
 
     pub(crate) fn service(&self, project: &Project, version: &str) -> Result<Service, DeploymentError> {
@@ -76,9 +79,7 @@ impl Duty for Settings {
     const NAME: &'static str = HostDuty::Supervisor.into_str();
 
     async fn perform(self, run: &Run, _: &mut Output<'_>) -> Result<(), DeploymentError> {
-        let Self { project, services: programs, volumes } = self;
-        let project = Project::new(NAMESPACE, project);
-        let entrance = Some(ingress_project(&project).into_owned()).filter(|entrance| *entrance != project);
+        let Self { project, entrance, services: programs, volumes } = self;
         let docker = Docker::connect(Host::socket(Path::new(SYSTEM_SOCKET)))?;
         let services = Services { manager: EngineHome::System.services(), scope: Scope::System, programs };
         let containers = Containers::new(&docker, NEVec::from((project.clone(), entrance.into_iter().collect())), async |device, starting| match volumes.get(device) {
@@ -91,7 +92,7 @@ impl Duty for Settings {
             while records.changed().await.is_ok() {
                 let current = records.borrow_and_update().clone();
                 if let Err(error) = record(&project, &current).await {
-                    tracing::warn!(error = %Report::new(&error), "could not record which programs were restarted");
+                    tracing::warn!(%error, "could not record which programs were restarted");
                 }
             }
         };
@@ -117,8 +118,8 @@ async fn notify_systemd() {
     }
 }
 
-pub(crate) fn declared(Live { probe, every, within, failures }: &Live<NonZero<u16>>) -> liveness::Liveness {
-    liveness::Liveness { question: Question::Check(probe.into()), every: (*every).into(), within: (*within).into(), failures: *failures }
+pub(crate) fn declared(Live { every, within, failures }: Live, check: Check) -> liveness::Liveness {
+    liveness::Liveness { question: Question::Check(check), every: every.into(), within: within.into(), failures }
 }
 
 // --- [RECORDS]
@@ -137,10 +138,10 @@ async fn record(project: &Project, records: &Records) -> Result<(), DeploymentEr
     Ok(())
 }
 
-pub(crate) fn note(name: &str, record: Option<&Record>, start: Start, since: Option<Timestamp>, probes: Option<&Probes>) -> Option<String> {
+pub(crate) fn note(name: &str, record: Option<&Record>, start: Start, probes: Option<&Probes>) -> Option<String> {
     let restarted = record.and_then(|record| Some((record.restarts, record.last.as_ref().filter(|last| last.start == start)?)));
     let is_unproven = |Probes { liveness, starts_within, .. }: &&Probes| {
-        let age = since.and_then(|since| Duration::try_from(Timestamp::now().duration_since(since)).ok());
+        let age = start.at.and_then(|since| Duration::try_from(Timestamp::now().duration_since(since)).ok());
         record.is_none_or(|record| record.passed != *liveness) && age.is_some_and(|age| age > *starts_within + liveness.every)
     };
     restarted.map(|(restarts, Restarted { at, reason, .. })| format!("{name} hung and was restarted by its machine at {at}, as {reason}. Restarts so far: {restarts}")).or_else(|| {

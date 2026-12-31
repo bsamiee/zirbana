@@ -17,23 +17,23 @@ use rstest::rstest;
 use secrecy::SecretSlice;
 use tempfile::TempDir;
 use zirbana_build::{
-    Application, Artifact, Build, BuildError, Builder, Cache, Capture, Content, Destination, Dockerfile, Ecosystem, Evaluation, Evaluator, Identity, Image, Pin, Sources, Tls, VariableError,
+    Application, Artifact, Build, BuildError, Builder, Cache, Capture, Content, Destination, Dockerfile, Ecosystem, Evaluator, Identity, Image, Pin, Sources, Tls, Variable, VariableError,
     VariableName, WorkingTree,
 };
 use zirbana_docker::progress::{Event, Observer, Progress};
 use zirbana_docker::{Docker, Host, containers::temporary::IMAGES};
 use zirbana_docker_tests::{Launch, Network, Object, Service, SystemContainer, buildkit, docker, own};
 use zirbana_faults::{Failpoint, Fault, sweep, wire};
-use zirbana_registry::{AuthConfig, Client, PinnedImage, ResolvedImage, platforms, tagged};
+use zirbana_registry::{Client, PinnedImage, ResolvedImage, platforms, tagged};
 
 use super::{NAMESPACE, Outcome, application, captured, checkout, engine, evaluating, repository, run, unique};
-use crate::shell;
+use crate::{capture, shell};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const LABEL: &str = "shop.example/app";
 
-fn client() -> Client { Client::new(AuthConfig::default()) }
+fn client() -> Client { Client::default() }
 
 fn named(host: &str, repository: &str) -> Reference { Reference::with_tag(host.to_owned(), repository.to_owned(), String::new()) }
 
@@ -45,17 +45,15 @@ async fn page() -> Outcome<Capture> {
     fs_err::create_dir(checkout.path().join(FOLDER))?;
     fs_err::write(checkout.path().join(FOLDER).join("index.html"), unique("page"))?;
     let labels = BTreeMap::from([(LABEL.to_owned(), "page".to_owned())]);
-    let image = Image { content: Content::Files { folder: FOLDER.into(), from: None }, labels, .. };
-    let unasked = async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new());
-    Ok(WorkingTree::read(checkout.path(), None).await?.capture(&image, unasked).await?)
+    let image = Image { content: Content::Files(FOLDER.into()), labels, .. };
+    Ok(capture(checkout.path(), &image).await?)
 }
 
 async fn declared(dockerfile: &str) -> Outcome<Capture> {
     let checkout = TempDir::new()?;
     fs_err::write(checkout.path().join("Dockerfile"), dockerfile)?;
     let image = Image { content: Content::Dockerfile(Dockerfile { path: "Dockerfile".into(), .. }), .. };
-    let unasked = async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new());
-    Ok(WorkingTree::read(checkout.path(), None).await?.capture(&image, unasked).await?)
+    Ok(capture(checkout.path(), &image).await?)
 }
 
 async fn published(docker: &Docker, capture: &Capture, repository: &Reference, platforms: &NEVec<Platform>) -> Result<PinnedImage, BuildError> {
@@ -147,7 +145,7 @@ async fn a_publication_for_two_platforms_cut_at_any_write_is_finished_by_a_runne
         assert_eq!(Capture::fetch(&registry, &finished.image).await?.map(|held| held.digest()), Some(digest), "the capture after {point}");
         Outcome::Ok(())
     };
-    sweep(Fault::CrashAfter, 4, async |point| Box::pin(run(point)).await).await.map(drop).map_err(|broken| broken.to_string().into())
+    sweep(Fault::CrashAfter, 4, async |point| Box::pin(run(point)).await).await.map_err(|broken| broken.to_string().into())
 }
 
 #[tokio::test]
@@ -171,8 +169,7 @@ mkdir dist && echo "$VISIBLE" > dist/server.js"#,
     let [source, status] = ["NuGetPackageSourceCredentials_local".parse::<VariableName>()?, "STATUS".parse()?];
     let stated = Application {
         command: Some(nev!["sh".to_owned(), "-c".to_owned(), script]),
-        arguments: BTreeMap::from([("VISIBLE".parse()?, argument.clone())]),
-        secrets: [source.clone(), status.clone()].into(),
+        variables: [("VISIBLE".parse()?, Variable::Argument(argument.clone())), (source.clone(), Variable::Secret), (status.clone(), Variable::Secret)].into(),
         ..application(Ecosystem::Node { folder: "./".into(), .. })
     };
     let capture = captured(&docker, "lone", Content::Application(stated), &[], "secret").await?;

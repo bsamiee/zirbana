@@ -68,7 +68,7 @@ fn private_repositories_ignore_caller_credentials() -> Outcome {
     let environment = [("HOME", home.path().into()), ("GIT_ASKPASS", prompt.clone().into()), ("SSH_ASKPASS", prompt.into())];
     with_repository(iter::chain(header, environment), async |repo| {
         assert_matches!(repo.checkout(repo.commit("HEAD")?, None).await, Err(GitHubError::Checkout(CheckoutError::Git { .. })), "private repository without a credential");
-        assert_eq!((&repo.hosts.state().logins, fs_err::read_dir(repo.scratch)?.count()), (&[("github.com".to_owned(), None)].into(), 0), "logins and remaining directories");
+        assert_eq!((repo.hosts.logins(), fs_err::read_dir(repo.scratch)?.count()), ([("github.com".to_owned(), None)].into(), 0), "logins and remaining directories");
         Ok(())
     })
 }
@@ -87,7 +87,7 @@ fn only_the_origin_receives_the_token() -> Outcome {
         let redirected = committed(&repo.hosts.repository("acme/shop"), &[], &[("moved", "../moved.git", &far)])?;
         let result = repo.checkout(Commit { repository: repo.github.id(), id: redirected.parse()? }, Some(TOKEN)).await;
         assert_matches!(result, Err(GitHubError::Checkout(CheckoutError::Git { .. })), "submodule redirect to {SUBMODULE_HOST}");
-        assert_eq!(repo.hosts.state().logins, [("github.com".to_owned(), Some(LOGIN.to_owned())), (SUBMODULE_HOST.to_owned(), None)].into(), "logins by host");
+        assert_eq!(repo.hosts.logins(), [("github.com".to_owned(), Some(LOGIN.to_owned())), (SUBMODULE_HOST.to_owned(), None)].into(), "logins by host");
         let arguments = fs_err::read(&log)?;
         let leaks = files(checkout.path())?.into_iter().chain([(log, arguments)]).filter(|(_, bytes)| contains_token(bytes)).map(|(file, _)| file).collect::<BTreeSet<_>>();
         assert_eq!(leaks, BTreeSet::new(), "files or Git arguments containing the token");

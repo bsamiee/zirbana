@@ -1,11 +1,7 @@
-use core::num::NonZero;
-
 use nonempty_collections::NEVec;
 
 use crate::app::App;
-use crate::app::process::{Grpc, Lifecycle, Probe, Process, Ready};
-use crate::app::source::Source;
-use crate::errors::{Refusal, Site};
+use crate::app::process::{Grpc, Lifecycle, Probe, Process};
 use crate::names::Folder;
 use crate::reference::ProcessReference;
 use crate::schema::{builder, record};
@@ -48,13 +44,13 @@ impl Process {
         }
     }
 
-    pub fn lifecycle(&self, port: Option<NonZero<u16>>) -> Lifecycle<NonZero<u16>> {
-        let implied = match self.protocol() {
-            Protocol::Http1 => None,
-            Protocol::Http2 => Some(Ready { probe: Probe::Grpc(Grpc { port: None, service: None }), .. }),
-        };
+    pub fn lifecycle(&self) -> Lifecycle {
         let keep = self.keep.clone();
-        Lifecycle { ready: keep.ready.or(implied), ..keep }.at(port)
+        let implied = || match self.protocol() {
+            Protocol::Http1 => None,
+            Protocol::Http2 => Some(Probe::Grpc(Grpc::default()).into()),
+        };
+        Lifecycle { ready: keep.ready.or_else(implied), ..keep }
     }
 }
 
@@ -76,22 +72,4 @@ impl App {
         });
         Self { processes: processes.collect(), ..app }
     }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(super) fn check(app: &App, process: &Process, at: &Site) -> impl Iterator<Item = Refusal> + use<> {
-    let unanswered = match (&process.api, &app.source) {
-        (None, _) => None,
-        (Some(_), _) if process.run.is_task() => Some("a task answers nobody. Describe the process that listens"),
-        (Some(_), Source::Files(_)) => Some("a file server answers with files alone"),
-        (Some(_), Source::Base(_) | Source::Dockerfile(_) | Source::Image(_)) => process.port.is_none().then_some("needs the `port` that answers what this describes"),
-    };
-    let unprintable = match (&process.api, &app.source) {
-        (Some(Api::Openapi { print: Some(_), .. }), Source::Image(_)) => Some("an existing image has no program on this computer that could print it"),
-        (Some(Api::Openapi { document, print: Some(_) }), _) =>
-            document.extension().is_none_or(|extension| extension != "json").then_some("prints JSON, so `document` needs a name that ends in `.json`"),
-        (Some(Api::Openapi { print: None, .. } | Api::Grpc { .. }) | None, _) => None,
-    };
-    at.faults([(&["api"], unanswered.map(str::to_owned)), (&["api", "openapi", "print"], unprintable.map(str::to_owned))])
 }

@@ -1,7 +1,7 @@
+use core::borrow::Borrow;
 use core::fmt;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
 
 use futures::future::OptionFuture;
 use itertools::{Either, Itertools, chain};
@@ -12,27 +12,29 @@ use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Address, EnvironmentAddress, Id, Kind, Segment};
+use zirbana::reference::{Address, EnvironmentAddress, Id, Kind, RecordedName, Segment};
 use zirbana_provisioning::graph::{Action, waiting};
 use zirbana_provisioning::outputs::Outputs;
-use zirbana_provisioning::record::{Record, Request};
+use zirbana_provisioning::record::{Open, Record, Request, State};
 use zirbana_rollouts::copies::Versions;
 use zirbana_ssh::SshError;
 
+use self::services::RotatingServer;
 use crate::DeploymentError;
 use crate::continuity::recovery::hosted::unfinished;
-use crate::definition::target::Apps;
 use crate::errors::refused;
 use crate::host::{boxed, each};
 use crate::machines::aliases::Aliases;
 use crate::network::certificates::account_address;
 use crate::operator::{Claimed, Operator};
-use crate::plan::{Extent, Proposal, Purpose, Review};
+use crate::plan::{Extent, Proposal, Review};
 use crate::releases::rollouts::OpenRollout;
 use crate::services::credentials::Change;
+use crate::state::availability::Availability;
+use crate::state::logins::{Direction, Phase};
 use crate::state::record::Instance;
-use crate::state::work::rotation::{Direction, Keys, Phase, PhaseProgress, ReplacedCredentials, Rotation, Service};
-use crate::state::work::workloads::Generation;
+use crate::state::work::rotation::{Keys, PhaseProgress, ReplacedCredentials, Rotation};
+use crate::state::work::steps::StepKind;
 use crate::state::work::{Infrastructure, Receipt, Secrets, Work};
 use crate::state::{Claim, Snapshot, environment_address, environment_scope};
 
@@ -62,10 +64,21 @@ impl Selection<'_> {
 
 #[derive(Debug, Default)]
 pub struct Requested {
-    pub addresses: BTreeSet<Address>,
+    pub course: Course,
     pub id: Option<Uuid>,
     pub interrupt: bool,
-    pub withdraw: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "RotationCourse")]
+pub enum Course {
+    Renew(BTreeSet<Address>),
+    Withdraw,
+}
+
+impl Default for Course {
+    fn default() -> Self { Self::Renew(BTreeSet::new()) }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -75,8 +88,7 @@ pub struct Rotated {
     pub id: Uuid,
     pub phase: Phase,
     pub addresses: BTreeSet<Address>,
-    pub apps: Apps,
-    pub workloads: BTreeSet<Address>,
+    pub programs: BTreeSet<Address>,
     pub consumers: BTreeMap<Address, BTreeSet<EnvironmentAddress>>,
     pub unrenewed: Vec<String>,
     pub unsupported: BTreeMap<Address, String>,
@@ -84,9 +96,9 @@ pub struct Rotated {
 
 impl Rotated {
     pub(crate) fn recorded(state: &Snapshot, environment: &Name) -> Option<Self> {
-        let OpenRotation { id, work: Rotation { apps, workloads, .. }, progress, .. } = OpenRotation::recorded(state)?;
+        let OpenRotation { id, work: Rotation { programs, .. }, progress, .. } = OpenRotation::recorded(state)?;
         let PhaseProgress { phase, addresses, unsupported, consumers, unrenewed, .. } = progress;
-        Some(Self { environment: environment.clone(), id, phase, addresses, apps, workloads, consumers, unrenewed, unsupported })
+        Some(Self { environment: environment.clone(), id, phase, addresses, programs, consumers, unrenewed, unsupported })
     }
 
     pub fn failures(&self) -> impl Iterator<Item = DeploymentError> {
@@ -111,76 +123,83 @@ struct OpenRotation {
     work: Rotation,
     progress: PhaseProgress,
     credentials: ReplacedCredentials,
+    recorded_phase: Option<Phase> = None,
+    renewed: BTreeMap<RecordedName, Instance> = BTreeMap::new(),
 }
 
 impl OpenRotation {
-    const ABSENT: DeploymentError = DeploymentError::Unresolved("the rotation is absent from the deployment record");
+    fn absent() -> DeploymentError { DeploymentError::unresolved("the rotation is absent from the deployment record") }
 
     // --- [RECORDS]
 
     fn of(request: &Request<Infrastructure>) -> Option<Self> {
-        let credentials = request.secrets_of::<Rotation>().cloned().unwrap_or_default();
-        Some(Self { id: request.id, work: request.work_of::<Rotation>()?.clone(), progress: request.receipt_of::<Rotation>()?.clone(), credentials })
+        let (credentials, progress) = (request.secrets_of::<Rotation>().cloned().unwrap_or_default(), request.receipt_of::<Rotation>()?);
+        Some(Self { id: request.id, work: request.work_of::<Rotation>()?.clone(), progress: progress.clone(), credentials, recorded_phase: Some(progress.phase), .. })
     }
 
     fn recorded(state: &Snapshot) -> Option<Self> { state.record(&environment_address()).and_then(Record::last).and_then(Self::of) }
 
-    fn place(self, record: &mut Record<Infrastructure>) {
-        let is_open = self.progress.phase.is_open();
-        let begun = || Request { id: self.id, at: Timestamp::now(), action: Action::Run, work: Work::Rotation(self.work.clone()), basis: record.basis(), .. };
-        let request = record.open().cloned().unwrap_or_else(begun);
-        record.latest = Some(Request { receipt: Some(Receipt::Rotation(self.progress)), secrets: is_open.then_some(Secrets::Rotation(self.credentials)), ..request });
+    fn place(self, state: &mut Snapshot) {
+        let Self { id, work, progress, credentials, renewed, .. } = self;
+        let (address, is_open) = (environment_address(), progress.phase.is_open());
+        let mut record = state.records.remove(&address).unwrap_or_default();
+        let (basis, open) = (record.basis(), record.latest.take_if(|request| request.is_open()));
+        let request = open.unwrap_or_else(|| Request { id, at: Timestamp::now(), action: Action::Run, work: Work::Rotation(work), basis, .. });
+        for (name, Instance { administrator, logins, .. }) in renewed {
+            if let Some(held) = state.services.instances.get_mut(&name) {
+                (held.administrator, held.logins) = (administrator, logins);
+            }
+        }
+        state.replace_credentials(&credentials, progress.phase);
+        let open = Open { secrets: Some(Secrets::Rotation(credentials)), .. };
+        record.latest = Some(Request { receipt: Some(Receipt::Rotation(progress)), state: State::Open(open), ..request });
         if !is_open {
             record.complete(Outputs::default());
         }
+        state.settle(&address, record);
     }
 
     fn settled(&self, state: &Snapshot) -> Snapshot {
-        let (mut state, address) = (state.clone(), environment_address());
-        let mut record = state.record(&address).cloned().unwrap_or_default();
-        self.clone().place(&mut record);
-        state.settle(&address, record);
+        let mut state = state.clone();
+        self.clone().place(&mut state);
         state
     }
 
-    async fn save(self, claim: &Claim) -> Result<(), DeploymentError> { Ok(claim.record(&environment_address(), |record| self.place(record)).await?) }
-
-    async fn revise(claim: &Claim, revision: impl FnOnce(&mut Self)) -> Result<Self, DeploymentError> {
-        let address = environment_address();
-        let revised = claim.record(&address, |record| {
-            let mut rotation = record.open().and_then(Self::of)?;
-            revision(&mut rotation);
-            rotation.clone().place(record);
-            Some(rotation)
+    async fn revise(claim: &Claim, revision: impl FnOnce(&mut Snapshot, &mut Self)) -> Result<Self, DeploymentError> {
+        let revising = claim.try_update(|state| {
+            let mut rotation = state.open(&environment_address()).and_then(Self::of).ok_or_else(Self::absent)?;
+            revision(state, &mut rotation);
+            rotation.clone().place(state);
+            Ok(rotation)
         });
-        revised.await?.ok_or(Self::ABSENT)
+        revising.await
     }
 
     // --- [SELECTION]
 
-    async fn open(operator: &Operator<'_>, state: &Snapshot, Requested { addresses, id, withdraw, .. }: &Requested) -> Result<Self, DeploymentError> {
+    async fn open(operator: &Operator<'_>, state: &Snapshot, Requested { course, id, .. }: &Requested) -> Result<Self, DeploymentError> {
         let (environment, recorded) = (operator.name(), Self::recorded(state));
-        let refused = |reason: String| DeploymentError::Destination { name: environment.to_string(), reason };
+        let refused = |reason: String| DeploymentError::refused(environment, reason);
         let rotation = match id {
             Some(id) => Some(recorded.filter(|recorded| recorded.id == *id).ok_or_else(|| refused(format!("holds no rotation {id}")))?),
             None => recorded.filter(|recorded| recorded.progress.phase.is_open()),
         };
-        match rotation {
-            None if *withdraw => Err(refused("holds no open rotation to withdraw".to_owned())),
-            None => Self::begin(operator, state, addresses).await,
-            Some(open) if !addresses.is_empty() && *addresses != open.work.requested =>
+        match (rotation, course) {
+            (None, Course::Withdraw) => Err(refused("holds no open rotation to withdraw".to_owned())),
+            (None, Course::Renew(addresses)) => Self::begin(operator, state, addresses).await,
+            (Some(open), Course::Renew(addresses)) if !addresses.is_empty() && *addresses != open.work.requested =>
                 Err(refused(format!("rotation {} of other addresses is open. Repeat `rotate {environment}` without addresses to continue it", open.id))),
-            Some(open) if *withdraw => {
+            (Some(open), Course::Renew(_)) => Ok(open),
+            (Some(open), Course::Withdraw) => {
                 let id = open.id;
-                open.withdrawn(state).ok_or_else(|| refused(format!("rotation {id} has started to end the former logins. Finish it with `rotate {environment} --apply`")))
+                open.withdrawn(operator, state).ok_or_else(|| refused(format!("rotation {id} has started to end the former logins. Finish it with `rotate {environment} --apply`")))
             }
-            Some(open) => Ok(open),
         }
     }
 
-    fn withdrawn(self, state: &Snapshot) -> Option<Self> {
+    fn withdrawn(self, operator: &Operator<'_>, state: &Snapshot) -> Option<Self> {
         let (phase, moved) = match self.progress.phase {
-            Phase::Issuing => (Phase::Withdrawing, self.credentials.services.iter().flat_map(|service| service.hosts(state)).cloned().collect()),
+            Phase::Issuing => (Phase::Withdrawing, state.rotating_servers().flat_map(|server| server.hosts(operator.environment)).cloned().collect()),
             Phase::Moving => (Phase::Returning, BTreeSet::new()),
             Phase::Returning | Phase::Withdrawing | Phase::Withdrawn => return Some(self),
             Phase::Retiring | Phase::Complete => return None,
@@ -193,7 +212,7 @@ impl OpenRotation {
         let selection = Selection { operator, state, requested, .. };
         let replaced = state.replaced().filter(|machine| selection.includes(machine));
         permit(replaced.map(|machine| (machine, "gets a new server, which knows its present login. Rotate that once the replacement has ended")))?;
-        let refused = |reason: &str| DeploymentError::Destination { name: operator.name().to_string(), reason: reason.to_owned() };
+        let refused = |reason: &str| DeploymentError::refused(operator.name(), reason.to_owned());
         state.releases.pending().is_none().ok_or_else(|| refused("finish the pending release before starting a credential rotation"))?;
         state.require_idle(operator.name(), None)?;
         unfinished(state)
@@ -208,18 +227,18 @@ impl OpenRotation {
         let (meshes, unconnected) = selection.memberships().await;
         let (account_key, unanswered) = selection.account_key().await?;
         let (lent, unreached) = lent(selection.state, |address| selection.includes(address), |machine| selection.exemption(machine));
-        let (services, apps, workloads, unmanaged) = selection.services().await?;
-        let work = Rotation { requested: selection.requested.clone(), apps, workloads, lent };
-        let credentials = ReplacedCredentials { services, machines, meshes, account_key };
-        let (addresses, unsupported) = (affected(&credentials, &work), chain!(foreign, unconnected, unanswered, unreached, unmanaged).collect::<BTreeMap<_, _>>());
+        let id = Uuid::new_v4();
+        let (renewed, programs, unmanaged) = selection.services(id).await?;
+        let work = Rotation { requested: selection.requested.clone(), programs, lent };
+        let credentials = ReplacedCredentials { machines, meshes, account_key };
+        let (addresses, unsupported) = (affected(renewed.values(), &credentials, &work), chain!(foreign, unconnected, unanswered, unreached, unmanaged).collect::<BTreeMap<_, _>>());
         let missing = work.requested.iter().filter(|requested| {
-            let is_server = matches!(requested.segments(), [Segment::Instance(_)]) && credentials.services.iter().any(|service| requested.contains(&service.address));
-            let is_app = matches!(requested.segments(), [Segment::App(app)] if work.apps.contains(app));
-            !is_server && !is_app && addresses.iter().chain(unsupported.keys()).all(|address| !requested.contains(address))
+            let is_server = matches!(requested.segments(), [Segment::Instance(_)]) && renewed.iter().any(|(name, held)| **requested == held.address(name));
+            !is_server && !work.programs.contains(*requested) && addresses.iter().chain(unsupported.keys()).all(|address| !requested.contains(address))
         });
-        permit(missing.map(|address| (address.clone(), "matches no resource with recorded credentials")))?;
+        permit(missing.map(|address| (address, "matches no resource with recorded credentials")))?;
         let phase = if addresses.is_empty() { Phase::Complete } else { Phase::Issuing };
-        Ok(Self { id: Uuid::new_v4(), work, progress: PhaseProgress { phase, addresses, unsupported, .. }, credentials })
+        Ok(Self { id, work, progress: PhaseProgress { phase, addresses, unsupported, .. }, credentials, renewed, .. })
     }
 
     // --- [PROGRESS]
@@ -228,148 +247,121 @@ impl OpenRotation {
         let claim = claimed.claim;
         loop {
             let state = claim.current().await?;
-            let rotation = Self::recorded(&state).ok_or(Self::ABSENT)?;
+            let rotation = Self::recorded(&state).ok_or_else(Self::absent)?;
             let phase = rotation.progress.phase;
             tracing::info!(environment = %claimed.name(), id = %rotation.id, %phase, "credential rotation");
             match phase {
                 Phase::Issuing => {
-                    let rotation = Self::revise(claim, |rotation| rotation.leave_out(&state)).await?;
-                    boxed(|| rotation.issue(claimed)).await?;
+                    let rotation = Self::revise(claim, |state, rotation| rotation.leave_out(claimed, state)).await?;
+                    boxed(|| rotation.change(claimed, Change::Issue)).await?;
                 }
                 Phase::Moving | Phase::Returning => {
-                    boxed(|| rotation.issue(claimed)).await?;
-                    boxed(|| rotation.move_programs(claimed)).await?;
+                    boxed(|| rotation.change(claimed, Change::Issue)).await?;
                     boxed(|| rotation.move_consumers(claimed)).await?;
                     if !rotation.pending(claimed, &*claim.current().await?).await?.is_empty() {
                         return Ok(());
                     }
                 }
                 Phase::Retiring => {
-                    let rotation = Self::revise(claim, |rotation| rotation.forget_gone(claimed, &state)).await?;
                     let keyed = boxed(|| authority::change_key(claimed, rotation.credentials.account_key.as_ref())).await;
-                    boxed(|| rotation.issue(claimed)).await?;
+                    boxed(|| rotation.change(claimed, Change::Issue)).await?;
                     let current = claimed.state();
                     let (objects, unreached) = lent(&current, |object| rotation.work.lent.contains(object), |machine| exemption(&current, machine));
                     let (consumers, failures) = boxed(|| claimed.renew_logins(&objects, rotation.id)).await?;
-                    let renewing = Self::revise(claim, |rotation| {
+                    let renewing = Self::revise(claim, |_, rotation| {
                         rotation.progress.consumers = consumers;
-                        rotation.progress.unrenewed = failures.iter().map(|failure| Report::new(failure).to_string()).collect();
+                        rotation.progress.unrenewed = failures.iter().map(ToString::to_string).collect();
                         rotation.progress.unsupported.extend(unreached);
                     });
                     renewing.await?;
                     boxed(|| rotation.move_consumers(claimed)).await?;
                     let rotation = rotation.keep_shared(claimed).await?;
-                    boxed(|| rotation.change(claimed, Change::End(Direction::Forward))).await?;
+                    boxed(|| rotation.change(claimed, Change::End)).await?;
                     boxed(|| meshes::change_keys(claimed, &rotation.credentials.meshes)).await?;
                     keyed?;
                 }
                 Phase::Withdrawing => {
-                    let rotation = Self::revise(claim, |rotation| rotation.forget_gone(claimed, &state)).await?;
                     boxed(|| rotation.move_consumers(claimed)).await?;
-                    boxed(|| rotation.change(claimed, Change::End(Direction::Back))).await?;
+                    boxed(|| rotation.change(claimed, Change::End)).await?;
                 }
                 Phase::Complete | Phase::Withdrawn => return Ok(()),
             }
+            let entered = Self::revise(claim, |state, rotation| rotation.enter(phase.next(), claimed, state)).await?;
             let current = claim.state();
-            let entered = Self::revise(claim, |rotation| rotation.enter(phase.next(), &current)).await?;
-            let delays = entered.progress.awaited.iter().filter_map(|machine| Some((Address::from(machine), current.out_of_service(machine.name())?)));
             let consequence = "so the credentials that end with this rotation still work there. Everywhere else they have ended. Repeat the rotation once the machine is in service";
-            permit(delays.map(|(machine, condition)| (machine, format!("is {condition}, {consequence}"))))?;
+            permit(entered.progress.awaited.iter().map(|machine| (Address::from(machine), format!("is {}, {consequence}", current.target(machine.name()).availability))))?;
         }
     }
 
-    fn leave_out(&mut self, state: &Snapshot) {
-        let ReplacedCredentials { services, machines, .. } = &mut self.credentials;
-        let exempted = services.extract_if(.., |service| service.writer(state).is_some_and(|machine| state.out_of_service(machine.name()).is_some()));
-        let exempted = exempted.filter_map(|service| exemption(state, service.writer(state)?).map(|reason| (service.address, reason))).collect::<Vec<_>>();
-        let replaced = machines.extract_if(.., |machine, keys| state.out_of_service(machine.name()).is_some() || !keys.are_of(state.hosts.get(machine)));
-        let replaced = replaced.map(|(machine, _)| (Address::from(&machine), exemption(state, &machine).unwrap_or_else(|| "it was replaced and has a key of its own".to_owned())));
-        self.progress.unsupported.extend(replaced.chain(exempted));
-        self.progress.addresses = affected(&self.credentials, &self.work);
+    fn leave_out(&mut self, operator: &Operator<'_>, state: &mut Snapshot) {
+        let reason = |machine: &Id<{ Kind::Machine }>| exemption(state, machine).unwrap_or_else(|| "its machine was replaced or has left the environment".to_owned());
+        let left = state.rotating_servers().filter_map(|server| Some((server, server.writer().filter(|machine| !operator.serves(machine, state))?)));
+        let (servers, exempted): (Vec<_>, Vec<_>) = left.map(|(server, machine)| (server.name.clone(), (server.runtime(), reason(machine)))).unzip();
+        let replaced = self.credentials.machines.extract_if(.., |machine, keys| !operator.serves(machine, state) || !keys.are_of(state.hosts.get(machine)));
+        self.progress.unsupported.extend(replaced.map(|(machine, _)| (Address::from(&machine), reason(&machine))).chain(exempted));
+        servers.iter().for_each(|server| state.settle_rotation(server));
+        self.progress.addresses = affected(state.services.instances.values(), &self.credentials, &self.work);
     }
 
-    fn forget_gone(&mut self, operator: &Operator<'_>, state: &Snapshot) {
-        let is_there = |machine: &Id<{ Kind::Machine }>| operator.find(machine).is_some() && (state.out_of_service(machine.name()).is_some() || state.hosts.contains_key(machine));
-        self.credentials.services.retain(|service| state.services.instances.contains_key(&service.instance) && service.writer(state).is_none_or(is_there));
-        self.credentials.machines.retain(|machine, keys| is_there(machine) && keys.are_of(state.hosts.get(machine)));
-    }
-
-    fn enter(&mut self, next: Phase, state: &Snapshot) {
-        let Self { progress, credentials: ReplacedCredentials { services, machines, meshes, account_key }, .. } = self;
+    fn enter(&mut self, next: Phase, operator: &Operator<'_>, state: &mut Snapshot) {
+        let Self { progress, credentials: ReplacedCredentials { machines, meshes, account_key }, .. } = self;
         if !next.is_open() {
             meshes.clear();
             *account_key = None;
-            let keeps_data = |service: &Service| state.services.instances.get(&service.instance).is_some_and(Instance::keeps_data);
-            services.retain(|service| service.writer(state).is_some_and(|machine| state.out_of_service(machine.name()).is_some()) && keeps_data(service));
-            machines.retain(|machine, keys| state.out_of_service(machine.name()).is_some() && keys.are_of(state.hosts.get(machine)));
-            progress.awaited = services.iter().filter_map(|service| service.writer(state)).chain(machines.keys()).cloned().collect();
+            let is_awaited = |server: &RotatingServer<'_>| server.instance.keeps_data() && server.writer().is_some_and(|machine| operator.awaits(machine, state));
+            let ended = state.rotating_servers().filter(|server| !is_awaited(server)).map(|server| server.name.clone()).collect::<Vec<_>>();
+            ended.iter().for_each(|server| state.settle_rotation(server));
+            machines.retain(|machine, keys| operator.awaits(machine, state) && keys.are_of(state.hosts.get(machine)));
+            progress.awaited = state.rotating_servers().filter_map(RotatingServer::writer).chain(machines.keys()).cloned().collect();
         }
         progress.phase = if progress.awaited.is_empty() { next } else { progress.phase };
     }
 
     // --- [CREDENTIALS]
 
-    fn keys(&self, state: &Snapshot) -> BTreeMap<&Id<{ Kind::Machine }>, &Keys> {
-        self.credentials.machines.iter().filter(|(machine, keys)| state.out_of_service(machine.name()).is_none() && keys.are_of(state.hosts.get(*machine))).collect()
-    }
-
-    async fn issue(&self, claimed: &Claimed<'_>) -> Result<(), DeploymentError> {
-        let state = claimed.state();
-        self.change(claimed, Change::Issue).await?;
-        Self::revise(claimed.claim, |rotation| rotation.credentials.services.iter_mut().for_each(|service| service.issued_at(&state))).await.map(drop)
+    fn keys(&self, operator: &Operator<'_>, state: &Snapshot) -> BTreeMap<&Id<{ Kind::Machine }>, &Keys> {
+        self.credentials.machines.iter().filter(|(machine, keys)| operator.serves(machine, state) && keys.are_of(state.hosts.get(*machine))).collect()
     }
 
     async fn change(&self, claimed: &Claimed<'_>, change: Change) -> Result<(), DeploymentError> {
         let (state, phase) = (claimed.state(), self.progress.phase);
         let is_whole = change != Change::Issue || phase == Phase::Issuing;
-        let keys = if is_whole { self.keys(&state) } else { BTreeMap::new() };
-        let services = self.credentials.services.iter().filter(|service| is_whole || service.has_moved(&state)).map(|service| (service.writer(&state), service));
-        let services = services.filter(|(on, _)| on.is_none_or(|machine| state.out_of_service(machine.name()).is_none())).into_group_map();
-        let places = keys.keys().map(|machine| Some(*machine)).chain(services.keys().copied()).collect::<BTreeSet<_>>();
+        let keys = if is_whole { self.keys(claimed, &state) } else { BTreeMap::new() };
+        let servers = state.rotating_servers().filter(|server| is_whole || state.replication(server.name).is_some()).map(|server| (server.writer(), server));
+        let servers = servers.filter(|(on, _)| on.is_none_or(|machine| claimed.serves(machine, &state))).into_group_map();
+        let places = keys.keys().map(|machine| Some(*machine)).chain(servers.keys().copied()).collect::<BTreeSet<_>>();
         let changing = each(places, claimed.run.parallel, async |on| {
             if let Some((machine, keys)) = on.and_then(|machine| keys.get_key_value(machine)) {
-                claimed.run.bounded(async || keys.change(claimed, &state, claimed.require(*machine)?, change).await).await?;
+                claimed.run.bounded(async || keys.change(claimed, &state, claimed.require(*machine)?, (change, phase.direction())).await).await?;
             }
-            for service in services.get(&on).into_iter().flatten() {
-                service.change(claimed, on, change, phase, self.id).await?;
+            for server in servers.get(&on).into_iter().flatten() {
+                server.change(claimed, on, change, phase.direction()).await?;
             }
             Ok::<_, DeploymentError>(())
         });
-        DeploymentError::all(changing.await.into_iter().filter_map(Result::err))
+        DeploymentError::collected(changing.await)
     }
 
     async fn keep_shared(&self, claimed: &Claimed<'_>) -> Result<Self, DeploymentError> {
         let state = claimed.state();
-        let ending = self.keys(&state);
+        let ending = self.keys(claimed, &state);
         let reading = ending.first_key_value().map(|_| claimed.run.bounded(async || Aliases::read(claimed, &state).await));
         let aliases = OptionFuture::from(reading).await.transpose()?;
         let shared = aliases.iter().flat_map(|aliases| ending.iter().filter_map(move |(machine, keys)| Some(((*machine).clone(), aliases.sharing(machine.name(), Some(&keys.successor.user))?))));
         let shared = shared.collect::<BTreeMap<_, _>>();
-        let revising = Self::revise(claimed.claim, |rotation| {
+        let revising = Self::revise(claimed.claim, |_, rotation| {
             rotation.credentials.machines.retain(|machine, _| !shared.contains_key(machine));
             rotation.progress.unsupported.extend(shared.iter().map(|(machine, reason)| (Address::from(machine), format!("the former key remains authorized because {reason}"))));
         });
         revising.await
     }
 
-    fn retained(&self, state: &Snapshot) -> BTreeSet<Address> {
-        let administered = self.credentials.services.iter().filter(|service| service.administrator.is_some()).filter_map(|service| state.services.instances.get_key_value(&service.instance));
-        let replicated = administered.filter(|(_, held)| held.credentials.replication.is_some() || held.credentials.router.is_some());
-        replicated.map(|(name, held)| held.address(name)).collect()
-    }
-
     // --- [PROGRAMS]
-
-    fn is_former(&self, credentials: &BTreeSet<Generation>, state: &Snapshot) -> bool {
-        let services = &self.credentials.services;
-        let is_replaced = |login: &&Generation| services.iter().any(|service| service.instance == login.instance && service.clients.iter().any(|client| client.role == login.role));
-        credentials.iter().filter(is_replaced).any(|login| *login != state.generation(&login.instance, login.role.clone()))
-    }
 
     fn rolling(&self, state: &Snapshot) -> impl Iterator<Item = (Address, String)> {
         rolling(state, |app| {
             let (_, Versions { candidate, stable }) = state.versions(app);
-            self.work.apps.contains(app) && candidate.map(|version| version.contents.identity) != stable.map(|version| version.contents.identity)
+            self.work.programs.contains(&Address::from(app)) && candidate.map(|version| version.contents.identity) != stable.map(|version| version.contents.identity)
         })
     }
 
@@ -380,28 +372,28 @@ impl OpenRotation {
         expected: Option<&Snapshot>,
         work: impl AsyncFnOnce(Proposal<'_>) -> Result<T, DeploymentError>,
     ) -> Result<Option<T>, DeploymentError> {
-        let roots = self.work.apps.iter().map(Address::from).chain(self.work.workloads.iter().cloned()).collect::<BTreeSet<_>>();
+        let hosts = self.supervised(operator, state).map(|host| Address::from(StepKind::Daemons(host.name())));
+        let roots = hosts.chain(self.work.programs.iter().cloned()).collect::<BTreeSet<_>>();
         if roots.is_empty() {
             return Ok(None);
         }
         let intended = operator.restored(state)?;
-        let review = Review { extent: Extent::Workloads(&roots), purpose: Purpose::Rotate(expected), .. };
-        work(operator.plan(&intended, review).await?).await.map(Some)
+        work(operator.plan(&intended, Review { extent: Extent::Rotation(&roots, expected), .. }).await?).await.map(Some)
     }
 
     async fn move_programs(&self, claimed: &Claimed<'_>) -> Result<(), DeploymentError> {
         let state = claimed.state();
-        let releases = self.work.apps.iter().map(|app| Address::from(app).child(Segment::Release));
-        let programs = releases.chain(self.work.workloads.iter().cloned()).collect::<Vec<_>>();
+        let released = |program: &Address| if program.kind() == Kind::App { program.child(Segment::Release) } else { program.clone() };
+        let programs = self.work.programs.iter().map(released).collect::<Vec<_>>();
         let outstanding = |state: &Snapshot| {
             let outstanding = programs.iter().filter_map(|address| match state.work(address) {
-                None => Some((address.clone(), "its credential change has no recorded release")),
-                Some(work) if self.is_former(work.requirements().credentials, state) => Some((address.clone(), "its recorded workload still needs the replacement credential")),
+                None => Some((address, "its credential change has no recorded release")),
+                Some(work) if state.rotates_from(work.requirements().credentials) => Some((address, "its recorded workload still needs the replacement credential")),
                 Some(_) => None,
             });
             permit(outstanding)
         };
-        if state.releases.pending().is_none() && outstanding(&state).is_ok() {
+        if state.releases.pending().is_none() && self.supervised(claimed, &state).next().is_none() && outstanding(&state).is_ok() {
             return Ok(());
         }
         permit(self.rolling(&state))?;
@@ -410,7 +402,7 @@ impl OpenRotation {
             proposal.apply_claimed(claimed).await
         });
         let Some(applied) = Box::pin(releasing).await? else { return Ok(()) };
-        let withheld = applied.outcome.withheld().map(|(address, needs)| refused(address, waiting(needs).to_string())).collect::<Vec<_>>();
+        let withheld = applied.outcome.withheld().map(|(address, needs)| refused(address, waiting(needs))).collect::<Vec<_>>();
         DeploymentError::all(applied.outcome.into_errors().chain(withheld))?;
         outstanding(&claimed.state())
     }
@@ -418,25 +410,22 @@ impl OpenRotation {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn permit(refusals: impl IntoIterator<Item = (Address, impl Into<String>)>) -> Result<(), DeploymentError> {
-    DeploymentError::all(refusals.into_iter().map(|(address, reason)| refused(&address, reason)))
+fn permit(refusals: impl IntoIterator<Item = (impl Borrow<Address>, impl fmt::Display)>) -> Result<(), DeploymentError> {
+    DeploymentError::all(refusals.into_iter().map(|(address, reason)| refused(address.borrow(), reason)))
 }
 
 fn keeps(condition: impl fmt::Display) -> String { format!("its machine is {condition}, so it keeps its former credentials. Rotate it again once that machine is in service") }
 
 fn is_silent(error: &DeploymentError) -> bool { error.find::<SshError>().is_some_and(SshError::is_retryable) }
 
-fn exemption(state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> Option<String> { state.out_of_service(machine.name()).map(keeps) }
+fn exemption(state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> Option<String> { Some(state.target(machine.name()).availability).filter(Availability::is_out_of_service).map(keeps) }
 
 fn lent(state: &Snapshot, includes: impl Fn(&Address) -> bool, exemption: impl Fn(&Id<{ Kind::Machine }>) -> Option<String>) -> (BTreeSet<Address>, BTreeMap<Address, String>) {
     let issued = state.grants.iter().filter(|(_, grant)| grant.leases().any(|(.., lease)| !lease.logins.is_empty()));
     let served = issued.filter_map(|(object, _)| Some((object, state.services.home(object)?.0)));
-    served.filter(|(object, instance)| includes(object) || includes(&state.services.address(instance))).partition_map(|(object, instance)| {
-        let machine = state.writer(instance).ok().and_then(|server| server.machine);
-        match machine.and_then(&exemption) {
-            Some(reason) => Either::Right((object.clone(), reason)),
-            None => Either::Left(object.clone()),
-        }
+    served.filter(|(object, instance)| includes(object) || includes(&state.services.address(instance))).partition_map(|(object, instance)| match state.writing_machine(instance).and_then(&exemption) {
+        Some(reason) => Either::Right((object.clone(), reason)),
+        None => Either::Left(object.clone()),
     })
 }
 
@@ -446,9 +435,10 @@ fn rolling(state: &Snapshot, concerns: impl Fn(&Id<{ Kind::App }>) -> bool) -> i
     concerned.map(move |(app, request, stage)| (Address::from(&app), format!("still changes its version, and new logins would send it back: {}. {advice}", OpenRollout::new(request, stage))))
 }
 
-fn affected(ReplacedCredentials { services, machines, meshes, account_key }: &ReplacedCredentials, work: &Rotation) -> BTreeSet<Address> {
+fn affected<'held>(instances: impl IntoIterator<Item = &'held Instance>, ReplacedCredentials { machines, meshes, account_key }: &ReplacedCredentials, work: &Rotation) -> BTreeSet<Address> {
     let members = meshes.iter().flat_map(|(mesh, members)| members.keys().map(|machine| meshes::membership(machine.name(), *mesh)));
-    let owners = services.iter().flat_map(Service::owners).chain(&work.lent).cloned();
+    let logins = instances.into_iter().flat_map(|held| held.logins.values().chain(&held.administrator));
+    let owners = logins.filter_map(|login| login.next.as_ref()).flat_map(|next| &next.owners).chain(&work.lent).cloned();
     chain!(owners, machines.keys().map(Address::from), members, account_key.iter().map(|_| account_address())).collect()
 }
 
@@ -468,19 +458,24 @@ async fn attempt(claimed: &Claimed<'_>, requested: &Requested) -> Result<(Rotate
     let operator = claimed.with_document(&deployed)?;
     let claimed = &Claimed::new(&operator, claimed.claim);
     let mut rotation = OpenRotation::open(claimed, &state, requested).await?;
-    let phase = |rotation: &OpenRotation| (rotation.id, rotation.progress.phase);
-    let is_recorded = OpenRotation::recorded(&state).as_ref().map(phase) == Some(phase(&rotation));
-    if !is_recorded || requested.interrupt && rotation.progress.phase.is_open() {
+    let phase = rotation.progress.phase;
+    if rotation.recorded_phase != Some(phase) || requested.interrupt && phase.is_open() {
         let plan = boxed(|| Plan::new(claimed, &state, &rotation, requested.interrupt)).await?;
         DeploymentError::all(plan.failures())?;
         rotation.progress.interrupted.extend(plan.interrupted());
-        rotation.save(claimed.claim).await?;
+        claimed.claim.update(|state| rotation.place(state)).await?;
     }
     let advanced = boxed(|| OpenRotation::advance(claimed)).await;
-    Ok((Rotated::recorded(&claimed.state(), claimed.name()).ok_or(OpenRotation::ABSENT)?, advanced))
+    Ok((Rotated::recorded(&claimed.state(), claimed.name()).ok_or_else(OpenRotation::absent)?, advanced))
 }
 
 impl Operator<'_> {
+    fn serves(&self, machine: &Id<{ Kind::Machine }>, state: &Snapshot) -> bool {
+        self.find(machine).is_some() && state.hosts.contains_key(machine) && !state.target(machine.name()).is_out_of_service()
+    }
+
+    fn awaits(&self, machine: &Id<{ Kind::Machine }>, state: &Snapshot) -> bool { self.find(machine).is_some() && state.target(machine.name()).is_out_of_service() }
+
     pub async fn rotation(&self, requested: Requested) -> Result<Plan, DeploymentError> {
         let state = self.state().await?;
         let deployed = deployed(self, &state);

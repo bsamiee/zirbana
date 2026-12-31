@@ -1,19 +1,21 @@
-use std::path::PathBuf;
+use core::iter;
+use std::path::{Path, PathBuf};
 
 use genco::lang::csharp;
 use genco::{quote, tokens::quoted};
 use heck::{AsShoutySnakeCase, AsUpperCamelCase};
 use itertools::Itertools;
 use strum::VariantArray;
+use zirbana::app::App;
 use zirbana::names::Name;
+use zirbana::resource::Request;
 use zirbana::resource::connection::{Capability, Encoding, Interface, Property};
 use zirbana_bindings::csharp::{Spelling, documentation};
 use zirbana_bindings::format_source;
 use zirbana_bindings::types::{Shape, Type, Types};
 
-use crate::access::{Access, Audience, Connection, Entry, Field, Fixtures, Form, LIBRARY, WHOLE};
-use crate::errors::unwritten;
-use crate::writer::{Content, Files, Layout, Writer};
+use crate::access::{Access, Audience, Connection, Entry, Fixtures, Form, LIBRARY, Library, WHOLE};
+use crate::reader::{Files, Layout};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -22,44 +24,48 @@ mod queries;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(crate) const LAYOUT: Layout = Layout {
-    folder: "zirbana",
-    reader: "Zirbana.g.cs",
-    beside: &[(Content::Connections, "Connections.g.cs"), (Content::Messages, "Messages.g.cs"), (Content::Queries, "Queries.g.cs"), (Content::Clients, "Clients.g.cs")],
-    copies_fixtures: false,
-};
+pub(crate) const LAYOUT: Layout = Layout { folder: "zirbana", reader: "Zirbana.g.cs", library: "Zirbana", copies_fixtures: false, sources: || vec![(CONNECTIONS, library())], render };
 
-const MESSAGES: &str = "MessagesJson";
+const CONNECTIONS: &str = "Connections.g.cs";
+const MESSAGES: &str = "Messages.g.cs";
+const QUERIES: &str = "Queries.g.cs";
+const CLIENTS: &str = "Clients.g.cs";
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-pub(crate) struct CSharp;
-
-impl Writer for CSharp {
-    fn layout(&self) -> &'static Layout { &LAYOUT }
-
-    fn library(&self) -> String {
-        let body = quote! {
-            namespace Zirbana;
-            $['\n']
-            $(for &interface in Interface::VARIANTS join ($['\n']) => $(declaration(interface, Audience::Server)))
-        };
-        file(LIBRARY, &body)
-    }
-
-    fn write(&self, content: Content, path: PathBuf, access: &Access<'_>) -> Files {
-        let text = match content {
-            Content::Reader => reader(access),
-            Content::Connections => connections(access),
-            Content::Messages => messages(access),
-            Content::Queries => queries::render(access).map_err(unwritten)?,
-            Content::Clients => return clients::render(access, &path),
-        };
-        Ok(vec![(path, text)])
-    }
-}
+const CONTRACTS: &str = "MessagesJson";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [FILES]
+
+pub(crate) fn declared_files(folder: &Path, app: &App) -> impl Iterator<Item = PathBuf> {
+    let requests = |is_met: fn(&Request) -> bool| app.resources.values().any(is_met);
+    let files = [
+        (LAYOUT.reader, true),
+        (CONNECTIONS, true),
+        (MESSAGES, requests(|request| request.message().is_some())),
+        (QUERIES, requests(|request| matches!(request, Request::Postgres(database) if database.queries.is_some()))),
+        (CLIENTS, requests(|request| matches!(request, Request::Process(_)))),
+    ];
+    files.into_iter().filter(|(_, is_declared)| *is_declared).map(|(name, _)| folder.join(LAYOUT.folder).join(name))
+}
+
+fn render(file: &Path, access: &Access<'_>) -> Files {
+    let connections = (access.library == Library::Embedded).then(|| (CONNECTIONS, connections(access)));
+    let messages = access.messages.declared().map(|types| (MESSAGES, messages(access, types)));
+    let queries = access.queries.map(|queries| queries::render(access, queries)).transpose()?.map(|text| (QUERIES, text));
+    let clients = access.clients.as_ref().map(|clients| clients::render(&file.with_file_name(CLIENTS), access, clients)).transpose()?;
+    let beside = iter::chain(connections, messages).chain(queries).map(|(name, text)| (file.with_file_name(name), text));
+    Ok(iter::once((file.to_owned(), reader(access))).chain(beside).chain(clients.into_iter().flatten()).collect())
+}
+
+fn library() -> String {
+    let body = quote! {
+        namespace Zirbana;
+        $['\n']
+        $(for &interface in Interface::VARIANTS join ($['\n']) => $(declaration(interface, Audience::Server)))
+    };
+    file(LIBRARY, &body)
+}
 
 // --- [TEXT]
 
@@ -71,19 +77,21 @@ fn template(source: &str, access: &Access<'_>) -> String { source.replacen("name
 
 fn raw_text(text: &str) -> String { format!("\"\"\"\"\"\n{text}\n\"\"\"\"\"") }
 
-const fn form(encoding: Encoding) -> (&'static str, &'static str) {
+const fn scalar(encoding: Encoding) -> &'static str {
     match encoding {
-        Encoding::Text => ("Text", "string"),
-        Encoding::Secret => ("Secret", "Secret"),
-        Encoding::Port => ("Port", "int"),
-        Encoding::Flag => ("Flag", "bool"),
-        Encoding::Integer => ("Integer", "long"),
+        Encoding::Text => "string",
+        Encoding::Secret => "Secret",
+        Encoding::Port => "int",
+        Encoding::Flag => "bool",
+        Encoding::Integer => "long",
     }
 }
 
+fn reading(encoding: Encoding) -> String { AsUpperCamelCase(encoding.into_str()).to_string() }
+
 // --- [MESSAGES]
 
-fn messages(access: &Access<'_>) -> String {
+fn messages(access: &Access<'_>, types: &Types) -> String {
     let body = quote! {
         namespace $(namespace(access));
         $['\n']
@@ -93,7 +101,7 @@ fn messages(access: &Access<'_>) -> String {
         using System.Text.Json.Serialization;
         using System.Text.Json.Serialization.Metadata;
         $['\n']
-        $(serialized(&access.messages.types, MESSAGES, &[]))
+        $(serialized(types, CONTRACTS, &[]))
     };
     file(&access.heading("Messages"), &body)
 }
@@ -127,21 +135,24 @@ fn declaration(interface: Interface, audience: Audience) -> csharp::Tokens {
         Capability::Subscriber => "IStreamSubscriber",
     });
     let roles = roles.chain(matches!(interface, Interface::Process | Interface::Endpoint).then_some("IProcessConnection")).join(", ");
-    let fields = &audience.fields(interface).map(|field| (AsUpperCamelCase(field.property.to_string()).to_string(), field)).collect_vec();
-    let urls = fields.iter().filter(|(_, field)| field.is_database_url).filter_map(|(property, field)| Some((property, property.strip_suffix("Url")?, field.property == Property::PoolUrl)));
-    let read = |field: &Field| format!("variables.{}(Variables.Part(name, \"{}\"))", if field.property.is_nullable() { "OptionalText" } else { form(field.encoding).0 }, field.property);
+    let fields = &audience.fields(interface).map(|(property, field)| (AsUpperCamelCase(property.to_string()).to_string(), property, field)).collect_vec();
+    let urls = fields.iter().filter(|(.., field)| field.is_database_url).filter_map(|(member, property, _)| Some((member, member.strip_suffix("Url")?, *property == Property::PoolUrl)));
+    let reads = fields.iter().map(|(_, property, field)| {
+        let method = if property.is_nullable() { "OptionalText".to_owned() } else { reading(field.encoding) };
+        format!("variables.{method}(Variables.Part(name, \"{property}\"))")
+    });
     quote! {
-        $(format!("/// <summary>{}</summary>", interface.description()))
-        $(for (property, field) in fields => $(field.description.map(|text| format!(r#"/// <param name="{property}">{text}</param>"#)))$['\r'])
+        $(documentation("summary", interface.description()))
+        $(for (member, _, field) in fields => $(field.description.map(|text| documentation(&format!("param name=\"{member}\""), text)))$['\r'])
         public sealed record $name(
-            $(for (property, field) in fields join (,$['\r']) => $(form(field.encoding).1)$(if field.property.is_nullable() { ? }) $property))$(if !roles.is_empty() { $[' ']: $roles })
+            $(for (member, property, field) in fields join (,$['\r']) => $(scalar(field.encoding))$(if property.is_nullable() { ? }) $member))$(if !roles.is_empty() { $[' ']: $roles })
         {
-            $(for (property, route, is_pooled) in urls =>
-                public Secret $(route)ConnectionString => PostgresKeywords.$(if is_pooled { Pooled } else { Direct })($property, Tls);
+            $(for (member, route, is_pooled) in urls =>
+                public Secret $(route)ConnectionString => PostgresKeywords.$(if is_pooled { Pooled } else { Direct })($member, Tls);
                 $['\n']
             )
             public static $name Read(Variables variables, string name) => new(
-                $(for (_, field) in fields join (,$['\r']) => $(read(field))));
+                $(for read in reads join (,$['\r']) => $read));
         }
     }
 }
@@ -159,16 +170,16 @@ fn constant(entry: &Entry<'_>) -> String {
 
 fn entry_type(access: &Access<'_>, form: &Form) -> String {
     match form {
-        Form::Setting(encoding) => self::form(*encoding).1.to_owned(),
+        Form::Setting(encoding) => scalar(*encoding).to_owned(),
         Form::Connection(Connection { interface, message: None, .. }) => format!("{interface}Connection"),
         Form::Connection(Connection { interface, message: Some(message), .. }) =>
-            format!("{interface}Connection<{}>", Spelling::new(&access.messages.types, MESSAGES).annotation(&Type(Shape::Named(message.name.clone())))),
+            format!("{interface}Connection<{}>", Spelling::new(&access.messages.types, CONTRACTS).annotation(&Type(Shape::Named(message.name.clone())))),
     }
 }
 
 fn read(form: &Form) -> String {
     match form {
-        Form::Setting(encoding) => format!("static (variables, name) => variables.{}(name)", self::form(*encoding).0),
+        Form::Setting(encoding) => format!("static (variables, name) => variables.{}(name)", reading(*encoding)),
         Form::Connection(Connection { interface, message: None, .. }) => format!("{interface}Connection.Read"),
         Form::Connection(Connection { interface, message: Some(message), .. }) =>
             format!("static (variables, name) => new({interface}Connection.Read(variables, name), {})", raw_text(&message.schema.to_string())),
@@ -193,7 +204,7 @@ fn reader(access: &Access<'_>) -> String {
             using System.Text.Json;
         )
         $['\n']
-        $(format!("/// <summary>{}</summary>", access.description()))
+        $(documentation("summary", &access.description()))
         public sealed record ResourceValues(
             $(for entry in entries join (,$['\r']) => $(entry_type(access, &entry.form)) $(member(entry))));
         $['\n']
@@ -204,11 +215,11 @@ fn reader(access: &Access<'_>) -> String {
                 $['\n']
             )
             $(if access.fixtures.is_some() =>
-                $("/// <summary>The app with its resources and processes, as a test leases it.</summary>")
+                $(documentation("summary", "The app with its resources and processes, as a test leases it."))
                 public static readonly BackendApp App = new($app);
                 $['\n']
             )
-            $(format!("/// <summary>{WHOLE}</summary>"))
+            $(documentation("summary", WHOLE))
             public static ResourceValues Load(Func<string, string?>? source = null)
             {
                 Resource<ResourceValues> values = new($app, "", "ZIRBANA", static (variables, _) => new(
@@ -229,7 +240,7 @@ fn running(access: &Access<'_>, processes: &[(&Name, Option<Interface>)]) -> csh
     });
     quote! {
         $['\n']
-        $("/// <summary>Processes of the app that keep running, as a test leases them with it.</summary>")
+        $(documentation("summary", "Processes of the app that keep running, as a test leases them with it."))
         public static class Processes
         {
             $(for process in processes join ($['\n']) => $process)

@@ -86,6 +86,8 @@ impl ArchiveFolder {
         }
     }
 
+    pub(crate) fn lock(self, policy: &Backups) -> Option<Duration> { policy.lock.filter(|_| self == Self::Backups) }
+
     pub(crate) fn schedules(policy: &Backups) -> impl Iterator<Item = (Self, BackupSchedule)> + Clone { Self::VARIANTS.iter().filter_map(move |&folder| Some((folder, folder.schedule(policy)?))) }
 }
 

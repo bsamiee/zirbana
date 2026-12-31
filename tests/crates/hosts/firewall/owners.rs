@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use rstest::rstest;
 use uuid::Uuid;
-use zirbana_firewall::{Admission, Change, HostPolicy, Owners, Policy, Protocol, Source};
+use zirbana_firewall::{Change, HostPolicy, IngressRule, Owners, Policy, Protocol, Source};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -15,7 +15,7 @@ const NEIGHBOR: Uuid = Uuid::from_u128(2);
 
 fn operated(range: &str) -> Result<Policy, ipnet::AddrParseError> {
     let ssh = const { NonZero::new(22).unwrap() };
-    let host = HostPolicy { ssh: [ssh].into(), admissions: [Admission::new(range.parse()?, Protocol::Tcp, ssh)].into(), ..HostPolicy::default() };
+    let host = HostPolicy { ssh: [ssh].into(), admissions: [IngressRule { protocol: Protocol::Tcp(ssh.into()), source: range.parse()? }].into(), ..HostPolicy::default() };
     Ok(Policy { host: Some(host), ..Policy::NONE })
 }
 
@@ -44,8 +44,10 @@ fn a_host_admits_a_login_from_an_address_that(#[case] owners: fn([&Policy; 2]) -
 
 #[test]
 fn a_port_that_opens_admits_the_callers_of_both_policies() -> Result<(), Box<dyn Error>> {
-    let (closed, one, other) = (published(&[])?, published(&["10.0.0.0/24"])?, published(&["10.1.0.0/24"])?);
-    assert_eq!(Change::Open.apply(&one, &other), published(&["10.0.0.0/24", "10.1.0.0/24"])?);
+    let (closed, one, other, both) = (published(&[])?, published(&["10.0.0.0/24"])?, published(&["10.1.0.0/24"])?, published(&["10.0.0.0/24", "10.1.0.0/24"])?);
+    let openings = |policy: &Policy| policy.published.iter().flat_map(|(socket, sources)| sources.iter().map(|source| (*socket, source.clone()))).collect::<Vec<_>>();
+    assert_eq!([Policy::publishing(closed.published.keys().copied(), []), Policy::publishing([], openings(&both))], [closed.clone(), both.clone()]);
+    assert_eq!(Change::Open.apply(&one, &other), both);
     assert_eq!(Change::Open.apply(&one, &closed), one);
     assert_eq!(Change::Open.apply(&Policy::NONE, &closed), closed, "a port that admits nobody has a rule too");
     Ok(())

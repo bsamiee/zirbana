@@ -1,8 +1,4 @@
-"""Builders of a definition, and the types they accept.
-
-`zirbana-bindings` writes this file from the schema of the definition. Change a type or a description
-where the schema declares it, and the form of this file in the generator's `python.rs`.
-"""
+"""Builders of a definition and the types they take, written by `cargo xtask generate` from the schema of the definition."""
 
 from zirbana import _values
 lazy import zirbana
@@ -12,6 +8,7 @@ lazy from string.templatelib import Template
 lazy from typing import Any, Literal, NotRequired, overload, TypedDict
 
 __all__ = ["Droplet", "Launch", "Postgres", "Spaces", "Vpc", "Zone", "droplet", "postgres", "spaces", "vpc", "zone"]
+
 
 
 class Launch(TypedDict, closed=True):
@@ -30,6 +27,7 @@ class Droplet(_values.Declaration):
     """A Droplet size and region. Without `launch`, the plan prices the offering and creates nothing."""
 
     __slots__ = ()
+
 
 
 def droplet(
@@ -60,6 +58,7 @@ class Postgres(_values.Declaration):
     __slots__ = ()
 
 
+
 def postgres(
     *,
     region: str,
@@ -87,6 +86,7 @@ class Spaces(_values.Declaration):
     __slots__ = ()
 
 
+
 def spaces(*, region: str, credential: str | None = None) -> Spaces:
     """DigitalOcean Spaces for app object storage. Provisioning is unavailable.
 
@@ -103,6 +103,7 @@ class Vpc(_values.Declaration):
     __slots__ = ()
 
 
+
 def vpc(region: str, /, *, credential: str | None = None) -> Vpc:
     """DigitalOcean VPC network in one region."""
     return _values.build(Vpc, {"region": region, "credential": credential}, tag="digitalocean.vpc")
@@ -112,6 +113,7 @@ class Zone(_values.Declaration):
     """DigitalOcean DNS zone in the account selected by the credentials."""
 
     __slots__ = ()
+
 
 
 def zone(

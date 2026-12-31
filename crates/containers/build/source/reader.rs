@@ -1,7 +1,5 @@
-use core::iter;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::nonpoison::Mutex;
 use std::{io, panic, thread};
 
 use gix::attrs::StateRef;
@@ -62,17 +60,15 @@ pub(super) struct Reader<'worktree> {
 
 impl<'worktree> Reader<'worktree> {
     pub(super) fn each<T: Sync, R: Send>(repository: &Repository, worktree: &Worktree, items: &[T], read: impl Fn(&mut Reader<'_>, &T) -> R + Sync) -> Result<Vec<R>, SourceError> {
-        const CHUNK_SIZE: usize = 16;
-        let (shared, chunks) = (repository.clone().into_sync(), Mutex::new(items.chunks(CHUNK_SIZE)));
-        let read_chunks = || {
+        const SMALLEST_CHUNK: usize = 16;
+        let (shared, chunks) = (repository.clone().into_sync(), items.chunks(items.len().div_ceil(gix::parallel::num_threads(None)).max(SMALLEST_CHUNK)));
+        let read_chunk = |chunk: &[T]| {
             let repository = shared.to_thread_local();
             let mut reader = Reader::new(&repository, worktree)?;
-            let items = iter::from_fn(|| chunks.lock().next()).flatten();
-            Ok::<_, SourceError>(items.map(|item| read(&mut reader, item)).collect::<Vec<_>>())
+            Ok::<_, SourceError>(chunk.iter().map(|item| read(&mut reader, item)).collect::<Vec<_>>())
         };
         thread::scope(|scope| {
-            let threads = items.len().div_ceil(CHUNK_SIZE).min(gix::parallel::num_threads(None));
-            let running = iter::repeat_with(|| scope.spawn(read_chunks)).take(threads).collect::<Box<[_]>>();
+            let running = chunks.map(|chunk| scope.spawn(move || read_chunk(chunk))).collect::<Vec<_>>();
             running.into_iter().map(|running| running.join().unwrap_or_else(|panicked| panic::resume_unwind(panicked))).flatten_ok().collect()
         })
     }

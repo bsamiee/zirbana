@@ -37,7 +37,7 @@ Apps can share a bucket. A named bucket has one key for all apps that request it
 
 To hand a bucket over, state it as `existing` in the former app and apply. Then `adopt` it in the next one, which gets a new key. In between, the bucket keeps its settings.
 
-`public` lets anyone who reaches the endpoint read an object by its key. Anonymous clients cannot list keys. Public ACLs that somebody set on an adopted bucket or its objects no longer count. Plans report that a public bucket has no public route.
+`public` lets anyone who reaches the endpoint read an object by its key. Anonymous clients cannot list keys. Public ACLs that somebody set on an adopted bucket or its objects no longer count, and a bucket without `public` refuses policies that would open it. Plans report that a public bucket has no public route.
 
 `expire` sets a maximum age in whole days, including objects written before the rule. Plans show `data: deleted` when adding or shortening expiry or removing `lock`. [Protection](definition.md#022-protection) leaves expiry in effect.
 
@@ -61,7 +61,7 @@ Server administrators can bypass governance retention. Root can remove the volum
 
 ### [02.1]-[ARCHIVES]
 
-Bucket archives copy visible objects, their content headers, user metadata and supported tags. Each entry records a SHA-256 digest of the bytes and the source version ID when available. Earlier versions, delete markers, holds and unfinished multipart uploads stay outside the archive.
+Bucket archives copy visible objects, their content headers, user metadata and supported tags. Each entry records a CRC-64/NVME checksum of the bytes and the source version ID when available. Earlier versions, delete markers, holds and unfinished multipart uploads stay outside the archive.
 
 [Select an archive](backup-and-movement.md#03-failure_and_retention) and [rehearse recovery](backup-and-movement.md#04-test) with `zirbana backup test production bucket:media "$ARCHIVE"`.
 

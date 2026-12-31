@@ -1,4 +1,3 @@
-#[cfg(feature = "storage")]
 use core::iter;
 use std::{borrow::Cow, collections::BTreeMap};
 
@@ -48,10 +47,10 @@ impl Instrument {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Series {
-    pub name: &'static str,
-    pub unit: &'static str,
+    pub name: Cow<'static, str>,
+    pub unit: Cow<'static, str>,
     pub instrument: Instrument,
 }
 
@@ -62,10 +61,10 @@ pub struct Observation {
 }
 
 impl Observation {
-    pub fn points(
+    pub fn points<Name: Into<Cow<'static, str>>>(
         self,
         attributes: impl IntoIterator<Item = KeyValue>,
-        readings: impl IntoIterator<Item = (&'static str, &'static str, Instrument, Option<Value>)>,
+        readings: impl IntoIterator<Item = (Name, Name, Instrument, Option<Value>)>,
     ) -> impl Iterator<Item = (Series, NumberDataPoint)> {
         let attributes = Attributes::from(attributes).0;
         readings.into_iter().filter_map(move |(name, unit, instrument, value)| {
@@ -78,7 +77,7 @@ impl Observation {
                 start_time_unix_nano: start.map_or_default(unix_nanos),
                 ..NumberDataPoint::default()
             };
-            Some((Series { name, unit, instrument }, point))
+            Some((Series { name: name.into(), unit: unit.into(), instrument }, point))
         })
     }
 
@@ -188,7 +187,6 @@ impl<'metric> Point<'metric> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[cfg(any(feature = "prometheus", feature = "storage"))]
 macro_rules! metric_data_points {
     ($($metric:ident = $data:expr),+ => $points:expr $(, _ => $apart:expr)?) => {
         match ($($data,)+) {
@@ -202,7 +200,6 @@ macro_rules! metric_data_points {
     };
 }
 
-#[cfg(any(feature = "prometheus", feature = "storage"))]
 pub(crate) use metric_data_points;
 
 #[expect(clippy::cast_precision_loss, reason = "OTLP numeric points hold a signed integer or a double")]
@@ -213,11 +210,10 @@ pub fn metrics(points: impl IntoIterator<Item = (Series, NumberDataPoint)>) -> V
     points.into_iter().for_each(|(series, point)| grouped.entry(series).or_default().push(point));
     grouped
         .into_iter()
-        .map(|(Series { name, unit, instrument }, data_points)| Metric { name: name.to_owned(), unit: unit.to_owned(), data: Some(instrument.data(data_points)), ..Metric::default() })
+        .map(|(Series { name, unit, instrument }, data_points)| Metric { name: name.into_owned(), unit: unit.into_owned(), data: Some(instrument.data(data_points)), ..Metric::default() })
         .collect()
 }
 
 pub fn points(metric: &Metric) -> impl Iterator<Item = Point<'_>> { (0..).map_while(move |index| Point::nth(metric, index)) }
 
-#[cfg(feature = "storage")]
 pub fn families(reading: &str) -> impl Iterator<Item = &str> { iter::once(reading).chain(POPULATION.iter().filter_map(|suffix| reading.strip_suffix(suffix))) }

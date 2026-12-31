@@ -11,19 +11,20 @@ use zirbana::names::{Key, Name};
 use zirbana::overrides::Binding;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Producer, ResourceOptions, Segment};
-use zirbana::resource::queue::Role;
+use zirbana::resource::connection::Capability;
 use zirbana::values::View;
 use zirbana_provisioning::graph::Wait;
 use zirbana_provisioning::record::Request;
 
+use super::Applied;
 use super::redeployment::RedeploymentError;
-use super::{Applied, Terms};
 use crate::DeploymentError;
 use crate::definition::target::Apps;
+use crate::errors::refused;
 use crate::operator::Operator;
-use crate::plan::{Intended, Purpose, Review};
+use crate::plan::{Extent, Intended, Purpose, Review};
 use crate::services::postgres::schemas::applied;
-use crate::state::release::{Contents, Release, ReleaseVersion, WaitingVersion, without_apps};
+use crate::state::release::{Contents, Release, ReleaseVersion, Running, without_apps};
 use crate::state::work::Infrastructure;
 use crate::state::work::workloads::Container;
 use crate::state::{Snapshot, environment_address};
@@ -50,7 +51,7 @@ impl Versions {
         let mut composed = document.clone();
         composed.apps.retain(|app| !held.contains_key(app.id.name()));
         composed.apps.extend(held.values().map(|release| release.contents.app.clone()));
-        let named = composed.environments.iter_mut().find(|declared| declared.id.name() == environment).ok_or_else(|| DeploymentError::Unplanned { name: environment.clone() })?;
+        let named = composed.environments.iter_mut().find(|declared| declared.id.name() == environment).ok_or_else(|| DeploymentError::unplanned(environment))?;
         let remaining = without_apps(named, |app| is_whole || held.contains_key(app));
         let recorded = |workload: &Address| {
             let (_, replicas) = state.replicas.iter().filter(|(process, _)| is_counted && workload.contains(process)).exactly_one().ok()?;
@@ -65,13 +66,13 @@ impl Versions {
             named.routes.extend_from_slice(routes);
         }
         let mut project = composed.compile()?.into_document();
-        let view = View { document: &project, environment: project.environments.find(environment) };
+        let view = View::new(&project, project.environments.require(environment)?);
         let is_foreign = |app: &App, key: &Key| matches!(view.binding(app, key), Some((_, Binding::Granted(_) | Binding::Endpoint(_))));
         let requested = project.apps.iter().filter(|app| released.contains(app.id.name()));
         let requested = requested.flat_map(|app| app.resources.iter().filter(|(key, _)| !is_foreign(app, key)).map(|(key, request)| (request, request.address(&app.id, key))));
-        let mut stored = requested.filter(|(request, address)| address.kind() != Kind::Cache && request.options().is_some() && request.queue_role() != Some(Role::Sender));
+        let mut stored = requested.filter(|(request, address)| address.kind() != Kind::Cache && request.options().is_some() && request.capabilities() != [Capability::Sender]);
         let unrecorded = stored.find(|(_, address)| state.work(address).is_none());
-        unrecorded.map_or(Ok(()), |(_, address)| Err(RedeploymentError::Unrecorded(Box::new(address))))?;
+        unrecorded.map_or(Ok(()), |(_, address)| Err(refused(&address, "was renamed or removed after that release, and a rollback creates no empty one in its place")))?;
         project.apps = project.apps.iter().map(|app| governed(app, document, state)).collect();
         Ok((project, held))
     }
@@ -93,7 +94,7 @@ impl Operator<'_> {
         let releases = state.apps().filter_map(|(app, _)| {
             let (_, versions) = state.versions(&app);
             let version = other.filter(|(of, _)| **of == app).map(|(_, version)| *version).or(versions.candidate).or(versions.stable)?;
-            Some((app.name().clone(), version.into()))
+            Some((app.name().clone(), Release { contents: version.contents.clone(), running: Running { images: version.images.clone(), .. } }))
         });
         let versions = Versions::Recorded { releases: releases.collect(), waiting: BTreeMap::new() };
         Ok(self.composed(state, versions, |named| state.pin_containers(named))?.document.into_owned())
@@ -101,8 +102,15 @@ impl Operator<'_> {
 
     pub(super) fn returning(&self, state: &Snapshot, chosen: &BTreeMap<Id<{ Kind::App }>, Uuid>, selected: &Apps) -> Result<Intended<'static>, DeploymentError> {
         let releases = state.releases_of(chosen)?;
-        let mut returned = releases.values().filter(|release| selected.is_empty() || selected.contains(&release.contents.app.id));
-        returned.try_for_each(|release| state.require_returnable(release))?;
+        for Release { contents, running } in releases.values().filter(|release| selected.is_empty() || selected.contains(&release.contents.app.id)) {
+            let mut runs = state.runs_of(&Address::from(&contents.app.id)).into_iter();
+            let ran_since = runs.find(|(task, run)| running.last_runs.get(task) != Some(run));
+            ran_since.map_or(Ok(()), |(task, _)| Err(RedeploymentError::UnresolvedEffects(Box::new(task))))?;
+            let databases = contents.app.resources.keys().filter_map(|key| contents.app.address(key));
+            let mut databases = databases.filter(|database| database.kind() == Kind::Database && state.work(database).is_some());
+            let changed = databases.find(|database| contents.schema(database).is_some() != applied(state, database).is_some());
+            changed.map_or(Ok(()), |owner| Err(refused(&owner, "has a declared schema either in that release or now, and not in both, so nobody recorded what that release uses there")))?;
+        }
         self.composed(state, Versions::Returning(releases), |_| Ok(()))
     }
 
@@ -123,10 +131,10 @@ impl Operator<'_> {
         }
         let (continuing, ended) = Box::pin(self.continuing(&state)).await?;
         let is_unreleased = continuing.is_empty() && state.waiting.is_empty() && ended.is_empty();
-        if is_unreleased && self.document.apps.iter().any(|app| self.environment.runs(&app.id)) {
+        if is_unreleased && self.apps().next().is_some() {
             return Ok(());
         }
-        let is_ended = |address: &Address| ended.contains(&Address::from(address.root().clone()));
+        let is_ended = |address: &Address| ended.contains(&address.owner());
         let versions = Versions::Recorded { releases: state.releases_of(&continuing)?, waiting: state.waiting_releases() };
         let intended = self.composed(&state, versions, |named| {
             named.containers.retain(|container| !is_ended(&(&container.id).into()));
@@ -135,13 +143,13 @@ impl Operator<'_> {
             named.place.retain(|rule| !matches!(&rule.workload, Workload::Declared(address) if is_ended(address)));
             state.pin_containers(named)
         })?;
-        let proposal = self.plan(&intended, Review { purpose: Purpose::Restore(Some(release.revision)), ..Review::default() }).await?;
-        let Applied { plan, outcome } = Box::pin(proposal.under(Terms { expected: Some(state.fingerprint()?), .. }).apply()).await?;
+        let proposal = self.plan(&intended, Review { extent: Extent::Apps(Purpose::Repair(release.revision)), expected: Some(state.fingerprint()?), .. }).await?;
+        let Applied { plan, outcome } = Box::pin(proposal.apply()).await?;
         let waits = |(address, needs): (&Address, &BTreeMap<Producer, Wait>)| {
             let is_importing = !needs.is_empty() && needs.keys().all(|producer| matches!(producer, Producer::Recorded(_)));
             is_importing || plan.awaiting_restore.contains_key(address)
         };
-        let unfinished = (!outcome.withheld().all(waits)).then_some(DeploymentError::Unresolved("controller repair operations"));
+        let unfinished = (!outcome.withheld().all(waits)).then_some(DeploymentError::unresolved("controller repair operations"));
         DeploymentError::all(outcome.into_errors().chain(unfinished).chain(plan.resolved().err()))
     }
 
@@ -182,21 +190,13 @@ impl Snapshot {
         missing.map_or(Ok(known), |(_, id)| Err(RedeploymentError::Unknown(*id)))
     }
 
-    fn waiting_releases(&self) -> BTreeMap<Name, Release> { self.waiting.values().filter_map(WaitingVersion::release).map(|release| (release.contents.app.id.name().clone(), release)).collect() }
+    fn waiting_releases(&self) -> BTreeMap<Name, Release> {
+        self.waiting.values().filter_map(|waiting| Release::read(&waiting.request)).map(|release| (release.contents.app.id.name().clone(), release)).collect()
+    }
 
     fn recorded_versions(&self) -> Result<Versions, RedeploymentError> {
         let (running, waiting) = (self.running(), self.waiting_releases());
         if running.is_empty() && waiting.is_empty() { Ok(Versions::Declared) } else { Ok(Versions::Recorded { releases: self.releases_of(&running)?, waiting }) }
-    }
-
-    fn require_returnable(&self, Release { contents, running }: &Release) -> Result<(), RedeploymentError> {
-        let mut runs = self.runs_of(&Address::from(&contents.app.id)).into_iter();
-        let ran_since = runs.find(|(task, run)| running.last_runs.get(task) != Some(run));
-        ran_since.map_or(Ok(()), |(task, _)| Err(RedeploymentError::UnresolvedEffects(Box::new(task))))?;
-        let databases = contents.app.resources.keys().filter_map(|key| contents.app.address(key));
-        let mut databases = databases.filter(|database| database.kind() == Kind::Database && self.work(database).is_some());
-        let changed = databases.find(|database| contents.schema(database).is_some() != applied(self, database).is_some());
-        changed.map_or(Ok(()), |owner| Err(RedeploymentError::UnrecordedSchema(Box::new(owner))))
     }
 }
 
@@ -225,8 +225,8 @@ fn places(Contents { app, place, .. }: &Contents, declared: &[Place], recorded: 
 }
 
 pub(super) fn governed(app: &App, document: &Document, state: &Snapshot) -> App {
-    let current = document.apps.find(app.id.name());
-    let recorded = |address: &Address| ResourceOptions { protect: state.record(address).and_then(|record| record.current.as_ref()).is_some_and(|request| request.protected), .. };
+    let current = document.apps.find(&app.id);
+    let recorded = |address: &Address| ResourceOptions { protect: state.current(address).is_some_and(|request| request.protected), .. };
     let options = current.map_or_else(|| recorded(&Address::from(&app.id).child(Segment::Release)), |held| held.options.clone());
     let resources = app.resources.iter().map(|(key, request)| {
         let stated = current.and_then(|held| held.resources.get(key)?.options().cloned());

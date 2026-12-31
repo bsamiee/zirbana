@@ -1,5 +1,4 @@
 use core::error::Error;
-use core::future::ready;
 use core::iter;
 use core::net::SocketAddr;
 use core::num::NonZero;
@@ -11,38 +10,37 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::{env, io};
 
-use futures::StreamExt;
 use rustix::process::Signal;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tempfile::TempDir;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
-use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use tokio_util::codec::{FramedRead, LinesCodec};
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::reference::{Address, LOCAL};
 use zirbana_accounts_tests::Outcome;
 use zirbana_declarations::{App, Backend, Container, ProcessHandle, app, backend, files};
-use zirbana_deployment::development::sessions::{SessionKey, SessionProcess, Status};
+use zirbana_deployment::development::sessions::{SessionKey, SessionProcess};
 use zirbana_deployment::host::engine::Engine;
-use zirbana_deployment::host::ownership::{NAMESPACE, checkout};
+use zirbana_deployment::host::ownership::{NAMESPACE, checkout, home_identity};
 use zirbana_deployment::host::paths::{EngineHome, Location};
-use zirbana_deployment::host::progress::{Current, Serving, Session};
+use zirbana_deployment::host::progress::{Component, Current, Serving, Session};
 use zirbana_deployment::state::{ClaimStore, Snapshot};
 use zirbana_docker::{Docker, Label, Project};
-use zirbana_docker_tests::Object;
+use zirbana_docker_tests::{Object, Proxy};
 use zirbana_leases::endpoint::Endpoint;
-use zirbana_leases::pool::{Occupancy, State};
-use zirbana_state::Files;
+use zirbana_leases::pool::Occupancy;
+use zirbana_leases::server::wait_ready;
+use zirbana_state::{Files, Scope};
+use zirbana_state_tests::holder;
 
 use super::containers::Containers;
 use super::endpoint::local_docker;
-use super::fixtures::{engine_at, until};
-use super::{ENGINE, Invocation, Report, WITHIN, home, link_sdk, own, own_home, session_on, signal_client, unique};
+use super::fixtures::{engine_at, eventually, settles};
+use super::{ENGINE, Invocation, Report, Running, WITHIN, home, link_sdk, own, unique};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -59,6 +57,7 @@ pub(crate) struct Workspace {
     pub(super) environment: Name,
     pub(super) settings: Vec<(&'static str, OsString)>,
     pub(super) inherits: fn(&str) -> bool,
+    pub(super) resolver: Option<PathBuf>,
 }
 
 impl Workspace {
@@ -78,6 +77,7 @@ impl Workspace {
             environment: literal!(Name, LOCAL),
             settings: Vec::new(),
             inherits: |variable| ["PATH", "CARGO_HOME"].contains(&variable) || variable.starts_with("RUSTUP_"),
+            resolver: None,
         })
     }
 
@@ -98,7 +98,7 @@ impl Workspace {
     // --- [COMMANDS]
 
     pub(crate) fn engine(&self, arguments: &[&str]) -> Command {
-        let mut command = Command::new(ENGINE);
+        let mut command = self.resolver.as_ref().map_or_else(|| Command::new(ENGINE), |resolver| resolving(resolver));
         command
             .args(arguments)
             .current_dir(&self.root)
@@ -115,6 +115,14 @@ impl Workspace {
     }
 
     pub(crate) async fn answer<T: DeserializeOwned>(&self, arguments: &[&str]) -> Outcome<T> { self.engine(arguments).answer().await }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn resolve_through(&mut self, resolver: core::net::Ipv4Addr) -> io::Result<()> {
+        let file = self.path("resolv.conf");
+        fs_err::write(&file, format!("nameserver {resolver}\n"))?;
+        self.resolver = Some(file);
+        Ok(())
+    }
 
     // --- [STATE]
 
@@ -141,7 +149,7 @@ impl Checkout {
 
     pub(crate) async fn of_backend(backend: Name) -> Outcome<Self> {
         let (docker, home) = (local_docker().await?, home()?);
-        own_home(&docker, home.path())?;
+        own(&docker, &[Object::Labelled(&NAMESPACE.key(Label::Home), &home_identity(EngineHome::User(home.path()))?)])?;
         link_sdk(home.path())?;
         Ok(Self::of(&docker, home.into(), backend)?)
     }
@@ -160,8 +168,6 @@ impl Checkout {
 
     // --- [FILES]
 
-    pub(crate) fn define(&self, declared: &Value) -> io::Result<()> { self.write("backend.ts", &module(&with(json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": self.backend }), declared))) }
-
     pub(crate) fn track(&self) -> Outcome { Ok(std::process::Command::new("git").args(["init", "--quiet"]).arg(self.root.path()).status()?.exit_ok()?) }
 
     pub(crate) fn static_site(&self, page: &str) -> Outcome<App> {
@@ -178,27 +184,40 @@ impl Checkout {
 
     pub(crate) async fn up(&self) -> Outcome<Up> { Up::start(&mut self.engine(&["up"])).await }
 
-    pub(crate) fn socket(&self) -> Outcome<&Path> { Ok(self.docker.host().local_socket().ok_or("the engine has no local socket")?) }
+    fn socket(&self) -> Outcome<&Path> { Ok(self.docker.host().local_socket().ok_or("the engine has no local socket")?) }
+
+    pub(crate) fn proxy(&self) -> Outcome<Proxy> { Ok(Proxy::new(self.socket()?)?) }
 
     // --- [SESSIONS]
 
-    pub(crate) async fn session_process(&self) -> io::Result<Child> { session_on(self.home.path(), &self.docker, false).await }
+    pub(crate) fn with_reaper(mut self) -> Self {
+        self.workspace.settings.push(("ZIRBANA_REAPER", "true".into()));
+        self
+    }
+
+    pub(crate) async fn session_process(&self) -> Outcome<Child> { self.session_through(self.socket()?).await }
+
+    pub(crate) async fn session_through(&self, socket: &Path) -> Outcome<Child> {
+        let daemon = self.docker.daemon_id().await?;
+        let mut command = self.engine(&["internal", "leases", "--daemon", &daemon, "--grace", "0s", "--idle", "5s", "--docker-socket"]);
+        let mut process = command.arg(socket).stderr(Stdio::inherit()).spawn()?;
+        timeout(Duration::from_secs(90), wait_ready(process.stdout.take().ok_or("the lease server has no output")?)).await??;
+        Ok(process)
+    }
 
     pub(crate) fn fixtures(&self) -> io::Result<zirbana_fixtures::Engine> { engine_at(self.home.path(), self.root.path()) }
 
     pub(crate) async fn sessions(&self) -> Outcome<Endpoint> { Ok(SessionProcess::connect(self.home.path(), &Engine::read(ENGINE.into())?, &self.docker).await?.endpoint()) }
 
     pub(crate) async fn occupancy(&self, sessions: &Endpoint) -> Outcome<Option<Occupancy>> {
-        let Status { sessions, .. } = sessions.status().await?.ok_or("the session process has ended")?;
+        let sessions = sessions.status::<Vec<(SessionKey, Occupancy)>>().await?.ok_or("the session process has ended")?;
         let own = SessionKey::Checkout(self.project.name.clone());
         Ok(sessions.into_iter().find_map(|(session, occupancy)| (session == own).then_some(occupancy)))
     }
 
     pub(crate) async fn closed(&self) -> Outcome {
         let sessions = self.sessions().await?;
-        let is_settled = |left: &Option<Occupancy>| matches!(left, None | Some(Occupancy { state: State::Unclosed(Some(_)), .. }));
-        let left = until(async || self.occupancy(&sessions).await, is_settled).await?;
-        left.is_none().ok_or_else(|| format!("the session of {} never ended: {left:?}", self.project.name).into())
+        settles(async || self.occupancy(&sessions).await, None::<Occupancy>, &format!("the session of {}", self.project)).await
     }
 }
 
@@ -207,9 +226,8 @@ impl Checkout {
 pub(crate) struct Up {
     pub(crate) session: Session,
     revision: Option<String>,
-    reports: UnboundedReceiver<Result<Session, Box<dyn Error + Send + Sync>>>,
-    child: Child,
-    diagnostics: JoinHandle<io::Result<String>>,
+    printed: UnboundedReceiver<String>,
+    running: Running,
 }
 
 impl Up {
@@ -220,41 +238,33 @@ impl Up {
     }
 
     pub(crate) async fn open(command: &mut Command) -> Outcome<Self> {
-        let mut child = command.arg("--json").spawn()?;
-        let (output, mut errors) = child.stdout.take().zip(child.stderr.take()).ok_or("`up` has no output")?;
-        let (sender, reports) = unbounded_channel();
-        let printed = FramedRead::new(output, LinesCodec::new()).map(|line| Ok::<_, Box<dyn Error + Send + Sync>>(zirbana::decoding::read::<Session>(line?.as_bytes())?));
-        drop(tokio::spawn(printed.for_each(move |session| {
-            drop(sender.send(session));
-            ready(())
-        })));
-        let diagnostics = tokio::spawn(async move {
-            let mut text = String::new();
-            errors.read_to_string(&mut text).await.map(|_| text)
-        });
-        let mut up = Self { session: Session::default(), revision: None, reports, child, diagnostics };
-        match up.until(|session| session.settled).await {
-            Ok(session) => Ok(Self { session, ..up }),
-            Err(failure) => {
-                up.child.kill().await?;
-                Err(format!("{failure}\n{}", up.diagnostics.await??).into())
+        let mut running = command.as_json().stderr(Stdio::inherit()).start()?;
+        let mut lines = BufReader::new(running.client.stdout.take().ok_or("`up` has no output")?).lines();
+        let (sender, printed) = unbounded_channel();
+        drop(tokio::spawn(async move {
+            while let Ok(Some(line)) = lines.next_line().await {
+                drop(sender.send(line));
             }
-        }
+        }));
+        let mut up = Self { session: Session::default(), revision: None, printed, running };
+        up.session = up.until(|session| session.settled).await?;
+        Ok(up)
     }
 
-    pub(crate) async fn until(&mut self, reached: impl Fn(&Session) -> bool) -> Outcome<Session> {
+    pub(crate) async fn until(&mut self, is_reached: impl Fn(&Session) -> bool) -> Outcome<Session> {
         let mut latest = None;
         let reaching = async {
-            loop {
-                match self.reports.recv().await.transpose().map_err(|failure| -> Box<dyn Error> { failure })? {
-                    Some(session) if reached(&session) => break Ok(Some(session)),
-                    None => break Ok::<_, Box<dyn Error>>(None),
-                    earlier => latest = earlier,
+            while let Some(line) = self.printed.recv().await {
+                let session = zirbana::decoding::read::<Session>(line.as_bytes())?;
+                if is_reached(&session) {
+                    return Ok::<_, Box<dyn Error>>(session);
                 }
+                latest = Some(session);
             }
+            Err("`up` ended".into())
         };
-        let session = timeout(WITHIN, reaching).await.unwrap_or(Ok(None))?;
-        let session = session.ok_or_else(|| format!("`up` ended or stood still before the case saw what it waits for: {latest:?}"))?;
+        let reached = timeout(WITHIN, reaching).await.map_err(Into::into).flatten();
+        let session = reached.map_err(|reason| format!("{reason} before the case saw what it waits for: {latest:?}"))?;
         self.revision.clone_from(&session.revision);
         Ok(session)
     }
@@ -270,28 +280,43 @@ impl Up {
         Ok(session)
     }
 
-    pub(crate) async fn interrupted(mut self) -> Outcome {
-        signal_client(&self.child, Signal::INT)?;
-        let status = timeout(Duration::from_mins(1), self.child.wait()).await.map_err(|_| "`up` runs on after the interrupt")??;
-        let diagnostics = self.diagnostics.await??;
-        status.exit_ok().map_err(|failure| format!("{failure}\n{diagnostics}").into())
+    pub(crate) async fn failed(&mut self) -> Outcome<Session> { self.until(|session| session.settled && session.failure.is_some()).await }
+
+    pub(crate) async fn recovered(&mut self) -> Outcome<Session> {
+        let session = self.until(|session| session.settled && session.failure.is_none()).await?;
+        whole(&session)?;
+        Ok(session)
     }
 
-    pub(crate) async fn killed(mut self) -> io::Result<()> { self.child.kill().await }
+    pub(crate) async fn interrupted(self) -> Outcome {
+        self.running.signal(Signal::INT)?;
+        self.running.text().await.map(drop)
+    }
+
+    pub(crate) async fn killed(self) -> Outcome { self.running.killed().await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn resolving(resolver: &Path) -> Command {
+    const ENTER: &str = r#"mount --bind "$0" /etc/resolv.conf && exec "$@""#;
+    let mut command = Command::new("unshare");
+    command.args(["--user", "--map-root-user", "--mount", "sh", "-c", ENTER]).arg(resolver).arg(ENGINE);
+    command
+}
 
 pub(crate) fn whole(session: &Session) -> Outcome {
     let unfinished = session.components.iter().filter(|(_, component)| component.update.is_some()).collect::<Vec<_>>();
     (session.failure.is_none() && unfinished.is_empty()).ok_or_else(|| format!("the session is incomplete: {:?}, {unfinished:?}", session.failure).into())
 }
 
+pub(crate) fn component<'session>(session: &'session Session, address: &str) -> Option<&'session Component> { session.components.get(&address.parse::<Address>().ok()?) }
+
 pub(crate) fn serving(session: &Session, process: impl Into<ProcessHandle>) -> Outcome<&Serving> {
     let address = process.into().address()?;
-    match session.components.get(&address.parse()?).map(|component| &component.current) {
-        Some(Current::Serving(serving)) => Ok(serving),
-        current => Err(format!("{address} does not serve: {current:?}").into()),
+    match component(session, &address) {
+        Some(Component { current: Current::Serving(serving), .. }) => Ok(serving),
+        other => Err(format!("{address} does not serve: {other:?}").into()),
     }
 }
 
@@ -304,8 +329,16 @@ pub(crate) fn served(session: &Session, process: impl Into<ProcessHandle>) -> Ou
 
 pub(crate) async fn page(session: &Session, process: impl Into<ProcessHandle>) -> Outcome<String> {
     let address = served(session, process)?;
-    let answering = async { reqwest::get(format!("http://{address}/")).await?.error_for_status()?.text().await };
-    Ok(timeout(WITHIN, answering).await.map_err(|_| format!("nothing ever answered at {address}"))??)
+    Ok(timeout(WITHIN, fetched(&format!("http://{address}/"))).await.map_err(|_| format!("nothing ever answered at {address}"))??)
+}
+
+pub(crate) async fn fetched(url: &str) -> reqwest::Result<String> { reqwest::get(url).await?.error_for_status()?.text().await }
+
+pub(crate) async fn revise<T>(store: &ClaimStore, environment: &Name, change: impl FnOnce(&mut Snapshot) -> Outcome<T>) -> Outcome<T> {
+    let claim = eventually(async || Ok(store.open(environment, Scope::everything(), &holder("tests")).await?)).await?;
+    let revised = claim.try_update(change).await;
+    claim.release().await?;
+    revised
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------

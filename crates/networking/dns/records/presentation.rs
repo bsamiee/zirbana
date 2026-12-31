@@ -95,9 +95,8 @@ impl PresentationFormat {
                 parameters.collect::<Result<Vec<_>, _>>().map(|parameters| parameters.concat())
             }
             (Field::Property, [text]) => self.string(text),
-            (Field::Strings, [_, ..]) => texts.iter().map(|text| counted(&self.string(text)?)).collect::<Result<Vec<_>, _>>().map(|strings| strings.concat()),
+            (Field::Strings | Field::Text, [_, ..]) => texts.iter().map(|text| counted(&self.string(text)?)).collect::<Result<Vec<_>, _>>().map(|strings| strings.concat()),
             (Field::Tag, [text]) => counted(&self.string(text)?.to_ascii_lowercase()),
-            (Field::Text, [text]) => counted(&self.string(text)?),
             (Field::Address | Field::Digest | Field::Name | Field::Number | Field::Octet | Field::Property | Field::Strings | Field::Tag | Field::Text, _) => Err(misshapen(key)),
         }
     }

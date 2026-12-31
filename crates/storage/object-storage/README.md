@@ -43,11 +43,11 @@ async fn publish(config: &SdkConfig, owner: Uuid, report: &Path) -> Result<(), B
     let buckets: &dyn Supplier<Bucket> = &storage;
     let spec = BucketSpec { public: true, expiration_days: NonZero::new(30), ..BucketSpec::default() };
 
-    buckets.order(&("acme-reports", &spec), owner, None, std::slice::from_ref(&spec), Duration::from_mins(5)).await?;
+    buckets.order(&("acme-reports", &spec), owner, None, &[], Duration::from_mins(5)).await?;
 
     let properties = Properties { content_type: Some("application/pdf".to_owned()), ..Properties::default() };
     let upload = Upload { properties, condition: Condition::Absent, ..Upload::default() };
-    match storage.upload("acme-reports", "2026/report.pdf", report, upload).await? {
+    match storage.object("acme-reports", "2026/report.pdf").upload(report, upload).await? {
         Uploaded::Stored { .. } => println!("stored"),
         Uploaded::PreconditionFailed => println!("an object has this key"),
     }
@@ -67,13 +67,13 @@ async fn publish(config: &SdkConfig, owner: Uuid, report: &Path) -> Result<(), B
 |  [04]   | B2        | `buckets::backblaze::Buckets`  | Always            | Object Lock       |
 |  [05]   | Others    | `Endpoint::open`               | If the server can | If the server can |
 
-With a URL and an `aws_sdk::AccessKey` of `zirbana-accounts`, open the store with `Endpoint::new(url, region).open(key)`. The host tells whether it is S3, R2, Spaces, B2 or another server. `ObjectStorage::open` takes the supplier and an `SdkConfig` of AWS, whose login can also be a role. What the store offers and how it is addressed follow from the supplier.
+With a URL and an `aws_sdk::AccessKey` of `zirbana-accounts`, open the store with `Endpoint::new(url, region).open(key)?`. The host tells whether it is S3, R2, Spaces, B2 or another server. `ObjectStorage::open` takes the supplier and an `SdkConfig` of AWS, whose login can also be a role. What the store offers and how it is addressed follow from the supplier.
 
 Buckets at R2 and B2 have settings that their S3 API does not cover, so manage them with `cloudflare::Buckets` and `backblaze::Buckets`. The field `storage` of both moves the objects. `cloudflare::Buckets::at` reads account and jurisdiction from an R2 endpoint. `backblaze::Buckets::bucket` gives other clients the endpoint and login of a bucket.
 
-`ObjectStorage::within` sets the region of requests and listings. Without a region in it, the listing covers all regions of the account.
+`ObjectStorage::within` sets the region of requests and listings. Without a region in it, the listing covers all regions of the account. `with_concurrency` sets how many buckets, objects or users an operation reads or changes at once, which are 16 by default.
 
-If a private authority signed the certificate of a store, put the PEM certificates of that authority in `Endpoint::authority`. They replace the public authorities. State the old and the new authority together while a store changes its certificate. If one cannot be read, no request is sent and each fails with the reason.
+If a private authority signed the certificate of a store, put the PEM certificates of that authority in `Endpoint::authority`. They replace the public authorities. State the old and the new authority together while a store changes its certificate. `open` refuses one that it cannot read.
 
 `ObjectStorage::is_held_by` compares the account you expect with the one that holds a bucket. R2 names it in the host. S3 compares it for a login that can list the bucket. Every other answer is `None`, as nobody tells.
 
@@ -85,6 +85,7 @@ Only Amazon S3 and B2 record your `owner` on the bucket. If the reply to `create
 
 - `public` lets anybody read an object whose key they know, and nobody can list the keys
 - Bucket policies state `public`, and the access block of the bucket ignores public ACLs, whoever set them
+- While `public` is `false`, that block also refuses policies that would open the bucket, and closes one that somebody opened before
 - Without that block, the ACL of a bucket lets anybody list its keys, and that of an object lets anybody read it
 - Uploads with a public ACL are still taken
 - DigitalOcean Spaces has no access block, so ACLs count there also when `public` is `false`
@@ -103,7 +104,7 @@ Expiry covers objects that already exist. If you add or shorten it, the older on
 
 Parts of an unfinished upload stay in the store, which charges for them, until something ends it. A bucket without `expiration_days` and `unfinished_upload_days` keeps them. If another rule of the whole bucket ends them in time, as R2 sets one in each new bucket, no second one is written. When the store has no such rule, or does not show its rules to your login, nothing is written or refused.
 
-Policy statement `PublicRead`, lifecycle rule `expiration`, cross-origin rule `browser-access` and R2 lock rule `retention` belong to this package, which replaces them. All others stay. The access block goes on ignoring public ACLs after a bucket is given up. If programs change one bucket at the same moment, a rule can be lost although each reports success. Do not delete the tags `owning-request` and `object-lock-*`, by which the package knows its bucket and its lock.
+Policy statement `PublicRead`, lifecycle rule `expiration`, cross-origin rule `browser-access` and R2 lock rule `retention` belong to this package, which replaces them. All others stay. The access block stays as it is after a bucket is given up. If programs change one bucket at the same moment, a rule can be lost although each reports success. Do not delete the tags `owning-request` and `object-lock-*`, by which the package knows its bucket and its lock.
 
 `remove` and `delete_bucket` refuse a bucket that holds objects or versions. `delete_bucket` ignores ownership.
 
@@ -130,19 +131,21 @@ No later change ends the holds of Object Lock early:
 
 Lock rules of others stay, and are made longer if they hold for less than you state. That also covers a rule of S3 that waits for an [event](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html).
 
-`Upload::lock` and `retain_until` hold a single version, and never shorten a hold. In compliance mode, not even the owner of the account can end that hold early.
+`Upload::lock` and `Object::retain_until` hold a single version, and never shorten a hold. In compliance mode, not even the owner of the account can end that hold early.
 
 ## [04]-[TRANSFERS]
 
+`ObjectStorage::object` gives the address of an object, which has its operations: `head`, `upload`, `download`, `delete`, `retain_until` and `signed_address`. State a version with it as `Object { version: Some(id), ..storage.object(bucket, key) }`. Errors name the whole address.
+
 `Supplier::<Bucket>::capabilities` says what a store offers: whether it keeps object versions, locks them and for how long, whether it enforces a condition on writes and deletions, whether it compares the checksum of a whole object, and which properties of an object it does not keep. An upload with tags or a website redirect is refused where the store would drop them. A compatible server can still refuse an operation. Use `has_object_lock` to read the setting of an individual bucket. R2 uses bucket rules and has no S3 version inventory or per-version holds. Spaces supports versions without per-version holds.
 
-`Properties` are the content headers, user metadata and tags of an object. `Condition::Absent` stores it only if the key is free, and `Condition::Matches` only over the object with that ETag. `Uploaded::PreconditionFailed` means that the key is taken or the ETag is another one. The client repeats a request whose reply was lost, so the object there can also be yours. Identify it by a digest in `metadata`, which `head_object` returns.
+`Properties` are the content headers, user metadata and tags of an object. `Condition::Absent` stores it only if the key is free, and `Condition::Matches` only over the object with that ETag. `Uploaded::PreconditionFailed` means that the key is taken or the ETag is another one. The client repeats a request whose reply was lost, so the object there can also be yours. Identify it by a digest in `metadata`, which `head` returns. `Upload::section` sends only those bytes of the file.
 
 S3, R2, SeaweedFS and RustFS compare each upload with a CRC-64/NVME checksum of the bytes the client read. State your own in `Upload::checksum`, in Base64, and the store also refuses a file that changed before or during the upload. A compatible server compares checksums if `Endpoint::checksums` is `WhenSupported`. Elsewhere `checksum` is refused.
 
 Every other store gets a `Content-MD5` with each request, for parts too. S3 and [B2](https://github.com/backblaze-b2-samples/b2-object-lock-incident-evidence) refuse an upload to a locked bucket without a checksum, also when only the default retention of the bucket locks it. The digest of a file below 16 MiB is calculated in memory.
 
-If you drop the future of an upload, for example at a timeout, its parts are deleted in the background. Await `ObjectStorage::finished` before your runtime ends. It asks again for every upload whose parts could not be deleted, also after a failed upload, and its error names what is left. The same holds for a restore.
+If you drop the future of an upload, for example at a timeout, its parts are deleted in the background. Await `ObjectStorage::finished` before your runtime ends. It asks again for every upload whose parts could not be deleted, also after a failed upload, and its error names what is left. It knows the uploads of this storage and of its clones. One made with `configured` or `within` has its own. The same holds for a restore.
 
 Transfers have no time limit, as a part takes as long as the connection needs. A connection that stands still for some seconds ends its request, and so does a store that received a whole request and is silent for 5 minutes. The client repeats a request within seconds, so a longer interruption ends the transfer. State more attempts with `RetryConfig` through `configured`, and a limit of your own around the future. All transfers of a process share one budget of memory, a quarter of what the computer or container has.
 
@@ -153,15 +156,15 @@ Transfers have no time limit, as a part takes as long as the connection needs. A
 - Parts are listed only for an upload that its key and beginning select
 - `download` compares the checksum of a store that keeps one. Compare a digest of your own on other stores
 - Discard incomplete downloads after an error or interruption
-- `list_object_versions` returns versions and delete markers. Select a version by ID in `head_object`, `download` or `delete_object`
+- `list_object_versions` returns versions and delete markers. State the ID of one in the address to read, download, hold or delete it
 - Reads require the returned ID to match the requested one. S3 may omit the ID for an unversioned object selected by `null`
 - Deleting without an ID in a versioned bucket hides the object and leaves its storage charges
 
-Presigned URLs and everything else come from the SDK client `ObjectStorage::s3`.
+`signed_address` gives a URL to download the object, with the headers to send. Everything else comes from the SDK client `ObjectStorage::s3`.
 
 ### [04.1]-[BUCKET_ARCHIVES]
 
-`snapshot_bucket` lists the visible objects, and `BucketSnapshot::capture` reads those of that listing and writes them to a tar file. Writers pause for the listing alone if every listed object has a version of its own, as `BucketSnapshot::is_versioned` tells. Otherwise they wait until the archive is written. Each entry records the source version when available, the bytes and their SHA-256 digest, content headers, user metadata and supported tags. Earlier versions, delete markers, holds and S3 annotations stay in the source bucket. `omits` is asked for every key. What it selects is neither read nor counted, and a restore into a bucket that has such a key removes it.
+`snapshot_bucket` lists the visible objects, and `BucketSnapshot::capture` reads those of that listing and writes them to a tar file. Writers pause for the listing alone if every listed object has a version of its own, as `BucketSnapshot::is_versioned` tells. Otherwise they wait until the archive is written. Each entry records the source version when available, the bytes and their CRC-64/NVME checksum, content headers, user metadata and supported tags. Earlier versions, delete markers, holds and S3 annotations stay in the source bucket. `omits` is asked for every key. What it selects is neither read nor counted, and a restore into a bucket that has such a key removes it.
 
 In a bucket that keeps versions, the archive holds each object as listed, even when it is replaced or deleted before it is read. Without versions, or for a login that may not read the versioning of the bucket, such an object is left out and named in `BucketCapture::changed`. Use `BucketCapture::complete` where that has to be a failure. Objects wait in the folder for temporary files until the archive has them, so it needs room for as many as are read at once.
 
@@ -186,7 +189,7 @@ Pass the saved plan and the same unchanged file to `install_bucket`. It writes m
 
 `Server::rehearse` shows that an archive can be restored on a server you run. It restores into a bucket of its own and deletes that bucket, also when the restore fails or `stopped` is ready first, which returns `None`. Give the same bucket name each time, so that a run clears what a killed one left.
 
-Both calls of a restore calculate a CRC-64/NVME checksum of each object in the archive. Stores that compare it refuse an upload that differs. Afterwards the checksum the store reports has to be the same. Where a store reports none, both calls download each object whose properties are the same and compare its SHA-256 digest. An upload whose reply was lost counts as restored once the bucket has that object.
+Both calls of a restore compare each object in the archive with its CRC-64/NVME checksum. Stores that compare it refuse an upload that differs. Afterwards the checksum the store reports has to be the same. Where a store reports none, both calls download each object whose properties are the same into the folder for temporary files and calculate it there. An upload whose reply was lost counts as restored once the bucket has that object.
 
 After an interruption, retry the same plan to skip completed changes. `plan.covers(&remaining)` rejects a different provider, archive or bucket name, a new operation or a change to a remaining revision or condition. Use the same account and endpoint.
 
@@ -216,7 +219,7 @@ use secrecy::SecretString;
 use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_docker::{ProjectClient, projects::plan};
 use zirbana_object_storage::buckets::BucketSpec;
-use zirbana_object_storage::container::{Container, ServerConfig, Storage};
+use zirbana_object_storage::container::{Container, ServerConfig};
 use zirbana_object_storage::servers::{Desired, Engine, Grant, Management};
 use zirbana_registry::PinnedImage;
 
@@ -227,7 +230,7 @@ async fn serve(
     encryption_key: &SecretString,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let (engine, name) = (Engine::Rustfs, docker.project.container_name("objects"));
-    let config = ServerConfig { engine, encryption_key, storage: Storage::Durable { volume: Some(name.clone()) }, .. };
+    let config = ServerConfig { engine, encryption_key, volume: Some(name.clone()), .. };
     let container = config.container(&docker.project, "objects", image, NonZero::new(8333))?;
     docker.converge(&plan::Desired { keeps_undeclared: true, ..container.into() }).await?;
 
@@ -237,7 +240,7 @@ async fn serve(
     };
     Container { docker, name: &name, engine, .. }
         .with_server(Duration::from_secs(90), async |server| {
-            Ok(server.converge(&desired, docker.concurrency).await?)
+            Ok(server.converge(&desired).await?)
         })
         .await
 }
@@ -247,8 +250,7 @@ async fn serve(
 
 - `settings` are flags of SeaweedFS or environment variables of RustFS. One that the configuration writes itself is refused by its name
 - Variables of RustFS and their `_FILE` form count as one setting
-- `Storage::Durable` keeps the data in the volume you name. Without a name, the data goes with the container
-- `Storage::Disposable` keeps it in a volume that goes with the container, and lets SeaweedFS reserve less for each bucket
+- `volume` names the volume that keeps the data. Without one, the data goes with the container, and SeaweedFS reserves less for each bucket
 - `memory_target` is a goal for the runtime of SeaweedFS. RustFS has none and ignores it. `ContainerSpec` limits the container
 - `encryption_key` encrypts objects written with SSE-S3. Without it, nobody can read them
 - Each container gets a random root password in a private file of its own, which this package never gives out. A new container draws another one
@@ -275,18 +277,20 @@ Each user has one bucket and an access key you choose. Users can share a bucket,
 - `Access::Write` lets a user read, add, replace and delete objects. `Append` leaves out replacement and deletion, and `Read` all changes
 - Users who add objects can also list and abort uploads in parts
 - `Access::Policy` is a `zirbana_accounts::aws_sdk::policies::Policy` of your own, which also decodes from JSON
+- `Access::Revoked` ends the user, and the call returns once the server refuses the key of the grant
 - Users with `Write` get `Append` while their bucket is locked, whoever locked it through this package. `Plan::locked` names those buckets
 - Object Lock that somebody else set on a bucket keeps its own rule
 - Users with `Write` can still hide an object there, and its versions stay. Grant them `Append` to prevent that
 - Keys you do not name are deleted once the new one has listed the bucket. Name the old one as `Grant::former` until all programs have switched
-- Users of a bucket that could not be created are refused, and nothing is made for them
+- Keys that somebody switched off are deleted and made again with the secret you pass
+- Users of a new bucket are refused while it could not be created with all its settings, and nothing is made for them
 - Users you do not name stay, also those that share a bucket or a policy with yours
 - `Relinquish` fails while the server does not say whether the bucket is public, expires or admits origins, so nothing of it stays unseen. Repeat it
 - Start SeaweedFS with `-s3.allowedOrigins=`, as `ServerConfig` does. By default, it answers pages of every origin at a bucket without `origins`
 
-Call `Server::rotate` with a new key and the ID of the former one to let both work. Call it again without the former ID after clients switch. `Server::revoke` ends a user and returns once the server refuses its key. `Server::remove` ends the users you name, closes their bucket to readers without a login and deletes it with all it holds.
+Call `Server::rotate` with a new key and the ID of the former one to let both work. Call it again without the former ID after clients switch. `Server::remove` ends the users you name, closes their bucket to readers without a login and deletes it with all it holds.
 
-RustFS remembers for up to a minute that it does not know a key. When you delete a key and give it back, clients that used it in between are refused for that long. `apply` and `rotate` wait until the server knows a key, and `revoke` until it refuses one. Any other refusal fails at once.
+RustFS remembers for up to a minute that it does not know a key. When you delete a key and give it back, clients that used it in between are refused for that long. `apply` and `rotate` wait until the server knows a key, and `apply` waits until it refuses a revoked one. Any other refusal fails at once.
 
 Time limits that you pass to `connect` or `with_server` end each change of a key as a whole, and in `apply` the change of each user. For RustFS, choose 90 seconds or more. A server made with `Server::new` takes the operation timeout of its configuration, or 90 seconds without one.
 

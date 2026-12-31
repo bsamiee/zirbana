@@ -4,16 +4,15 @@ use core::num::NonZero;
 use core::ops::ControlFlow;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::ErrorKind;
 
 use futures::future::join;
-use futures::{Stream, StreamExt, stream};
+use futures::{StreamExt, TryFutureExt, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
-use k8s_openapi::api::apps::v1::{Deployment, DeploymentCondition, DeploymentSpec, DeploymentStrategy, RollingUpdateDeployment};
-use k8s_openapi::api::core::v1::{ContainerStatus, Event, Pod, PodTemplateSpec, Service, ServicePort, ServiceSpec};
+use k8s_openapi::api::apps::v1::{Deployment, DeploymentSpec, DeploymentStrategy, RollingUpdateDeployment};
+use k8s_openapi::api::core::v1::{Event, Pod, PodTemplateSpec, Service, ServicePort, ServiceSpec};
 use k8s_openapi::api::policy::v1::{PodDisruptionBudget, PodDisruptionBudgetSpec};
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, Time};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kube::api::{DeleteParams, ObjectMeta, Patch, PatchParams, Preconditions};
 use kube::core::Selector;
@@ -21,24 +20,24 @@ use kube::runtime::{WatchStreamExt, watcher};
 use kube::{Resource, ResourceExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::time::{Instant, sleep};
+use tokio::time::Instant;
 
 use crate::claims::AccessMode;
 use crate::client::Namespace;
 use crate::errors::{KubernetesError, ObjectName};
 use crate::nodes::Readiness;
-use crate::objects::{Object, instant, until};
-use crate::obstacles::{Obstacle, is_ended};
+use crate::objects::{each, observing, until};
+use crate::pods::{Delay, Obstacle, Reading, instant};
 use crate::program::{Exposure, Listener, Program, Workload, claims, seconds, takes_gpus};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub struct Version {
-    pub(crate) namespace: Namespace,
-    program: String,
-    id: String,
-    name: String,
+    pub mut(self) namespace: Namespace,
+    pub mut(self) program: String,
+    pub mut(self) id: String,
+    pub mut(self) name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -46,20 +45,23 @@ pub struct Rollout {
     pub version: Version,
     pub copies: u32,
     pub available: u32,
-    pub ending: u32,
     pub pods: Vec<PodStatus>,
-    pub obstacle: Option<Obstacle>,
+    pub progress: Progress,
+    applied: Option<Applied>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct PodStatus {
     pub name: String,
     pub node: Option<String>,
+    #[schemars(with = "String")]
     pub created: Timestamp,
     pub state: PodState,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, derive_more::Display)]
+#[serde(rename_all = "camelCase")]
 pub enum PodState {
     #[display("it is ready")]
     Ready,
@@ -67,17 +69,6 @@ pub enum PodState {
     Unready(Obstacle),
     #[display("it is ending")]
     Ending,
-}
-
-impl PodStatus {
-    fn new(pod: &Pod, warnings: &[Event]) -> Self {
-        let state = match pod.metadata.deletion_timestamp {
-            Some(_) => PodState::Ending,
-            None => Obstacle::of(pod, warnings).map_or(PodState::Ready, PodState::Unready),
-        };
-        let created = pod.metadata.creation_timestamp.as_ref().map_or(Timestamp::UNIX_EPOCH, instant);
-        Self { name: pod.name_any(), node: pod.spec.as_ref().and_then(|spec| spec.node_name.clone()), created, state }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
@@ -97,28 +88,52 @@ pub struct Backends {
 }
 
 impl Rollout {
-    fn new<'pod>(version: Version, deployment: &Deployment, pods: impl IntoIterator<Item = &'pod Pod>, warnings: &[Event]) -> Self {
-        let status = deployment.status.clone().unwrap_or_default();
-        let count = |count: Option<i32>| count.unwrap_or_default().unsigned_abs();
-        let [running, updated, available, ending] = [status.replicas, status.updated_replicas, status.available_replicas, status.terminating_replicas].map(count);
-        let copies = deployment.spec.replicas.map_or(1, i32::unsigned_abs);
-        let is_leaving = deployment.metadata.deletion_timestamp.is_some();
-        let is_paused = is_paused(deployment);
-        let is_complete = !is_leaving && !is_paused && status.observed_generation >= deployment.metadata.generation && [running, updated, available] == [copies; 3];
-        let refused = refusal(deployment).map(|condition| Obstacle::Refused(condition.message.clone().unwrap_or_default()));
-        let interrupted = is_paused.then_some(Obstacle::Interrupted);
-        let pods = pods.into_iter().filter(|pod| pod.metadata.deletion_timestamp.is_some() || !is_ended(pod)).map(|pod| PodStatus::new(pod, warnings));
-        let pods = pods.sorted_by(|left, right| (left.created, &left.name).cmp(&(right.created, &right.name))).collect_vec();
+    fn new<'pod>(version: Version, deployment: &Deployment, pods: impl IntoIterator<Item = &'pod Pod>, warnings: &[Event], at: Timestamp) -> Self {
+        let Deployment { metadata, spec, status } = deployment;
+        let status = status.clone().unwrap_or_default();
+        let [running, updated, available, terminating] =
+            [status.replicas, status.updated_replicas, status.available_replicas, status.terminating_replicas].map(|count| count.unwrap_or_default().unsigned_abs());
+        let (copies, is_leaving, applied) = (spec.replicas.map_or(1, i32::unsigned_abs), metadata.deletion_timestamp.is_some(), Applied::read(deployment));
+        let min_ready = Duration::from_secs(spec.min_ready_seconds.map_or(0, |seconds| seconds.unsigned_abs().into()));
+        let ready_within = applied.as_ref().and_then(|applied| applied.ready_within);
+
+        let read = pods.into_iter().map(Reading::from).filter(|pod| pod.is_leaving || !pod.is_ended).map(|pod| {
+            let delay = pod.delay(warnings).filter(|_| !pod.is_leaving);
+            let state = match &delay {
+                Some(delay) => PodState::Unready(delay.obstacle.clone()),
+                None if pod.is_leaving => PodState::Ending,
+                None => PodState::Ready,
+            };
+            let created = pod.object.metadata.creation_timestamp.as_ref().map_or(Timestamp::UNIX_EPOCH, instant);
+            let is_proven = pod.served_for().is_some_and(|served| served >= min_ready);
+            let delay = delay.map(|delay| Delay { limit: delay.limit.or(ready_within).filter(|_| !is_proven), ..delay });
+            (PodStatus { name: pod.object.name_any(), node: pod.node.map(str::to_owned), created, state }, delay)
+        });
+        let (pods, delays): (Vec<_>, Vec<_>) = read.sorted_by(|(left, _), (right, _)| (left.created, &left.name).cmp(&(right.created, &right.name))).unzip();
         let leaving = pods.iter().map(|pod| u32::from(pod.state == PodState::Ending)).sum::<u32>();
-        let ending = leaving.max(ending + if is_leaving { running } else { running.saturating_sub(copies) });
-        let obstacles = pods.iter().filter_map(|pod| if let PodState::Unready(obstacle) = &pod.state { Some(obstacle.clone()) } else { None }).chain(refused).chain(interrupted);
-        let remaining = || if ending > 0 { Obstacle::Ending(ending) } else { Obstacle::Starting };
-        let obstacle = (!is_complete || ending > 0).then(|| obstacles.min_by_key(Obstacle::severity).unwrap_or_else(remaining));
-        Self { version, copies, available, ending, pods, obstacle }
+        let ending = leaving.max(terminating + if is_leaving { running } else { running.saturating_sub(copies) });
+
+        let conditions = status.conditions.as_deref().unwrap_or_default();
+        let refused = conditions.iter().filter(|_| running < copies).find(|condition| condition.type_.as_deref() == Some("ReplicaFailure") && condition.status.as_deref() == Some("True"));
+        let refused = refused.map(|condition| Delay::new(Obstacle::Refused(condition.message.clone().unwrap_or_default()), condition.last_transition_time.as_ref().map(instant)));
+        let interrupted = is_paused(deployment).then(|| Delay::new(Obstacle::Interrupted, applied_at(deployment, &version.namespace.owner.field_manager())));
+        let ending = (ending > 0).then(|| Delay::new(Obstacle::Ending(ending), None));
+        let is_complete = [running, updated, available] == [copies; 3] && status.observed_generation >= metadata.generation && !is_leaving && interrupted.is_none() && ending.is_none();
+
+        let delays = delays.into_iter().flatten().chain(refused).chain(interrupted).chain(ending).sorted_by_key(|delay| delay.obstacle.severity()).collect::<Vec<_>>();
+        let failed = delays.iter().find(|delay| !is_leaving && !has_completed(deployment) && delay.is_over(at)).map(|delay| delay.obstacle.clone());
+        let progress = match failed {
+            _ if is_complete => Progress::Ready,
+            Some(obstacle) => Progress::Failed(obstacle),
+            None => Progress::Pending(delays.into_iter().next().map_or(Obstacle::Starting, |delay| delay.obstacle)),
+        };
+        Self { version, copies, available, pods, progress, applied }
     }
+
+    pub fn runs(&self, workload: &Workload) -> bool { self.applied.as_ref().is_some_and(|applied| applied.workload == workload.digest()) }
 }
 
-// --- [JUDGMENT]
+// --- [APPLICATION]
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -131,41 +146,6 @@ impl Applied {
     const ANNOTATION: &str = concat!(env!("CARGO_PKG_NAME"), "/workload");
 
     fn read(deployment: &Deployment) -> Option<Self> { serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(deployment.annotations().get(Self::ANNOTATION)?)).ok() }
-}
-
-struct Observation {
-    deployment: Deployment,
-    pods: Vec<Pod>,
-    warnings: Vec<Event>,
-    at: Timestamp,
-}
-
-impl Observation {
-    fn rollout(&self, version: &Version) -> Rollout { Rollout::new(version.clone(), &self.deployment, &self.pods, &self.warnings) }
-
-    fn progress(&self, version: &Version) -> Progress {
-        let failed = || self.failure(&version.namespace.owner.field_manager());
-        self.rollout(version).obstacle.map_or(Progress::Ready, |obstacle| failed().map_or(Progress::Pending(obstacle), Progress::Failed))
-    }
-
-    fn failure(&self, manager: &str) -> Option<Obstacle> {
-        let Self { deployment, pods, warnings, .. } = self;
-        if deployment.metadata.deletion_timestamp.is_some() || has_completed(deployment) {
-            return None;
-        }
-        let min_ready = Duration::from_secs(deployment.spec.min_ready_seconds.map_or(0, |seconds| seconds.unsigned_abs().into()));
-        let ready_within = Applied::read(deployment).and_then(|applied| applied.ready_within);
-        let interrupted = is_paused(deployment).then(|| (Obstacle::Interrupted, applied_at(deployment, manager)));
-        let refused = refusal(deployment).map(|condition| (Obstacle::Refused(condition.message.clone().unwrap_or_default()), condition.last_transition_time.as_ref().map(instant)));
-        let whole = interrupted.into_iter().chain(refused).filter_map(|(obstacle, since)| Some((since?, obstacle.patience()?, obstacle)));
-        let copies = pods.iter().filter(|pod| pod.metadata.deletion_timestamp.is_none() && !is_ended(pod) && !was_ready(pod, min_ready)).filter_map(|pod| {
-            let obstacle = Obstacle::of(pod, warnings)?;
-            let limit = obstacle.patience().or_else(|| ready_within.filter(|_| starting(pod).is_some()))?;
-            Some((failing_since(pod, &obstacle, warnings)?, limit, obstacle))
-        });
-        let is_over = |&(since, limit, _): &(Timestamp, Duration, Obstacle)| Duration::try_from(self.at.duration_since(since)).is_ok_and(|waited| waited > limit);
-        whole.chain(copies).filter(is_over).map(|(.., obstacle)| obstacle).min_by_key(Obstacle::severity)
-    }
 }
 
 fn is_paused(deployment: &Deployment) -> bool { deployment.spec.paused == Some(true) }
@@ -187,56 +167,9 @@ const fn progress_deadline(copies: u16) -> i32 {
     }
 }
 
-fn refusal(deployment: &Deployment) -> Option<&DeploymentCondition> {
-    let status = deployment.status.as_ref().filter(|status| status.replicas.unwrap_or_default() < deployment.spec.replicas.unwrap_or(1))?;
-    status.conditions.iter().flatten().find(|condition| condition.type_.as_deref() == Some("ReplicaFailure") && condition.status.as_deref() == Some("True"))
-}
-
 fn applied_at(deployment: &Deployment, manager: &str) -> Option<Timestamp> {
     let entries = deployment.managed_fields().iter().filter(|entry| entry.manager.as_deref() == Some(manager) && entry.operation.as_deref() == Some("Apply"));
     entries.filter_map(|entry| entry.time.as_ref()).map(instant).max()
-}
-
-fn was_ready(pod: &Pod, min_ready: Duration) -> bool {
-    let status = pod.status.as_ref();
-    let changed = status.and_then(|status| status.conditions.iter().flatten().find(|condition| condition.type_ == "Ready")?.last_transition_time.as_ref());
-    changed.zip(status.and_then(|status| status.start_time.as_ref())).is_some_and(|(changed, accepted)| changed > accepted) && longest_run(pod) >= min_ready
-}
-
-fn longest_run(pod: &Pod) -> Duration {
-    let runs = program(pod).into_iter().flat_map(|container| container.state.iter().chain(&container.last_state)).filter_map(|state| state.terminated.as_ref());
-    let runs = runs.filter_map(|run| Duration::try_from(instant(run.finished_at.as_ref()?).duration_since(instant(run.started_at.as_ref()?))).ok());
-    runs.max().unwrap_or_default()
-}
-
-fn program(pod: &Pod) -> Option<&ContainerStatus> { pod.status.iter().flat_map(|status| status.container_statuses.iter().flatten()).find(|container| container.name == Program::CONTAINER) }
-
-fn starting(pod: &Pod) -> Option<&Time> { program(pod).filter(|container| !container.ready)?.state.as_ref()?.running.as_ref()?.started_at.as_ref() }
-
-fn latest_change(pod: &Pod) -> Option<Timestamp> {
-    let containers = pod.status.iter().flat_map(|status| status.init_container_statuses.iter().chain(&status.container_statuses).flatten());
-    let times = containers.flat_map(|container| container.state.iter().chain(&container.last_state)).flat_map(|state| {
-        let started = state.running.as_ref().and_then(|running| running.started_at.as_ref());
-        started.into_iter().chain(state.terminated.as_ref().and_then(|ended| ended.finished_at.as_ref()))
-    });
-    times.map(instant).max()
-}
-
-fn failing_since(pod: &Pod, obstacle: &Obstacle, warnings: &[Event]) -> Option<Timestamp> {
-    const CONTAINERS: &str = "/f:status/f:containerStatuses";
-    let warning = match obstacle {
-        Obstacle::Container(_) => Some("Failed"),
-        Obstacle::Exited { .. } => Some("BackOff"),
-        Obstacle::Refused(_) | Obstacle::Interrupted | Obstacle::Unhealthy(_) | Obstacle::Unschedulable(_) | Obstacle::Ending(_) | Obstacle::Waiting(_) | Obstacle::Starting => None,
-    };
-    let own = warnings.iter().filter(|event| event.involved_object.uid == pod.metadata.uid && warning.is_some() && event.reason.as_deref() == warning);
-    let warned = own.filter_map(|event| event.metadata.creation_timestamp.as_ref()).map(instant).min();
-    let entries = pod.managed_fields().iter().filter(|entry| entry.fields_v1.as_ref().is_some_and(|fields| fields.0.pointer(CONTAINERS).is_some()));
-    let reported = entries.filter_map(|entry| entry.time.as_ref()).map(instant).max();
-    let started = starting(pod).map(instant);
-    let running = started.filter(|_| obstacle.patience().is_none()).zip(latest_change(pod)).map_or_default(|(started, latest)| latest.duration_since(started));
-    let begun = reported.and_then(|reported| reported.checked_sub(running).ok()).or(started);
-    warned.into_iter().chain(begun).min()
 }
 
 // --- [VERSIONS]
@@ -244,14 +177,6 @@ fn failing_since(pod: &Pod, obstacle: &Obstacle, warnings: &[Event]) -> Option<T
 impl Version {
     pub const PROGRAM: &str = "app.kubernetes.io/name";
     const ID: &str = "app.kubernetes.io/version";
-
-    pub const fn namespace(&self) -> &Namespace { &self.namespace }
-
-    pub fn program(&self) -> &str { &self.program }
-
-    pub fn id(&self) -> &str { &self.id }
-
-    pub fn name(&self) -> &str { &self.name }
 
     pub fn labels(&self) -> BTreeMap<String, String> {
         let own = [(Self::PROGRAM, &self.program), (Self::ID, &self.id)].map(|(key, value)| (key.to_owned(), value.clone()));
@@ -317,6 +242,7 @@ impl Namespace {
     }
 
     pub async fn versions(&self) -> Result<Vec<Rollout>, KubernetesError> {
+        let asked = Timestamp::now();
         let deployments = self.list::<Deployment>(Version::ID).await?;
         let (pods, warnings) = join(self.list::<Pod>(Version::ID), self.warnings()).await;
         let (pods, warnings) = (pods?, warnings?);
@@ -325,7 +251,7 @@ impl Namespace {
             let version = Version { namespace: self.clone(), program: program?, id: id?, name: deployment.name_any() };
             let labels = version.labels();
             let own = pods.iter().filter(|pod| labels.iter().all(|(label, value)| pod.labels().get(label) == Some(value)));
-            Some(Rollout::new(version, &deployment, own, &warnings))
+            Some(Rollout::new(version, &deployment, own, &warnings, self.cluster.server_time(asked)))
         });
         Ok(rollouts.collect())
     }
@@ -336,17 +262,6 @@ impl Namespace {
 // --- [LIFECYCLE]
 
 impl Version {
-    pub async fn start(&self, workload: Workload, copies: u16, deadline: Instant) -> Result<(), KubernetesError> {
-        self.namespace.vacated(&self.name, deadline, remainder).await?;
-        Box::pin(self.apply(workload, copies)).await?;
-        self.settled(deadline).await
-    }
-
-    pub async fn scale(&self, copies: u16, deadline: Instant) -> Result<(), KubernetesError> {
-        self.resize(copies).await?;
-        self.settled(deadline).await
-    }
-
     pub async fn end(&self, deadline: Instant) -> Result<(), KubernetesError> {
         let Some(current) = self.namespace.owned::<Deployment>(&self.name).await? else { return Ok(()) };
         let params = DeleteParams::foreground().preconditions(Preconditions { resource_version: None, uid: current.uid() });
@@ -354,23 +269,17 @@ impl Version {
         self.namespace.vacated(&self.name, deadline, remainder).await
     }
 
-    async fn settled(&self, deadline: Instant) -> Result<(), KubernetesError> {
-        until(self.object(), deadline, self.standings(), |progress| match progress {
+    pub async fn wait_ready(&self, deadline: Instant) -> Result<(), KubernetesError> {
+        let config = watcher::Config::default().labels(&self.selector());
+        let deployments = watcher(self.namespace.objects::<Deployment>(), config.clone()).default_backoff().map(drop);
+        let pods = watcher(self.namespace.objects::<Pod>(), config).default_backoff().map(drop);
+        let states = observing(stream::select(deployments, pods), || self.progress());
+        until(self.object(), deadline, states, |progress| match progress {
             Progress::Ready => ControlFlow::Break(Ok(())),
             Progress::Pending(obstacle) => ControlFlow::Continue(obstacle),
             Progress::Failed(obstacle) => ControlFlow::Break(Err(KubernetesError::RolloutFailed { object: self.object(), obstacle })),
         })
         .await
-    }
-
-    fn standings(&self) -> impl Stream<Item = Result<Progress, KubernetesError>> + Send {
-        const RESYNC: Duration = Duration::from_secs(5);
-        const BATCH: usize = 64;
-        let config = watcher::Config::default().labels(&self.selector());
-        let deployments = watcher(self.namespace.objects::<Deployment>(), config.clone()).default_backoff().map(drop);
-        let pods = watcher(self.namespace.objects::<Pod>(), config).default_backoff().map(drop);
-        let changes = stream::select(stream::select(deployments, pods), stream::repeat(()).then(|()| sleep(RESYNC)));
-        changes.ready_chunks(BATCH).then(|_| self.progress())
     }
 
     // --- [CHANGES]
@@ -392,9 +301,7 @@ impl Version {
             }
         };
         let owner = owner.owner_ref(&()).unwrap_or_default();
-        for secret in secrets {
-            namespace.apply_dependent(secret, &owner).await?;
-        }
+        each(secrets, |secret| namespace.apply_dependent(secret, &owner).map_ok(drop)).await?;
         if let Some(listener) = listener {
             namespace.apply_dependent(self.service(listener), &owner).await?;
         }
@@ -404,6 +311,9 @@ impl Version {
 
     pub async fn resize(&self, copies: u16) -> Result<(), KubernetesError> {
         let current = self.current().await?.ok_or_else(|| self.absent())?;
+        if current.spec.replicas == Some(copies.into()) {
+            return Ok(());
+        }
         let annotations = completion(&current).into_iter().collect::<BTreeMap<_, _>>();
         let params = PatchParams { field_manager: Some(self.namespace.owner.field_manager()), ..PatchParams::default() };
         let change = json!({ "metadata": { "annotations": annotations, "uid": current.uid() }, "spec": { "progressDeadlineSeconds": progress_deadline(copies), "replicas": copies } });
@@ -419,8 +329,8 @@ impl Version {
     pub(crate) async fn strategy(&self, template: &PodTemplateSpec) -> Result<DeploymentStrategy, KubernetesError> {
         let pod = template.spec.clone().unwrap_or_default();
         let is_exclusive = match self.modes(&pod).await {
-            Err(failure) if failure.kind() == ErrorKind::PermissionDenied => claims(&pod).next().is_some(),
-            modes => modes?.into_values().any(|mode| !mode.is_some_and(AccessMode::is_shared)),
+            Ok(modes) => modes.into_values().any(|mode| !mode.is_some_and(AccessMode::is_shared)),
+            Err(failure) => failure.denied().map(|_| claims(&pod).next().is_some())?,
         };
         let recreates = is_exclusive || takes_gpus(&pod);
         let rolling_update = (!recreates).then_some(RollingUpdateDeployment { max_surge: Some(IntOrString::Int(1)), max_unavailable: Some(IntOrString::Int(0)) });
@@ -429,7 +339,7 @@ impl Version {
 
     // --- [STANDING]
 
-    pub async fn progress(&self) -> Result<Progress, KubernetesError> { Ok(self.observation().await?.ok_or_else(|| self.absent())?.progress(self)) }
+    pub async fn progress(&self) -> Result<Progress, KubernetesError> { Ok(self.observe().await?.ok_or_else(|| self.absent())?.progress) }
 
     pub async fn is_ready(&self, until: Option<Timestamp>) -> Result<bool, KubernetesError> {
         match self.progress().await? {
@@ -439,18 +349,11 @@ impl Version {
         }
     }
 
-    pub async fn runs(&self, workload: &Workload) -> Result<bool, KubernetesError> {
-        let current = self.namespace.owned::<Deployment>(&self.name).await?;
-        Ok(current.as_ref().and_then(Applied::read).is_some_and(|applied| applied.workload == workload.digest()))
-    }
-
-    pub async fn observe(&self) -> Result<Option<Rollout>, KubernetesError> { Ok(self.observation().await?.map(|observation| observation.rollout(self))) }
-
-    async fn observation(&self) -> Result<Option<Observation>, KubernetesError> {
+    pub async fn observe(&self) -> Result<Option<Rollout>, KubernetesError> {
         let (namespace, asked) = (&self.namespace, Timestamp::now());
         let Some(deployment) = namespace.owned::<Deployment>(&self.name).await? else { return Ok(None) };
         let (pods, warnings) = join(namespace.list::<Pod>(&self.selector()), namespace.warnings()).await;
-        Ok(Some(Observation { deployment, pods: pods?, warnings: warnings?, at: namespace.cluster.server_time(asked) }))
+        Ok(Some(Rollout::new(self.clone(), &deployment, &pods?, &warnings?, namespace.cluster.server_time(asked))))
     }
 
     fn object(&self) -> ObjectName { ObjectName::of::<Deployment>(&self.name) }
@@ -472,7 +375,7 @@ impl Version {
         let (Some(service), hosts) = (service?, hosts?) else { return Ok(None) };
         let ServiceSpec { cluster_ips, ports, .. } = service.spec.unwrap_or_default();
         let port = ports.into_iter().flatten().next().unwrap_or_default();
-        let own = cluster_ips.iter().flatten().map(|ip| address::<Service>(&self.name, ip)).collect::<Result<BTreeSet<_>, _>>()?;
+        let own = cluster_ips.iter().flatten().map(|ip| address(ip)).collect::<Result<BTreeSet<_>, _>>()?;
         let is_answered = |host: &IpAddr| own.iter().any(|ip| ip.is_ipv4() == host.is_ipv4());
         let socket = |address: &IpAddr, port: Option<i32>| Some(SocketAddr::new(*address, u16::try_from(port?).ok()?));
         let nodes = hosts.into_iter().map(|(node, addresses)| (node, addresses.iter().filter(|host| is_answered(host)).filter_map(|host| socket(host, port.node_port)).collect::<BTreeSet<_>>()));
@@ -487,17 +390,17 @@ impl Version {
 
     async fn hosts(&self) -> Result<BTreeMap<String, BTreeSet<IpAddr>>, KubernetesError> {
         match self.namespace.cluster.nodes().await {
-            Err(failure) if failure.kind() == ErrorKind::PermissionDenied => {
+            Err(failure) => {
+                failure.denied()?;
                 let pods = self.namespace.list::<Pod>(&self.selector()).await?;
-                let ready = pods.iter().filter(|pod| pod.metadata.deletion_timestamp.is_none() && Obstacle::of(pod, &[]).is_none());
-                let hosts = ready.flat_map(|pod| {
-                    let node = pod.spec.as_ref().and_then(|spec| spec.node_name.as_deref()).unwrap_or_default();
-                    pod.status.iter().flat_map(|status| status.host_ips.iter().flatten()).map(move |host| Ok((node.to_owned(), address::<Pod>(&pod.name_any(), &host.ip)?)))
+                let hosts = pods.iter().map(Reading::from).filter(|pod| !pod.is_leaving && pod.is_ready()).flat_map(|Reading { object, node, .. }| {
+                    let hosts = object.status.iter().flat_map(|status| status.host_ips.iter().flatten());
+                    hosts.map(move |host| Ok((node.unwrap_or_default().to_owned(), address(&host.ip)?)))
                 });
                 hosts.process_results(|hosts| hosts.into_grouping_map().collect::<BTreeSet<_>>().into_iter().collect())
             }
-            nodes => {
-                let (staying, leaving) = nodes?.into_iter().filter(|node| node.readiness == Readiness::Ready).partition::<Vec<_>, _>(|node| node.is_schedulable);
+            Ok(nodes) => {
+                let (staying, leaving) = nodes.into_iter().filter(|node| node.readiness == Readiness::Ready).partition::<Vec<_>, _>(|node| node.is_schedulable);
                 let nodes = if staying.is_empty() { leaving } else { staying };
                 Ok(nodes.into_iter().map(|node| (node.name, node.internal_addresses.into_iter().collect())).collect())
             }
@@ -505,4 +408,4 @@ impl Version {
     }
 }
 
-fn address<K: Object>(object: &str, ip: &str) -> Result<IpAddr, KubernetesError> { ip.parse().map_err(|source| KubernetesError::Address { object: ObjectName::of::<K>(object), source }) }
+fn address(ip: &str) -> Result<IpAddr, KubernetesError> { ip.parse().map_err(|_| KubernetesError::Unreadable { value: ip.to_owned(), expected: "IP address" }) }

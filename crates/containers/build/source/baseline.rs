@@ -28,31 +28,28 @@ const IGNORES: &str = ".gitignore";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub(super) struct Captured {
-    pub(super) tree: ObjectId,
-    pub(super) refusals: BTreeMap<PathBuf, Refusal>,
-    pub(super) baseline: Baseline,
-}
-
-impl Status {
-    pub(super) fn capture(self, store: &Store, earlier: Option<&Baseline>) -> Result<Captured, SourceError> {
+impl Worktree {
+    pub(super) fn capture(self, store: &mut Store, earlier: Option<&Baseline>) -> Result<Baseline, SourceError> {
         let settled = settled()?;
-        let Self { worktree, contents, files, folders, excludes, nested } = self;
-        let nested = nested.into_iter().map(|(path, status)| {
+        let Status { contents, files, mut folders, repositories, excludes } = Status::read(&self)?;
+        let nested = repositories.into_iter().map(|path| {
             let earlier = earlier.and_then(|earlier| earlier.nested.get(&path));
-            let captured = status.and_then(|status| status.capture(store, earlier).map_err(Refusal::UnreadableFolder.logged(&path)));
+            let captured = self.nested(&path).and_then(|worktree| worktree.map(|worktree| worktree.capture(store, earlier)).transpose());
+            let captured = captured.map_err(Refusal::UnreadableFolder.logged(&path)).and_then(|captured| captured.ok_or(Refusal::Uninitialized));
             (path, captured)
         });
         let nested = nested.collect::<Vec<_>>();
+        folders.extend(nested.iter().filter(|(_, captured)| captured.is_err()).map(|(path, _)| self.folder.join(path)));
 
-        let repository = store.attach(worktree.repository.to_thread_local());
-        let conversion = worktree.conversion(&repository, &folders)?;
+        store.link(self.repository.objects_dir())?;
+        let repository = store.attach(self.repository.to_thread_local());
+        let conversion = self.conversion(&repository, &folders)?;
         let earlier = earlier.filter(|earlier| earlier.conversion == conversion);
-        let committed = earlier.filter(|earlier| earlier.has_index_of(&worktree)).map_or_else(|| worktree.committed(&repository), |earlier| Ok(earlier.committed))?;
-        let external = worktree.external(&repository, committed, earlier)?;
+        let committed = earlier.filter(|earlier| earlier.has_index_of(&self)).map_or_else(|| self.committed(&repository), |earlier| Ok(earlier.committed))?;
+        let external = self.external(&repository, committed, earlier)?;
         let kept = external.iter().map(|(path, (file, _))| (path.clone(), WorktreeFile { path: path.clone(), tracked: Some(*file) }));
         let files = kept.chain(files).collect::<BTreeMap<_, _>>().into_iter().collect::<Vec<_>>();
-        let files = Reader::each(&repository, &worktree, &files, |reader, (path, file)| {
+        let files = Reader::each(&repository, &self, &files, |reader, (path, file)| {
             let unchanged = |stat: &Stat| earlier.and_then(|earlier| earlier.readings.get(path)).filter(|(earlier, _)| earlier == stat).map(|(_, object)| *object);
             let content = reader.read(file, unchanged).unwrap_or_else(|error| Content::Refused(Refusal::Unreadable.logged(&file.path)(error)));
             let lacking = external.get(path).filter(|_| matches!(content, Content::Absent));
@@ -64,18 +61,20 @@ impl Status {
             let refusals = captured.iter().flat_map(|captured| &captured.refusals).map(move |(refused, refusal)| (path.join(refused), Content::Refused(*refusal)));
             iter::once((path.clone(), content)).chain(refusals)
         });
-        let recorded = worktree.refusals.iter().filter_map(|(path, refusal)| Some((path.strip_prefix(&worktree.prefix).ok()?.to_owned(), Content::Refused(*refusal))));
+        let recorded = self.refusals.iter().filter_map(|(path, refusal)| Some((path.strip_prefix(&self.prefix).ok()?.to_owned(), Content::Refused(*refusal))));
         let contents = repositories.chain(files).chain(contents).chain(recorded).collect::<BTreeMap<_, _>>();
         let tree = edit_tree(&repository, committed, contents.iter().map(|(path, content)| (path, content.entry())))?;
         let refusals = contents.iter().filter_map(|(path, content)| Some((path.clone(), content.refusal()?))).collect();
         let readings = contents.iter().filter_map(|(path, content)| Some((path.clone(), content.reading().filter(|(stat, _)| stat.mtime.max(stat.ctime) < settled)?))).collect();
-        let nested = nested.into_iter().filter_map(|(path, captured)| Some((path, captured.ok()?.baseline))).collect();
-        Ok(Captured { tree, refusals, baseline: Baseline { worktree, folders, excludes: Mutex::new(excludes), conversion, committed, external, readings, nested } })
+        let nested = nested.into_iter().filter_map(|(path, captured)| Some((path, captured.ok()?))).collect();
+        Ok(Baseline { worktree: self, tree, refusals, folders, excludes: Mutex::new(excludes), conversion, committed, external, readings, nested })
     }
 }
 
 pub(crate) struct Baseline {
     worktree: Worktree,
+    pub(super) tree: ObjectId,
+    pub(super) refusals: BTreeMap<PathBuf, Refusal>,
     folders: BTreeSet<PathBuf>,
     excludes: Mutex<Stack>,
     conversion: ObjectId,

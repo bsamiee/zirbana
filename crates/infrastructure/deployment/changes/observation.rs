@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use serde_json::Value;
 use zirbana::resource::postgres::Structure;
@@ -17,7 +17,7 @@ pub(crate) struct ResourceObservation {
     pub state: ObservedState,
     pub class: FailureClass = FailureClass::Unavailable,
     pub effects: Option<(Interruption, DataEffect)> = None,
-    pub fields: BTreeMap<Option<String>, Vec<Field>> = BTreeMap::new(),
+    pub fields: Vec<Field> = Vec::new(),
     pub observed: Option<Observed> = None,
 }
 
@@ -50,12 +50,11 @@ impl ResourceObservation {
         Self { effects: Some((if is_upgraded { Interruption::Unknown } else { interruption }, data)), ..self }
     }
 
-    pub(crate) fn with_fields(self, fields: impl IntoIterator<Item = Field>) -> Self { Self { fields: [(None, fields.into_iter().collect())].into(), ..self } }
+    pub(crate) fn with_fields(self, fields: impl IntoIterator<Item = Field>) -> Self { Self { fields: fields.into_iter().collect(), ..self } }
 
     pub(crate) fn lost(state: ObservedState) -> Self {
         let present = || Reading::from(Value::Bool(true));
-        let loss = Field::compared("resource", [present(), present(), Reading::Absent]);
-        Self { fields: BTreeMap::from([(None, loss.into_iter().collect())]), ..state.into() }
+        Self::from(state).with_fields(Field::compared("resource", [present(), present(), Reading::Absent]))
     }
 
     pub(crate) fn absent(recorded: Option<&ObjectReference>, declared: Option<&str>) -> Self {

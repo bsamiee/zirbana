@@ -12,8 +12,8 @@ use sqlx_sqlite::Sqlite;
 
 use super::{BatchFilter, Filter, Line, Page, Query, Selection, StoredBatch, label_list, quantity};
 use crate::metrics::{Instrument, Point, Reading, families, points};
-use crate::signals::{attributes::labels, timestamp};
-use crate::storage::{StoreError, TelemetryStore};
+use crate::signals::timestamp;
+use crate::storage::{StoreError, TelemetryStore, records::labels};
 use crate::{ServiceIdentity, Signal};
 
 // --- [TYPES] ---------------------------------------------------------------------------

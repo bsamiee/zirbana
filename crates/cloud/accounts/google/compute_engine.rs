@@ -1,26 +1,23 @@
-use std::error::Report;
-
 use async_trait::async_trait;
 use futures::{StreamExt, TryFutureExt, TryStreamExt, stream, stream::BoxStream};
 use google_cloud_compute_v1::{client, model};
 use google_cloud_gax::error::Error;
-use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::mutations::{Mutation, mutations};
-use super::{Client, PROVIDER, Project, Service, items, located, optional, pages, reasons};
-use crate::errors::ProviderError;
+use super::{Client, PROVIDER, Project, Service, items, located, optional, pages};
+use crate::errors::{ProviderError, Status};
 use crate::natives::{Kind, Natives};
 use crate::operations::{Operation, gone};
-use crate::orders::Submission;
+use crate::orders::{Guarantees, Idempotency, Submission};
 use crate::polling::uncontended;
-use crate::resource::{self, Condition, Lookup, Observation, Owner};
+use crate::resource::{self, Condition, Lookup, Observation, Owner, Ownership};
 use crate::supplier::Scope;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub const NAME_PREFIX: &str = "resource";
+const NAME_PREFIX: &str = "resource";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -54,6 +51,7 @@ impl Path<'_> {
 #[async_trait]
 pub trait Native: Clone + Send + Sync + 'static {
     const COLLECTION: &'static str;
+    const OWNERSHIP: Ownership;
 
     fn place<'place>(_: &'place Project, _: &'place resource::Location) -> Result<Location<&'place str>, ProviderError> { Ok(Location::Global) }
 
@@ -70,6 +68,8 @@ pub trait Native: Clone + Send + Sync + 'static {
 
     fn at<'found, T>(project: &'found Project, found: &'found Observation<T>) -> Result<Path<'found>, ProviderError> { Self::path(project, &found.location, &found.identity.id) }
 
+    fn condition(&self) -> Condition { Condition::Ready }
+
     fn observation<T>(&self, condition: Condition, observed: T) -> Result<Observation<T>, ProviderError>;
 
     fn list(project: &Project, filter: Option<String>) -> BoxStream<'_, Result<Self, ProviderError>>;
@@ -85,7 +85,7 @@ pub trait Native: Clone + Send + Sync + 'static {
 
 macro_rules! mutation {
     ($client:ident $module:ident ($place:ident $($field:ident)?) $($call:ident $request:ident),+) => {
-        mutations!(|self, project| self.set_project(&project.id), client::$client, concat!("compute.", stringify!($module)), Service::Compute(Location::$place$((self.$field.clone()))?), is_unready,
+        mutations!(|self, project| self.set_project(&project.id), client::$client, concat!("compute.", stringify!($module)), Service::Compute(Location::$place$((self.$field.clone()))?),
             $($call model::$module::$request),+);
     };
 }
@@ -114,18 +114,18 @@ macro_rules! listing {
 }
 
 macro_rules! resource_identity {
-    ($native:ident name $($field:ident)?) => {
-        $native.name.as_deref()$(.filter(|_| $native.$field.is_some()))?.or_else(|| $native.self_link.as_deref().map(resource_path))
+    ($native:ident Writable $($field:ident)?) => {
+        (
+            $native.name.as_deref()$(.filter(|_| $native.$field.is_some()))?.or_else(|| $native.self_link.as_deref().map(resource_path)),
+            Owner::among_or(&$native.labels, || Owner::named(NAME_PREFIX, $native.name.as_deref()?)),
+        )
     };
-    ($native:ident labels $($field:ident)?) => { (resource_identity!($native name $($field)?), Owner::among(&$native.labels)) };
-    ($native:ident labels_after_insert $($field:ident)?) => {
-        (resource_identity!($native name $($field)?), Owner::among_or(&$native.labels, || Owner::named(NAME_PREFIX, $native.name.as_deref()?)))
-    };
-    ($native:ident description $($field:ident)?) => { ($native.self_link.as_deref().map(resource_path), described($native.description.as_deref())) };
+    ($native:ident ReadOnly $($field:ident)?) => { ($native.self_link.as_deref().map(resource_path), described($native.description.as_deref())) };
 }
 
 macro_rules! implement_resources {
-    ($($native:ident $mark:ident $name:ident of $own:ident $collection:ident ($($place:ident $field:ident)?) {
+    ($($native:ident $ownership:ident $name:ident of $own:ident $collection:ident ($($place:ident $field:ident $(or $wider:ident)?)?)
+        $(ready $($ready:ident)|+ $(, failed $failed:ident, leaving $leaving:ident)?)? {
         $($at:pat => $client:ident $module:ident $scope:tt ($($labels:ident on $labeled:ident)?) [$($call:ident $request:ident),*];)+
     })+) => {$(
         $(mutation!($client $module $scope insert InsertRequest, delete DeleteRequest $(, $call $request)*);)+
@@ -133,14 +133,24 @@ macro_rules! implement_resources {
         #[async_trait]
         impl Native for model::$native {
             const COLLECTION: &'static str = stringify!($collection);
+            const OWNERSHIP: Ownership = Ownership::$ownership;
 
             $(fn place<'place>(project: &'place Project, location: &'place resource::Location) -> Result<Location<&'place str>, ProviderError> {
-                ${concat($field, _of)}(project, location).map(Location::$place)
+                location.$field.as_deref().map_or_else(|| project.$field(), Ok).map(Location::$place)
+            })?
+
+            $(fn condition(&self) -> Condition {
+                match self.status {
+                    Some($(model::$name::Status::$ready)|+) => Condition::Ready,
+                    $(Some(model::$name::Status::$failed) => Condition::Failed(concat!("Compute Engine failed to make this ", stringify!($name)).to_owned()),
+                    Some(model::$name::Status::$leaving) => Condition::Leaving,)?
+                    Some(_) | None => Condition::Pending,
+                }
             })?
 
             fn observation<T>(&self, condition: Condition, observed: T) -> Result<Observation<T>, ProviderError> {
-                let (id, owner) = resource_identity!(self $mark $($field)?);
-                let (name, location) = (self.name.as_deref(), located(resource::Location { $($field: last(self.$field.as_deref()),)? ..resource::Location::default() }));
+                let (id, owner) = resource_identity!(self $ownership $($field)?);
+                let (name, location) = (self.name.as_deref(), located(resource::Location { $($field: last(self.$field.as_deref()), $($wider: last(self.$wider.as_deref()),)?)? .. }));
                 let (name, (id, immutable)) = name.zip(id.zip(self.id)).ok_or_else(|| ProviderError::incomplete(PROVIDER, name.unwrap_or("a Compute Engine resource")))?;
                 Ok(Observation { name: Some(name.to_owned()), location, ..Observation::new(id, immutable.to_string(), owner, condition, observed) })
             }
@@ -191,41 +201,44 @@ macro_rules! implement_resources {
 }
 
 implement_resources! {
-    Address labels_after_insert address of Addresses addresses (Region region) {
+    Address Writable address of Addresses addresses (Region region) ready Reserved | InUse {
         Location::Global => GlobalAddresses global_addresses (Global) (GlobalSetLabelsRequest on resource) [set_labels SetLabelsRequest];
         Location::Region(region) => Addresses addresses (Region region) (RegionSetLabelsRequest on resource) [set_labels SetLabelsRequest];
     }
-    Disk labels disk of Disks disks (Zone zone) {
+    Disk Writable disk of Disks disks (Zone zone or region) ready Ready, failed Failed, leaving Deleting {
         Location::Region(region) => RegionDisks region_disks (Region region) (RegionSetLabelsRequest on resource) [resize ResizeRequest, set_labels SetLabelsRequest];
         Location::Zone(zone) => Disks disks (Zone zone) (ZoneSetLabelsRequest on resource) [resize ResizeRequest, set_labels SetLabelsRequest];
     }
-    Firewall description firewall of Firewalls firewalls () { Location::Global => Firewalls firewalls (Global) () [update UpdateRequest]; }
-    Image labels image of Images images () { Location::Global => Images images (Global) (GlobalSetLabelsRequest on resource) [set_labels SetLabelsRequest]; }
-    Instance labels instance of Instances instances (Zone zone) {
+    Firewall ReadOnly firewall of Firewalls firewalls () { Location::Global => Firewalls firewalls (Global) () [update UpdateRequest]; }
+    Image Writable image of Images images () ready Ready, failed Failed, leaving Deleting {
+        Location::Global => Images images (Global) (GlobalSetLabelsRequest on resource) [set_labels SetLabelsRequest];
+    }
+    Instance Writable instance of Instances instances (Zone zone) {
         Location::Zone(zone) => Instances instances (Zone zone) (InstancesSetLabelsRequest on instance) [
             add_access_config AddAccessConfigRequest, attach_disk AttachDiskRequest, delete_access_config DeleteAccessConfigRequest, detach_disk DetachDiskRequest, resume ResumeRequest,
             set_disk_auto_delete SetDiskAutoDeleteRequest, set_labels SetLabelsRequest, set_machine_type SetMachineTypeRequest, set_metadata SetMetadataRequest,
             set_tags SetTagsRequest, start StartRequest, stop StopRequest, update UpdateRequest, update_network_interface UpdateNetworkInterfaceRequest
         ];
     }
-    Network description network of Networks networks () { Location::Global => Networks networks (Global) () [add_peering AddPeeringRequest, patch PatchRequest, remove_peering RemovePeeringRequest]; }
-    Route description route of Routes routes () { Location::Global => Routes routes (Global) () []; }
-    Router description router of Routers routers (Region region) { Location::Region(region) => Routers routers (Region region) () [patch PatchRequest]; }
-    Snapshot labels snapshot of Snapshots snapshots () { Location::Global => Snapshots snapshots (Global) (GlobalSetLabelsRequest on resource) [set_labels SetLabelsRequest]; }
-    Subnetwork description subnetwork of Subnetworks subnetworks (Region region) { Location::Region(region) => Subnetworks subnetworks (Region region) () [patch PatchRequest]; }
+    Network ReadOnly network of Networks networks () { Location::Global => Networks networks (Global) () [add_peering AddPeeringRequest, patch PatchRequest, remove_peering RemovePeeringRequest]; }
+    Route ReadOnly route of Routes routes () { Location::Global => Routes routes (Global) () []; }
+    Router ReadOnly router of Routers routers (Region region) { Location::Region(region) => Routers routers (Region region) () [patch PatchRequest]; }
+    Snapshot Writable snapshot of Snapshots snapshots () ready Ready, failed Failed, leaving Deleting {
+        Location::Global => Snapshots snapshots (Global) (GlobalSetLabelsRequest on resource) [set_labels SetLabelsRequest];
+    }
+    Subnetwork ReadOnly subnetwork of Subnetworks subnetworks (Region region) { Location::Region(region) => Subnetworks subnetworks (Region region) () [patch PatchRequest]; }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [PROJECTS]
 
-#[async_trait]
 impl<N: Native> Natives<N> for Project {
-    type Endpoint = &'static str;
+    fn guarantees((): ()) -> Guarantees { Guarantees { ownership: N::OWNERSHIP, idempotency: Idempotency::Name } }
 
-    fn rows(&self, _: &'static str, _: Option<Lookup<'_>>) -> BoxStream<'_, Result<N, ProviderError>> { N::list(self, None) }
+    fn rows(&self, (): (), _: Option<Lookup<'_>>) -> BoxStream<'_, Result<N, ProviderError>> { N::list(self, None) }
 
-    async fn fetch(&self, _: &'static str, id: &str) -> Result<Option<N>, ProviderError> {
+    async fn fetch(&self, (): (), id: &str) -> Result<Option<N>, ProviderError> {
         match N::path(self, &self.location, id) {
             Ok(path) => N::read(self, path).await,
             Err(_) if !id.contains('/') => PROVIDER.unique(id, N::list(self, Some(format!("name = {id:?}"))).try_collect::<Vec<_>>().await?),
@@ -233,14 +246,14 @@ impl<N: Native> Natives<N> for Project {
         }
     }
 
-    fn id(&self, prefix: &'static str, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(Owner::name(prefix, owner))) }
+    fn id(&self, (): (), owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(Owner::name(NAME_PREFIX, owner))) }
 
-    async fn tag<T: Sync>(&self, _: &'static str, found: &Observation<T>, owner: Uuid) -> Result<Operation, ProviderError> {
+    async fn tag<T: Sync>(&self, (): (), found: &Observation<T>, owner: Uuid) -> Result<Operation, ProviderError> {
         let path = N::at(self, found)?;
         self.revise(found, |native: N| native.mark(self, path, owner)).await
     }
 
-    async fn erase<T: Sync>(&self, _: &'static str, found: &Observation<T>, _: Uuid) -> Result<Operation, ProviderError> { gone(N::delete(self, N::at(self, found)?).await) }
+    async fn erase<T: Sync>(&self, (): (), found: &Observation<T>, _: Uuid) -> Result<Operation, ProviderError> { gone(N::delete(self, N::at(self, found)?).await) }
 }
 
 impl Project {
@@ -255,16 +268,11 @@ impl Project {
     where Sent: Future<Output = Result<Operation, ProviderError>> + Send {
         let path = N::at(self, found)?;
         let send = async || change(found.confirm(PROVIDER, identified::<N>(self, path).await?)?.observed).await;
-        uncontended(self.limits(), |error| error.status() == Some(StatusCode::PRECONDITION_FAILED), send).await
+        uncontended(self.limits(), Status::Changed, send).await
     }
 }
 
 // --- [RESOURCES]
-
-fn is_unready(error: &ProviderError) -> bool {
-    let is_peering = || Report::new(error).to_string().contains("There is a peering operation in progress");
-    error.status() == Some(StatusCode::BAD_REQUEST) && (reasons(error).any(|reason| reason == "resourceNotReady") || is_peering())
-}
 
 pub(super) async fn operation(client: &Client, project: String, location: Location, name: &str) -> Result<Result<model::Operation, Error>, ProviderError> {
     Ok(match location {
@@ -284,14 +292,6 @@ pub async fn identified<N: Native>(project: &Project, path: Path<'_>) -> Result<
 
 pub fn marks(owner: Uuid) -> [(String, String); 1] { [(Owner::KEY.to_owned(), owner.to_string())] }
 
-pub fn described(description: Option<&str>) -> Option<Owner> { description?.parse().ok().map(Owner::Request) }
-
-pub fn zone_of<'place>(project: &'place Project, location: &'place resource::Location) -> Result<&'place str, ProviderError> {
-    location.zone.as_deref().or(project.location.zone.as_deref()).ok_or_else(|| PROVIDER.refuse(&project.id, "the resource needs a zone"))
-}
-
-pub fn region_of<'place>(project: &'place Project, location: &'place resource::Location) -> Result<&'place str, ProviderError> {
-    location.region.as_deref().or(project.location.region.as_deref()).ok_or_else(|| PROVIDER.refuse(&project.id, "the resource needs a region"))
-}
+fn described(description: Option<&str>) -> Option<Owner> { description?.parse().ok().map(Owner::Request) }
 
 pub fn last(link: Option<&str>) -> Option<String> { link?.rsplit('/').next().filter(|name| !name.is_empty()).map(str::to_owned) }

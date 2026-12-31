@@ -5,7 +5,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::publication::{Admission, Contract, ContractId, Holding, Issued, Publication, Use};
+use super::publication::{Admission, Contract, ContractId, Holding, Issued, Permit, Publication, Use};
 use super::{Borrowing, Exchange, Participant};
 use crate::errors::StateFailure;
 use crate::records::Fingerprint;
@@ -59,27 +59,23 @@ pub struct Connection<E: Exchange> {
 
 #[derive(Debug, Clone)]
 pub struct Reading<E: Exchange> {
-    pub(super) participant: Participant<E>,
-    pub(super) own: Result<Arc<Publication<E>>, Absence>,
-    pub(super) others: BTreeMap<E::Environment, Result<Arc<Publication<E>>, Absence>>,
+    pub mut(in crate::exchange) participant: Participant<E>,
+    pub(super) publications: BTreeMap<E::Environment, Result<Arc<Publication<E>>, Absence>>,
     pub(super) at: Timestamp,
 }
 
 impl<E: Exchange> Reading<E> {
     pub fn hosts(&self, of: &E::Environment) -> Result<&BTreeMap<E::Target, E::Host>, Absence> { self.publication(of).map(|publication| &publication.hosts) }
 
-    pub(super) fn publication(&self, of: &E::Environment) -> Result<&Publication<E>, Absence> {
-        let answer = self.others.get(of).or_else(|| (*of == self.participant.environment).then_some(&self.own)).ok_or(Absence::Ungranted)?;
-        answer.as_deref().map_err(Absence::clone)
-    }
+    pub(super) fn publication(&self, of: &E::Environment) -> Result<&Publication<E>, Absence> { self.publications.get(of).ok_or(Absence::Ungranted)?.as_deref().map_err(Absence::clone) }
 
-    fn published(&self) -> Option<&Publication<E>> { self.own.as_deref().ok() }
+    fn published(&self) -> Option<&Publication<E>> { self.publication(&self.participant.environment).ok() }
 
     // --- [PRODUCER]
 
     pub fn supplies(&self, object: &E::Address) -> impl Iterator<Item = (Uuid, &E::Supply)> {
         let contracts = self.published().into_iter().flat_map(|own| own.contracts.values()).filter(move |contract| contract.object == *object);
-        contracts.flat_map(|contract| contract.consumers.values()).filter_map(Admission::issued).map(|issued| (issued.generation, &issued.supply))
+        contracts.flat_map(|contract| contract.consumers.values()).filter_map(|admission| admission.issued.as_ref()).map(|issued| (issued.generation, &issued.supply))
     }
 
     pub(super) fn identity(&self, object: &E::Address, known: &BTreeSet<Uuid>) -> Option<Uuid> {
@@ -87,7 +83,7 @@ impl<E: Exchange> Reading<E> {
     }
 
     pub(super) fn has_withdrawn(&self, generation: Uuid) -> bool {
-        match &self.own {
+        match self.publication(&self.participant.environment) {
             Ok(own) => own.issued().all(|issued| issued.generation != generation),
             Err(absence) => !matches!(absence, Absence::Unread(_)),
         }
@@ -100,11 +96,11 @@ impl<E: Exchange> Reading<E> {
         Ok(offered.map(move |(&revision, contract)| (ContractId { producer: producer.clone(), revision }, &contract.terms)))
     }
 
-    pub fn contracts(&self) -> impl Iterator<Item = (ContractId<E::Environment>, &Contract<E>, &Admission<E>)> {
-        self.others.iter().filter_map(|(producer, answer)| Some((producer, answer.as_deref().ok()?))).flat_map(move |(producer, publication)| {
+    pub fn contracts(&self) -> impl Iterator<Item = (ContractId<E::Environment>, &Contract<E>, Permit)> {
+        self.publications.iter().filter_map(|(producer, answer)| Some((producer, answer.as_deref().ok()?))).flat_map(move |(producer, publication)| {
             publication.contracts.iter().filter_map(move |(&revision, contract)| {
                 let admission = contract.consumers.get(&self.participant.environment)?;
-                Some((ContractId { producer: producer.clone(), revision }, contract, admission))
+                Some((ContractId { producer: producer.clone(), revision }, contract, admission.permit))
             })
         })
     }
@@ -128,12 +124,12 @@ impl<E: Exchange> Reading<E> {
             next.map_or(otherwise, |(&revision, _)| Absence::Superseded { revision })
         };
         let issued = match contract.consumers.get(consumer) {
-            Some(Admission::Offered(Some(issued))) => Ok(issued),
-            Some(Admission::Offered(None)) if publication.readers.is_some() && self.participant.readers.is_none() => Err(Absence::Unsealed),
-            Some(Admission::Offered(None)) => Err(Absence::Unissued),
-            Some(Admission::Withdrawn(issued)) => holding.is_taken().then_some(issued).ok_or_else(|| superseded(Absence::Withdrawn)),
-            Some(Admission::Revoked) => Err(Absence::Revoked),
-            None => Err(superseded(Absence::Ungranted)),
+            Some(Admission { permit: Permit::Revoked, .. }) => Err(Absence::Revoked),
+            Some(Admission { permit: Permit::Offered, issued: Some(issued) }) => Ok(issued),
+            Some(Admission { permit: Permit::Offered, issued: None }) if publication.readers.is_some() && self.participant.readers.is_none() => Err(Absence::Unsealed),
+            Some(Admission { permit: Permit::Offered, issued: None }) => Err(Absence::Unissued),
+            Some(Admission { permit: Permit::Withdrawn, issued: Some(issued) }) => holding.is_taken().then_some(issued).ok_or_else(|| superseded(Absence::Withdrawn)),
+            Some(Admission { permit: Permit::Withdrawn, issued: None }) | None => Err(superseded(Absence::Ungranted)),
         };
         issued.map(|issued| (contract, issued))
     }
@@ -144,6 +140,18 @@ impl<E: Exchange> Reading<E> {
     }
 
     // --- [ANNOUNCEMENTS]
+
+    pub async fn supply(&self, program: &E::Address, contract: &ContractId<E::Environment>) -> Result<Connection<E>, Absence> {
+        let holding = self.holding(program, contract).ok_or(Absence::Unannounced)?;
+        let publications = BTreeMap::from([(contract.producer.clone(), self.participant.answer(&contract.producer).await)]);
+        let current = Self { publications, ..self.clone() };
+        let (contract, issued) = match current.admitted(contract, holding) {
+            Ok((contract, issued)) if holding.includes(issued.generation) => (contract, issued),
+            Ok(_) | Err(Absence::Unread(_)) => self.admitted(contract, holding)?,
+            Err(absence) => return Err(absence),
+        };
+        self.connect(contract, issued)
+    }
 
     pub(super) fn taking(&self, borrowing: &Borrowing<E>) -> BTreeMap<(E::Address, ContractId<E::Environment>), Use<E>> {
         let taking = borrowing.owned().map(|(key @ (program, contract), used)| {
@@ -165,20 +173,3 @@ impl<E: Exchange> Reading<E> {
     }
 }
 
-#[derive(Debug, Clone, derive_more::Deref)]
-pub struct Announcement<E: Exchange>(pub(super) Reading<E>);
-
-impl<E: Exchange> Announcement<E> {
-    pub async fn supply(&self, program: &E::Address, contract: &ContractId<E::Environment>) -> Result<Connection<E>, Absence> {
-        let Self(announced) = self;
-        let holding = announced.holding(program, contract).ok_or(Absence::Unannounced)?;
-        let others = announced.participant.answers(BTreeSet::from([contract.producer.clone()])).await;
-        let current = Reading { others, ..announced.clone() };
-        let (contract, issued) = match current.admitted(contract, holding) {
-            Ok((contract, issued)) if holding.includes(issued.generation) => (contract, issued),
-            Ok(_) | Err(Absence::Unread(_)) => announced.admitted(contract, holding)?,
-            Err(absence) => return Err(absence),
-        };
-        announced.connect(contract, issued)
-    }
-}

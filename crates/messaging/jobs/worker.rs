@@ -1,4 +1,4 @@
-use core::{convert::identity, mem::DropGuard, num::NonZero, pin::pin};
+use core::{any::Any, convert::identity, mem::DropGuard, num::NonZero, pin::pin};
 use std::error::Report;
 use std::sync::{Arc, Weak, nonpoison::Mutex};
 
@@ -13,10 +13,10 @@ use uuid::Uuid;
 
 use self::delivery::Delivery;
 use self::state_machine::WorkerState;
-use crate::errors::{Failure, JobsError, Pause};
+use crate::errors::JobsError;
 use crate::job::{CancellationReason, IntoOutcome, Lease, Outcome};
-use crate::operation::{Action, Answer};
-use crate::store::{DeliveryChange, LeaseRequest, LeaseStatus, Leased, ScheduleState, StepRecord, StepRequest, WorkerActivity};
+use crate::operation::{Action, Answer, Failure};
+use crate::store::{DeliveryChange, LeaseRequest, LeaseStatus, Leased, ScheduleState, StepRequest, WorkerActivity};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -37,7 +37,7 @@ enum Input {
     ShutdownRequested,
     Abandoned,
     Called { delivery: Uuid, call: Call },
-    Recorded { delivery: Uuid, request: u32, record: Result<StepRecord, JobsError> },
+    Recorded { delivery: Uuid, request: u32, record: Result<Answer, JobsError> },
     Leased(Result<Leased, JobsError>),
     Updated { changes: Vec<(Lease, DeliveryChange)>, result: Result<Vec<LeaseStatus>, JobsError> },
     Scheduled { schedule: usize, result: Result<ScheduleState, JobsError> },
@@ -45,35 +45,34 @@ enum Input {
 
 #[derive(Debug)]
 enum Call {
-    Ask { request: u32, action: Action, reply: Reply<Answer> },
+    Ask { request: u32, action: Action, reply: Reply },
     End { request: u32, failure: Option<Failure> },
-    Complete { outcome: Outcome, reply: Reply<()> },
-    Abandon,
+    Complete(Outcome, Reply),
+    Leave,
 }
 
-type Reply<T> = oneshot::Sender<Result<T, Pause>>;
+type Reply = oneshot::Sender<Result<Answer, JobsError>>;
 
 #[derive(Debug)]
 enum Command {
     Ready,
-    Answer(Reply<Answer>, Result<Answer, Pause>),
-    Completed(Reply<()>, Result<(), Pause>),
+    Answer(Reply, Result<Answer, JobsError>),
     Record { request: u32, step: StepRequest },
     Lease(Arc<LeaseRequest>),
     Update(Vec<(Lease, DeliveryChange)>),
     EnqueueScheduled { schedule: usize, name: String, due: Option<Timestamp> },
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Revocation {
+    pub(crate) is_final: bool,
     pub(crate) reason: CancellationReason,
-    pub(crate) until: Instant,
 }
 
 impl Revocation {
-    async fn first(mut latest: watch::Receiver<Option<Self>>) -> Self {
-        let first = latest.wait_for(Option::is_some).await.ok().and_then(|latest| *latest);
-        first.unwrap_or_else(|| Self { reason: CancellationReason::Lost, until: Instant::now() })
+    async fn reached(mut latest: watch::Receiver<Option<Self>>, is_awaited: impl Fn(Self) -> bool) -> CancellationReason {
+        let told = latest.wait_for(|told| told.is_some_and(&is_awaited)).await.ok().and_then(|told| *told);
+        told.map_or(CancellationReason::Lost, |revocation| revocation.reason)
     }
 }
 
@@ -94,8 +93,8 @@ pub(crate) struct Link {
     inputs: UnboundedSender<Input>,
     stopping: CancellationToken,
     stopped: Shared<BoxFuture<'static, Result<(), JobsError>>>,
-    #[cfg(feature = "postgres")]
-    pub(crate) postgres: Option<crate::Postgres>,
+    #[cfg_attr(not(feature = "postgres"), expect(dead_code, reason = "Only a transaction asks for the store of its delivery"))]
+    pub(crate) store: Arc<dyn Any + Send + Sync>,
 }
 
 impl Link {
@@ -110,7 +109,6 @@ impl Worker {
     pub async fn poll(&self, slots: u16) -> Result<Option<Delivery<'static>>, JobsError> {
         let mut readiness = self.readiness.lock().await;
         let _polling = DropGuard::new(&self.slots, |offered| _ = offered.send_replace(None));
-        self.state.upgrade().into_iter().for_each(|state| state.lock().offer(slots));
         self.slots.send_replace(Some(slots));
         while readiness.recv().await.is_some() {
             let Some(state) = self.state.upgrade() else { break };
@@ -169,6 +167,9 @@ impl Drop for Worker {
 
 async fn handle<R: IntoOutcome>(delivery: Delivery<'_>, process: &impl AsyncFn(Delivery<'_>) -> R) -> impl Future<Output = ()> {
     let lease = delivery.envelope().lease;
-    let settlement = delivery.run(process).await;
-    settlement.map(move |settled| settled.map_or_else(|error| tracing::error!(job = %lease.id, delivery = %lease.delivery, error = %Report::new(&error), "Job outcome was not recorded"), drop))
+    let settling = delivery.run(process).await;
+    settling.map(move |settled| match settled {
+        Ok(()) | Err(JobsError::Revoked { reason: CancellationReason::Timeout | CancellationReason::Expired | CancellationReason::Shutdown | CancellationReason::Suspended, .. }) => {}
+        Err(error) => tracing::error!(job = %lease.id, delivery = %lease.delivery, error = %Report::new(&error), "Job outcome was not recorded"),
+    })
 }

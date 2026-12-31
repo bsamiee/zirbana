@@ -1,15 +1,18 @@
-use core::{mem::discriminant, time::Duration};
+use core::{mem::discriminant, num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use futures::{StreamExt, future::join_all, stream::FuturesUnordered};
+use futures::future::join_all;
 use ipnet::IpNet;
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::{Deadline, Observation, ProviderError, Refusal};
+use zirbana_provisioning::supplier::Origin;
+use zirbana_reachability::rules::overlap;
 
-use crate::resources::{Occupant, Resource, overlap};
-use crate::topology::{Declaration, Declared, Goal, NetworkSpec, Observed, Part, ResourceKey, Source, SubnetSpec, Topology};
+use crate::parts::{Declaration, traverse};
+use crate::resources::{Occupant, Resource};
+use crate::topology::{Declared, Goal, NetworkSpec, Observed, Part, ResourceKey, SubnetSpec, Topology};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -32,7 +35,7 @@ impl Topology {
         let declared = self.succeeding(previous);
         let claims = declared.keys().iter().filter_map(|key| declared.claim(key)).collect_vec();
         let is_undeclared = |key: &ResourceKey| key.part != Part::Ingress && previous.claim(key).is_none_or(|claim| !claims.contains(&claim));
-        let undeclared = previous.keys().into_iter().filter(is_undeclared).flat_map(|key| key.removal_keys()).filter(is_undeclared).collect::<BTreeSet<_>>();
+        let undeclared = previous.keys().into_iter().filter(is_undeclared).flat_map(|key| key.with_enclosed(Goal::Absent)).filter(is_undeclared).collect::<BTreeSet<_>>();
         let mut obsolete = previous.observe(undeclared.iter().cloned()).await?;
         let removable = previous.due(Goal::Absent, undeclared, &obsolete)?.into_iter().map(|(key, _)| key).collect::<BTreeSet<_>>();
         let is_kept =
@@ -65,15 +68,24 @@ impl Topology {
             (at(Goal::Absent)(key), users.map(at(Goal::Absent)).chain(earlier_changes.iter().map(at(Goal::Declared))).collect())
         });
         let targets = ordered.chain(withdrawn).collect::<BTreeMap<_, BTreeSet<_>>>();
-        declared.converge(earlier, targets, observed, deadline).await?;
+        let of = |goal: Goal| if goal == Goal::Declared { &declared } else { earlier };
+        let settle = async |Target { goal, key }: Target, known: Observed| {
+            let topology = of(goal);
+            let observed = if goal == Goal::Declared { known } else { topology.observe([key.clone()]).await? };
+            let settled = topology.reconcile_part(&key, goal, &observed, deadline.left()).await?;
+            Ok::<_, ProviderError>(settled.map(|found| (key, found)))
+        };
+        let (_, waiting) = traverse(targets, observed, NonZero::<usize>::MAX, settle).await?;
+        let stuck = waiting.and_then(|Target { goal, key }| Some(of(goal).supplier(&key.network)?.provider().refuse(key, Refusal::State("its change waits for itself"))));
+        stuck.map_or(Ok(()), Err)?;
         declared.observe(declared.keys()).await
     }
 
     // --- [CHANGES]
 
-    fn claim(&self, key: &ResourceKey) -> Option<(usize, &Source, Uuid)> {
-        let Declaration { source, owner, .. } = self.declaration(key)?;
-        Some((Arc::as_ptr(&self.networks.get(&key.network)?.account).addr(), source, owner))
+    fn claim(&self, key: &ResourceKey) -> Option<(usize, &Origin, Uuid)> {
+        let Declaration { origin, owner, .. } = self.declaration(key, Observed::NOTHING)?;
+        Some((Arc::as_ptr(&self.networks.get(&key.network)?.account).addr(), origin, owner))
     }
 
     fn succeeding(&self, earlier: &Self) -> Self {
@@ -86,7 +98,7 @@ impl Topology {
                 (*prefix, SubnetSpec { routes: removals.chain(subnet.routes.clone()).collect(), ..subnet.clone() })
             });
             let spec = NetworkSpec { subnets: subnets.collect(), ..network.spec.clone() };
-            (name.clone(), Declared::new(Arc::clone(&network.account), network.capabilities, spec, former.spec.ingress.is_some()))
+            (name.clone(), Declared { account: Arc::clone(&network.account), capabilities: network.capabilities, spec, closes: former.spec.ingress.is_some(), .. })
         });
         Self::resolved(networks, self.machines.clone())
     }
@@ -110,47 +122,12 @@ impl Topology {
             let (occupants, refusal) = match &observation.observed {
                 Resource::Network(_) => (account.contents(id).await?, Refusal::Foreign),
                 Resource::Subnet(subnet) if obstacles.contains(key) => (account.occupants(&subnet.network, id).await?, Refusal::State("a new subnet takes over its range, so it has to leave first")),
-                _ => return Ok(()),
+                Resource::Subnet(_) | Resource::Firewall(_) | Resource::NatGateway(_) | Resource::Peering(_) | Resource::IpForwarding(_) | Resource::RouteTable(_) => return Ok(()),
             };
             let staying = occupants.iter().filter(|occupant| !is_leaving(occupant)).join(", ");
             staying.is_empty().ok_or_else(|| account.provider().refuse(format_args!("{staying} inside {key}"), refusal))
         });
         join_all(emptied).await.into_iter().collect()
-    }
-
-    // --- [EXECUTION]
-
-    async fn converge(&self, earlier: &Self, mut targets: BTreeMap<Target, BTreeSet<Target>>, mut known: Observed, deadline: Deadline) -> Result<(), ProviderError> {
-        let (mut running, mut failure) = (FuturesUnordered::new(), None);
-        loop {
-            let ready = targets.extract_if(.., |_, needed| needed.is_empty()).map(|(target, _)| target);
-            running.extend(ready.map(|target| self.bring(earlier, target, known.clone(), deadline)));
-            match running.next().await {
-                Some((target, Ok(settled))) => {
-                    known.extend(settled.0);
-                    targets.values_mut().for_each(|needed| needed.retain(|other| *other != target));
-                }
-                Some((_, Err(error))) => failure = failure.or(Some(error)),
-                None => break,
-            }
-        }
-        let waiting = || {
-            let Target { goal, key } = targets.keys().next()?;
-            let topology = if *goal == Goal::Declared { self } else { earlier };
-            Some(topology.supplier(&key.network)?.provider().refuse(key, Refusal::State("its change waits for itself")))
-        };
-        failure.or_else(waiting).map_or(Ok(()), Err)
-    }
-
-    async fn bring(&self, earlier: &Self, target: Target, known: Observed, deadline: Deadline) -> (Target, Result<Observed, ProviderError>) {
-        let Target { goal, key } = &target;
-        let settling = async {
-            let (topology, observed) = if *goal == Goal::Declared { (self, known) } else { (earlier, earlier.observe([key.clone()]).await?) };
-            let Some(part) = topology.planned(key, *goal, &observed) else { return Ok(Observed::default()) };
-            part.settle(deadline.left()).await
-        };
-        let settled = settling.await;
-        (target, settled)
     }
 }
 

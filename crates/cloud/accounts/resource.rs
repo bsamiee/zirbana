@@ -195,6 +195,12 @@ pub trait Resource: Debug + Send + Serialize + Sync + Sized + 'static {
 
     fn native_account(&self) -> Option<&str> { None }
 
+    fn name<'input>(_: &Self::Request<'input>) -> Option<&'input str> { None }
+
+    fn review(_: &Self::Request<'_>, _: Provider, _: Self::Capabilities) -> Result<(), ProviderError> { Ok(()) }
+
+    fn completion<'input>(_: &Self::Request<'input>) -> Option<Self::Change<'input>> { None }
+
     fn compare(_: &Observation<Self>, _: &Self::Change<'_>, _: Self::Capabilities) -> Comparison { Comparison::default() }
 
     fn removal(found: &Observation<Self>) -> SyncStatus {
@@ -231,9 +237,9 @@ impl Lookup<'_> {
 #[serde(default)]
 pub struct Location {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub region: Option<String>,
+    pub region: Option<String> = None,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub zone: Option<String>,
+    pub zone: Option<String> = None,
 }
 
 impl Location {

@@ -1,8 +1,7 @@
-#![feature(default_field_values)]
+#![feature(array_try_map, default_field_values)]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod acme;
-mod authority;
 mod certificate;
 mod host;

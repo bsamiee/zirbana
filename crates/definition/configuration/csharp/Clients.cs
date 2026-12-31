@@ -110,7 +110,7 @@ internal sealed class ApiRequest(HttpClient http, ApiContracts contracts, HttpMe
 
     // --- [PARAMETERS]
 
-    internal ApiRequest Path<T>(string name, T value, ApiStyle style = ApiStyle.Delimited, [CallerArgumentExpression(nameof(value))] string? argument = null)
+    internal ApiRequest Path<T>(string name, T value, ApiStyle style, [CallerArgumentExpression(nameof(value))] string? argument = null)
     {
         (string placeholder, string text) = ($"{{{name}}}", contracts.Text(value, style, Uri.EscapeDataString) ?? "");
         path = string.Join('/', path.Split('/').Select(segment => segment.Replace(placeholder, text, StringComparison.Ordinal) switch
@@ -121,7 +121,7 @@ internal sealed class ApiRequest(HttpClient http, ApiContracts contracts, HttpMe
         return this;
     }
 
-    internal ApiRequest Query<T>(string name, T value, ApiStyle style = ApiStyle.Exploded)
+    internal ApiRequest Query<T>(string name, T value, ApiStyle style)
     {
         query.AddRange(style switch
         {
@@ -132,13 +132,13 @@ internal sealed class ApiRequest(HttpClient http, ApiContracts contracts, HttpMe
         return this;
     }
 
-    internal ApiRequest Header<T>(string name, T value, ApiStyle style = ApiStyle.Delimited, [CallerArgumentExpression(nameof(value))] string? argument = null)
+    internal ApiRequest Header<T>(string name, T value, ApiStyle style, [CallerArgumentExpression(nameof(value))] string? argument = null)
     {
         if (contracts.Text(value, style) is { } text) headers[name] = Line(text, argument);
         return this;
     }
 
-    internal ApiRequest Cookie<T>(string name, T value, ApiStyle style = ApiStyle.Delimited, [CallerArgumentExpression(nameof(value))] string? argument = null)
+    internal ApiRequest Cookie<T>(string name, T value, ApiStyle style, [CallerArgumentExpression(nameof(value))] string? argument = null)
     {
         string? written = style is ApiStyle.Verbatim ? contracts.Text(value, style) : contracts.Text(value, style, Uri.EscapeDataString);
         if (written is not { } text) return this;
@@ -156,13 +156,7 @@ internal sealed class ApiRequest(HttpClient http, ApiContracts contracts, HttpMe
     internal ApiRequest Json<T>(T value, string mediaType, bool isOmitted = false) =>
         isOmitted ? this : Hold(new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(value, contracts.Of<T>())), mediaType);
 
-    internal ApiRequest Text(string? value, string mediaType)
-    {
-        MediaTypeHeaderValue type = MediaTypeHeaderValue.Parse(mediaType);
-        type.CharSet ??= Encoding.UTF8.WebName;
-        content = value is null ? null : new StringContent(value, Encoding.GetEncoding(type.CharSet.Trim('"')), type);
-        return this;
-    }
+    internal ApiRequest Text(string? value, string mediaType) => value is null ? this : Hold(new ByteArrayContent(Encoding.UTF8.GetBytes(value)), mediaType);
 
     internal ApiRequest Bytes(Stream? value, string mediaType) => value is null ? this : Hold(new StreamContent(value), mediaType);
 
@@ -172,15 +166,9 @@ internal sealed class ApiRequest(HttpClient http, ApiContracts contracts, HttpMe
         return this;
     }
 
-    internal ApiRequest Field<T>(string name, T value, ApiStyle style = ApiStyle.Delimited)
+    internal ApiRequest Fields<T>(string name, IEnumerable<T>? values, ApiStyle style)
     {
-        if (contracts.Text(value, style) is { } text) Form().fields!.Add(new(name, text));
-        return this;
-    }
-
-    internal ApiRequest Fields<T>(string name, IReadOnlyList<T>? values, ApiStyle style = ApiStyle.Delimited)
-    {
-        foreach (T value in values ?? []) Field(name, value, style);
+        foreach (string text in (values ?? []).Select(value => contracts.Text(value, style)).OfType<string>()) Form().fields!.Add(new(name, text));
         return this;
     }
 
@@ -190,23 +178,23 @@ internal sealed class ApiRequest(HttpClient http, ApiContracts contracts, HttpMe
         return this;
     }
 
-    internal ApiRequest Part<T>(string name, T value, ApiStyle style = ApiStyle.Delimited, string? mediaType = null) => contracts.Text(value, style) is { } text
-        ? Attach(new ByteArrayContent(Encoding.UTF8.GetBytes(text)), $"form-data; name=\"{Quoted(name)}\"", mediaType ?? (style is ApiStyle.Json ? "application/json" : null))
-        : this;
-
-    internal ApiRequest Parts<T>(string name, IReadOnlyList<T>? values, ApiStyle style = ApiStyle.Delimited, string? mediaType = null)
+    internal ApiRequest Parts<T>(string name, IEnumerable<T>? values, ApiStyle style, string? mediaType = null)
     {
-        foreach (T value in values ?? []) Part(name, value, style, mediaType);
+        foreach (string text in (values ?? []).Select(value => contracts.Text(value, style)).OfType<string>())
+        {
+            Attach(new ByteArrayContent(Encoding.UTF8.GetBytes(text)), $"form-data; name=\"{Quoted(name)}\"", mediaType);
+        }
+
         return this;
     }
 
-    internal ApiRequest File(string name, FilePart? file, string? mediaType = null) => file is null
-        ? this
-        : Attach(new StreamContent(file.Content), $"form-data; name=\"{Quoted(name)}\"; filename=\"{Quoted(file.FileName ?? name)}\"", file.ContentType ?? mediaType ?? "application/octet-stream");
-
-    internal ApiRequest Files(string name, IReadOnlyList<FilePart>? files, string? mediaType = null)
+    internal ApiRequest Files(string name, IEnumerable<FilePart?>? files, string? mediaType = null)
     {
-        foreach (FilePart file in files ?? []) File(name, file, mediaType);
+        foreach (FilePart file in (files ?? []).OfType<FilePart>())
+        {
+            Attach(new StreamContent(file.Content), $"form-data; name=\"{Quoted(name)}\"; filename=\"{Quoted(file.FileName ?? name)}\"", file.ContentType ?? mediaType ?? "application/octet-stream");
+        }
+
         return this;
     }
 
@@ -217,12 +205,11 @@ internal sealed class ApiRequest(HttpClient http, ApiContracts contracts, HttpMe
         return this;
     }
 
-    private ApiRequest Attach(HttpContent part, string disposition, string? mediaType)
+    private void Attach(HttpContent part, string disposition, string? mediaType)
     {
         part.Headers.TryAddWithoutValidation("Content-Disposition", disposition);
         if (mediaType is not null) part.Headers.ContentType = MediaTypeHeaderValue.Parse(mediaType);
         Multipart().parts!.Add(part);
-        return this;
     }
 
     private static string Quoted(string text) => text.Replace("\"", "%22", StringComparison.Ordinal).Replace("\r", "%0D", StringComparison.Ordinal).Replace("\n", "%0A", StringComparison.Ordinal);

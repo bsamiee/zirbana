@@ -1,31 +1,33 @@
 use core::fmt::{self, Display, Formatter};
+use core::mem::take;
 use core::net::IpAddr;
 use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use futures::future::OptionFuture;
 use itertools::Itertools;
 use jiff::Timestamp;
-use nonempty_collections::nev;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
+use zirbana::filesystem::Server;
 use zirbana::machine::Machine;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind};
 use zirbana_accounts::ObjectReference;
+use zirbana_backup::ArchiveId;
 use zirbana_monitoring::contact::Contact;
-use zirbana_provisioning::record::{Record, Request, Waiting};
-use zirbana_volumes::mounts::Source;
-use zirbana_volumes::{Export, Transport};
+use zirbana_provisioning::errors::StepError;
+use zirbana_provisioning::record::{Request, Waiting};
 
 use crate::DeploymentError;
+use crate::errors::both;
+use crate::observation::Contacts;
 use crate::operator::Operator;
+use crate::releases::machines::MachineRequest;
 use crate::state::Snapshot;
 use crate::state::availability::{Availability, AwaitedSource, Confirmation, Fenced, HostUpdate};
 use crate::state::work::continuity::Data;
-use crate::state::work::filesystems::{FilesystemMount, FilesystemServer};
+use crate::state::work::filesystems::FilesystemMount;
 use crate::state::work::lifecycle::{MachineChange, MachineLoss, MachineOperation, MachineStage};
 use crate::state::work::routes::{Withdrawal, WithdrawalCause};
 use crate::state::work::steps::StepKind;
@@ -85,19 +87,15 @@ pub struct MountStatus {
 impl MountStatus {
     fn of(state: &Snapshot, address: &Address, on: &Name) -> Option<Self> {
         let StepKind::Mount(name, machine) = StepKind::of(address)? else { return None };
-        let id = Id::<{ Kind::SharedFilesystem }>::try_from(name.clone()).ok()?;
+        let id = Id::<{ Kind::SharedFilesystem }>::from(name.clone());
         let (filesystem, mounted) = (Address::from(&id), state.outputs::<FilesystemMount>(address).filter(|_| machine == on)?);
         let server = match &state.work_of::<FilesystemMount>(address)?.server {
-            FilesystemServer::Machine(server) => server.to_string(),
-            FilesystemServer::External(location) => location.to_string(),
-            FilesystemServer::Supplier => mounted.target.as_ref().unwrap_or(&filesystem).to_string(),
+            Server::External(location) => location.to_string(),
+            Server::Machine(_) | Server::Supplier => mounted.target.as_ref().unwrap_or(&filesystem).to_string(),
         };
-        let encryption = match &mounted.mount.source {
-            Source::Nfs(Export { transport: Transport::Plain { network }, .. }) => network.to_string(),
-            Source::Nfs(_) | Source::Device(_) => "encrypted with TLS".to_owned(),
-        };
+        let export = mounted.mount.source.try_as_nfs_ref()?;
         let is_mounted = state.is_mounted(&id, on);
-        Some(Self { filesystem, server, address: mounted.address, encryption, is_mounted })
+        Some(Self { filesystem, server, address: export.address(), encryption: export.transport.to_string(), is_mounted })
     }
 }
 
@@ -136,48 +134,9 @@ pub struct NextServer {
 impl NextServer {
     fn of(stage: &MachineStage, present: Option<&ObjectReference>) -> Option<Self> {
         match stage {
-            MachineStage::Ordering { .. } => Some(Self { id: None }),
+            MachineStage::Ordering => Some(Self { id: None }),
             MachineStage::Dismissing { .. } => None,
-            stage => stage.properties().successor.filter(|successor| present != Some(&successor.object)).map(|successor| Self { id: Some(successor.object.identity.id.clone()) }),
-        }
-    }
-}
-
-struct Observations {
-    state: Snapshot,
-    contacts: BTreeMap<Id<{ Kind::Machine }>, Contact<Id<{ Kind::Machine }>, Id<{ Kind::Machine }>>>,
-    controllers: Option<super::Status>,
-}
-
-impl Observations {
-    async fn read(operator: &Operator<'_>) -> Result<Self, DeploymentError> {
-        let (state, controllers) = (operator.state().await?, operator.shared_controllers().await?);
-        let contacts = OptionFuture::from(controllers.as_ref().map(|_| operator.contacts())).await.transpose()?;
-        Ok(Self { state, contacts: contacts.map_or_default(|contacts| contacts.machines), controllers })
-    }
-
-    fn status(&self, machine: &Machine) -> MachineStatus {
-        let (state, address) = (&self.state, Address::from(&machine.id));
-        let (open, ordering) = (state.machine_operation(machine.id.name()), state.record(&address).and_then(Record::open));
-        let successor = open.and_then(|open| NextServer::of(open.stage?, state.object(&address)));
-        let condition = state.condition(machine.id.name()).cloned().unwrap_or_default();
-        let waiting = ordering.into_iter().chain(open.map(|open| open.request)).filter_map(Request::waiting).max_by_key(Waiting::requires_action);
-        let requires_action = waiting.as_ref().is_some_and(Waiting::requires_action);
-        let withdrawal = state.entrance(&machine.id).and_then(|entrance| entrance.withdrawal.as_ref());
-        let is_watched = self.controllers.as_ref().is_some_and(|controllers| !controllers.machines.is_empty());
-        MachineStatus {
-            availability: state.availability(machine),
-            stage: open.and_then(|open| open.stage).map(|stage| stage.stage().into()),
-            waiting,
-            requires_action,
-            successor,
-            fences: condition.fences,
-            awaiting: condition.awaiting.into_keys().collect(),
-            updated: condition.updated,
-            contact: self.contacts.get(&machine.id).filter(|contact| !matches!(contact, Contact::Reachable { .. })).cloned(),
-            entrance: withdrawal.map(|withdrawal| ClosedEntrance::new(withdrawal, is_watched)),
-            mounts: state.records.keys().filter_map(|address| MountStatus::of(state, address, machine.id.name())).collect(),
-            misses_controller: self.controllers.as_ref().is_some_and(|controllers| controllers.silent.contains_key(machine.id.name())),
+            stage => stage.successor().filter(|successor| present != Some(&successor.object)).map(|successor| Self { id: Some(successor.object.identity.id.clone()) }),
         }
     }
 }
@@ -231,7 +190,7 @@ pub struct SelectedArchive {
 pub enum SelectedSource {
     #[display("{taken}, archive {archive}")]
     Archive {
-        archive: Uuid,
+        archive: ArchiveId,
         #[schemars(with = "String")]
         taken: Timestamp,
     },
@@ -277,75 +236,83 @@ impl Display for Replacement {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Operator<'_> {
+    async fn machine_status(&self) -> Result<impl Fn(&Machine) -> MachineStatus, DeploymentError> {
+        let (state, Contacts { roster, machines: contacts, .. }) = self.run.bounded(async || Ok::<_, DeploymentError>((self.state().await?, self.contacts().await?))).await?;
+        Ok(move |machine: &Machine| {
+            let address = Address::from(&machine.id);
+            let (open, ordering) = (state.machine_operation(machine.id.name()), state.open(&address));
+            let successor = open.and_then(|open| NextServer::of(open.stage, state.object(&address)));
+            let condition = state.condition(machine.id.name()).clone();
+            let waiting = ordering.into_iter().chain(open.map(|open| open.request)).filter_map(Request::waiting).max_by_key(Waiting::requires_action);
+            let requires_action = waiting.as_ref().is_some_and(Waiting::requires_action);
+            let withdrawal = state.entrance(&machine.id).and_then(|entrance| entrance.withdrawal.as_ref());
+            MachineStatus {
+                availability: state.target(machine).availability,
+                stage: open.map(|open| open.stage.stage().into()),
+                waiting,
+                requires_action,
+                successor,
+                fences: condition.fences,
+                awaiting: condition.awaiting.into_keys().collect(),
+                updated: condition.updated,
+                contact: contacts.get(&machine.id).filter(|contact| !matches!(contact, Contact::Reachable { .. })).cloned(),
+                entrance: withdrawal.map(|withdrawal| ClosedEntrance::new(withdrawal, !roster.members.is_empty())),
+                mounts: state.records.keys().filter_map(|address| MountStatus::of(&state, address, machine.id.name())).collect(),
+                misses_controller: roster.silent(&state).any(|(silent, _)| *silent == machine.id),
+            }
+        })
+    }
+
     pub async fn machines(&self) -> Result<MachineReport, DeploymentError> {
-        let observed = Observations::read(self).await?;
-        Ok(MachineReport { environment: self.name().clone(), machines: self.environment.machines.iter().map(|machine| (machine.id.clone(), observed.status(machine))).collect() })
+        let status = self.machine_status().await?;
+        Ok(MachineReport { environment: self.name().clone(), machines: self.environment.machines.iter().map(|machine| (machine.id.clone(), status(machine))).collect() })
     }
 
     pub async fn drain_machine(&self, id: &Id<{ Kind::Machine }>, switches_off: bool) -> Result<(MachineReport, Option<DeploymentError>), DeploymentError> {
-        self.report_change(id, async |machine, patience| self.change_machine(machine, Some(MachineChange::Drain { off: switches_off }.into()), patience).await).await
+        self.report_change(id, MachineChange::Drain { off: switches_off }.into()).await
     }
 
     pub async fn fence_machine(&self, id: &Id<{ Kind::Machine }>, is_off: bool) -> Result<(MachineReport, Option<DeploymentError>), DeploymentError> {
         let confirmation = Confirmation::Operator { holder: self.host.claimant(format_args!("fence {id}")), is_off };
-        self.report_change(id, async |machine, patience| self.change_machine(machine, Some(MachineLoss { since: Timestamp::now(), confirmation, .. }.into()), patience).await).await
+        self.report_change(id, MachineLoss { since: Timestamp::now(), confirmation, .. }.into()).await
     }
 
     pub async fn readmit_machine(&self, id: &Id<{ Kind::Machine }>) -> Result<(MachineReport, Option<DeploymentError>), DeploymentError> {
-        let reason = format!("{} brought it back", self.host.claimant(format_args!("return {id}")));
-        self.report_change(id, async |machine, patience| self.return_machine(machine, &reason, patience).await).await
+        self.report_change(id, MachineRequest::Withdrawal(format!("{} brought it back", self.host.claimant(format_args!("return {id}"))))).await
     }
 
     pub async fn replace_server(&self, id: &Id<{ Kind::Machine }>, abandoned: BTreeSet<Address>, is_applied: bool) -> Result<(Replacement, Option<DeploymentError>), DeploymentError> {
         let (machine, state) = (self.require(id)?, self.state().await?);
         let requested = self.replacement(&state, machine, &abandoned).await?;
         let open = state.machine_operation(id.name()).map(|open| open.operation);
-        let is_planned = requested.as_ref().or(open).is_some_and(|operation| matches!(operation, MachineOperation::Change(MachineChange::Replacement)));
+        let is_planned = requested.as_ref().or(open).is_some_and(|operation| matches!(operation, MachineOperation::Change(MachineChange::Replacement { .. })));
         let selected = self.select_archives(&state, id, &abandoned).await?.map_or_default(|(_, archives)| archives);
         let archives = selected.into_iter().map(|(data, selected)| SelectedArchive { data, source: selected.source.into() }).collect();
         let is_only_entrance = state.is_only_entrance(id);
-        let (status, failure) = if is_applied {
-            self.observe_change(machine, async |machine, patience| self.change_machine(machine, requested, patience).await).await?
-        } else {
-            (Observations::read(self).await?.status(machine), None)
-        };
+        let (status, failure) = if is_applied { self.observe_change(machine, requested.map_or_default(MachineRequest::from)).await? } else { (self.machine_status().await?(machine), None) };
         Ok((Replacement { environment: self.name().clone(), machine: id.clone(), status, archives, abandoned, is_only_entrance, is_planned, applied: is_applied }, failure))
     }
 
-    async fn report_change(
-        &self,
-        id: &Id<{ Kind::Machine }>,
-        change: impl AsyncFnOnce(&Machine, Option<Duration>) -> Result<(), DeploymentError>,
-    ) -> Result<(MachineReport, Option<DeploymentError>), DeploymentError> {
-        let (status, failure) = self.observe_change(self.require(id)?, change).await?;
+    async fn report_change(&self, id: &Id<{ Kind::Machine }>, request: MachineRequest) -> Result<(MachineReport, Option<DeploymentError>), DeploymentError> {
+        let (status, failure) = self.observe_change(self.require(id)?, request).await?;
         Ok((MachineReport { environment: self.name().clone(), machines: BTreeMap::from([(id.clone(), status)]) }, failure))
     }
 
-    async fn observe_change(
-        &self,
-        machine: &Machine,
-        change: impl AsyncFnOnce(&Machine, Option<Duration>) -> Result<(), DeploymentError>,
-    ) -> Result<(MachineStatus, Option<DeploymentError>), DeploymentError> {
-        let is_active = |status: &super::ControllerStatus| matches!(status.report, super::ControllerReport::Reported { active: true, .. });
-        let controllers = self.shared_controllers().await?;
-        let is_operated = controllers.is_some_and(|controllers| controllers.machines.iter().any(|(controller, status)| is_active(status) && controller != machine.id.name()));
-        let failure = change(machine, is_operated.then_some(Duration::ZERO)).await.err();
-        let status = match Observations::read(self).await {
-            Ok(observed) => observed.status(machine),
-            Err(unread) => {
-                return Err(match failure {
-                    Some(failure) => nev![failure, unread].into(),
-                    None => unread,
-                });
-            }
+    async fn observe_change(&self, machine: &Machine, mut request: MachineRequest) -> Result<(MachineStatus, Option<DeploymentError>), DeploymentError> {
+        let Contacts { roster, .. } = self.run.bounded(async || self.contacts().await).await?;
+        let is_operated = roster.heartbeats().any(|(controller, _, at, _)| *controller != machine.id && roster.is_recent(at));
+        let changed = if is_operated { self.turn_machine(machine, &mut request, Duration::ZERO).await } else { self.change_machine(machine, take(&mut request)).await };
+        let status = match self.machine_status().await {
+            Ok(status) => status(machine),
+            Err(unread) => return both(changed, Err(unread)).map(|((), status)| (status, None)),
         };
-        let failure = failure.and_then(|failure| match (failure.is_awaited(), status.requires_action) {
-            (true, true) => Some(DeploymentError::Unresolved("the change of this machine")),
+        let is_behind = matches!(request, MachineRequest::Operation(_));
+        let failure = changed.err().and_then(|failure| match (failure.awaited().is_some(), status.requires_action) {
+            (true, true) => Some(DeploymentError::unresolved("the change of this machine")),
+            (true, false) if is_behind => Some(failure.during("begin another change of this machine, as the present one goes first")),
             (true, false) if is_operated || status.waiting.is_some() => None,
             (true | false, _) => Some(failure),
         });
         Ok((status, failure))
     }
-
-    async fn shared_controllers(&self) -> Result<Option<super::Status>, DeploymentError> { OptionFuture::from(self.document.state.as_ref().map(|_| self.controllers())).await.transpose() }
 }

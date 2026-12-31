@@ -3,8 +3,9 @@ use std::collections::BTreeSet;
 use std::error::Report;
 
 use futures::future::{self, BoxFuture, FutureExt, OptionFuture};
+use uuid::Uuid;
 
-use self::records::{Receipt, Role, aside_name};
+use self::records::{Role, aside_name};
 use crate::client::ProjectClient;
 use crate::containers::specification::ContainerSpec;
 use crate::containers::succession::Order;
@@ -28,9 +29,11 @@ pub struct Member {
     pub reasons: Vec<Difference> = Vec::new(),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum Handover {
+    #[display("complete the replacement")]
     Complete,
+    #[display("roll back the replacement")]
     RollBack,
 }
 
@@ -43,7 +46,7 @@ pub(super) enum Stage {
 
 #[derive(Debug)]
 pub(super) struct Replacement {
-    pub(super) id: String,
+    pub(super) id: Uuid,
     pub(super) stage: Stage,
     pub(super) successors: Vec<Record>,
     pub(super) predecessors: Vec<Record>,
@@ -52,7 +55,7 @@ pub(super) struct Replacement {
 impl Replacement {
     pub(super) fn records(&self) -> impl Iterator<Item = &Record> { self.successors.iter().chain(&self.predecessors) }
 
-    pub(super) fn name(&self) -> &str { self.records().next().map_or(&self.id, |record| &record.name) }
+    pub(super) fn name(&self) -> &str { self.records().next().map_or_default(|record| record.name.as_str()) }
 
     pub(super) fn conflict(&self, reason: ConflictReason) -> DockerError { Conflict { resource: Resource::Container(self.name().to_owned()), reason }.into() }
 
@@ -63,9 +66,18 @@ impl Replacement {
         }
     }
 
-    fn includes(&self, id: &str) -> bool {
+    fn includes(&self, container: &str) -> bool {
         let current = if self.successors.is_empty() { &self.predecessors } else { &self.successors };
-        current.iter().any(|record| record.id == id)
+        current.iter().any(|record| record.id == container || record.name == container)
+    }
+
+    fn handover(&self, asked: Option<Handover>) -> Result<Handover, DockerError> {
+        match (self.stage, asked) {
+            (Stage::Begun(begun), asked) if asked.is_none_or(|asked| asked == begun) => Ok(begun),
+            (Stage::Ready, None) => Ok(Handover::Complete),
+            (Stage::Ready | Stage::Kept, Some(asked)) => Ok(asked),
+            (Stage::Begun(_), _) | (Stage::Kept, None) => Err(self.conflict(ConflictReason::Replacement)),
+        }
     }
 }
 
@@ -79,40 +91,30 @@ impl ProjectClient {
         Ok(self.read_replacements().await?.iter().filter(|replacement| replacement.stage != Stage::Kept).map(|replacement| replacement.name().to_owned()).collect())
     }
 
-    pub async fn settle(&self, installed: &str, handover: Handover) -> Result<(), DockerError> { self.settle_each(|replacement| replacement.includes(installed), |_| Some(handover)).await.map(drop) }
+    pub async fn settle(&self, installed: &str, handover: Handover) -> Result<(), DockerError> { self.settle_each(|replacement| replacement.includes(installed), Some(handover)).await.map(drop) }
 
     pub async fn withdraw(&self, installed: &str) -> Result<(), DockerError> {
-        if self.settle_each(|replacement| replacement.includes(installed), |_| Some(Handover::RollBack)).await? {
-            return Ok(());
-        }
-        match self.container(installed).await? {
-            None => Ok(()),
-            Some(current) if current.id == installed && self.project.matches(current.labels()) => self.stop_and_remove(installed).await,
-            Some(foreign) => Err(outside(installed, foreign)),
-        }
+        let is_returned = self.settle_each(|replacement| replacement.includes(installed), Some(Handover::RollBack)).await?;
+        if is_returned { Ok(()) } else { self.remove_held(installed, |labels| self.project.matches(labels)).await }
     }
 
     pub async fn recover(&self, is_selected: impl Fn(&str) -> bool) -> Result<(), DockerError> {
         self.finished().await;
-        self.recover_each(|replacement| is_selected(replacement.name())).await
-    }
-
-    pub(super) async fn recover_each(&self, is_selected: impl Fn(&Replacement) -> bool) -> Result<(), DockerError> {
-        self.settle_each(|replacement| replacement.stage != Stage::Kept && is_selected(replacement), |_| None).await.map(drop)
+        self.settle_each(|replacement| replacement.stage != Stage::Kept && is_selected(replacement.name()), None).await.map(drop)
     }
 }
 
 // --- [SETTLEMENT]
 
 impl ProjectClient {
-    pub(super) async fn settle_each(&self, is_selected: impl Fn(&Replacement) -> bool, asked: impl Fn(&Replacement) -> Option<Handover>) -> Result<bool, DockerError> {
+    pub(super) async fn settle_each(&self, is_selected: impl Fn(&Replacement) -> bool, asked: Option<Handover>) -> Result<bool, DockerError> {
         self.abandoned().await;
         let selected = self.read_replacements().await?.into_iter().filter(is_selected);
-        let groups: (Vec<_>, Vec<_>) = selected.partition(|replacement| replacement.predecessors.is_empty());
-        let is_any = !(groups.0.is_empty() && groups.1.is_empty());
-        for group in <[_; 2]>::from(groups) {
+        let (arrivals, others): (Vec<_>, Vec<_>) = selected.partition(|replacement| replacement.predecessors.is_empty());
+        let is_any = !(arrivals.is_empty() && others.is_empty());
+        for group in [arrivals, others] {
             let settling = group.into_iter().map(|replacement| {
-                let (client, asked) = (self.clone(), asked(&replacement));
+                let client = self.clone();
                 self.finishing(Box::pin(async move { client.go_on(&replacement, asked).await }))
             });
             DockerError::gather(future::join_all(settling).await)?;
@@ -120,44 +122,55 @@ impl ProjectClient {
         Ok(is_any)
     }
 
-    fn settle_own<'own>(&'own self, transaction: &'own str, handover: Handover) -> BoxFuture<'own, Result<(), DockerError>> {
-        let settling = async move {
-            let Some(own) = self.read_replacements().await?.into_iter().find(|replacement| replacement.id == transaction) else { return Ok(()) };
-            let (client, stage, asked) = match own.stage {
-                Stage::Ready | Stage::Kept => (self.clone(), Stage::Begun(handover), None),
-                Stage::Begun(Handover::Complete) => (self.clone(), own.stage, None),
-                Stage::Begun(Handover::RollBack) => (self.unfenced(), own.stage, Some(handover)),
-            };
-            client.go_on(&Replacement { stage, ..own }, asked).await
-        };
-        settling.boxed()
-    }
-
     async fn go_on(&self, replacement: &Replacement, asked: Option<Handover>) -> Result<(), DockerError> {
-        let (handover, unready) = match (replacement.stage, asked) {
-            (Stage::Begun(begun), Some(asked)) if begun != asked => return Err(replacement.conflict(ConflictReason::Replacement)),
-            (Stage::Kept, None) => return Err(replacement.conflict(ConflictReason::Replacement)),
-            (Stage::Ready, None | Some(Handover::Complete)) => match self.unready_successor(replacement).await? {
-                None => (Handover::Complete, None),
-                unready => (Handover::RollBack, unready),
-            },
-            (Stage::Begun(handover), _) | (Stage::Ready | Stage::Kept, Some(handover)) => (handover, None),
+        let handover = replacement.handover(asked)?;
+        let unproven = match (replacement.stage, handover) {
+            (Stage::Ready, Handover::Complete) => replacement.successors.as_slice(),
+            (Stage::Ready, Handover::RollBack) | (Stage::Kept | Stage::Begun(_), _) => &[],
         };
-        let settled = match handover {
-            Handover::Complete => self.complete(replacement).boxed().await,
-            Handover::RollBack => self.roll_back(replacement).boxed().await,
-        };
-        match (settled, unready, asked) {
-            (Ok(()), Some(unready), None) => {
+        let Some(unready) = self.unready_among(unproven).await? else { return self.hand_over(replacement, handover).await };
+        let undone = self.hand_over(replacement, Handover::RollBack).await;
+        match asked {
+            Some(_) => Err(unready.beside(undone.err())),
+            None => {
                 tracing::warn!(error = %Report::new(&unready), "went back from an interrupted replacement that is no longer ready");
-                Ok(())
+                undone
             }
-            (settled, unready, _) => DockerError::all(unready.into_iter().chain(settled.err())),
         }
     }
 
-    async fn unready_successor(&self, replacement: &Replacement) -> Result<Option<DockerError>, DockerError> {
-        let checking = replacement.successors.iter().map(async |record| match self.container(&record.id).await? {
+    async fn conclude<T>(&self, transaction: Uuid, done: Result<T, DockerError>) -> Result<T, DockerError> {
+        let (client, asked) = if done.is_ok() { (self.clone(), Handover::Complete) } else { (self.unfenced(), Handover::RollBack) };
+        let settling = async {
+            match client.read_replacements().await?.into_iter().find(|replacement| replacement.id == transaction) {
+                None => Ok(()),
+                Some(own) if own.stage == Stage::Begun(Handover::Complete) => client.hand_over(&own, Handover::Complete).await,
+                Some(own) => client.hand_over(&own, own.handover(Some(asked))?).await,
+            }
+        };
+        match (done, settling.await) {
+            (Ok(done), settled) => settled.map(|()| done),
+            (Err(failure), settled) => Err(failure.beside(settled.err())),
+        }
+    }
+
+    fn hand_over<'run>(&'run self, replacement: &'run Replacement, handover: Handover) -> BoxFuture<'run, Result<(), DockerError>> {
+        match handover {
+            Handover::RollBack => self.roll_back(replacement).boxed(),
+            Handover::Complete => {
+                let retiring = async move {
+                    for former in replacement.predecessors.iter().rev() {
+                        self.retire(&former.id).await?;
+                    }
+                    Ok(())
+                };
+                retiring.boxed()
+            }
+        }
+    }
+
+    async fn unready_among(&self, successors: &[Record]) -> Result<Option<DockerError>, DockerError> {
+        let checking = successors.iter().map(async |record| match self.container(&record.id).await? {
             Some(Container { state: State::Created, .. }) => Ok(()),
             Some(successor) => self.wait_ready_as_recorded(&successor).await,
             None => Err(DockerError::missing(&record.name)),
@@ -172,39 +185,21 @@ impl ProjectClient {
 
 pub(super) fn outside(name: &str, holder: Container) -> DockerError { Conflict { resource: Resource::Container(name.to_owned()), reason: ConflictReason::Outside(Some(holder.id)) }.into() }
 
-// --- [COMPLETION]
-
-impl ProjectClient {
-    async fn complete(&self, Replacement { predecessors, .. }: &Replacement) -> Result<(), DockerError> {
-        for Record { id, .. } in predecessors.iter().rev() {
-            self.retire(id).await?;
-        }
-        Ok(())
-    }
-}
-
 // --- [ROLLBACK]
 
 impl ProjectClient {
     async fn roll_back(&self, Replacement { id: transaction, successors, predecessors, .. }: &Replacement) -> Result<(), DockerError> {
         let installed = successors.iter().filter(|record| record.role == Role::Installed);
-        self.rename_each(installed.map(|Record { id, position, name, .. }| (id, aside_name(&self.project, transaction, Role::Incoming, *position, name)))).await?;
+        self.rename_each(installed.map(|Record { id, position, name, .. }| (id, aside_name(&self.project, *transaction, Role::Incoming, *position, name)))).await?;
         DockerError::gather(future::join_all(predecessors.iter().map(|record| self.remove_original(record).boxed())).await)?;
-        for Record { id, .. } in predecessors {
-            let former = self.rejoined(id).await?;
-            OptionFuture::from(former.as_ref().map(|former| self.return_aliases(former))).await.unwrap_or(Ok(()))?;
-        }
-        let stopped_first = predecessors.iter().any(|record| record.role == Role::Former(Some(Order::StopFirst)));
-        if stopped_first {
-            self.dismiss_each(successors).await?;
-        }
+        let stopped_first = predecessors.iter().any(|record| record.role == Role::StopFirst);
+        let (before, after) = successors.split_at(if stopped_first { successors.len() } else { 0 });
+        self.dismiss_each(before).await?;
         let mut failures = Vec::new();
         for record in predecessors {
             failures.extend(Box::pin(self.revive(record)).await?);
         }
-        if !stopped_first {
-            self.dismiss_each(successors).await?;
-        }
+        self.dismiss_each(after).await?;
         DockerError::all(failures)
     }
 
@@ -220,30 +215,34 @@ impl ProjectClient {
         DockerError::gather(future::join_all(names.into_iter().map(async |(id, name)| self.rename(id, &name).await)).await).map(drop)
     }
 
-    async fn remove_original(&self, Record { id, name, .. }: &Record) -> Result<(), DockerError> {
-        let (copy, holder) = future::join(self.container(id), self.container(name)).await;
-        match (copy?, holder?) {
-            (Some(copy), Some(original)) if Receipt::read(&self.project, copy.labels()).is_some_and(|receipt| receipt.renews.contains(&original.id)) => self.stop_and_remove(&original.id).await,
-            _ => Ok(()),
+    async fn remove_original(&self, copy: &Record) -> Result<(), DockerError> {
+        match self.container(&copy.name).await? {
+            Some(original) if copy.renews().any(|former| *former == original.id) => self.stop_and_remove(&original.id).await,
+            Some(_) | None => Ok(()),
         }
     }
 
     async fn revive(&self, Record { id, name, role, .. }: &Record) -> Result<Option<DockerError>, DockerError> {
-        let Role::Former(Some(_)) = role else { return self.take_name(id, name).await };
-        let former = self.container(id).await?.ok_or_else(|| DockerError::missing(name))?;
-        let started = match self.launch_or_renew(&former, name).await {
+        if *role == Role::Stopped {
+            return self.take_name(id, name).await;
+        }
+        let former = self.rejoined(id).await?;
+        self.return_aliases(&former).await?;
+        let (started, copied, unready) = match self.start_or_copy(&former, name).await {
             Err(lost) if lost.status().is_none() => return Err(lost),
-            Err(refused) => {
-                drop(self.rename(id, name).await);
-                return Ok(Some(refused));
+            Err(refused) => (former.id, None, Some(refused)),
+            Ok((started, copied)) => {
+                let started = Container { name: name.clone(), ..started };
+                let unready = self.wait_ready_as_recorded(&started).await.err();
+                (started.id, copied, unready)
             }
-            Ok(started) => started,
         };
-        let taken = if started.name == *name { None } else { self.take_name(&started.id, name).await? };
-        Ok(match taken {
-            None => self.wait_ready_as_recorded(&Container { name: name.clone(), ..started }).await.err(),
-            taken => taken,
-        })
+        let named = self.take_name(&started, name).await?.map_or(Ok(()), Err);
+        let placed = match copied {
+            Some(transaction) => self.conclude(transaction, named).await,
+            None => named,
+        };
+        Ok(DockerError::all(unready.into_iter().chain(placed.err())).err())
     }
 
     async fn take_name(&self, id: &str, name: &str) -> Result<Option<DockerError>, DockerError> {

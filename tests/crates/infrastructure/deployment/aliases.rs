@@ -5,12 +5,11 @@ use zirbana_accounts_tests::Outcome;
 use zirbana_declarations::{Backend, HostIdentity, Machine, MachineConnection};
 use zirbana_declarations::{backend, environment, machine, ssh};
 use zirbana_deployment::FailureClass;
-use zirbana_deployment::rotation::Requested;
+use zirbana_deployment::rotation::{Course, Requested};
 use zirbana_deployment::state::Snapshot;
 use zirbana_project_tests::document;
-use zirbana_state::Scope;
 
-use crate::environments::{Checkout, holder};
+use crate::environments::Checkout;
 use crate::rotation::rotate;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -31,7 +30,7 @@ impl Checkout {
 
     async fn is_login_shared(&self, machine: &str) -> Outcome<bool> {
         let machine = machine.parse::<Address>()?;
-        match rotate(self, Requested { addresses: [machine.clone()].into(), ..Requested::default() }).await {
+        match rotate(self, Requested { course: Course::Renew([machine.clone()].into()), ..Requested::default() }).await {
             Ok((receipt, _)) => Ok(receipt.unsupported.into_keys().eq([machine])),
             Err(failure) if failure.class() == FailureClass::Refused => Ok(false),
             Err(failure) => Err(failure.into()),
@@ -80,9 +79,9 @@ async fn a_preview_finds_the_servers_that_production_recorded(#[case] recorded: 
     for machine in recorded {
         checkout.enroll(machine).await?;
     }
-    let claim = checkout.partition([checkout.document.backend.as_ref(), ".previews", preview.as_ref()]).claim::<Address, Snapshot>(Scope::everything(), &holder()).await?;
+    let claim = checkout.preview(&preview).await?;
     let mut enrolled = Snapshot::default();
-    enrolled.hosts.insert(preview.clone().try_into()?, HOST_KEY.to_owned());
+    enrolled.hosts.insert(preview.clone().into(), HOST_KEY.to_owned());
     claim.set(Segment::Machine(preview.clone()).into(), Some(enrolled)).await?;
     claim.release().await?;
     checkout.environment = preview;

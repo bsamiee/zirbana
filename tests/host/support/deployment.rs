@@ -1,3 +1,4 @@
+use core::fmt::Display;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -9,59 +10,67 @@ use std::sync::{Arc, nonpoison};
 use std::{env, io};
 
 use fs_err::os::unix::fs::symlink;
+use http::header::ACCEPT;
 use itertools::Itertools;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::{Algorithm, PrivateKey};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Deserializer};
 use sqlx::PgConnection;
 use sysexits::ExitCode;
 use tempfile::TempDir;
 use tokio::process::Command;
-use tokio::time::{MissedTickBehavior, interval};
+use uuid::Uuid;
 use zirbana::literal;
 use zirbana::names::Name;
-use zirbana::reference::Address;
-use zirbana_accounts_tests::{Cloud, Outcome, connected};
-use zirbana_declarations::{Backend, Environment, ProcessHandle, Visibility, Vpc, environment, external_zone, ingress, place, route, subnet, vpc};
+use zirbana::reference::{Address, RecordedAddress};
+use zirbana_accounts_tests::{Cloud, Internet, Outcome, connected};
+use zirbana_declarations::{
+    Backend, Environment, Instance, MachineReference, ProcessHandle, RegistryConnection, ResourceKind, Visibility, Vpc, environment, external_zone, ingress, instance, place, route, subnet, vpc,
+};
 use zirbana_deployment::changes::comparison::Field;
-use zirbana_deployment::host::Host;
-use zirbana_deployment::host::engine::Engine;
 use zirbana_deployment::host::ownership::project;
 use zirbana_deployment::host::paths::{EngineHome, Location};
+use zirbana_deployment::machines::daemons::service_prefix;
 use zirbana_deployment::plan::drift;
-use zirbana_deployment::state::ClaimStore;
-use zirbana_docker_tests::{Launch, Network, SystemContainer, Volume};
+use zirbana_deployment::plan::notes::Note;
+use zirbana_deployment::releases::runs::Action;
+use zirbana_deployment::state::work::Disclosed;
+use zirbana_deployment::state::work::routes::Exposure;
+use zirbana_deployment::state::{ClaimStore, Committed};
+use zirbana_deployment::{CallerPath, DeploymentError, ImportReport};
+use zirbana_docker_tests::{Endpoint, Launch, Network, Service, SystemContainer, Volume};
 use zirbana_filesystem::{Cache, digest};
 use zirbana_machine::Forward;
-use zirbana_placement::catalog::Generated;
 use zirbana_postgres::installation::PORT;
 use zirbana_postgres_tests::login;
-use zirbana_provisioning::graph::{Action, Interruption, Reason};
+use zirbana_provisioning::graph::{Change, Graph, Interruption, Reason};
 use zirbana_state::Files;
 
 use self::controllers::SharedState;
-use crate::support::checkout::{Workspace, module, with};
-use crate::support::fixtures::until;
+use crate::support::checkout::{Workspace, module};
 use crate::support::machines::{Machine, unblocked};
-use crate::support::services::{database_server, recorded_port, secret};
-use crate::support::{BUSYBOX, ENGINE, Invocation, Report, WITHIN, home, link_sdk, reasons, succeeded, unique};
+use crate::support::services::{administrator, database_server, recorded_port};
+use crate::support::{ENGINE, Invocation, Report, WITHIN, home, link_sdk, succeeded, unique};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+mod archives;
 mod controllers;
+mod neighbors;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const APPLY: &[&str] = &["apply", "--json", "--progress", "json", "production"];
 
+pub(crate) const HOST: &str = "example.org";
+
 pub(crate) const REGISTRIES: &str = "public.ecr.aws,cloudfront.net,ghcr.io,githubusercontent.com";
 
-const ASSETS: &str = "ZIRBANA_ENGINE_ASSETS";
+pub(crate) const ASSETS: &str = "ZIRBANA_ENGINE_ASSETS";
 
-const CHECKSUMS: &str = "SHA256SUMS";
+pub(crate) const CHECKSUMS: &str = "SHA256SUMS";
 
 const INTERNET: [&str; 6] = ["https_proxy", "NO_PROXY", "SSL_CERT_FILE", "NETBIRD_TOKEN", "DIGITALOCEAN_TOKEN", "CLOUDFLARE_API_TOKEN"];
 
@@ -130,46 +139,38 @@ impl<const MACHINES: usize> Deployment<MACHINES> {
 
     pub(crate) fn machine(&self, system: SystemContainer) -> Outcome<Machine> { Ok(Machine::new(system, &self.project, Arc::clone(&self.login))?) }
 
+    pub(crate) fn with_credentials<'login>(mut self, login: impl IntoIterator<Item = (&'login str, &'login str)>) -> Self {
+        self.author.credentials.extend(login.into_iter().map(|(name, value)| (name.to_owned(), value.to_owned())));
+        self
+    }
+
+    pub(crate) fn with_registry(self) -> Outcome<(Self, Registry)> {
+        let Service { container, port, .. } = Service::registry(None)?;
+        let joined = self.network.join(&container)?;
+        let host = format!("{}:{port}", joined.address);
+        let author = Workspace { base: self.backend().registries(&host, RegistryConnection::http()), ..self.author };
+        Ok((Self { author, ..self }, Registry { host, _joined: joined }))
+    }
+
+    pub(crate) fn unit(&self, name: impl Display) -> String { format!("{}{name}.service", service_prefix(&self.project)) }
+
     // --- [DEFINITIONS]
 
     pub(crate) fn production(&self) -> Environment { environment("production").machines(&self.machines) }
 
-    pub(crate) fn office(&self) -> Vpc {
-        let range = self.network.subnet().to_string();
-        vpc("office", range.as_str()).subnets(subnet(range.as_str()).machines(&self.machines))
-    }
+    pub(crate) fn office(&self) -> Vpc { self.office_of(&self.machines) }
 
-    pub(crate) fn with_entrance(&self, entrance: &Machine) -> Environment { self.production().networks(self.office()).zone(external_zone("example.org")).ingress(ingress(entrance)) }
+    pub(crate) fn office_of(&self, machines: impl IntoIterator<Item: Into<MachineReference>>) -> Vpc { private_network("office", &self.network, machines) }
+
+    pub(crate) fn with_entrance(&self, entrance: &Machine) -> Environment { self.production().networks(self.office()).zone(external_zone(HOST)).ingress(ingress(entrance)) }
 
     pub(crate) fn serving(&self, process: impl Into<ProcessHandle>, on: &Machine) -> Environment {
         let process = process.into();
         self.with_entrance(on).routes(route(&process).visibility(Visibility::Private)).place(place(&process).on(on).replicas(2))
     }
 
-    pub(crate) fn declare(&self, backend: &Backend) -> io::Result<()> { self.publish(&backend.document()?) }
-
-    pub(crate) fn networks(&self) -> Value {
-        let subnet = self.network.subnet().to_string();
-        json!([{ "id": "network:office", "blocks": [subnet], "subnets": [{ "cidr": subnet, "machines": self.machines.each_ref().map(|machine| format!("machine:{}", machine.name())).as_slice() }] }])
-    }
-
-    pub(crate) fn routed(&self, process: &str) -> Value {
-        json!({
-            "networks": self.networks(),
-            "zone": { "externalZone": { "id": "zone:example.org" } }, "ingress": { "entrances": "machine:web" },
-            "routes": [{ "target": process, "visibility": "private" }], "place": [{ "workload": process, "on": "machine:web", "replicas": 2 }]
-        })
-    }
-
-    pub(crate) fn define(&self, apps: &Value, environment: &Value) -> io::Result<()> { self.define_in(&json!({}), apps, environment) }
-
-    pub(crate) fn define_in(&self, backend: &Value, apps: &Value, environment: &Value) -> io::Result<()> {
-        let production = with(json!({ "id": "environment:production", "machines": self.machines.each_ref().map(Machine::declaration).as_slice() }), environment);
-        self.publish(&with(json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": self.backend, "state": self.state_store(), "apps": apps, "environments": [production] }), backend))
-    }
-
-    fn publish(&self, document: &Value) -> io::Result<()> {
-        let definition = module(document);
+    pub(crate) fn declare(&self, backend: &Backend) -> io::Result<()> {
+        let definition = module(&backend.document()?);
         [&self.root, &self.runner].into_iter().try_for_each(|checkout| fs_err::write(checkout.path().join("backend.ts"), &definition))
     }
 
@@ -181,7 +182,7 @@ impl<const MACHINES: usize> Deployment<MACHINES> {
         command
     }
 
-    pub(crate) fn host(&self) -> Outcome<Host> { Ok(Host::new(self.root.path().to_owned(), self.home.path().to_owned(), Engine::read(ENGINE.into())?)) }
+    pub(crate) fn run(&self, action: Action, id: Uuid) -> Command { self.elsewhere(&["run", &action.to_string(), &id.to_string(), "production"]) }
 
     pub(crate) async fn apply(&self) -> Outcome<Report> { self.applied(&mut self.engine(APPLY), WITHIN).await }
 
@@ -192,33 +193,34 @@ impl<const MACHINES: usize> Deployment<MACHINES> {
 
     pub(crate) async fn converge(&self) -> Outcome { self.apply().await?.whole() }
 
+    pub(crate) async fn deploy(&self, backend: &Backend) -> Outcome {
+        self.declare(backend)?;
+        self.converge().await
+    }
+
     pub(crate) async fn drift(&self) -> Outcome<drift::Report> {
         let report: drift::Report = self.answer(&["drift", "production"]).await?;
         report.unread.is_empty().ok_or_else(|| format!("incomplete drift observations: {:?}", report.unread))?;
         Ok(report)
     }
 
-    pub(crate) async fn plan(&self) -> Outcome<Value> {
-        let output = self.engine(&["plan", "--json", "production"]).within(WITHIN).await?;
-        let plan: Value = zirbana::decoding::read(&output.stdout).map_err(|error| format!("{error}: {output:?}"))?;
-        let listed = |place: &str| plan.pointer(place).and_then(Value::as_array).ok_or_else(|| format!("the plan omitted {place}: {output:?}"));
-        match (ExitCode::try_from(output.status), listed("/failures")?.is_empty(), listed("/drift/unread")?.is_empty()) {
-            (Ok(ExitCode::Ok), true, _) | (Ok(ExitCode::Unavailable | ExitCode::DataErr), false, _) | (Ok(ExitCode::Unavailable), _, false) => Ok(plan),
-            _ => Err(format!("the exit disagrees with the plan: {output:?}").into()),
-        }
-    }
-
     pub(crate) async fn saved(&self, arguments: &[&str]) -> Outcome<String> { self.engine(arguments).arg("--out").arg(self.path("plan.json")).text().await }
 
-    pub(crate) async fn replayed(&self) -> Outcome<Output> { self.elsewhere(&["apply", "--json", "--plan"]).arg(self.path("plan.json")).within(WITHIN).await }
+    pub(crate) fn replay(&self) -> Command {
+        let mut command = self.elsewhere(&["apply", "--plan"]);
+        command.arg(self.path("plan.json"));
+        command
+    }
 
-    pub(crate) fn supplied(&self, cloud: impl Cloud + 'static, credential: &str, run: impl AsyncFnOnce() -> Outcome) -> Outcome {
+    pub(crate) async fn replayed(&self) -> Outcome<Output> { self.replay().arg("--json").within(WITHIN).await }
+
+    pub(crate) fn supplied(&self, cloud: impl Cloud + 'static, credential: &str, run: impl AsyncFnOnce(&Internet) -> Outcome) -> Outcome {
         let known = fs_err::read(authorities())?;
-        connected(cloud, |_, runtime| {
+        connected(cloud, |internet, runtime| {
             let trusted = self.path("authorities.pem");
             fs_err::write(&trusted, [known, fs_err::read(authorities())?].join(&b'\n'))?;
             let variables = [(credential, Some("token".into())), ("SSL_CERT_FILE", Some(trusted.into_os_string())), ("NO_PROXY", Some(REGISTRIES.into()))];
-            temp_env::with_vars(variables, || runtime.block_on(run()))
+            temp_env::with_vars(variables, || runtime.block_on(run(internet)))
         })
     }
 
@@ -227,96 +229,83 @@ impl<const MACHINES: usize> Deployment<MACHINES> {
     pub(crate) async fn postgres(&self, on: &Machine, database: &str) -> Outcome<PgConnection> {
         let state = self.state().await?;
         let server = database_server(&state)?;
-        Ok(login(on.forward(recorded_port(server, PORT)?).await?, "postgres", secret(server, Generated::Password)?, database).await?)
+        Ok(login(on.forward(recorded_port(server, PORT)?).await?, "postgres", administrator(server)?, database).await?)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Registry {
+    host: String,
+    _joined: Endpoint,
+}
+
+impl Registry {
+    pub(crate) fn repository(&self, name: &str) -> String { format!("{}/{name}", self.host) }
+
+    pub(crate) async fn holds(&self, name: &str, digest: &str) -> reqwest::Result<bool> {
+        const MANIFESTS: &str = "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json";
+        let asking = reqwest::Client::new().head(format!("http://{}/v2/{name}/manifests/{digest}", self.host)).header(ACCEPT, MANIFESTS);
+        Ok(asking.send().await?.status().is_success())
     }
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct Plan {
-    changes: Option<Vec<Change>>,
+    pub(crate) changes: Option<Graph<Disclosed>>,
     pub(crate) drift: drift::Report,
-    #[serde(deserialize_with = "reasons")]
+    #[serde(deserialize_with = "told")]
     pub(crate) failures: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Change {
-    address: Address,
-    action: Action,
-    reason: Reason,
-    interruption: Interruption,
+    #[serde(default)]
+    pub(crate) notes: Vec<Note>,
+    #[serde(default)]
+    pub(crate) paths: Vec<CallerPath>,
+    #[serde(default)]
+    pub(crate) exposures: BTreeMap<Address, Exposure>,
+    #[serde(default)]
+    pub(crate) imports: BTreeMap<RecordedAddress, ImportReport>,
 }
 
 impl Plan {
-    pub(crate) fn interruptions(&self) -> BTreeMap<&Address, Interruption> {
-        self.changes.iter().flatten().filter(|change| change.action.is_change()).map(|change| (&change.address, change.interruption)).collect()
-    }
+    fn changing(&self) -> impl Iterator<Item = &Change<Disclosed>> { self.changes.iter().flat_map(Graph::changes) }
 
-    pub(crate) fn reasons(&self) -> BTreeMap<&Address, &Reason> { self.changes.iter().flatten().filter(|change| change.action.is_change()).map(|change| (&change.address, &change.reason)).collect() }
+    pub(crate) fn interruptions(&self) -> BTreeMap<&Address, Interruption> { self.changing().map(|change| (&change.address, change.interruption)).collect() }
 
-    pub(crate) fn differences(&self, address: &Address) -> Vec<&Field> {
-        self.drift.differences.iter().filter(|difference| difference.address == *address).flat_map(|difference| &difference.fields).collect()
-    }
+    pub(crate) fn reasons(&self) -> BTreeMap<&Address, &Reason> { self.changing().map(|change| (&change.address, &change.reason)).collect() }
+
+    pub(crate) fn differences(&self, address: &Address) -> Vec<&Field> { self.drift.differences.get(address).into_iter().flatten().collect() }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [VISITS]
-
-pub(crate) async fn undisturbed<T>(visit: impl AsyncFn() -> Outcome, work: impl Future<Output = Outcome<T>>) -> Outcome<T> { visited_every(Duration::from_millis(200), visit, work).await }
-
-pub(crate) async fn visited_every<T>(pause: Duration, visit: impl AsyncFn() -> Outcome, work: impl Future<Output = Outcome<T>>) -> Outcome<T> {
-    let mut rounds = interval(pause);
-    rounds.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let interrupted = async {
-        loop {
-            rounds.tick().await;
-            if let Err(interruption) = visit().await {
-                break interruption;
-            }
-        }
-    };
-    tokio::select! {
-        biased;
-        interruption = interrupted => Err(interruption),
-        done = work => done,
+impl Workspace {
+    pub(crate) async fn review(&self) -> Outcome<Plan> {
+        let (exit, plan) = self.engine(&["plan", "production"]).answered::<Plan>().await?;
+        let (is_settled, is_read) = (plan.failures.is_empty(), plan.drift.unread.is_empty());
+        (if exit == ExitCode::Ok { is_settled } else { !(is_settled && is_read) }).ok_or_else(|| format!("{exit:?} disagrees with {plan:?}"))?;
+        Ok(plan)
     }
+
+    pub(crate) async fn last_release(&self) -> Outcome<Committed> { Ok(self.state().await?.releases.history().next().ok_or("nothing was released")?) }
 }
 
-pub(crate) async fn eventually<T>(visit: impl AsyncFn() -> Outcome<T>) -> Outcome<T> { until(async || Ok(visit().await), Result::is_ok).await? }
+fn told<'de, D: Deserializer<'de>>(failures: D) -> Result<Vec<String>, D::Error> { Ok(Vec::<DeploymentError>::deserialize(failures)?.iter().map(ToString::to_string).collect()) }
 
 // --- [REPORTS]
 
-pub(crate) fn field<'report>(report: &'report drift::Report, address: &Address, name: &str) -> Option<&'report Field> {
-    report.differences.iter().filter(|item| &item.address == address).flat_map(|item| &item.fields).find(|item| item.name == name)
-}
-
-pub(crate) fn handover<'events>(events: &'events [String], former: &str, next: &str) -> Vec<&'events str> {
-    events
-        .iter()
-        .filter_map(|event| {
-            let mut parts = event.split_ascii_whitespace();
-            let (action, id) = (parts.next()?, parts.next()?);
-            ((action == "die" && id == former) || (action == "start" && id == next)).then_some(action)
-        })
-        .collect()
-}
+pub(crate) fn field<'report>(report: &'report drift::Report, address: &Address, name: &str) -> Option<&'report Field> { report.differences.get(address)?.iter().find(|item| item.name == name) }
 
 // --- [DEFINITIONS]
 
-pub(crate) fn app(name: &str, resources: &Value, processes: &Value) -> Value {
-    json!({ "id": format!("app:{name}"), "source": { "image": { "reference": BUSYBOX } }, "resources": resources, "processes": processes })
+pub(crate) fn private_network(name: &str, network: &Network, machines: impl IntoIterator<Item: Into<MachineReference>>) -> Vpc {
+    let range = network.subnet().to_string();
+    vpc(name, range.as_str()).subnets(subnet(range.as_str()).machines(machines))
 }
 
-pub(crate) fn unrouted(word: &str) -> Value {
-    json!({ "entry": ["sh", "-c", format!("mkdir -p /www && printf {word} > /www/index.html && exec httpd -f -p 8080 -h /www")], "keep": { "ready": { "tcp": 8080 }, "stop": { "signal": "KILL", "within": "1s" } } })
-}
-
-pub(crate) fn answering(word: &str) -> Value { with(unrouted(word), &json!({ "port": 8080 })) }
+pub(crate) fn servers() -> [Instance; 3] { [(ResourceKind::Postgres, "rows"), (ResourceKind::Kv, "keys"), (ResourceKind::Bucket, "files")].map(|(kind, name)| instance(kind, name)) }
 
 // --- [ENGINE]
 
-fn asset() -> Result<&'static str, String> {
+pub(crate) fn asset() -> Result<&'static str, String> {
     match env::consts::ARCH {
         "x86_64" => Ok("zirbana-linux-x64"),
         "aarch64" => Ok("zirbana-linux-arm64"),
@@ -351,4 +340,9 @@ async fn bundle(folder: &Path) -> Outcome<Vec<String>> {
 
 pub(crate) fn authorities() -> OsString { env::var_os("SSL_CERT_FILE").unwrap_or_else(|| "/etc/ssl/certs/ca-certificates.crt".into()) }
 
-pub(crate) fn internet() -> impl Iterator<Item = (&'static str, OsString)> { INTERNET.into_iter().filter_map(|name| Some((name, env::var_os(name)?))) }
+fn internet() -> impl Iterator<Item = (&'static str, OsString)> { INTERNET.into_iter().filter_map(|name| Some((name, env::var_os(name)?))) }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub(crate) use self::archives::RECEIPT_RESOLUTION;
+pub(crate) use self::neighbors::Neighbor;

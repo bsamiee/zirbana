@@ -17,7 +17,7 @@ use crate::state::availability::Confirmation;
 
 // --- [OPERATIONS_OF_MACHINES]
 
-#[stored(derive_more::From)]
+#[stored(derive_more::From, strum::EnumTryAs)]
 pub enum MachineOperation {
     Addition(MachineAddition),
     Loss(MachineLoss),
@@ -41,50 +41,34 @@ pub struct MachineLoss {
 #[stored(Copy)]
 pub enum MachineChange {
     Drain { off: bool },
-    Replacement,
+    Replacement { drained: bool },
     Resize,
     Retirement,
     Update,
 }
 
 impl MachineOperation {
-    pub(crate) const fn first(&self, drained: bool) -> MachineStage {
+    pub(crate) const fn first(&self) -> &'static MachineStage {
         match self {
-            Self::Addition(_) => MachineStage::Installing,
-            Self::Loss(_) => MachineStage::Fencing,
-            Self::Change(MachineChange::Replacement) => MachineStage::Ordering { drained },
-            Self::Change(MachineChange::Drain { .. } | MachineChange::Resize | MachineChange::Retirement | MachineChange::Update) => MachineStage::Draining,
+            Self::Addition(_) => &MachineStage::Installing,
+            Self::Loss(_) => &MachineStage::Fencing,
+            Self::Change(MachineChange::Replacement { .. }) => &MachineStage::Ordering,
+            Self::Change(MachineChange::Drain { .. } | MachineChange::Resize | MachineChange::Retirement | MachineChange::Update) => &MachineStage::Draining,
+        }
+    }
+
+    pub(crate) fn resuming(self, interrupted: Option<MachineChange>) -> Self {
+        match self {
+            Self::Loss(loss) => MachineLoss { resumes: loss.resumes.or(interrupted), ..loss }.into(),
+            Self::Change(MachineChange::Replacement { drained }) => MachineChange::Replacement { drained: drained || interrupted.is_some() }.into(),
+            Self::Addition(_) | Self::Change(MachineChange::Drain { .. } | MachineChange::Resize | MachineChange::Retirement | MachineChange::Update) => self,
         }
     }
 
     pub(crate) const fn is_disturbing(&self) -> bool {
         match self {
-            Self::Loss(_) | Self::Change(MachineChange::Replacement | MachineChange::Resize | MachineChange::Update) => true,
+            Self::Loss(_) | Self::Change(MachineChange::Replacement { .. } | MachineChange::Resize | MachineChange::Update) => true,
             Self::Addition(_) | Self::Change(MachineChange::Drain { .. } | MachineChange::Retirement) => false,
-        }
-    }
-
-    pub(crate) fn undo<E: Error>(&self, stage: MachineStage, cause: Cause<'_, E>) -> Undo<MachineStage> {
-        let returning = || MachineStage::returning(BTreeSet::new());
-        match (self, stage.properties().compensation, cause) {
-            (Self::Loss(_), ..) | (_, Compensation::Dismissal { after_failure: false, .. }, Cause::Failed(_)) => Undo::Irreversible,
-            (_, Compensation::Removal, Cause::Withdrawn(Withdrawal::Requested(reason))) => Undo::Stage(MachineStage::Removing { reason: Some(reason.clone()) }),
-            (_, Compensation::Return, Cause::Withdrawn(Withdrawal::Requested(_))) => Undo::Stage(returning()),
-            (_, Compensation::Completion, Cause::Withdrawn(Withdrawal::Requested(_))) => Undo::Stage(match stage {
-                MachineStage::Dismissing { successor, reason, next } => MachineStage::Dismissing { successor, reason, next: next.map(|_| Box::new(returning())) },
-                stage => stage,
-            }),
-            (_, Compensation::Dismissal { drained, .. }, cause) => {
-                let next = match cause {
-                    Cause::Failed(_) => Some(MachineStage::Drained),
-                    Cause::Withdrawn(Withdrawal::Requested(_)) => Some(returning()),
-                    Cause::Withdrawn(Withdrawal::Superseded) => None,
-                };
-                let successor = stage.properties().successor.cloned().map(Box::new);
-                Undo::Stage(MachineStage::Dismissing { successor, reason: cause.to_string(), next: next.filter(|_| drained).map(Box::new) })
-            }
-            (_, _, Cause::Withdrawn(Withdrawal::Superseded)) if stage.properties().gives_way => Undo::Nothing,
-            (_, Compensation::Removal | Compensation::Return | Compensation::Completion | Compensation::Impossible, _) => Undo::Irreversible,
         }
     }
 }
@@ -101,11 +85,11 @@ pub struct Successor {
 pub enum MachineStage {
     Installing,
     Fencing,
-    Starting { since: Timestamp },
-    Reserving { abandoned: BTreeSet<Address> },
-    Ordering { drained: bool },
-    Connecting { successor: Box<Successor>, drained: bool },
-    Moving { successor: Box<Successor> },
+    Starting { since: Option<Timestamp> },
+    Reserving,
+    Ordering,
+    Connecting(Box<Successor>),
+    Moving(Box<Successor>),
     Dismissing { successor: Option<Box<Successor>>, reason: String, next: Option<Box<Self>> },
     Draining,
     Stopping { since: Option<Timestamp> },
@@ -114,17 +98,8 @@ pub enum MachineStage {
     Resizing,
     Replacing { former: ObjectReference, successor: Option<Box<Successor>> },
     Removing { reason: Option<String> },
-    Returning { since: Timestamp, running: BTreeSet<ServiceId> },
-    Serving { checked: Timestamp, down: BTreeMap<Address, String>, running: BTreeSet<ServiceId> },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Compensation {
-    Removal,
-    Dismissal { drained: bool, after_failure: bool },
-    Return,
-    Completion,
-    Impossible,
+    Returning { since: Timestamp, down: BTreeMap<Address, String>, running: BTreeSet<ServiceId> },
+    Serving { since: Timestamp, checked: Timestamp, down: BTreeMap<Address, String>, running: BTreeSet<ServiceId> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,34 +109,53 @@ pub(crate) enum Downtime {
     Indefinite,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct StageProperties<'stage> {
-    pub claims_workloads: bool = false,
-    pub gives_way: bool = false,
-    pub compensation: Compensation = Compensation::Impossible,
-    pub downtime: Downtime = Downtime::Unplanned,
-    pub successor: Option<&'stage Successor> = None,
-}
-
 impl MachineStage {
-    pub(crate) fn returning(running: BTreeSet<ServiceId>) -> Self { Self::Returning { since: Timestamp::now(), running } }
+    pub(crate) fn returning(running: BTreeSet<ServiceId>) -> Self { Self::Returning { since: Timestamp::now(), down: BTreeMap::new(), running } }
 
-    pub(crate) fn properties(&self) -> StageProperties<'_> {
+    pub(crate) const fn is_back(&self) -> bool { matches!(self, Self::Returning { .. } | Self::Serving { .. }) }
+
+    pub(crate) const fn claims_workloads(&self) -> bool {
+        self.is_back() || matches!(self, Self::Installing | Self::Reserving | Self::Updating { .. } | Self::Resizing | Self::Replacing { .. } | Self::Removing { .. })
+    }
+
+    pub(crate) const fn downtime(&self) -> Downtime {
         match self {
-            Self::Installing => StageProperties { claims_workloads: true, compensation: Compensation::Removal, .. },
-            Self::Fencing | Self::Starting { .. } => StageProperties { .. },
-            Self::Reserving { .. } => StageProperties { claims_workloads: true, .. },
-            &Self::Ordering { drained } => StageProperties { compensation: Compensation::Dismissal { drained, after_failure: true }, .. },
-            Self::Connecting { successor, drained } => StageProperties { compensation: Compensation::Dismissal { drained: *drained, after_failure: true }, successor: Some(successor), .. },
-            Self::Moving { successor } => StageProperties { compensation: Compensation::Dismissal { drained: true, after_failure: false }, successor: Some(successor), .. },
-            Self::Dismissing { successor, .. } => StageProperties { compensation: Compensation::Completion, successor: successor.as_deref(), .. },
-            Self::Draining => StageProperties { gives_way: true, compensation: Compensation::Return, .. },
-            Self::Stopping { .. } => StageProperties { gives_way: true, compensation: Compensation::Return, downtime: Downtime::Limited, .. },
-            Self::Drained => StageProperties { gives_way: true, compensation: Compensation::Return, downtime: Downtime::Indefinite, .. },
-            Self::Updating { .. } | Self::Resizing => StageProperties { claims_workloads: true, gives_way: true, downtime: Downtime::Limited, .. },
-            Self::Replacing { successor, .. } => StageProperties { claims_workloads: true, successor: successor.as_deref(), .. },
-            Self::Removing { .. } => StageProperties { claims_workloads: true, downtime: Downtime::Indefinite, .. },
-            Self::Returning { .. } | Self::Serving { .. } => StageProperties { claims_workloads: true, gives_way: true, compensation: Compensation::Completion, .. },
+            Self::Stopping { .. } | Self::Updating { .. } | Self::Resizing => Downtime::Limited,
+            Self::Drained | Self::Removing { .. } => Downtime::Indefinite,
+            _ => Downtime::Unplanned,
+        }
+    }
+
+    pub(crate) fn successor(&self) -> Option<&Successor> {
+        match self {
+            Self::Connecting(successor) | Self::Moving(successor) => Some(successor),
+            Self::Dismissing { successor, .. } | Self::Replacing { successor, .. } => successor.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn is_reversible(&self) -> bool { matches!(self, Self::Ordering | Self::Connecting(_) | Self::Moving(_) | Self::Draining | Self::Stopping { .. } | Self::Drained) }
+
+    pub(crate) fn undo<E: Error>(self, operation: &MachineOperation, cause: Cause<'_, E>) -> Undo<Self> {
+        let onward = match cause {
+            Cause::Failed(_) => Some(Self::Drained),
+            Cause::Withdrawn(Withdrawal::Requested(_)) => Some(Self::returning(BTreeSet::new())),
+            Cause::Withdrawn(Withdrawal::Superseded) => None,
+        };
+        let drained = matches!(operation, MachineOperation::Change(MachineChange::Replacement { drained: true }));
+        let dismissing = |successor, drained| Undo::Stage(Self::Dismissing { successor, reason: cause.to_string(), next: onward.clone().filter(|_| drained).map(Box::new) });
+        match (self, cause) {
+            (Self::Serving { .. }, Cause::Withdrawn(Withdrawal::Superseded)) => Undo::Nothing,
+            _ if matches!(operation, MachineOperation::Loss(_)) => Undo::Irreversible,
+            (Self::Ordering, _) => dismissing(None, drained),
+            (Self::Connecting(successor), _) => dismissing(Some(successor), drained),
+            (Self::Moving(successor), Cause::Withdrawn(_)) => dismissing(Some(successor), true),
+            (Self::Installing, Cause::Withdrawn(Withdrawal::Requested(reason))) => Undo::Stage(Self::Removing { reason: Some(reason.clone()) }),
+            (Self::Dismissing { successor, reason, next }, Cause::Withdrawn(Withdrawal::Requested(_))) => Undo::Stage(Self::Dismissing { successor, reason, next: next.and(onward.map(Box::new)) }),
+            (Self::Draining | Self::Stopping { .. } | Self::Drained, Cause::Withdrawn(_)) => onward.map_or(Undo::Nothing, Undo::Stage),
+            (stage @ (Self::Returning { .. } | Self::Serving { .. }), Cause::Withdrawn(_)) => onward.map_or(Undo::Nothing, |_| Undo::Stage(stage)),
+            (Self::Updating { .. } | Self::Resizing, Cause::Withdrawn(Withdrawal::Superseded)) => Undo::Nothing,
+            _ => Undo::Irreversible,
         }
     }
 }
@@ -172,40 +166,46 @@ impl MachineStage {
 pub(crate) struct OpenOperation<'state> {
     pub request: &'state Request<Infrastructure>,
     pub operation: &'state MachineOperation,
-    pub stage: Option<&'state MachineStage>,
+    pub stage: &'state MachineStage,
 }
 
 impl<'state> OpenOperation<'state> {
     pub(crate) fn of(record: &'state Record<Infrastructure>) -> Option<Self> {
         let request = record.open()?;
-        Some(Self { request, operation: request.work_of()?, stage: request.receipt_of::<MachineOperation>() })
+        let operation = request.work_of::<MachineOperation>()?;
+        Some(Self { request, operation, stage: request.receipt_of::<MachineOperation>().unwrap_or_else(|| operation.first()) })
+    }
+
+    pub(crate) const fn is_given_back(&self) -> bool { matches!(self.stage, MachineStage::Removing { .. }) || matches!(self.stage, MachineStage::Installing) && self.request.withdrawal().is_some() }
+
+    pub(crate) fn gives_way(&self) -> bool {
+        let undone = self.stage.clone().undo(self.operation, Cause::<'_, !>::Withdrawn(&Withdrawal::Superseded));
+        !self.request.is_sent() || undone == Undo::Nothing && !self.request.has_open_order()
     }
 
     pub(crate) fn resumable(&self) -> Option<MachineChange> {
-        let is_undone = || self.stage.is_none_or(|stage| matches!(stage.properties().compensation, Compensation::Return | Compensation::Dismissal { .. }));
         match self.operation {
-            &MachineOperation::Change(change @ (MachineChange::Drain { .. } | MachineChange::Replacement | MachineChange::Retirement)) => is_undone().then_some(change),
+            &MachineOperation::Change(change @ (MachineChange::Drain { .. } | MachineChange::Replacement { .. } | MachineChange::Retirement)) => self.stage.is_reversible().then_some(change),
             MachineOperation::Addition(_) | MachineOperation::Loss(_) | MachineOperation::Change(MachineChange::Resize | MachineChange::Update) => None,
         }
     }
 
     pub(crate) fn joined(&self, requested: &MachineOperation) -> Option<(MachineOperation, Option<MachineStage>)> {
-        let (former, stage) = (self.operation, self.stage.cloned());
-        match (former, requested, stage) {
+        match (self.operation, requested, self.stage) {
             (MachineOperation::Loss(former), MachineOperation::Loss(loss), stage) => {
                 let loss = MachineLoss { abandons: loss.abandons.clone().or_else(|| former.abandons.clone()), resumes: former.resumes, ..loss.clone() };
                 let next = match (stage, &loss.abandons) {
-                    (Some(MachineStage::Returning { .. } | MachineStage::Serving { .. }), _) => Some(MachineStage::Fencing),
-                    (Some(MachineStage::Starting { .. } | MachineStage::Reserving { .. }), Some(abandoned)) => Some(MachineStage::Reserving { abandoned: abandoned.clone() }),
-                    (stage, _) => stage,
+                    _ if stage.is_back() => Some(MachineStage::Fencing),
+                    (MachineStage::Starting { .. }, Some(_)) => Some(MachineStage::Reserving),
+                    _ => None,
                 };
                 Some((loss.into(), next))
             }
-            (MachineOperation::Addition(_), MachineOperation::Addition(_), stage) => Some((former.clone(), stage)),
-            (_, _, Some(MachineStage::Returning { .. } | MachineStage::Serving { .. })) => None,
-            (MachineOperation::Change(MachineChange::Replacement), MachineOperation::Change(MachineChange::Replacement), Some(MachineStage::Drained)) =>
-                Some((former.clone(), Some(MachineStage::Ordering { drained: true }))),
-            (former, requested, stage) => (former == requested).then(|| (former.clone(), stage)),
+            (former @ MachineOperation::Addition(_), MachineOperation::Addition(_), _) => Some((former.clone(), None)),
+            (MachineOperation::Change(MachineChange::Drain { .. } | MachineChange::Resize | MachineChange::Retirement), _, stage) if stage.is_back() => None,
+            (former @ MachineOperation::Change(MachineChange::Replacement { .. }), MachineOperation::Change(MachineChange::Replacement { .. }), stage) =>
+                Some((former.clone(), (*stage == MachineStage::Drained).then_some(MachineStage::Ordering))),
+            (former, requested, _) => (former == requested).then(|| (former.clone(), None)),
         }
     }
 }

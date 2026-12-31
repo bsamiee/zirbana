@@ -33,7 +33,7 @@ enum Field {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn read(root: &str, lock: &Marker<'_, PackageManager>) -> Result<Vec<Entry>, EcosystemError> {
+pub(super) fn read(root: &str, lock: &Marker<'_, PackageManager>) -> Result<BTreeMap<String, Entry>, EcosystemError> {
     let Document { workspaces, packages } = lock.read(|text| jsonc_parser::parse_to_serde_value(text, &ParseOptions::default()))?;
     let packages = packages.into_iter().map(|(path, fields)| {
         let (texts, groups): (Vec<_>, Vec<_>) = fields.into_iter().partition_map(|field| match field {
@@ -53,7 +53,7 @@ pub(super) fn read(root: &str, lock: &Marker<'_, PackageManager>) -> Result<Vec<
     let declaring = |archive: &str| {
         let local = packages.iter().filter_map(|(_, origin, groups)| Some((origin.strip_prefix("file:")?, groups)));
         let folders = workspaces.iter().map(|(path, workspace)| (path.as_str(), &workspace.groups)).chain(local);
-        let declaring = folders.filter(|(_, groups)| groups.installed().any(|(_, _, reference)| reference.specifier().is_some_and(|text| text.trim_start_matches("file:") == archive)));
+        let declaring = folders.filter(|(_, groups)| groups.installed().any(|(_, _, reference)| reference.specifier.as_deref().is_some_and(|text| text.trim_start_matches("file:") == archive)));
         declaring.map(|(folder, _)| folder).next().unwrap_or_default()
     };
 
@@ -64,7 +64,7 @@ pub(super) fn read(root: &str, lock: &Marker<'_, PackageManager>) -> Result<Vec<
             Some(name) if !path.is_empty() => format!("./{name}"),
             Some(_) | None => String::new(),
         };
-        Entry { key, package: Package::Member { folder: located(root, path), name: name.clone() }, dependencies: dependencies(&from, groups) }
+        (key, Entry { package: Package::Member { folder: located(root, path), name: name.clone() }, dependencies: dependencies(&from, groups) })
     });
     let installed = packages.iter().filter(|(_, origin, _)| !origin.starts_with("workspace:")).map(|(path, origin, groups)| {
         let package = match origin.split_once(':') {
@@ -72,7 +72,7 @@ pub(super) fn read(root: &str, lock: &Marker<'_, PackageManager>) -> Result<Vec<
             None if [".tgz", ".tar.gz"].iter().any(|extension| origin.ends_with(extension)) => Package::Packed(located(&located(root, declaring(origin)), origin)),
             Some(_) | None => Package::Remote,
         };
-        Entry { key: path.clone(), package, dependencies: dependencies(path, groups) }
+        (path.clone(), Entry { package, dependencies: dependencies(path, groups) })
     });
     Ok(members.chain(installed).collect())
 }

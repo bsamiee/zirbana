@@ -6,6 +6,7 @@ use petgraph::algo::astar;
 use petgraph::graphmap::DiGraphMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::reference::{Address, Definition, Rewrite, Rewriter};
 
@@ -73,6 +74,11 @@ impl Site {
 
     pub fn keys(&self, keys: &[&str]) -> Self { self.within(keys.iter().map(|&key| Segment::Key(key.to_owned()))) }
 
+    pub(crate) fn case(&self, value: &impl Serialize) -> Self {
+        let written = json!(value);
+        self.within(written.as_object().into_iter().flat_map(|fields| fields.keys().cloned().map(Segment::Key)))
+    }
+
     pub fn index(&self, index: usize) -> Self { self.within([Segment::Index(index)]) }
 
     pub fn rows<Rows>(&self, list: &str, rows: Rows) -> impl Iterator<Item = (Self, Rows::Item)> + Clone + use<Rows>
@@ -106,14 +112,12 @@ impl fmt::Display for Site {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, JsonSchema, derive_more::Display, crate::Rewrite)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, JsonSchema, derive_more::Display, strum::EnumTryAs, crate::Rewrite)]
 #[serde(rename_all = "camelCase")]
 #[schemars(rename = "DefinitionSubject")]
 pub enum Subject {
     #[display("the backend")]
     Backend,
-    #[display("`local`")]
-    Local,
     #[display("`{_0}`")]
     Declared(Address),
 }

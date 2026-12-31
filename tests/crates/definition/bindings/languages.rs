@@ -1,9 +1,11 @@
+use core::iter;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use serde_json::Value;
+use itertools::Itertools;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana::decoding::read;
 use zirbana_bindings::Language;
@@ -15,7 +17,7 @@ pub(crate) const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
 
 pub(crate) const SCRATCH: &str = env!("CARGO_TARGET_TMPDIR");
 
-pub(crate) const PYTHON_PACKAGES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../sdks/python/zirbana/python");
+const PYTHON_PACKAGES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../sdks/python/zirbana/python");
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -69,7 +71,27 @@ pub(crate) fn run(language: Language, folder: &Path, program: &[&OsStr]) -> Resu
     Ok(output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned()).ok_or_else(|| printed(&output))?)
 }
 
-pub(crate) fn dotnet(folder: &Path, arguments: &[&OsStr]) -> Result<Output, Failure> {
+pub(crate) fn check(language: Language, folder: &Path, stems: &[&str]) -> Result<Output, Failure> {
+    let files = stems.iter().map(|stem| filename(language, stem)).collect_vec();
+    let paths = files.iter().map(|file| folder.join(file));
+    match language {
+        Language::TypeScript => {
+            let (root, settings) = (Path::new(ROOT), TempDir::new_in(env!("CARGO_MANIFEST_DIR"))?);
+            let options = json!({ "extends": root.join("tests/fixtures/tsconfig.json"), "compilerOptions": { "types": ["node"] }, "files": paths.collect_vec() });
+            fs_err::write(settings.path().join("tsconfig.json"), options.to_string())?;
+            Ok(Command::new(root.join("node_modules/.bin/tsc")).args(["--pretty", "false", "-p"]).arg(settings.path()).output()?)
+        }
+        Language::Python => {
+            let own = folder.join("python");
+            let packages = if fs_err::exists(&own)? { own } else { PYTHON_PACKAGES.into() };
+            Ok(Command::new("ty").args(["check", "--project", ROOT, "--extra-search-path"]).arg(packages).args(paths).output()?)
+        }
+        Language::CSharp => dotnet(folder, &iter::chain(["build"], files.iter().map(String::as_str)).map(OsStr::new).collect_vec()),
+        Language::Rust => cargo(folder, &iter::chain(["check", "--message-format", "short", "--manifest-path"], files.iter().map(String::as_str)).map(OsStr::new).collect_vec()),
+    }
+}
+
+fn dotnet(folder: &Path, arguments: &[&OsStr]) -> Result<Output, Failure> {
     let project = TempDir::new_in(SCRATCH)?;
     let sources = fs_err::read_dir(folder)?.collect::<Result<Vec<_>, _>>()?.into_iter().filter(|entry| entry.path().extension().is_some_and(|extension| extension == "cs"));
     sources.map(|entry| fs_err::copy(entry.path(), project.path().join(entry.file_name()))).collect::<Result<Vec<_>, _>>()?;
@@ -79,7 +101,7 @@ pub(crate) fn dotnet(folder: &Path, arguments: &[&OsStr]) -> Result<Output, Fail
     Ok(Command::new("dotnet").arg(command).args(settings).args(rest).current_dir(project.path()).output()?)
 }
 
-pub(crate) fn cargo(folder: &Path, arguments: &[&OsStr]) -> Result<Output, Failure> {
+fn cargo(folder: &Path, arguments: &[&OsStr]) -> Result<Output, Failure> {
     let target = TempDir::new_in(SCRATCH)?;
     let lockfile = target.path().join("Cargo.lock");
     fs_err::copy(Path::new(ROOT).join("Cargo.lock"), &lockfile)?;

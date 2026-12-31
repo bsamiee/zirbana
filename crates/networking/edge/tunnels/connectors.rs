@@ -10,11 +10,11 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
 use serde_with::{DefaultOnNull, serde_as};
 use uuid::Uuid;
+use zirbana_accounts::cloudflare::PROVIDER;
 use zirbana_accounts::{Deadline, ObjectReference, Pending, ProviderError, Refusal, Supplier, SyncStatus, http::parse, present};
 
 use super::routes::Routes;
 use super::{Tunnel, Tunnels};
-use crate::PROVIDER;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

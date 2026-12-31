@@ -1,5 +1,4 @@
 use async_trait::async_trait;
-use aws_sdk_iam::types::StatusType;
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use futures::future::join3;
 use serde_json::json;
@@ -58,10 +57,6 @@ impl Users for Seaweedfs {
             *request.body_mut() = form.into();
         });
         self.storage.write(request.send()).await
-    }
-
-    async fn activate_key(&self, name: &str, id: &str) -> Result<(), ProviderError> {
-        self.storage.write(self.client.update_access_key().user_name(name).access_key_id(id).status(StatusType::Active).send()).await
     }
 
     async fn delete_key(&self, name: &str, id: &str) -> Result<(), ProviderError> {

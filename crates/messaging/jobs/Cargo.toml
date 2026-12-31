@@ -15,11 +15,20 @@ doctest = false
 bench = false
 
 [features]
-default = ["runtime"]
-bindings = ["postgres", "schema", "dep:zirbana-resources", "tokio/io-util"]
+default = ["postgres"]
 opentelemetry = ["postgres", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
-postgres = ["runtime", "dep:backon", "dep:jiff-sqlx", "dep:rangemap", "dep:sqlx", "dep:sqlx-core", "dep:sqlx-postgres", "dep:zirbana-postgres"]
-resources = ["postgres", "dep:zirbana-resources"]
+postgres = [
+    "runtime",
+    "dep:backon",
+    "dep:jiff-sqlx",
+    "dep:rangemap",
+    "dep:sqlx",
+    "dep:sqlx-core",
+    "dep:sqlx-postgres",
+    "dep:zirbana-postgres",
+    "dep:zirbana-resources",
+    "tokio/io-util",
+]
 runtime = [
     "dep:futures",
     "dep:itertools",
@@ -33,10 +42,9 @@ runtime = [
     "dep:tracing",
     "dep:tracing-opentelemetry",
     "dep:uuid",
-    "schemars?/raw_value",
-    "schemars?/uuid1",
+    "schemars/raw_value",
+    "schemars/uuid1",
 ]
-schema = ["dep:schemars"]
 time-zones = ["jiff/tzdb-bundle-always"]
 
 [dependencies]
@@ -53,7 +61,7 @@ opentelemetry = { workspace = true, features = ["trace"], optional = true }
 opentelemetry-proto = { workspace = true, optional = true }
 opentelemetry-semantic-conventions = { workspace = true, optional = true }
 rangemap = { workspace = true, features = ["serde1"], optional = true }
-schemars = { workspace = true, optional = true }
+schemars.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"], optional = true }
 serde_path_to_error = { workspace = true, optional = true }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::{Stream, TryStreamExt, stream};
 use google_cloud_auth::credentials::{AccessTokenCredentials, Credentials};
-use google_cloud_gax::error::rpc::{Code, StatusDetails};
+use google_cloud_gax::error::rpc::{self, Code, StatusDetails};
 use google_cloud_gax::error::{CredentialsError, Error};
 #[cfg(feature = "google-compute")]
 use google_cloud_gax::paginator::Paginator;
@@ -18,7 +18,7 @@ use secrecy::SecretSlice;
 
 use self::credentials::{Principal, ambient_account, bearer};
 use self::retries::{ReachabilityRetry, ReachabilityThrottler};
-use crate::errors::{Answer, ProviderError, Refusal, causes, completion, present};
+use crate::errors::{Answer, ProviderError, Refusal, Status, completion, present};
 use crate::http::{Cache, reachability, retry_after};
 use crate::provider::{Login, Provider};
 use crate::{resource::Location, supplier::Scope};
@@ -50,7 +50,7 @@ cfg_select! {
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const PROVIDER: Provider = Provider::Google;
+pub const PROVIDER: Provider = Provider::Google;
 
 const HOST: &str = "googleapis.com";
 
@@ -120,6 +120,8 @@ pub struct Project {
 
 impl Project {
     pub fn new(client: Client, id: &str, location: Location) -> Self { Self { client, id: id.to_owned(), location: located(location) } }
+
+    pub fn zone(&self) -> Result<&str, ProviderError> { self.location.zone.as_deref().ok_or_else(|| PROVIDER.refuse("the request", "it needs a zone")) }
 }
 
 #[async_trait]
@@ -148,15 +150,13 @@ pub fn optional<T>(answer: Result<T, Error>, operation: &'static str) -> Result<
 
 pub fn items<Page>(pages: impl ItemPaginator<Page, Error>) -> impl Stream<Item = Result<Page::PageItem, ProviderError>> + Send
 where Page: PageableResponse {
-    let read = stream::unfold(pages, async |mut held| held.next().await.map(|item| (item, held)));
-    read.map_err(|source| Answer::of(&source).error(PROVIDER, completion::<Page>("Response"), source))
+    stream::unfold(pages, async |mut held| held.next().await.map(|item| (item, held))).map_err(ProviderError::sdk(PROVIDER, completion::<Page>("Response")))
 }
 
 #[cfg(feature = "google-compute")]
 pub(crate) fn pages<Page>(pages: impl Paginator<Page, Error>) -> impl Stream<Item = Result<Page, ProviderError>> + Send
 where Page: PageableResponse + Send {
-    let read = stream::unfold(pages, async |mut held| held.next().await.map(|page| (page, held)));
-    read.map_err(|source| Answer::of(&source).error(PROVIDER, completion::<Page>("Response"), source))
+    stream::unfold(pages, async |mut held| held.next().await.map(|page| (page, held))).map_err(ProviderError::sdk(PROVIDER, completion::<Page>("Response")))
 }
 
 pub fn write_error(operation: &'static str) -> impl Fn(Error) -> ProviderError {
@@ -167,36 +167,47 @@ pub fn write_error(operation: &'static str) -> impl Fn(Error) -> ProviderError {
 }
 
 pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
-    let issue = |failure: &CredentialsError| Answer::unissued(!failure.is_transient());
-    let call = |failure: &Error| Answer {
-        status: status(failure),
-        after: retry_after(|name| failure.http_headers()?.get(name)?.to_str().ok()),
-        is_unsent: failure.is_binding() || failure.is_serialization() || failure.is_connect(),
-        ..
-    };
-    cause.downcast_ref().map(issue).or_else(|| cause.downcast_ref().filter(|failure: &&Error| !failure.is_exhausted() && !failure.is_authentication()).map(call))
+    let issued = |failure: &CredentialsError| if failure.is_transient() { Status::Unsent } else { Status::Unauthenticated };
+    let called = |failure: &Error| Some(Answer { status: status(failure)?, after: retry_after(|name| failure.http_headers()?.get(name)?.to_str().ok()), .. });
+    cause.downcast_ref().map(issued).map(Answer::from).or_else(|| cause.downcast_ref().and_then(called))
 }
 
-fn status(failure: &Error) -> Option<StatusCode> {
-    let is_limit = |reason: &str| matches!(reason, "rateLimitExceeded" | "userRateLimitExceeded" | "RATE_LIMIT_EXCEEDED" | "CONCURRENT_OPERATIONS_QUOTA_EXCEEDED");
-    let throttled = reasons(failure).any(is_limit).then_some(StatusCode::TOO_MANY_REQUESTS);
-    throttled.or_else(|| failure.http_status_code().and_then(|status| StatusCode::from_u16(status).ok())).or_else(|| match failure.status()?.code {
-        Code::InvalidArgument | Code::OutOfRange => Some(StatusCode::BAD_REQUEST),
-        Code::Unauthenticated => Some(StatusCode::UNAUTHORIZED),
-        Code::PermissionDenied => Some(StatusCode::FORBIDDEN),
-        Code::NotFound => Some(StatusCode::NOT_FOUND),
-        Code::AlreadyExists | Code::Aborted => Some(StatusCode::CONFLICT),
-        Code::FailedPrecondition => Some(StatusCode::PRECONDITION_FAILED),
-        Code::ResourceExhausted => Some(StatusCode::TOO_MANY_REQUESTS),
-        Code::DeadlineExceeded => Some(StatusCode::GATEWAY_TIMEOUT),
-        Code::Unavailable => Some(StatusCode::SERVICE_UNAVAILABLE),
+fn status(failure: &Error) -> Option<Status> {
+    match failure {
+        failure if failure.is_binding() || failure.is_serialization() => Some(Status::Invalid),
+        failure if failure.is_connect() => Some(Status::Unsent),
+        failure if failure.is_timeout() => Some(Status::TimedOut),
+        failure if failure.is_deserialization() => Some(Status::Unreadable),
+        failure => {
+            let answered = || Some(StatusCode::from_u16(failure.http_status_code()?).ok()?.into());
+            failure.status().and_then(refusal).or_else(answered).or_else(|| failure.status().map(|status| coded(status.code)))
+        }
+    }
+}
+
+fn refusal(status: &rpc::Status) -> Option<Status> {
+    let mut reasons = status.details.iter().filter_map(|detail| if let StatusDetails::ErrorInfo(info) = detail { Some(info.reason.as_str()) } else { None });
+    let named = reasons.find_map(|reason| match reason {
+        "rateLimitExceeded" | "userRateLimitExceeded" | "RATE_LIMIT_EXCEEDED" | "CONCURRENT_OPERATIONS_QUOTA_EXCEEDED" => Some(Status::Throttled),
+        "operationInProgress" | "resourceNotReady" => Some(Status::Locked),
         _ => None,
-    })
+    });
+    named.or_else(|| status.message.contains("There is a peering operation in progress").then_some(Status::Locked))
 }
 
-fn reasons<'error>(failure: &'error (dyn error::Error + 'static)) -> impl Iterator<Item = &'error str> {
-    let details = causes(failure).filter_map(<dyn error::Error>::downcast_ref::<Error>).filter_map(Error::status).flat_map(|status| &status.details);
-    details.filter_map(|detail| if let StatusDetails::ErrorInfo(info) = detail { Some(info.reason.as_str()) } else { None })
+const fn coded(code: Code) -> Status {
+    match code {
+        Code::InvalidArgument | Code::OutOfRange => Status::Invalid,
+        Code::Unauthenticated => Status::Unauthenticated,
+        Code::PermissionDenied => Status::Forbidden,
+        Code::NotFound => Status::Absent,
+        Code::AlreadyExists | Code::Aborted => Status::Conflict,
+        Code::FailedPrecondition => Status::Changed,
+        Code::ResourceExhausted => Status::Throttled,
+        Code::Unimplemented => Status::Unsupported,
+        Code::DeadlineExceeded => Status::TimedOut,
+        _ => Status::Unknown,
+    }
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------

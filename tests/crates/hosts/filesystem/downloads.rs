@@ -12,7 +12,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::time::{Duration, sleep};
 use tokio::{net::TcpListener, task::spawn_blocking};
 use zirbana_faults::cancel_after;
-use zirbana_filesystem::replacement::{Content, Placement, place};
+use zirbana_filesystem::replacement::{Content, place};
 use zirbana_filesystem::{Artifact, Download, DownloadError, fetch};
 
 use crate::folder_in_memory;
@@ -22,7 +22,7 @@ use crate::replacement::{entries, opened};
 
 fn archive(content: Content) -> io::Result<Vec<u8>> {
     let folder = TempDir::new()?;
-    place([Placement { path: folder.path().join("bin/tool"), content }])?;
+    place([(folder.path().join("bin/tool"), content)])?;
     let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
     builder.follow_symlinks(false);
     builder.append_dir_all("", folder.path())?;
@@ -125,7 +125,7 @@ fn installation_preserves_complete_executables_across_failures_and_cancellation(
             assert_eq!(entries(root)?, before, "recovering staged release");
         }
         for damaged in [Content::Absent, Content::file("old", 0o644), Content::Link("/bin/sh".into())] {
-            place([Placement { path: root.join(program), content: damaged.clone() }])?;
+            place([(root.join(program), damaged.clone())])?;
             restore().await?;
             assert_eq!(entries(root)?, before, "after {damaged:?}");
         }

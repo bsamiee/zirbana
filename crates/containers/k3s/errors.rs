@@ -12,8 +12,7 @@ use zirbana_kubernetes::nodes::Occupant;
 use zirbana_machine::MachineError;
 use zirbana_service_manager::ServiceError;
 
-use crate::configuration::{InvalidToken, NodeName, ReservedOption, Role};
-use crate::snapshots::Unrestorable;
+use crate::configuration::{InvalidToken, NodeName, Role, TokenHash};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -40,11 +39,7 @@ pub enum K3sError {
     #[error(transparent)]
     Kubernetes(#[from] KubernetesError),
     #[error(transparent)]
-    Reserved(#[from] ReservedOption),
-    #[error(transparent)]
     Token(#[from] InvalidToken),
-    #[error(transparent)]
-    Unrestorable(#[from] Unrestorable),
     #[error("`{host}` cannot run K3s: {reason}")]
     Unsuitable { host: String, reason: Unsuitable },
     #[error("`{host}` has a K3s that somebody else installed, as `{}` shows", path.display())]
@@ -65,14 +60,14 @@ pub enum K3sError {
     Unreached { node: NodeName },
     #[error("pods stay on `{node}`: {}", .occupants.iter().format(", "))]
     Occupied { node: NodeName, occupants: NEVec<Occupant> },
-    #[error("K3s took no snapshot on `{node}`{}", because(reason.as_deref()))]
-    NoSnapshot { node: NodeName, reason: Option<String> },
     #[error("no address of snapshot `{name}` in its bucket could be signed")]
     Unsigned { name: String, source: Box<dyn Error + Send + Sync> },
-    #[error("snapshot `{name}` on `{host}` is damaged or belongs to another token")]
+    #[error("snapshot `{name}` on `{host}` is damaged")]
     Damaged { host: String, name: String },
-    #[error("snapshot `{name}` is in no bucket and on no disk of a declared server that answers")]
-    OutOfReach { name: String },
+    #[error("snapshot `{name}` is not on `{host}`")]
+    OutOfReach { host: String, name: String },
+    #[error("snapshot `{name}` opens with the token of hash {token} alone, which is not among the given ones")]
+    UnknownToken { name: String, token: TokenHash },
     #[error(transparent)]
     Request(#[from] http::Error),
 }
@@ -84,12 +79,12 @@ impl K3sError {
             Self::Machine(failure) | Self::Service(ServiceError::Machine(failure)) => failure.kind(),
             Self::Kubernetes(failure) => failure.kind(),
             Self::Unsuitable { .. } => ErrorKind::Unsupported,
-            Self::Reserved(_) | Self::Token(_) | Self::Unrestorable(_) | Self::Unsigned { .. } | Self::Request(_) => ErrorKind::InvalidInput,
+            Self::Token(_) | Self::UnknownToken { .. } | Self::Unsigned { .. } | Self::Request(_) => ErrorKind::InvalidInput,
             Self::Foreign { .. } | Self::OtherRole { .. } => ErrorKind::AlreadyExists,
             Self::NotReady { .. } => ErrorKind::TimedOut,
             Self::StillRunning { .. } | Self::Occupied { .. } => ErrorKind::ResourceBusy,
             Self::Damaged { .. } => ErrorKind::InvalidData,
-            Self::Unstarted { .. } | Self::NoSnapshot { .. } | Self::OutOfReach { .. } => ErrorKind::NotFound,
+            Self::Unstarted { .. } | Self::OutOfReach { .. } => ErrorKind::NotFound,
             Self::NoServer | Self::Unreached { .. } => ErrorKind::HostUnreachable,
             Self::Service(_) | Self::Failed { .. } => ErrorKind::Other,
         }

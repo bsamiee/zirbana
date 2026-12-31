@@ -6,22 +6,22 @@ use std::io::ErrorKind;
 use backon::{BackoffBuilder, ExponentialBuilder};
 use futures::StreamExt;
 use itertools::{Itertools, chain};
-use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgAdvisoryLockGuard;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Row};
 use tokio::time::{Instant, sleep, timeout};
 
-use super::backfill::{Backfill, Batch, Outcome};
+use super::Declaration;
+use super::backfill::{Backfill, Batch};
 use super::catalog::{Catalog, Compatibility, Id, Scope, Work};
-use super::changes::{Blocks, Disposition, Effect, Mode, Retention, Step};
-use super::installation;
+use super::changes::{Blocks, Disposition, Effect, Mode, Step};
 use super::renames::Limitation;
-use super::versions::{LOCK, Records, SCHEMA, Version};
+use super::versions::{LOCK, Records, SCHEMA, State, Version};
 use crate::errors::PostgresError;
 use crate::hazards::Hazard;
 use crate::installation::{LOCK_TIMEOUT, QualifiedName};
 use crate::partitions::{Partitioning, Table};
+use crate::roles::Login;
 use crate::server::{SESSION_SETTINGS, Server, execute, literal, milliseconds};
 use crate::statistics;
 
@@ -30,34 +30,6 @@ use crate::statistics;
 pub(crate) const RUN_SETTINGS: &[(&str, &str)] = &[("check_function_bodies", "off")];
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [STATES]
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct State {
-    pub catalog: Catalog,
-    pub records: Records,
-}
-
-impl State {
-    pub async fn read(connection: &mut PgConnection, scope: &Scope<'_>) -> Result<Self, PostgresError> { Self::read_within(connection, scope.settings()).await }
-
-    pub(crate) async fn read_within(connection: &mut PgConnection, scope: String) -> Result<Self, PostgresError> {
-        Ok(Self { catalog: Catalog::read_within(&mut *connection, scope).await?, records: Records::read(connection).await? })
-    }
-
-    pub fn compatibility(&self, versions: &BTreeSet<String>) -> BTreeMap<String, Compatibility> {
-        let (database, renamed) = (self.catalog.interface(), self.records.renamed());
-        let judged = |version: &String| self.records.interface(version).map_or(Compatibility::Unrecorded, |interface| interface.compatibility(&database, &renamed));
-        versions.iter().map(|version| (version.clone(), judged(version))).collect()
-    }
-
-    pub(crate) fn stage(&self, excluded: &BTreeSet<Id>) -> String { self.records.stage(&self.catalog, excluded) }
-
-    pub(crate) fn settled(&self, version: &str, basis: &str, needed_versions: &BTreeSet<String>) -> Option<&Version> {
-        self.records.versions.get(version).filter(|recorded| recorded.basis == basis && recorded.kept_for.is_subset(needed_versions))
-    }
-}
 
 // --- [PROPOSALS]
 
@@ -98,11 +70,6 @@ impl Proposal {
 
     fn stage(&self, state: &State) -> String { state.stage(&(&state.records.excluded | &self.adopted)) }
 
-    pub(crate) fn position(&self, state: &State) -> Option<usize> {
-        let stage = self.stage(state);
-        self.stages.iter().position(|reached| *reached == stage)
-    }
-
     fn refused(&self, reason: impl Display) -> PostgresError { PostgresError::refused(format_args!("database `{}`", self.database), reason) }
 }
 
@@ -123,32 +90,30 @@ pub struct Limits {
     pub standstill: Duration = Duration::from_mins(10),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct Environment {
     pub(crate) scope: String,
-    pub(crate) partitions: BTreeMap<QualifiedName, Partitioning>,
     pub(crate) inputs: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, derive_more::Deref)]
-pub struct Approved {
+#[derive(Debug, Clone, derive_more::Deref)]
+pub struct Approved<'spec> {
     #[deref]
     pub(crate) proposal: Proposal,
-    pub(crate) owner: String,
-    pub(crate) limits: Limits,
+    pub(crate) declaration: Declaration<'spec>,
+    pub(crate) login: Login<'spec>,
     pub(crate) environment: Environment,
     pub(crate) records: Records,
     pub(crate) declared: Option<Catalog>,
-    pub(crate) needed_versions: BTreeSet<String>,
-    pub(crate) former_versions: BTreeSet<String>,
 }
 
-impl Approved {
+impl Approved<'_> {
     pub fn has_changes(&self) -> bool { !self.records.versions.contains_key(&self.version) || self.statements().next().is_some() }
 
-    fn position(&self, state: &State) -> Result<usize, PostgresError> {
+    pub(crate) fn position(&self, state: &State) -> Result<usize, PostgresError> {
         let is_recorded = state.records.versions == self.records.versions && state.records.excluded == self.records.excluded;
-        self.proposal.position(state).filter(|_| is_recorded).ok_or_else(|| self.refused("changed after its schema was compared with the declared one"))
+        let stage = self.stage(state);
+        self.stages.iter().position(|reached| *reached == stage).filter(|_| is_recorded).ok_or_else(|| self.refused("changed after its schema was compared with the declared one"))
     }
 
     fn remaining(&self, position: usize, live: &Catalog) -> impl Iterator<Item = (&Step, Budget)> {
@@ -162,13 +127,10 @@ impl Approved {
     }
 
     fn confirm(&self, reached: &State, declared: &Catalog) -> Result<(), PostgresError> {
-        let State { catalog, records } = reached;
         if self.stages.last() == Some(&self.stage(reached)) {
             return Ok(());
         }
-        let versions = records.interfaces(self.needed_versions.union(&self.kept_for));
-        let retention = Retention { versions: &versions, excluded: &(&records.excluded | &self.adopted), renamed: &records.renamed() };
-        let left = catalog.changes(declared, &retention).map_err(|conflict| self.refused(conflict))?;
+        let left = reached.changes(declared, &(self.declaration.needed_versions | &self.kept_for), &self.adopted).map_err(|conflict| self.refused(conflict))?;
         left.is_empty().ok_or_else(|| self.refused(format_args!("got other changes while its schema did, and still differs from the declared one: {left}")))
     }
 }
@@ -177,7 +139,7 @@ impl Approved {
 impl Environment {
     async fn observe(&self, connection: &mut PgConnection) -> Result<(State, String), PostgresError> {
         let state = State::read_within(connection, self.scope.clone()).await?;
-        let basis = super::digest([self.inputs.clone(), state.catalog.digest()]);
+        let basis = super::digest([self.inputs.clone(), state.digest()]);
         Ok((state, basis))
     }
 }
@@ -239,33 +201,34 @@ impl<'session> Session<'session> {
 
     pub async fn run(&mut self, steps: impl IntoIterator<Item = &Step>) -> Result<(), PostgresError> { self.perform(steps.into_iter().map(|step| (step, Budget::from(&step.mode)))).await }
 
-    pub(crate) async fn settle(mut self, approved: &Approved, preparation: Option<&Step>) -> Result<(), PostgresError> {
-        let environment = &approved.environment;
+    pub(crate) async fn settle(mut self, approved: &Approved<'_>, preparation: Option<&Step>) -> Result<(), PostgresError> {
+        let Approved { environment, declaration: Declaration { partitions, needed_versions, .. }, .. } = approved;
         if let Some(declared) = &approved.declared {
             let (state, basis) = environment.observe(&mut *self.companion).await?;
             let planned = approved.records.versions.get(&approved.version);
-            let is_done = state.settled(&approved.version, &basis, &approved.needed_versions).is_some_and(|recorded| preparation.is_none() || planned != Some(recorded));
+            let is_done = state.settled(&approved.version, &basis, needed_versions).is_some_and(|recorded| preparation.is_none() || planned != Some(recorded));
             if !is_done {
                 let position = approved.position(&state)?;
                 let preparing = preparation.filter(|_| position == 0).map(|step| (step, Budget::Waits));
                 self.perform(preparing).await?;
-                installation::reconcile(self.owner.as_mut(), &SCHEMA).await?;
+                SCHEMA.reconcile(self.owner.as_mut()).await?;
                 self.perform(approved.remaining(position, &state.catalog)).await?;
                 let (reached, basis) = environment.observe(&mut *self.companion).await?;
                 approved.confirm(&reached, declared)?;
                 self.record(approved, declared, basis).await?;
             }
         }
-        self.add_partitions(&environment.partitions).await
+        self.add_partitions(partitions).await
     }
 
-    async fn record(&mut self, approved: &Approved, declared: &Catalog, basis: String) -> Result<(), PostgresError> {
+    async fn record(&mut self, approved: &Approved<'_>, declared: &Catalog, basis: String) -> Result<(), PostgresError> {
+        let Declaration { needed_versions, former_versions, .. } = approved.declaration;
         let deferred = approved.dispositions.values().filter_map(Disposition::hazard).cloned().collect();
         let version = Version { interface: declared.interface(), basis, approved: deferred, kept_for: approved.kept_for.clone() };
         let mut transaction = self.owner.as_mut().begin().await?;
         execute(&mut transaction, "SET LOCAL synchronous_commit TO DEFAULT".to_owned()).await?;
-        Records::exclude(&mut transaction, &approved.adopted).await?;
-        Records::settle(&mut transaction, &approved.version, &version, declared.ids(), &approved.needed_versions, &approved.former_versions).await?;
+        let excluded = approved.records.excluded.union(&approved.adopted).filter(|id| declared.get(id).is_none()).cloned().collect();
+        Records::settle(&mut transaction, &approved.version, &version, &excluded, needed_versions, former_versions).await?;
         Ok(transaction.commit().await?)
     }
 
@@ -308,11 +271,11 @@ impl<'session> Session<'session> {
             Mode::Transaction(_) | Mode::Build => self.persist(async |session| session.send(statements, budget, report).await).await,
             Mode::Backfill { relation, columns } => {
                 let Self { companion, database, limits, .. } = self;
-                match Backfill::new(relation, columns, limits.lock_timeout).run(companion, limits.standstill, |batch| report(Event::Batch(batch))).await {
-                    Ok(Outcome::Complete) => Ok(()),
-                    Ok(Outcome::Unfinished(obstruction)) => Err(PostgresError::Filling { database: database.clone(), relation: relation.clone(), obstruction }),
-                    Err(failure) => Err(failed_statement(database, step, failure, Vec::new())),
-                }
+                let mut backfill = Backfill::new(relation, columns, limits.lock_timeout);
+                backfill.run(companion, limits.standstill, |batch| report(Event::Batch(batch))).await.map_err(|failure| match failure {
+                    PostgresError::Filling { .. } => failure,
+                    failure => failed_statement(database, step, failure, Vec::new()),
+                })
             }
         }
     }
@@ -364,8 +327,9 @@ impl<'session> Session<'session> {
         for (name, partitioning) in partitions {
             let table = Table::read(&mut *self.companion, name, partitioning).await?;
             let table = table.map_err(|refusal| PostgresError::refused(format_args!("table `{name}` of database `{}`", self.database), refusal))?;
-            for partition in table.missing() {
-                self.persist(async |session| partition.create(session.owner.as_mut(), session.limits.lock_timeout).await.map_err(Halt::from)).await?;
+            for partition in &table.missing {
+                let creation = table.creation(partition, self.limits.lock_timeout);
+                self.persist(async |session| Ok(execute(session.owner.as_mut(), creation.clone()).await.map_err(PostgresError::from)?)).await?;
             }
         }
         Ok(())
@@ -449,12 +413,12 @@ async fn blockers(connection: &mut PgConnection, backend: i32) -> Result<Vec<sta
 }
 
 impl Server<'_> {
-    pub(crate) async fn settle_schema(&self, approved: &Approved, preparation: Option<&Step>, password: &SecretString, report: &(dyn Fn(Progress<'_>) + Sync)) -> Result<(), PostgresError> {
-        let Approved { owner, limits, .. } = approved;
-        let options = self.login(owner, password, &approved.database).maintenance_options(Duration::ZERO)?.extra_float_digits(None);
+    pub(crate) async fn settle_schema(&self, approved: &Approved<'_>, preparation: Option<&Step>, report: &(dyn Fn(Progress<'_>) + Sync)) -> Result<(), PostgresError> {
+        let Approved { login: Login { user, password }, declaration, .. } = approved;
+        let options = self.login(user, password, &approved.database).maintenance_options(Duration::ZERO)?.extra_float_digits(None);
         let settling = self.with_cluster(&approved.database, async |companion| {
             let running = self.with_options(options, async |connection| {
-                let opened = Session::open(connection, companion, *limits, report).await;
+                let opened = Session::open(connection, companion, declaration.limits, report).await;
                 let session = opened.map_err(|failure| failure.with_remaining_steps(approved.steps.iter()))?;
                 session.settle(approved, preparation).await
             });

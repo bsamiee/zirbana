@@ -3,8 +3,7 @@ use core::num::NonZero;
 use core::ops::ControlFlow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use futures::FutureExt;
-use futures::future::join_all;
+use futures::{FutureExt, TryFutureExt};
 use itertools::Itertools;
 use k8s_openapi::api::core::v1::{Pod, Service, ServicePort, ServiceSpec};
 use k8s_openapi::api::discovery::v1::{Endpoint, EndpointConditions, EndpointPort, EndpointSlice};
@@ -18,7 +17,7 @@ use tokio::time::Instant;
 
 use crate::client::Namespace;
 use crate::errors::{KubernetesError, ObjectName};
-use crate::objects::until;
+use crate::objects::{delete, each, succeeding, until};
 use crate::program::Protocol;
 use crate::proposal::Finding;
 
@@ -34,13 +33,7 @@ pub enum Backend {
 impl Backend {
     pub const NOBODY: Self = Self::External { sockets: BTreeSet::new(), protocol: Protocol::Http1 };
 
-    pub(crate) fn meets(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Service { name, .. }, Self::Service { name: other, .. }) => name == other,
-            (Self::External { sockets, .. }, Self::External { sockets: others, .. }) => !sockets.is_disjoint(others),
-            (Self::Service { .. }, Self::External { .. }) | (Self::External { .. }, Self::Service { .. }) => false,
-        }
-    }
+    pub(crate) fn meets(&self, other: &Self) -> bool { self.service().is_some() && self.service() == other.service() || !self.sockets().is_disjoint(other.sockets()) }
 
     pub(crate) fn service(&self) -> Option<&str> {
         match self {
@@ -49,12 +42,11 @@ impl Backend {
         }
     }
 
-    fn sockets(&self) -> impl Iterator<Item = &SocketAddr> {
-        let sockets = match self {
-            Self::Service { .. } => None,
-            Self::External { sockets, .. } => Some(sockets),
-        };
-        sockets.into_iter().flatten()
+    pub(crate) const fn sockets(&self) -> &BTreeSet<SocketAddr> {
+        match self {
+            Self::Service { .. } => const { &BTreeSet::new() },
+            Self::External { sockets, .. } => sockets,
+        }
     }
 }
 
@@ -69,91 +61,59 @@ pub struct StableService {
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum Origin {
     Created { port: NonZero<u16> },
-    Adopted(Adoption),
+    Adopted { uid: String, selector: BTreeMap<String, String> },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Adoption {
-    pub uid: String,
-    pub selector: BTreeMap<String, String>,
+pub(crate) struct Change {
+    slices: Vec<EndpointSlice>,
+    service: Service,
+    force: bool,
+}
+
+impl Change {
+    fn selecting(current: &Service, selector: BTreeMap<String, String>, former: &BTreeMap<String, String>) -> Self {
+        let metadata = ObjectMeta { name: current.metadata.name.clone(), resource_version: current.resource_version(), ..ObjectMeta::default() };
+        let service = Service { metadata, spec: Some(ServiceSpec { selector: Some(selector), ..ServiceSpec::default() }), status: None };
+        Self { slices: Vec::new(), service, force: current.spec.as_ref().and_then(|spec| spec.selector.as_ref()) == Some(former) }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [CHANGES]
+
 impl Namespace {
-    pub(crate) async fn point(&self, name: &str, StableService { origin, backend }: &StableService) -> Result<(), KubernetesError> {
-        let (selector, target) = self.target(name, backend).await?;
-        match origin {
-            Origin::Created { port } => {
-                self.attach(name, None, backend).await?;
+    pub(crate) async fn change(&self, present: &BTreeMap<String, Service>, name: &str, StableService { origin, backend }: &StableService) -> Result<Change, KubernetesError> {
+        let (object, current) = (ObjectName::of::<Service>(name), present.get(name));
+        let (selector, target) = target(present, name, backend)?;
+        let change = match (origin, current) {
+            (Origin::Created { port }, current) if current.is_none_or(|current| self.owner.owns(current.metadata.labels.as_ref())) => {
                 let spec = ServiceSpec {
                     ip_family_policy: Some("PreferDualStack".to_owned()),
                     ports: Some(vec![ServicePort { name: None, node_port: None, port: port.get().into(), ..target }]),
                     selector: Some(selector),
                     ..ServiceSpec::default()
                 };
-                self.apply(Service { metadata: ObjectMeta { name: Some(name.to_owned()), ..ObjectMeta::default() }, spec: Some(spec), status: None }).await.map(drop)
+                let metadata = ObjectMeta { labels: Some(self.owner.labels()), name: Some(object.name), ..ObjectMeta::default() };
+                Change { slices: Vec::new(), service: succeeding(Service { metadata, spec: Some(spec), status: None }, current.cloned()), force: true }
             }
-            Origin::Adopted(adoption) => {
-                let current = self.adopted(name, adoption).await?.ok_or_else(|| replaced(name))?;
-                self.attach(name, ports(&current).next().and_then(|port| port.name.as_deref()), backend).await?;
-                self.select(&current, selector, adoption).await.map(drop)
+            (Origin::Adopted { uid, selector: former }, Some(current)) if current.metadata.uid.as_ref() == Some(uid) => {
+                self.require_ports(name, current, backend, &selector).await?;
+                Change::selecting(current, selector, former)
             }
-        }
-    }
-
-    async fn target(&self, service: &str, backend: &Backend) -> Result<(BTreeMap<String, String>, ServicePort), KubernetesError> {
-        let (name, port) = match backend {
-            Backend::Service { name, port } => (name, port),
-            Backend::External { protocol, .. } => {
-                let nobody = [(SERVICE.to_owned(), service.to_owned())].into();
-                return Ok((nobody, ServicePort { app_protocol: protocol.stated(), protocol: Some("TCP".to_owned()), ..ServicePort::default() }));
-            }
+            (Origin::Created { .. }, _) => return Err(KubernetesError::Foreign { object }),
+            (Origin::Adopted { .. }, _) => return Err(KubernetesError::Replaced { object }),
         };
-        let version = self.objects::<Service>().get_opt(name).await?.and_then(|version| version.spec).ok_or_else(|| KubernetesError::Absent { object: ObjectName::of::<Service>(name) })?;
-        let declared = version.ports.into_iter().flatten().find(|declared| declared.port == i32::from(port.get()));
-        let declared = declared.ok_or_else(|| KubernetesError::Unanswered { service: service.to_owned(), version: name.clone(), port: port.get().into() })?;
-        let selector = version.selector.filter(|selector| !selector.is_empty()).ok_or_else(|| KubernetesError::Selectorless { service: name.clone() })?;
-        Ok((selector, declared))
+        let port = current.and_then(|current| ports(current).next()?.name.as_deref());
+        Ok(Change { slices: self.slices(name, port, backend), ..change })
     }
 
-    pub(crate) async fn withdraw(&self, name: &str, origin: &Origin, deadline: Instant) -> Result<(), KubernetesError> {
-        match origin {
-            Origin::Created { .. } => self.remove::<Service>(name).await?,
-            Origin::Adopted(adoption) => self.give_back(name, adoption, deadline).await?,
-        }
-        self.detach(name, &Backend::NOBODY, deadline).await
-    }
-}
-
-fn ports(service: &Service) -> impl Iterator<Item = &ServicePort> { service.spec.iter().flat_map(|spec| spec.ports.iter().flatten()) }
-
-// --- [ADOPTION]
-
-impl Namespace {
-    pub async fn adoption(&self, service: &str) -> Result<Adoption, KubernetesError> {
-        let current = self.objects::<Service>().get(service).await?;
-        let ours = format!("{}:", self.owner.manager());
-        if current.managed_fields().iter().any(|entry| entry.manager.as_ref().is_some_and(|manager| manager.starts_with(&ours))) {
-            return Err(KubernetesError::Adopted { service: service.to_owned() });
-        }
-        let spec = current.spec.filter(|spec| spec.type_.as_deref() != Some("ExternalName"));
-        let selector = spec.and_then(|spec| spec.selector).filter(|selector| !selector.is_empty());
-        let selector = selector.ok_or_else(|| KubernetesError::Selectorless { service: service.to_owned() })?;
-        Ok(Adoption { uid: current.metadata.uid.unwrap_or_default(), selector })
-    }
-
-    pub(crate) async fn require_ports(&self, name: &str, StableService { origin, backend }: &StableService) -> Result<(), KubernetesError> {
-        let Origin::Adopted(adoption) = origin else { return Ok(()) };
-        let service = self.adopted(name, adoption).await?.ok_or_else(|| replaced(name))?;
-        let version = match backend {
-            Backend::External { sockets, .. } if sockets.is_empty() => return Ok(()),
-            Backend::External { .. } => return ports(&service).exactly_one().map(drop).map_err(|_| KubernetesError::Ports { service: name.to_owned() }),
-            Backend::Service { name: version, .. } => version,
+    async fn require_ports(&self, name: &str, service: &Service, backend: &Backend, selector: &BTreeMap<String, String>) -> Result<(), KubernetesError> {
+        let Some(version) = backend.service() else {
+            let leads = backend.sockets().is_empty() || ports(service).exactly_one().is_ok();
+            return leads.ok_or_else(|| refused(name, "it needs exactly one port to lead to a program outside the cluster".to_owned()));
         };
-        let (selector, _) = self.target(name, backend).await?;
-        let pods = self.objects::<Pod>().list(&ListParams::default().labels_from(&selector.into_iter().collect())).await?;
+        let pods = self.objects::<Pod>().list(&ListParams::default().labels_from(&selector.clone().into_iter().collect())).await?;
         let containers = pods.iter().filter_map(|pod| pod.spec.as_ref()).flat_map(|spec| &spec.containers);
         let declared = containers.flat_map(|container| container.ports.iter().flatten()).collect::<Vec<_>>();
         let is_declared = |port: &ServicePort| {
@@ -163,19 +123,65 @@ impl Namespace {
                 None => declared.container_port == port.port,
             })
         };
-        let unanswered = ports(&service).find(|port| !is_declared(port));
-        unanswered.map_or(Ok(()), |port| Err(KubernetesError::Unanswered { service: name.to_owned(), version: version.clone(), port: port.port }))
+        let unanswered = ports(service).find(|port| !is_declared(port));
+        unanswered.map_or(Ok(()), |port| Err(refused(name, format!("`{version}` does not answer where its port {} leads", port.port))))
     }
 
-    async fn adopted(&self, name: &str, adoption: &Adoption) -> Result<Option<Service>, KubernetesError> {
-        Ok(self.objects::<Service>().get_opt(name).await?.filter(|service| service.metadata.uid.as_ref() == Some(&adoption.uid)))
+    pub(crate) async fn point(&self, Change { slices, service, force }: Change) -> Result<Service, KubernetesError> {
+        each(slices, |slice| self.apply(slice).map_ok(drop)).await?;
+        let object = ObjectName::of::<Service>(service.name_any());
+        let params = PatchParams { force, ..PatchParams::apply(&self.owner.field_manager()).validation_strict() };
+        self.objects::<Service>().patch(&object.name, &params, &Patch::Apply(service)).await.map_err(|failure| match KubernetesError::from(failure) {
+            KubernetesError::Status(status) if status.details.iter().flat_map(|details| &details.causes).any(|cause| cause.reason == "FieldManagerConflict") =>
+                KubernetesError::Exists { object, reason: status.message },
+            failure => failure,
+        })
+    }
+}
+
+fn target(present: &BTreeMap<String, Service>, name: &str, backend: &Backend) -> Result<(BTreeMap<String, String>, ServicePort), KubernetesError> {
+    let (version, port) = match backend {
+        Backend::Service { name, port } => (name, i32::from(port.get())),
+        Backend::External { protocol, .. } => {
+            let nobody = [(SERVICE.to_owned(), name.to_owned())].into();
+            return Ok((nobody, ServicePort { app_protocol: protocol.stated(), protocol: Some("TCP".to_owned()), ..ServicePort::default() }));
+        }
+    };
+    let service = present.get(version).ok_or_else(|| KubernetesError::Absent { object: ObjectName::of::<Service>(version) })?;
+    let declared = ports(service).find(|declared| declared.port == port).ok_or_else(|| refused(name, format!("`{version}` does not answer at port {port}")))?;
+    Ok((selected(service)?, declared.clone()))
+}
+
+fn ports(service: &Service) -> impl Iterator<Item = &ServicePort> { service.spec.iter().flat_map(|spec| spec.ports.iter().flatten()) }
+
+fn selected(service: &Service) -> Result<BTreeMap<String, String>, KubernetesError> {
+    let spec = service.spec.as_ref().filter(|spec| spec.type_.as_deref() != Some("ExternalName"));
+    let selector = spec.and_then(|spec| spec.selector.clone()).filter(|selector| !selector.is_empty());
+    selector.ok_or_else(|| refused(&service.name_any(), "it selects no pods, so nobody can lead it by its selector".to_owned()))
+}
+
+fn refused(service: &str, reason: String) -> KubernetesError { KubernetesError::Refused { object: ObjectName::of::<Service>(service), reason } }
+
+// --- [ADOPTION]
+
+impl Namespace {
+    pub async fn adoption(&self, service: &str) -> Result<Origin, KubernetesError> {
+        let current = self.objects::<Service>().get(service).await?;
+        let ours = format!("{}:", self.owner.manager());
+        let is_led = current.managed_fields().iter().any(|entry| entry.manager.as_ref().is_some_and(|manager| manager.starts_with(&ours)));
+        let led = || KubernetesError::Exists { object: ObjectName::of::<Service>(service), reason: "this field manager leads it already, and nobody knows where it led before".to_owned() };
+        (!is_led).ok_or_else(led)?;
+        Ok(Origin::Adopted { uid: current.uid().unwrap_or_default(), selector: selected(&current)? })
     }
 
-    async fn give_back(&self, name: &str, adoption: &Adoption, deadline: Instant) -> Result<(), KubernetesError> {
+    pub(crate) async fn give_back(&self, present: &BTreeMap<String, Service>, name: &str, origin: &Origin, deadline: Instant) -> Result<(), KubernetesError> {
+        let (Origin::Adopted { uid, selector }, Some(current)) = (origin, present.get(name)) else { return Ok(()) };
         let manager = Some(self.owner.field_manager());
-        let current = self.adopted(name, adoption).await?.filter(|service| service.managed_fields().iter().any(|entry| entry.manager == manager));
-        let Some(current) = current else { return Ok(()) };
-        let ObjectMeta { managed_fields, resource_version, .. } = self.select(&current, adoption.selector.clone(), adoption).await?.metadata;
+        let is_led = current.metadata.uid.as_ref() == Some(uid) && current.managed_fields().iter().any(|entry| entry.manager == manager);
+        if !is_led {
+            return Ok(());
+        }
+        let ObjectMeta { managed_fields, resource_version, .. } = self.point(Change::selecting(current, selector.clone(), selector)).await?.metadata;
         let others = managed_fields.into_iter().flatten().filter(|entry| entry.manager != manager).collect();
         let metadata = ObjectMeta { managed_fields: Some(others), resource_version, ..ObjectMeta::default() };
         self.objects::<Service>().patch(name, &PatchParams::default(), &Patch::Merge(Service { metadata, spec: None, status: None })).await?;
@@ -184,18 +190,7 @@ impl Namespace {
             answered => answered,
         }
     }
-
-    async fn select(&self, current: &Service, selector: BTreeMap<String, String>, adoption: &Adoption) -> Result<Service, KubernetesError> {
-        let force = current.spec.as_ref().and_then(|spec| spec.selector.as_ref()) == Some(&adoption.selector);
-        let name = current.name_any();
-        let metadata = ObjectMeta { name: Some(name.clone()), resource_version: current.resource_version(), ..ObjectMeta::default() };
-        let patch = Service { metadata, spec: Some(ServiceSpec { selector: Some(selector), ..ServiceSpec::default() }), status: None };
-        let params = PatchParams { force, ..PatchParams::apply(&self.owner.field_manager()).validation_strict() };
-        self.objects::<Service>().patch(&name, &params, &Patch::Apply(patch)).await.map_err(|failure| KubernetesError::conflicting(ObjectName::of::<Service>(name), failure))
-    }
 }
-
-fn replaced(service: &str) -> KubernetesError { KubernetesError::Replaced { object: ObjectName::of::<Service>(service) } }
 
 // --- [ENDPOINTS]
 
@@ -219,19 +214,11 @@ impl Namespace {
         let backend = Backend::External { sockets: BTreeSet::from([socket]), protocol: Protocol::Http1 };
         let (selection, name) = (ListParams::default().labels(&format!("{SERVICE}={service}")), slice(service, &socket));
         let attaching = self.slices(service, None, &backend).into_iter().map(|slice| self.rehearse(slice).boxed());
-        let lifecycle = [self.rehearse_watch::<EndpointSlice>(&selection).boxed(), self.rehearse_end::<EndpointSlice>(&name).boxed()];
-        join_all(lifecycle.into_iter().chain(attaching)).await.into_iter().flatten().map(Finding::of).collect()
-    }
-
-    async fn attach(&self, service: &str, port: Option<&str>, backend: &Backend) -> Result<(), KubernetesError> {
-        for slice in self.slices(service, port, backend) {
-            self.apply(slice).await?;
-        }
-        Ok(())
+        Finding::all(attaching.chain([self.rehearse_watch::<EndpointSlice>(&selection).boxed(), self.rehearse_end::<EndpointSlice>(&name).boxed()])).await
     }
 
     fn slices(&self, service: &str, port: Option<&str>, backend: &Backend) -> Vec<EndpointSlice> {
-        let slices = backend.sockets().into_group_map_by(|socket| slice(service, socket)).into_iter().filter_map(|(name, sockets)| {
+        let slices = backend.sockets().iter().into_group_map_by(|socket| slice(service, socket)).into_iter().filter_map(|(name, sockets)| {
             let first = sockets.first()?;
             let conditions = EndpointConditions { ready: Some(true), ..EndpointConditions::default() };
             let endpoints = sockets.iter().map(|socket| Endpoint { addresses: vec![socket.ip().to_string()], conditions: Some(conditions.clone()), ..Endpoint::default() });
@@ -246,17 +233,12 @@ impl Namespace {
         slices.collect()
     }
 
-    pub(crate) async fn detach(&self, service: &str, backend: &Backend, deadline: Instant) -> Result<(), KubernetesError> {
-        match backend {
-            Backend::Service { .. } => self.answering(service, deadline).await?,
-            Backend::External { .. } => (),
-        }
-        let attached = backend.sockets().map(|socket| slice(service, socket)).collect::<BTreeSet<_>>();
-        let slices = self.list::<EndpointSlice>(&format!("{SERVICE}={service},{MANAGER}={}", self.owner.manager())).await?;
-        for slice in slices.iter().filter(|slice| !attached.contains(&slice.name_any())) {
-            self.delete::<EndpointSlice>(&slice.name_any(), &slice.uid().unwrap_or_default()).await?;
-        }
-        Ok(())
+    pub(crate) async fn detach(&self, former: &BTreeMap<String, StableService>, next: &BTreeMap<String, StableService>) -> Result<(), KubernetesError> {
+        let attached = next.iter().flat_map(|(name, service)| service.backend.sockets().iter().map(move |socket| slice(name, socket))).collect::<BTreeSet<_>>();
+        let slices = self.list::<EndpointSlice>(&format!("{MANAGER}={}", self.owner.manager())).await?;
+        let is_published = |slice: &EndpointSlice| slice.labels().get(SERVICE).is_some_and(|service| former.contains_key(service) || next.contains_key(service));
+        let left = slices.iter().filter(|slice| is_published(slice) && !attached.contains(&slice.name_any()));
+        each(left, async |slice| delete(&self.objects::<EndpointSlice>(), &slice.name_any(), &slice.uid().unwrap_or_default()).await).await
     }
 }
 

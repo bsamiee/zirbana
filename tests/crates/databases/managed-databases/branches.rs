@@ -5,14 +5,13 @@ use std::sync::Arc;
 
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
-use reqwest::StatusCode;
 use uuid::Uuid;
-use zirbana_accounts::{Lookup, ObjectReference, Provider, Refusal, Supplier};
+use zirbana_accounts::{Lookup, ObjectReference, Provider, Refusal, Status, Supplier};
 use zirbana_accounts_tests::{Objects, Outcome, Shelf, bought, census, converges, keeps_the_contract, online};
-use zirbana_managed_databases::Trust;
 use zirbana_managed_databases::copies::{Copied, CopyOrder};
 use zirbana_managed_databases::pools::Pooler;
 use zirbana_managed_databases::servers::{Capacity, Change, CopyMethod, Origin, Point, Request, Route, Server, Source, SourceChange, SuspendTimeout};
+use zirbana_managed_databases::{ServerClient, Trust};
 
 use crate::copies::completed;
 use crate::scenarios::{EMPTY, EVERYONE, LIMIT, NOBODY, OWNER, REMOVAL, capacity, opened, order, projects, range, service, supplied};
@@ -88,7 +87,8 @@ fn a_branch_has_an_administrator_and_an_end_of_its_own() -> Outcome {
         let Pooler::Endpoint(pooled) = pooler else { return Err(format!("{pooler:?} pools no login of a branch").into()) };
         let (compute, domain) = host.split_once('.').ok_or("the host has no domain")?;
         assert_eq!(pooled.host.to_string(), format!("{compute}-pooler.{domain}"), "a session goes to the one host and a pooled login to the other");
-        assert_eq!(service.find_host(&pooled.host.to_string()).await?.map(|server| server.identity), Some(client.reference.identity.clone()), "the server behind its pooled host");
+        let found = ServerClient::find(Arc::clone(&service), &pooled.host.to_string()).await?.map(|found| found.reference.identity);
+        assert_eq!(found.as_ref(), Some(&client.reference.identity), "the server behind its pooled host");
         bought(servers, present.request("archive"), REMOVAL).await?;
         for (order, name, holder) in [(&ending, "checkout", OWNER), (&present, "archive", REMOVAL)] {
             order.discard(servers, name, holder, REMOVAL, LIMIT).await?;
@@ -167,7 +167,7 @@ fn read_replicas_come_go_and_change_their_size_with_the_server() -> Outcome {
         };
         converges(internet, replicated, async |server| Ok(settle(server, &larger).await?), reached).await?;
         let request = order("orders", EMPTY, &grown);
-        let (server, ordered) = servers.order(&request, OWNER, None, &[request.change(servers.capabilities())], LIMIT).await?;
+        let (server, ordered) = servers.order(&request, OWNER, None, &[], LIMIT).await?;
         assert_eq!(ordered.observed.capacity.and_then(|capacity| capacity.nodes), NonZero::new(3), "a new server with two read replicas");
         settle(&server, &alone).await?;
         assert_eq!(computes(&server).len(), 1, "computes of a server without replicas");
@@ -181,13 +181,15 @@ fn a_password_neon_does_not_keep_is_drawn_again_for_a_server_of_ours_alone() -> 
         let servers: &dyn Supplier<Server> = &*service;
         let foreign = servers.read(Lookup::Id(REPORTS)).await?.ok_or("the stocked server is missing")?;
         internet.written();
-        let refused = service.administrator(&foreign, Route::Public, None).await.err().and_then(|error| error.status());
-        assert_eq!((refused, internet.written()), (Some(StatusCode::PRECONDITION_FAILED), 0), "a login must not end the sessions of others");
+        let stocked = opened(&service, &foreign, None).await?;
+        internet.written();
+        let refused = stocked.administrator(Route::Public, None).await.err().map(|error| error.status());
+        assert_eq!((refused, internet.written()), (Some(Status::Unsupported), 0), "a login must not end the sessions of others");
         let reference = ObjectReference::new::<Server>(foreign.identity, Some(OWNER));
         servers.adopt(&reference, None).await?;
-        let adopted = servers.require(&reference).await?;
+        let adopted = ServerClient::open(service, &reference).await?.ok_or("the adopted server is missing")?;
         internet.written();
-        let administrator = service.administrator(&adopted, Route::Public, None).await?;
+        let administrator = adopted.administrator(Route::Public, None).await?;
         assert_eq!((administrator.login.user.as_str(), internet.written()), ("neondb_owner", 1));
         Ok(())
     })

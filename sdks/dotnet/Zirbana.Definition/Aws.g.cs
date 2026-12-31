@@ -3,6 +3,7 @@
 #nullable enable
 
 using System.Runtime.CompilerServices;
+using System.Text.Json.Serialization;
 
 namespace Zirbana.Definition;
 
@@ -23,7 +24,7 @@ public sealed record AwsLaunch : IFields
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("ami", Ami), ("publicIp", PublicIp), ("securityGroups", SecurityGroups), ("sshKey", SshKey), ("subnet", Subnet)];
 }
 
-/// <summary>Throughput mode of an EFS filesystem.</summary>
+/// <summary>Throughput mode of a shared filesystem.</summary>
 public sealed class AwsThroughput : Choice
 {
     private AwsThroughput(object value) : base(value) { }

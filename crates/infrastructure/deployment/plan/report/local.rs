@@ -5,12 +5,11 @@ use bollard::models::HealthStatusEnum;
 use itertools::Itertools;
 use serde_json::Value;
 use zirbana::errors::grouped;
-use zirbana_docker::Resource;
 use zirbana_docker::containers::Container;
 use zirbana_docker::projects::Observation;
-use zirbana_docker::projects::plan::{self, Adjustment, Change, Provision, Step};
+use zirbana_docker::projects::plan::{self, Adjustment, Change, Step};
 use zirbana_docker::projects::replacement::Member;
-use zirbana_machine::docker;
+use zirbana_docker::{Resource, installation};
 use zirbana_provisioning::graph::{self, Interruption, Reason};
 use zirbana_service_manager::plan::{Action, Exchange, Plan, Process, Transition};
 
@@ -34,9 +33,9 @@ pub struct Effect {
 impl Effect {
     pub fn of(step: &Step) -> Vec<Self> {
         let effect = |action, interruption| Self { action, subject: step.resources.first().to_string(), interruption, .. };
-        match &step.change {
-            Change::Provide(Provision::Image(image)) => vec![Self { action: HostAction::Pull, subject: format!("image {image}"), .. }],
-            Change::Provide(Provision::Network(_) | Provision::Volume(_)) => vec![effect(HostAction::Create, Interruption::None)],
+        let changed = match &step.change {
+            Change::Pull(image) => vec![Self { action: HostAction::Pull, subject: format!("image {image}"), .. }],
+            Change::CreateNetwork(_) | Change::CreateVolume(_) => vec![effect(HostAction::Create, Interruption::None)],
             Change::Install(members) => members.iter().map(Self::container).collect(),
             Change::Keep { adjustments, .. } => {
                 let adjusting = adjustments.iter().map(|adjustment| match adjustment {
@@ -48,9 +47,9 @@ impl Effect {
                 });
                 adjusting.collect()
             }
-            Change::Settle(_) => vec![effect(HostAction::Settle, interruption(step.interruption))],
-            Change::Remove(_) => vec![effect(HostAction::Remove, interruption(step.interruption))],
-        }
+            Change::RemoveContainer(_) | Change::RemoveNetwork { .. } | Change::RemoveVolume(_) => vec![effect(HostAction::Remove, interruption(step.interruption))],
+        };
+        step.settles.iter().map(|_| effect(HostAction::Settle, interruption(step.interruption))).chain(changed).collect()
     }
 
     fn container(Member { spec, predecessor, order, reasons }: &Member) -> Self {
@@ -74,7 +73,7 @@ const fn interruption(impact: plan::Interruption) -> Interruption {
     }
 }
 
-pub fn supervised(kind: &str, plan: &Plan) -> impl Iterator<Item = Effect> {
+pub(crate) fn supervised(kind: &str, plan: &Plan) -> impl Iterator<Item = Effect> {
     plan.changes().filter_map(move |change| {
         let action = match &change.action {
             Action::Update(Exchange { transition: Transition { ending, process, .. }, .. }) => match process {
@@ -87,35 +86,35 @@ pub fn supervised(kind: &str, plan: &Plan) -> impl Iterator<Item = Effect> {
             Action::Overridden(_) => HostAction::Overridden,
             Action::Unchanged => return None,
         };
-        let is_interrupted = change.exchange().is_some_and(|exchange| exchange.transition.is_interruption());
+        let is_interrupted = change.exchange().is_some_and(|exchange| exchange.interrupts);
         let interruption = if is_interrupted { Interruption::Service } else { Interruption::None };
         Some(Effect { action, subject: format!("{kind} {}", change.service.name), interruption, .. })
     })
 }
 
-pub fn installed(Installation { scope, engine, timer }: &Installation) -> Vec<Effect> {
+pub(crate) fn installed(Installation { scope, engine, timer }: &Installation) -> Vec<Effect> {
     let engine = engine.as_ref().map(|version| Effect { action: HostAction::Install, subject: format!("engine {version} {scope}"), .. });
     engine.into_iter().chain(supervised("timer", timer)).collect()
 }
 
-pub fn engine(missing: &[docker::Change]) -> impl Iterator<Item = Effect> {
+pub(crate) fn engine(missing: &[installation::Change]) -> impl Iterator<Item = Effect> {
     let subject = "Docker Engine";
     missing.iter().filter_map(move |change| {
         let (action, subject, reason) = match change {
-            docker::Change::Install | docker::Change::Update => (HostAction::Install, subject.to_owned(), Reason::Missing),
-            docker::Change::AddClient => (HostAction::Install, "Docker client".to_owned(), Reason::Missing),
-            docker::Change::Start => (HostAction::Start, subject.to_owned(), Reason::Stopped),
-            docker::Change::AddToGroup => (HostAction::Add, format!("this user to the group `{}`", docker::GROUP), Reason::Missing),
-            docker::Change::Reconnect => return None,
+            installation::Change::Install | installation::Change::Update => (HostAction::Install, subject.to_owned(), Reason::Missing),
+            installation::Change::AddClient => (HostAction::Install, "Docker client".to_owned(), Reason::Missing),
+            installation::Change::Start => (HostAction::Start, subject.to_owned(), Reason::Stopped),
+            installation::Change::AddToGroup => (HostAction::Add, format!("this user to the group `{}`", installation::GROUP), Reason::Missing),
+            installation::Change::Reconnect => return None,
         };
         Some(Effect { action, subject, reason, .. })
     })
 }
 
-pub fn registries(action: HostAction, missing: &docker::Registries, restarted: Option<impl Display>) -> impl Iterator<Item = Effect> {
+pub(crate) fn registries(action: HostAction, missing: &BTreeSet<String>, restarted: Option<impl Display>) -> impl Iterator<Item = Effect> {
     let reason = Reason::Declared(BTreeSet::from(["registries".to_owned()]));
     let restarting = restarted.map(|engine| Effect { action: HostAction::Restart, subject: engine.to_string(), reason: reason.clone(), interruption: Interruption::Service });
-    missing.hosts().map(move |host| Effect { action, subject: host.clone(), reason: reason.clone(), .. }).chain(restarting)
+    missing.iter().map(move |host| Effect { action, subject: host.clone(), reason: reason.clone(), .. }).chain(restarting)
 }
 
 pub fn guest(needs_tools: bool, change: Option<&zirbana_lima::Change>, restarted: &[String], shared: &[String]) -> Vec<Effect> {

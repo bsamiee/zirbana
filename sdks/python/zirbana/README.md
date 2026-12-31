@@ -494,7 +494,7 @@ from zirbana.operations import APPLY, RUN_FOLLOW
 
 async def main() -> None:
     engine = Engine(directory="/srv/studio")
-    started = await engine.invoke(APPLY, {"environment": "production", "detach": True}, on_progress=print)
+    started = await engine.invoke(APPLY, {"environment": "production", "submission": "detach"}, on_progress=print)
     if started["status"] == "failed":
         print(started["failure"])
     elif started["result"]["kind"] == "receipt":

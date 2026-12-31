@@ -1,64 +1,27 @@
-use core::{num::NonZero, time::Duration};
+use core::num::NonZero;
 use std::collections::BTreeSet;
 use std::io;
-use std::sync::Arc;
 
 use aws_sdk_iam::types::StatusType;
 use aws_sdk_s3::types::{
     BucketCannedAcl, BucketLifecycleConfiguration, CompletedMultipartUpload, CompletedPart, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter, ObjectCannedAcl, ObjectOwnership,
 };
-use aws_sdk_s3::{config::retry::RetryConfig, error::ProvideErrorMetadata, primitives::ByteStream};
-use aws_types::SdkConfig;
+use aws_sdk_s3::{error::ProvideErrorMetadata, primitives::ByteStream};
 use rstest::rstest;
 use uuid::Uuid;
 use zirbana_accounts::aws_sdk::policies::{Policy, Statement};
-use zirbana_accounts::{Refusal, aws_sdk::AccessKey};
+use zirbana_accounts::{Refusal, Status};
 use zirbana_faults::{Failpoint, Fault};
 use zirbana_object_storage::buckets::{BucketSpec, Versions};
-use zirbana_object_storage::servers::{Access, CREATE_ONLY, Desired, Engine, Grant, Management, Server};
+use zirbana_object_storage::servers::{Access, CREATE_ONLY, Desired, Engine, Grant, Management};
 
-use super::{Failure, config, intact, s3, start, swept};
+use super::{Failure, Key, Started, swept};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-const ONE: NonZero<usize> = NonZero::<usize>::MIN;
+// --- [VALUES] --------------------------------------------------------------------------
 
 const PAGE: &str = "https://shop.example";
 
-struct Key {
-    id: String,
-    secret: String,
-}
-
-impl Key {
-    fn new() -> Self { Self { id: Uuid::new_v4().simple().to_string(), secret: Uuid::new_v4().simple().to_string() } }
-
-    fn access(&self) -> AccessKey<'_> { AccessKey { id: &self.id, secret: &self.secret, session_token: None } }
-
-    fn config(&self, endpoint: &str, point: &Arc<Failpoint>) -> SdkConfig {
-        let retries = RetryConfig::standard().with_initial_backoff(Duration::from_millis(10));
-        config(endpoint, &self.id, &self.secret, point).retry_config(retries).build()
-    }
-
-    fn client(&self, endpoint: &str) -> aws_sdk_s3::Client { aws_sdk_s3::Client::from_conf(s3(&self.config(endpoint, &intact())).build()) }
-
-    fn server(&self, engine: Engine, endpoint: &str, point: &Arc<Failpoint>) -> Server { Server::new(engine, &self.config(endpoint, point)) }
-}
-
-struct Started {
-    administrator: Key,
-    endpoint: String,
-    server: Server,
-}
-
-impl Started {
-    fn on(engine: Engine) -> io::Result<Self> {
-        let administrator = Key::new();
-        let endpoint = start(engine, &administrator.id, &administrator.secret)?;
-        let server = administrator.server(engine, &endpoint, &intact());
-        Ok(Self { administrator, endpoint, server })
-    }
-}
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn bucket_name() -> String { format!("files.app-{}", Uuid::new_v4().simple()) }
 
@@ -72,15 +35,15 @@ fn owned<'request>(bucket: &'request str, spec: &BucketSpec, key: &'request Key)
 
 fn left(bucket: &str) -> Desired<'_> { Desired { buckets: [(bucket, Management::Relinquish)].into(), users: [(user_of(bucket), None)].into() } }
 
-async fn reconcile(server: &Server, desired: &Desired<'_>) -> Result<(), Failure> { Ok(server.converge(desired, ONE).await?) }
-
-async fn is_settled(server: &Server, desired: &Desired<'_>) -> Result<bool, Failure> { Ok(server.plan(desired, ONE).await?.is_empty()) }
+fn beside_peer<'request>(Desired { buckets, users }: Desired<'request>, bucket: &'request str, peer: &'request Key) -> Desired<'request> {
+    Desired { buckets, users: users.into_iter().chain([("peer", Some(Grant { bucket, key: peer.access(), .. }))]).collect() }
+}
 
 async fn can_read_report(s3: &aws_sdk_s3::Client, bucket: &str) -> bool { s3.get_object().bucket(bucket).key("report").send().await.is_ok() }
 
-async fn store_report(server: &Server, name: &str, key: &Key, s3: &aws_sdk_s3::Client) -> Result<(), Failure> {
-    reconcile(server, &owned(name, &BucketSpec::default(), key)).await?;
-    s3.put_object().bucket(name).key("report").body(ByteStream::from_static(b"report")).send().await?;
+async fn store_report(started: &Started, bucket: &str, spec: &BucketSpec, key: &Key) -> Result<(), Failure> {
+    started.server.converge(&owned(bucket, spec, key)).await?;
+    started.by(key).put_object().bucket(bucket).key("report").body(ByteStream::from_static(b"report")).send().await?;
     Ok(())
 }
 
@@ -96,9 +59,30 @@ async fn attach_policy(administrator: &aws_sdk_s3::Client, policy: &str, user: &
 
 fn code<T>(reply: Result<T, impl ProvideErrorMetadata>) -> Option<String> { reply.err()?.code().map(str::to_owned) }
 
+async fn rights(s3: &aws_sdk_s3::Client, bucket: &str) -> Result<[bool; 3], Failure> {
+    let (_, create_only) = CREATE_ONLY;
+    let added = Uuid::new_v4().to_string();
+    let answers = [
+        code(s3.get_object().bucket(bucket).key("report").send().await),
+        code(s3.put_object().bucket(bucket).key(&added).if_none_match(create_only).body(ByteStream::from_static(b"added")).send().await),
+        code(s3.delete_object().bucket(bucket).key(&added).send().await),
+    ];
+    Ok(answers.try_map(|refusal| match refusal.as_deref() {
+        None => Ok(true),
+        Some("AccessDenied" | "InvalidAccessKeyId") => Ok(false),
+        Some(other) => Err(io::Error::other(other)),
+    })?)
+}
+
+async fn expirations(s3: &aws_sdk_s3::Client, bucket: &str) -> Result<BTreeSet<(String, i32)>, Failure> {
+    let rules = s3.get_bucket_lifecycle_configuration().bucket(bucket).send().await?;
+    let expiring = |rule: &LifecycleRule| Some((rule.filter().and_then(LifecycleRuleFilter::prefix).unwrap_or_default().to_owned(), rule.expiration()?.days()?));
+    Ok(rules.rules().iter().filter_map(expiring).collect())
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
-// --- [USERS]
+// --- [CHANGES]
 
 #[rstest]
 #[tokio::test]
@@ -106,32 +90,43 @@ async fn a_change_cut_at_any_request_keeps_its_app_connected_and_opens_to_whom_i
     #[values(Engine::Seaweedfs, Engine::Rustfs)] engine: Engine,
     #[values(Fault::LostRequest, Fault::LostReply, Fault::CrashBefore, Fault::CrashAfter)] fault: Fault,
 ) -> Result<(), Failure> {
-    let Started { administrator, endpoint, server } = Started::on(engine)?;
+    let started = Started::on(engine)?;
+    let (server, s3) = (&started.server, started.s3());
+    let private = BucketSpec { unfinished_upload_days: Some(BucketSpec::UNFINISHED_UPLOAD_DAYS), ..BucketSpec::default() };
     let locked = BucketSpec { versions: Versions::Locked, expiration_days: NonZero::new(30), ..BucketSpec::default() };
     let open = BucketSpec { public: true, origins: [PAGE.to_owned()].into(), ..locked.clone() };
+    let filter = LifecycleRuleFilter::builder().prefix("archive/").build();
+    let archive = LifecycleRule::builder().id("by-hand").status(ExpirationStatus::Enabled).filter(filter).expiration(LifecycleExpiration::builder().days(91).build()).build()?;
     let changing = swept(fault, 4, async |point| {
-        let (name, keys, cut) = (bucket_name(), [Key::new(), Key::new(), Key::new()], administrator.server(engine, &endpoint, point));
+        let (name, keys, cut) = (bucket_name(), [Key::new(), Key::new(), Key::new()], started.behind(point));
         let [first, second, third] = keys.each_ref();
-        let [by_first, by_second, by_third] = keys.each_ref().map(|key| key.client(&endpoint));
+        let [by_first, by_second, by_third] = keys.each_ref().map(|key| started.by(key));
         let readers = async |[before, after]: [&aws_sdk_s3::Client; 2]| {
-            let anonymous = reqwest::Client::new().get(format!("{endpoint}/{name}/report")).header("origin", PAGE).send().await?;
+            let anonymous = reqwest::Client::new().get(format!("{}/{name}/report", started.endpoint)).header("origin", PAGE).send().await?;
             let is_answered = anonymous.headers().get("access-control-allow-origin").is_some_and(|origin| origin == PAGE);
             Ok::<_, Failure>([can_read_report(before, &name).await, can_read_report(after, &name).await, anonymous.status().is_success(), is_answered])
         };
-        store_report(&server, &name, first, &by_first).await?;
+        store_report(&started, &name, &private, first).await?;
         assert_eq!(readers([&by_first; 2]).await?, [true, true, false, false], "a new bucket is private and answers no page");
+        assert!(server.plan(&owned(&name, &private, first)).await?.is_empty(), "the server shows a rule for unfinished uploads as it was written");
+        let rules = s3.get_bucket_lifecycle_configuration().bucket(&name).send().await?.rules.unwrap_or_default().into_iter().chain([archive.clone()]);
+        let beside = BucketLifecycleConfiguration::builder().set_rules(Some(rules.collect())).build()?;
+        s3.put_bucket_lifecycle_configuration().bucket(&name).lifecycle_configuration(beside).send().await?;
+
         let stages = [
-            ([&by_first, &by_second], owned(&name, &open, second), [false, true, true, true]),
-            ([&by_second, &by_third], granted(&name, &locked, Grant { bucket: &name, key: third.access(), former: Some(&second.id), .. }), [true, true, false, false]),
-            ([&by_second, &by_third], left(&name), [false; 4]),
+            ([&by_first, &by_second], owned(&name, &open, second), [false, true, true, true], Some(30)),
+            ([&by_second, &by_third], granted(&name, &locked, Grant { bucket: &name, key: third.access(), former: Some(&second.id), .. }), [true, true, false, false], Some(30)),
+            ([&by_second, &by_third], left(&name), [false; 4], None),
         ];
-        for (clients @ [before, after], desired, holds) in stages {
-            let ended = point.run(reconcile(&cut, &desired)).await;
+        for (clients @ [before, after], desired, holds, days) in stages {
+            let ended = point.run(cut.converge(&desired)).await;
             let is_leaving = desired.users.values().all(Option::is_none);
             assert!(is_leaving || can_read_report(before, &name).await || can_read_report(after, &name).await, "no key reads the bucket after {ended:?}");
-            reconcile(&server, &desired).await.map_err(|failure| format!("{failure} after {ended:?}"))?;
+            server.converge(&desired).await.map_err(|failure| format!("{failure} after {ended:?}"))?;
             assert_eq!(readers(clients).await?, holds, "whether the old key, the new key and everybody read, and a page of the origin is answered, after {ended:?}");
-            assert!(is_settled(&server, &desired).await?, "a further run changes nothing after {ended:?}");
+            let expiring = days.map(|days| (String::new(), days)).into_iter().chain([("archive/".to_owned(), 91)]).collect();
+            assert_eq!(expirations(s3, &name).await?, expiring, "what expires beside the rule of somebody else after {ended:?}");
+            assert!(server.plan(&desired).await?.is_empty(), "a further run changes nothing after {ended:?}");
         }
         Ok::<_, Failure>(())
     });
@@ -141,16 +136,17 @@ async fn a_change_cut_at_any_request_keeps_its_app_connected_and_opens_to_whom_i
 #[rstest]
 #[tokio::test]
 async fn a_former_key_ends_once_the_next_one_has_listed_the_bucket(#[values(Engine::Seaweedfs, Engine::Rustfs)] engine: Engine) -> Result<(), Failure> {
-    let Started { endpoint, server, .. } = Started::on(engine)?;
+    let started = Started::on(engine)?;
+    let server = &started.server;
     let (name, [old, blind, new]) = (bucket_name(), [Key::new(), Key::new(), Key::new()]);
     let user = user_of(&name);
-    store_report(&server, &name, &old, &old.client(&endpoint)).await?;
+    store_report(&started, &name, &BucketSpec::default(), &old).await?;
     let reading = Policy::from(vec![Statement { action: vec!["s3:GetObject".to_owned()], resource: vec![format!("arn:aws:s3:::{name}/*")], ..Statement::default() }]);
     let unlisted = granted(&name, &BucketSpec::default(), Grant { bucket: &name, access: Access::Policy(&reading), key: blind.access(), .. });
-    let refused = server.converge(&unlisted, ONE).await.err().and_then(|error| error.status());
-    assert_eq!(refused, Some(reqwest::StatusCode::FORBIDDEN), "a key that cannot list its bucket was never seen to work");
-    assert!(can_read_report(&old.client(&endpoint), &name).await, "the former key stays until then");
-    reconcile(&server, &owned(&name, &BucketSpec::default(), &old)).await?;
+    let refused = server.converge(&unlisted).await.err().map(|error| error.status());
+    assert_eq!(refused, Some(Status::Forbidden), "a key that cannot list its bucket was never seen to work");
+    assert!(can_read_report(&started.by(&old), &name).await, "the former key stays until then");
+    server.converge(&owned(&name, &BucketSpec::default(), &old)).await?;
 
     server.rotate(user, &name, new.access(), Some(&old.id)).await?;
     let keys = async || Ok::<_, Failure>(server.user(user).await?.ok_or("the user is gone")?.keys);
@@ -163,37 +159,65 @@ async fn a_former_key_ends_once_the_next_one_has_listed_the_bucket(#[values(Engi
     assert_eq!(refused.and_then(|error| error.refusal()), Some(Refusal::Absent), "a user that does not exist gets no key");
 
     for run in ["first", "second"] {
-        server.revoke(user, new.access()).await?;
-        let reading = new.client(&endpoint).get_object().bucket(&name).key("report").send().await;
+        server.converge(&Desired { users: [(user, Some(Grant { bucket: &name, access: Access::Revoked, key: new.access(), .. }))].into(), ..Desired::default() }).await?;
+        let reading = started.by(&new).get_object().bucket(&name).key("report").send().await;
         assert_eq!((code(reading).as_deref(), server.user(user).await?), (Some("InvalidAccessKeyId"), None), "after the {run} revocation");
     }
     Ok(())
 }
 
+// --- [ACCESS]
+
 #[rstest]
 #[tokio::test]
-async fn a_user_reaches_the_objects_of_its_own_bucket_alone(#[values(Engine::Seaweedfs, Engine::Rustfs)] engine: Engine) -> Result<(), Failure> {
-    let Started { endpoint, server, .. } = Started::on(engine)?;
-    let ([own, foreign], [key, neighbor]) = ([bucket_name(), bucket_name()], [Key::new(), Key::new()]);
-    let [client, adding] = [&key, &neighbor].map(|key| key.client(&endpoint));
+async fn everyone_reaches_a_bucket_as_far_as_its_owner_its_lock_and_their_grant_allow(#[values(Engine::Seaweedfs, Engine::Rustfs)] engine: Engine) -> Result<(), Failure> {
+    let (started, shared, other) = (Started::on(engine)?, bucket_name(), bucket_name());
+    let (server, keys) = (&started.server, [(); 4].map(|()| Key::new()));
+    let [owner, peer, reader, neighbor] = keys.each_ref();
+    let [by_owner, by_peer, by_reader, by_neighbor] = keys.each_ref().map(|key| started.by(key));
+    let locked = |days| BucketSpec { versions: Versions::Locked, expiration_days: NonZero::new(days), ..BucketSpec::default() };
+    store_report(&started, &other, &BucketSpec::default(), neighbor).await?;
+    server.converge(&beside_peer(owned(&shared, &locked(30), owner), &shared, peer)).await?;
     let (_, create_only) = CREATE_ONLY;
-    store_report(&server, &own, &key, &client).await?;
-    reconcile(&server, &granted(&foreign, &BucketSpec::default(), Grant { bucket: &foreign, access: Access::Append, key: neighbor.access(), .. })).await?;
-    adding.put_object().bucket(&foreign).key("report").if_none_match(create_only).body(ByteStream::from_static(b"report")).send().await?;
-    let refused = [
-        code(client.get_object().bucket(&foreign).key("report").send().await),
-        code(client.put_object().bucket(&foreign).key("report").body(ByteStream::from_static(b"changed")).send().await),
-        code(client.delete_bucket().bucket(&own).send().await),
-        code(adding.delete_object().bucket(&foreign).key("report").send().await),
-    ];
-    assert_eq!(refused.each_ref().map(Option::as_deref), [Some("AccessDenied"); 4], "a read and a write in another bucket, the removal of its own, and a deletion by a user who only adds");
-    let intrusion = Desired { users: [("intruder", Some(Grant { bucket: &own, key: key.access(), .. }))].into(), ..Desired::default() };
-    let intruder = key.server(engine, &endpoint, &intact());
-    let intruded = match intruder.plan(&intrusion, ONE).await {
-        Ok(plan) => intruder.apply(plan, ONE).await.into_errors().map(|error| error.status()).collect(),
+    by_peer.put_object().bucket(&shared).key("report").if_none_match(create_only).body(ByteStream::from_static(b"report")).send().await?;
+    server.converge(&Desired { users: [("reader", Some(Grant { bucket: &shared, access: Access::Read, key: reader.access(), .. }))].into(), ..Desired::default() }).await?;
+
+    let [locked_out, reading, adding] = [[false; 3], [true, false, false], [true, true, false]];
+    for (who, s3, bucket, want) in [
+        ("the owner of a lock", &by_owner, &shared, adding),
+        ("a peer, which the lock of the owner binds", &by_peer, &shared, adding),
+        ("a reader", &by_reader, &shared, reading),
+        ("a neighbor in a bucket of others", &by_neighbor, &shared, locked_out),
+        ("the owner in the bucket of its neighbor", &by_owner, &other, locked_out),
+        ("a neighbor in its own bucket", &by_neighbor, &other, [true; 3]),
+    ] {
+        assert_eq!(rights(s3, bucket).await?, want, "whether {who} reads, adds and deletes");
+    }
+    assert_eq!(code(by_neighbor.delete_bucket().bucket(&other).send().await).as_deref(), Some("AccessDenied"), "an app deletes no bucket, also not its own");
+    let intrusion = Desired { users: [("intruder", Some(Grant { bucket: &other, key: neighbor.access(), .. }))].into(), ..Desired::default() };
+    let intruder = neighbor.server(engine, &started.endpoint, &Failpoint::off());
+    let intruded = match intruder.plan(&intrusion).await {
+        Ok(plan) => intruder.apply(plan).await.into_errors().map(|error| error.status()).collect(),
         Err(error) => vec![error.status()],
     };
-    assert_eq!(intruded, [Some(reqwest::StatusCode::FORBIDDEN)], "access to objects creates no user");
+    assert_eq!(intruded, [Status::Forbidden], "access to objects creates no user");
+
+    if engine == Engine::Rustfs {
+        attach_policy(started.s3(), user_of(&shared), "reader").await?;
+    }
+    for (desired, step) in [(owned(&shared, &locked(31), owner), "the settings change beside a user nobody states"), (left(&shared), "the owner leaves")] {
+        let desired = beside_peer(desired, &shared, peer);
+        server.converge(&desired).await?;
+        assert!(server.plan(&desired).await?.is_empty(), "{step}");
+    }
+    assert_eq!([rights(&by_owner, &shared).await?, rights(&by_peer, &shared).await?], [locked_out, adding], "the lock outlasts its owner");
+    assert!(can_read_report(&by_reader, &shared).await, "a reader stays after the owner");
+    server.remove(&shared, ["peer"]).await?;
+    assert_eq!(
+        (server.storage().bucket_names().await?.contains(&shared), server.user("peer").await?, server.user("reader").await?.is_some()),
+        (false, None, true),
+        "the bucket goes, a user nobody named stays"
+    );
     Ok(())
 }
 
@@ -201,8 +225,8 @@ async fn a_user_reaches_the_objects_of_its_own_bucket_alone(#[values(Engine::Sea
 
 #[tokio::test]
 async fn an_adopted_bucket_is_read_by_whom_its_policy_admits_whatever_its_acls_say() -> Result<(), Failure> {
-    let Started { administrator, endpoint, server } = Started::on(Engine::Seaweedfs)?;
-    let (s3, name) = (administrator.client(&endpoint), bucket_name());
+    let started = Started::on(Engine::Seaweedfs)?;
+    let (Started { endpoint, server, .. }, s3, name) = (&started, started.s3(), bucket_name());
     s3.create_bucket().bucket(&name).object_ownership(ObjectOwnership::ObjectWriter).acl(BucketCannedAcl::PublicRead).send().await?;
     let put = |object: &str| s3.put_object().bucket(&name).key(object).body(ByteStream::from_static(b"report"));
     put("private").send().await?;
@@ -214,120 +238,31 @@ async fn an_adopted_bucket_is_read_by_whom_its_policy_admits_whatever_its_acls_s
     assert_eq!(opened().await?, [true, true, false], "the ACL of a bucket nobody manages opens its keys, and that of an object its contents");
     for public in [false, true, false] {
         let desired = Desired { buckets: [(name.as_str(), Management::Adopt(BucketSpec { public, ..BucketSpec::default() }))].into(), ..Desired::default() };
-        reconcile(&server, &desired).await?;
-        assert_eq!((opened().await?, is_settled(&server, &desired).await?), ([false, public, public], true), "adopted with `public: {public}`");
+        server.converge(&desired).await?;
+        assert_eq!((opened().await?, server.plan(&desired).await?.is_empty()), ([false, public, public], true), "adopted with `public: {public}`");
     }
     put("late").acl(ObjectCannedAcl::PublicRead).send().await?;
     Ok(())
 }
 
-// --- [SHARED_BUCKETS]
-
-#[rstest]
-#[tokio::test]
-async fn two_apps_and_a_stranger_share_a_bucket_whose_owner_changes_and_leaves(#[values(Engine::Seaweedfs, Engine::Rustfs)] engine: Engine) -> Result<(), Failure> {
-    let Started { endpoint, server, .. } = Started::on(engine)?;
-    let ([owner, peer, stranger], name) = ([Key::new(), Key::new(), Key::new()], bucket_name());
-    let [by_owner, by_peer, by_stranger] = [&owner, &peer, &stranger].map(|key| key.client(&endpoint));
-    let shared = |days| {
-        let spec = BucketSpec { versions: Versions::Locked, expiration_days: NonZero::new(days), ..BucketSpec::default() };
-        let mut desired = owned(&name, &spec, &owner);
-        desired.users.insert("peer", Some(Grant { bucket: &name, key: peer.access(), .. }));
-        desired
-    };
-    reconcile(&server, &shared(30)).await?;
-    let (header, condition) = CREATE_ONLY;
-    by_peer.put_object().bucket(&name).key("report").if_none_match(condition).body(ByteStream::from_static(b"report")).send().await.map_err(|error| format!("{header}: {error:?}"))?;
-    assert!(can_read_report(&by_owner, &name).await, "each app reads what the other wrote");
-    let deleted = code(by_peer.delete_object().bucket(&name).key("report").send().await);
-    assert_eq!(deleted.as_deref(), Some("AccessDenied"), "the lock of the owner binds the other app");
-
-    let outside = Desired { users: [("stranger", Some(Grant { bucket: &name, access: Access::Read, key: stranger.access(), .. }))].into(), ..Desired::default() };
-    reconcile(&server, &outside).await?;
-    let refused =
-        [code(by_stranger.put_object().bucket(&name).key("report").body(ByteStream::from_static(b"changed")).send().await), code(by_stranger.delete_object().bucket(&name).key("report").send().await)];
-    assert_eq!(refused.each_ref().map(Option::as_deref), [Some("AccessDenied"); 2], "a reader neither writes nor deletes");
-    if engine == Engine::Rustfs {
-        attach_policy(server.storage().s3(), user_of(&name), "stranger").await?;
-    }
-    reconcile(&server, &shared(31)).await?;
-    assert!(is_settled(&server, &shared(31)).await?, "the settings of the bucket change beside the stranger");
-
-    let mut leaving = left(&name);
-    leaving.users.insert("peer", Some(Grant { bucket: &name, key: peer.access(), .. }));
-    reconcile(&server, &leaving).await?;
-    assert!(is_settled(&server, &leaving).await?, "the owner is gone");
-    let reading = [can_read_report(&by_owner, &name).await, can_read_report(&by_peer, &name).await, can_read_report(&by_stranger, &name).await];
-    assert_eq!(reading, [false, true, true], "who reads the bucket its owner left");
-    let deleted = code(by_peer.delete_object().bucket(&name).key("report").send().await);
-    assert_eq!(deleted.as_deref(), Some("AccessDenied"), "the lock outlasts its owner");
-
-    server.remove(&name, ["peer"]).await?;
-    assert_eq!(
-        (server.storage().bucket_names().await?.contains(&name), server.user("peer").await?, server.user("stranger").await?.is_some()),
-        (false, None, true),
-        "the bucket goes, the stranger stays"
-    );
-    Ok(())
-}
-
-#[rstest]
-#[tokio::test]
-async fn a_rule_somebody_else_set_outlasts_the_expiration_of_a_bucket(#[values(Engine::Seaweedfs, Engine::Rustfs)] engine: Engine) -> Result<(), Failure> {
-    let Started { administrator, endpoint, server } = Started::on(engine)?;
-    let (s3, key, name) = (administrator.client(&endpoint), Key::new(), bucket_name());
-    let [former, next] = [11, 12].map(|days| BucketSpec { expiration_days: NonZero::new(days), ..BucketSpec::default() });
-    let rules = async || Ok::<_, Failure>(s3.get_bucket_lifecycle_configuration().bucket(&name).send().await?.rules().to_vec());
-    reconcile(&server, &owned(&name, &former, &key)).await?;
-    let archive = LifecycleRule::builder()
-        .id("by-hand")
-        .status(ExpirationStatus::Enabled)
-        .filter(LifecycleRuleFilter::builder().prefix("archive/").build())
-        .expiration(LifecycleExpiration::builder().days(91).build())
-        .build()?;
-    let beside = BucketLifecycleConfiguration::builder().set_rules(Some(rules().await?.into_iter().chain([archive]).collect())).build()?;
-    s3.put_bucket_lifecycle_configuration().bucket(&name).lifecycle_configuration(beside).send().await?;
-    for (desired, own) in [(left(&name), None), (owned(&name, &next, &key), Some((String::new(), Some(12))))] {
-        reconcile(&server, &desired).await?;
-        let expiration = |rule: LifecycleRule| (rule.filter().and_then(LifecycleRuleFilter::prefix).unwrap_or_default().to_owned(), rule.expiration().and_then(LifecycleExpiration::days));
-        let expirations = rules().await?.into_iter().map(expiration).collect::<BTreeSet<_>>();
-        assert_eq!(expirations, own.into_iter().chain([("archive/".to_owned(), Some(91))]).collect(), "what expires in the bucket");
-    }
-    Ok(())
-}
-
-#[rstest]
-#[tokio::test]
-async fn unfinished_uploads_end_by_a_rule_that_its_server_keeps_until_the_bucket_is_given_up(#[values(Engine::Seaweedfs, Engine::Rustfs)] engine: Engine) -> Result<(), Failure> {
-    let Started { administrator, endpoint, server } = Started::on(engine)?;
-    let (s3, key, name) = (administrator.client(&endpoint), Key::new(), bucket_name());
-    let spec = BucketSpec { unfinished_upload_days: Some(BucketSpec::UNFINISHED_UPLOAD_DAYS), ..BucketSpec::default() };
-    let desired = owned(&name, &spec, &key);
-    reconcile(&server, &desired).await?;
-    let rules = s3.get_bucket_lifecycle_configuration().bucket(&name).send().await?;
-    let days = rules.rules().iter().filter_map(|rule| rule.abort_incomplete_multipart_upload()?.days_after_initiation()).collect::<Vec<_>>();
-    assert_eq!((days, is_settled(&server, &desired).await?), (vec![7], true), "the server shows the rule as it was written");
-    reconcile(&server, &left(&name)).await?;
-    assert_eq!(code(s3.get_bucket_lifecycle_configuration().bucket(&name).send().await).as_deref(), Some("NoSuchLifecycleConfiguration"));
-    Ok(())
-}
+// --- [LOCKED_BUCKETS]
 
 #[rstest]
 #[case::seaweedfs(Engine::Seaweedfs, None)]
 #[case::rustfs(Engine::Rustfs, Some("AccessDenied"))]
 #[tokio::test]
 async fn a_locked_bucket_takes_new_keys_and_keeps_the_objects_it_has(#[case] engine: Engine, #[case] unconditional: Option<&str>) -> Result<(), Failure> {
-    let Started { endpoint, server, .. } = Started::on(engine)?;
+    let started = Started::on(engine)?;
     let (key, name) = (Key::new(), bucket_name());
-    let s3 = key.client(&endpoint);
-    reconcile(&server, &owned(&name, &BucketSpec { versions: Versions::Locked, ..BucketSpec::default() }, &key)).await?;
+    let s3 = started.by(&key);
+    started.server.converge(&owned(&name, &BucketSpec { versions: Versions::Locked, ..BucketSpec::default() }, &key)).await?;
     let put = |object: &str| s3.put_object().bucket(&name).key(object).body(ByteStream::from_static(b"first"));
     let (_, create_only) = CREATE_ONLY;
     put("small").if_none_match(create_only).send().await?;
-    let started = s3.create_multipart_upload().bucket(&name).key("large").send().await?.upload_id.ok_or("an open upload")?;
-    let part = s3.upload_part().bucket(&name).key("large").upload_id(&started).part_number(1).body(ByteStream::from_static(b"first")).send().await?;
+    let large = s3.create_multipart_upload().bucket(&name).key("large").send().await?.upload_id.ok_or("an open upload")?;
+    let part = s3.upload_part().bucket(&name).key("large").upload_id(&large).part_number(1).body(ByteStream::from_static(b"first")).send().await?;
     let parts = CompletedMultipartUpload::builder().parts(CompletedPart::builder().part_number(1).set_e_tag(part.e_tag).build()).build();
-    s3.complete_multipart_upload().bucket(&name).key("large").upload_id(&started).multipart_upload(parts).if_none_match(create_only).send().await?;
+    s3.complete_multipart_upload().bucket(&name).key("large").upload_id(&large).multipart_upload(parts).if_none_match(create_only).send().await?;
     for object in ["small", "large"] {
         assert_eq!(code(put(object).if_none_match(create_only).send().await).as_deref(), Some("PreconditionFailed"), "`{object}` is there already");
     }

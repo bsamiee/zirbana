@@ -10,10 +10,9 @@ use zirbana_virtual_networks::topology::SubnetSpec;
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod internet_access;
+mod machines;
 mod nat_gateways;
-mod occupants;
 mod peerings;
-mod routes;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 

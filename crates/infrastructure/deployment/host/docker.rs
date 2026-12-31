@@ -2,15 +2,16 @@ use core::time::Duration;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
+use futures::future::OptionFuture;
 use zirbana::app::process::Ready;
 use zirbana_docker::hosts::{SYSTEM_SOCKET, configured, desktop, rootless};
+use zirbana_docker::installation::{Installation, Membership};
 use zirbana_docker::{Daemon, Docker, DockerError, Host};
 use zirbana_machine::Machine;
-use zirbana_machine::docker::{GROUP, Installation, Membership};
 use zirbana_service_manager::supervision::Manager;
 
 use super::paths::{EngineHome, LIMA_INSTANCE, Location};
-use crate::DeploymentError;
+use crate::{DeploymentError, Regroup};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -95,13 +96,15 @@ impl<'home> LocalEngine<'home> {
 
     pub async fn connect(&self) -> Result<Docker, DeploymentError> { self.reached(self.host().answer(Duration::ZERO).await).await }
 
-    pub(crate) async fn observe(&self) -> Result<Option<(Docker, Daemon)>, DeploymentError> {
+    pub(crate) async fn running(&self) -> Result<Option<Docker>, DeploymentError> {
         match self.host().answer(Duration::ZERO).await {
-            Ok(docker) => Ok(Some(identified(docker).await?)),
+            Ok(docker) => Ok(Some(docker)),
             Err(refused) if refused.is_stopped() => Ok(None),
             Err(refused) => Err(self.refusal(refused).await),
         }
     }
+
+    pub(crate) async fn observe(&self) -> Result<Option<(Docker, Daemon)>, DeploymentError> { Ok(OptionFuture::from(self.running().await?.map(identified)).await.transpose()?) }
 
     pub(crate) async fn reached(&self, answer: Result<Docker, DockerError>) -> Result<Docker, DeploymentError> {
         match answer {
@@ -112,11 +115,11 @@ impl<'home> LocalEngine<'home> {
 
     async fn refusal(&self, refused: DockerError) -> DeploymentError {
         let joining = match self.provider {
-            Provider::System if is_forbidden(&refused) => Installation::observe(&Machine::LOCAL, GROUP).await.map(|installation| installation.membership == Membership::NextLogin),
+            Provider::System if is_forbidden(&refused) => Installation::observe(&Machine::LOCAL).await.map(|installation| installation.membership == Membership::NextLogin),
             Provider::Guest | Provider::Desktop | Provider::Rootless | Provider::System | Provider::Other => Ok(false),
         };
         match joining {
-            Ok(true) => DeploymentError::Regroup,
+            Ok(true) => Regroup.into(),
             Ok(false) => refused.into(),
             Err(unread) => unread.into(),
         }

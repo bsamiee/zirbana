@@ -8,10 +8,10 @@ use crate::names::{Key, RoutePath, text};
 use crate::quantities::Duration;
 use crate::reference::{Address, Id, Kind, ProcessReference, ResourceOptions, Segment};
 use crate::resource::bucket::Bucket;
-use crate::resource::connection::{Client, Interface};
+use crate::resource::connection::{Capability, Client, Interface};
 use crate::resource::message::Message;
 use crate::resource::postgres::Postgres;
-use crate::resource::queue::{Queue, Receive, Received, Role};
+use crate::resource::queue::{Queue, Receive, Received};
 use crate::resource::stream::Stream;
 use crate::schema::{builder, record};
 
@@ -70,10 +70,8 @@ fn matches(pattern: &[u8], name: &[u8]) -> bool {
 }
 
 text! {
-    KeyPattern(named "a key or object name such as `session:*`, where `*` stands for any characters", r"[^\x00]+") like "session:*";
+    KeyPattern(named "a key or object name such as `session:*`, where `*` stands for any characters", r"[^\x00]+");
 }
-
-crate::Rewrite! { KeyPattern }
 
 #[record(strum::EnumTryAs, strum::IntoStaticStr, derive_more::From)]
 #[schemars(description = "Resource or process endpoint an app needs. Named buckets and queues are shared across apps in the backend.")]
@@ -116,18 +114,7 @@ macro_rules! options {
 }
 
 impl Request {
-    pub fn segment(&self, key: &Key) -> Option<Segment> {
-        match self {
-            Self::Postgres(_) => Some(Segment::Database(key.clone())),
-            Self::Cache(_) => Some(Segment::Cache(key.clone())),
-            Self::Kv(_) => Some(Segment::Kv(key.clone())),
-            Self::Stream(_) => Some(Segment::Stream(key.clone())),
-            Self::Identity(_) => Some(Segment::Identity(key.clone())),
-            Self::Bucket(_) => Some(Segment::Bucket(key.into())),
-            Self::Queue(_) | Self::Receive(_) => Some(Segment::Queue(key.into())),
-            Self::Process(_) => None,
-        }
-    }
+    pub fn segment(&self, key: &Key) -> Option<Segment> { Interface::new(self, Client::Confidential).facts().segment.map(|(_, segment)| segment(key)) }
 
     pub fn address(&self, app: &Id<{ Kind::App }>, key: &Key) -> Address {
         match self {
@@ -147,21 +134,17 @@ impl Request {
         self
     }
 
-    pub const fn queue_role(&self) -> Option<Role> {
+    pub const fn capabilities(&self) -> &'static [Capability] { Interface::new(self, Client::Confidential).capabilities() }
+
+    pub(crate) const fn messages(&self) -> Option<(Option<&Message>, Option<&Key>)> {
         match self {
-            Self::Queue(Queue { name: None, .. }) => Some(Role::Private),
-            Self::Queue(_) => Some(Role::Sender),
-            Self::Receive(_) => Some(Role::Receiver),
-            _ => None,
+            Self::Queue(Queue { message, database, .. }) | Self::Receive(Receive { queue: Received { message, .. }, database }) | Self::Stream(Stream { message, database, .. }) =>
+                Some((message.as_ref(), database.as_ref())),
+            Self::Postgres(_) | Self::Bucket(_) | Self::Cache(_) | Self::Kv(_) | Self::Identity(_) | Self::Process(_) => None,
         }
     }
 
-    pub const fn message(&self) -> Option<&Message> {
-        match self {
-            Self::Queue(Queue { message, .. }) | Self::Receive(Receive { queue: Received { message, .. }, .. }) | Self::Stream(Stream { message, .. }) => message.as_ref(),
-            _ => None,
-        }
-    }
+    pub fn message(&self) -> Option<&Message> { self.messages()?.0 }
 
     pub const fn is_copied(&self) -> bool {
         match self {

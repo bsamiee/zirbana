@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use zirbana::daemon::HostDuty;
+use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Rewrite, Rewriter};
 use zirbana_reachability::paths::Path;
 
@@ -34,21 +35,19 @@ impl Snapshot {
             let versions = hosts.iter().flat_map(|(host, versions)| versions.iter().flat_map(BTreeMap::values).map(move |path| (host, path)));
             versions.map(move |(host, path)| (caller, host.clone(), path))
         });
-        let copies = self.replicas.iter().flat_map(|(process, replicas)| {
-            let paths = replicas.members.values().flat_map(|member| member.paths.values().map(move |path| (&member.on, path)));
-            paths.map(move |(on, path)| (process, Address::from(on), path))
-        });
+        let copies = self.copies().flat_map(|(process, _, member)| member.paths.values().map(move |path| (process, Address::from(&member.on), path)));
         programs.chain(copies)
     }
 
     pub(crate) fn running_paths(&self) -> impl Iterator<Item = (&Address, Address, &Path<Address>)> {
-        self.caller_paths().filter(|(_, host, _)| host.root().try_as_machine_ref().is_none_or(|name| self.retains_work(name)))
+        self.caller_paths().filter(|(_, host, _)| host.root().try_as_machine_ref().is_none_or(|name| self.target(name).retains_work()))
     }
 
-    pub(crate) fn relays_to<'state>(&'state self, server: &Address) -> impl Iterator<Item = &'state Id<{ Kind::Machine }>> {
+    pub(crate) fn relays_to<'state>(&'state self, server: &Name) -> impl Iterator<Item = &'state Id<{ Kind::Machine }>> + use<'state> {
+        let server = self.services.address(server);
         self.hosts.keys().filter(move |machine| {
             let on = Address::from(*machine);
-            self.paths.get(&on.child(HostDuty::OutboxRelay.into())).is_some_and(|paths| paths.latest(&on, server).is_some())
+            self.paths.get(&on.child(HostDuty::OutboxRelay.into())).is_some_and(|paths| paths.latest(&on, &server).is_some())
         })
     }
 

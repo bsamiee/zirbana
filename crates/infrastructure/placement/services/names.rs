@@ -26,8 +26,7 @@ impl NativeNames {
     pub fn resource(&self, owner: &Address, category: ServiceKind) -> String { self.resources.get(owner).cloned().unwrap_or_else(|| self.derived(owner, category)) }
 
     pub(super) fn reader(&self, owner: &Address, category: ServiceKind, object: &str) -> String {
-        let own = self.resources.get(owner).cloned().unwrap_or_else(|| self.derived(owner, category));
-        [own, self.derived(owner, category)].into_iter().find(|name| *name != object).unwrap_or_else(|| format!("{object}{}shared", interface(category).separator))
+        [self.resource(owner, category), self.derived(owner, category)].into_iter().find(|name| *name != object).unwrap_or_else(|| format!("{object}{}shared", interface(category).separator))
     }
 
     fn derived(&self, owner: &Address, category: ServiceKind) -> String {

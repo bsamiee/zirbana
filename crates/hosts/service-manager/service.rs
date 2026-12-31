@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_with::base64::Base64;
-use serde_with::{As, DisplayFromStr};
+use serde_with::{As, DeserializeAs, DisplayFromStr, Same, SerializeAs};
 use zirbana_machine::Privilege;
 use zirbana_machine::files::{Content, Owner, Source};
 
@@ -36,7 +36,7 @@ pub struct Service {
     pub upload: Option<PathBuf> = None,
     pub environment: BTreeMap<String, String> = BTreeMap::new(),
     pub environment_file: Option<PathBuf> = None,
-    #[serde(serialize_with = "serialize_files", deserialize_with = "deserialize_files")]
+    #[serde(with = "As::<BTreeMap<Same, File>>")]
     pub files: BTreeMap<PathBuf, File> = BTreeMap::new(),
     pub working_directory: Option<PathBuf> = None,
     pub while_exists: Option<PathBuf> = None,
@@ -73,8 +73,16 @@ impl fmt::Debug for File {
     }
 }
 
-impl From<&File> for Content {
-    fn from(File { bytes, mode, owner, .. }: &File) -> Self { Self::File { source: Source::Bytes(bytes.clone().into()), mode: *mode, owner: owner.clone() } }
+impl From<File> for Content {
+    fn from(File { bytes, mode, owner, .. }: File) -> Self { Self::File { source: Source::Bytes(bytes.into()), mode, owner } }
+}
+
+impl SerializeAs<Self> for File {
+    fn serialize_as<S: Serializer>(file: &Self, serializer: S) -> Result<S::Ok, S::Error> { Self::serialize(file, serializer) }
+}
+
+impl<'de> DeserializeAs<'de, Self> for File {
+    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> { Self::deserialize(deserializer) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -112,7 +120,7 @@ pub enum Activation {
 impl From<Start> for Activation {
     fn from(start: Start) -> Self {
         match start {
-            Start::Boot | Start::Login => Self::Automatic,
+            Start::Automatic => Self::Automatic,
             Start::Manual => Self::OnRequest,
         }
     }
@@ -153,18 +161,6 @@ impl FileKind {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn serialize_files<S: Serializer>(files: &BTreeMap<PathBuf, File>, serializer: S) -> Result<S::Ok, S::Error> {
-    #[derive(Serialize)]
-    struct Exposed<'file>(#[serde(serialize_with = "File::serialize")] &'file File);
-    serializer.collect_map(files.iter().map(|(path, file)| (path, Exposed(file))))
-}
-
-fn deserialize_files<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<PathBuf, File>, D::Error> {
-    #[derive(Deserialize)]
-    struct Stored(#[serde(deserialize_with = "File::deserialize")] File);
-    BTreeMap::<PathBuf, Stored>::deserialize(deserializer).map(|files| files.into_iter().map(|(path, Stored(file))| (path, file)).collect())
-}
 
 impl From<Scope> for Privilege {
     fn from(scope: Scope) -> Self {

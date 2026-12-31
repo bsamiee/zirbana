@@ -1,7 +1,6 @@
 use core::num::NonZero;
 use core::pin::pin;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
 
 use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, stream};
@@ -11,10 +10,12 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use tokio::fs::File;
 use uuid::Uuid;
+use zirbana::declaration::Lookup;
 use zirbana::environment::Environment;
 use zirbana::hosting::{HostedService, ResourceKind, ServiceKind};
 use zirbana::names::Name;
 use zirbana::provider::{Admission, neon};
+use zirbana::quantities::Interval;
 use zirbana::reference::{Address, Origin, Segment};
 use zirbana_accounts::{ObjectReference, Supplier};
 use zirbana_backup::{Archive, Capture, Expiry, Repository, Selection, Subject, Versions};
@@ -29,18 +30,16 @@ use zirbana_postgres::installation::Installation;
 use zirbana_provisioning::execution::Step;
 use zirbana_provisioning::graph::{Action, Change};
 use zirbana_provisioning::outputs::Outputs;
-use zirbana_provisioning::record::Record;
 use zirbana_state::Scope;
 
 use super::sanitized::{copied, subject, subjects};
 use super::server_copies::{CopiedServer, Copier, LONGEST, limited};
-use super::{Archives, CreatedArchives, refused};
-use crate::DeploymentError;
+use super::sources::is_past;
+use super::{Archives, CreatedArchives};
 use crate::accounts::Accounts;
 use crate::changes::execution::Executor;
+use crate::changes::objects::{acquired, withdraw};
 use crate::containers::pinned;
-use crate::definition::target::placement;
-use crate::errors::unsupported_by;
 use crate::operator::{Claimed, Context, Operator};
 use crate::plan::Original;
 use crate::services::Administration;
@@ -51,7 +50,8 @@ use crate::state::copies::{CopiedResource, CopySource};
 use crate::state::work::branches::{ArchiveServer, BranchedArchive, ServerBranch};
 use crate::state::work::duties::ArchiveFolder;
 use crate::state::work::servers::{ArchiveBranch, ServerCopy};
-use crate::state::work::{Infrastructure, Supplied, Work};
+use crate::state::work::{Infrastructure, Work};
+use crate::{DeploymentError, Ended};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -97,7 +97,7 @@ impl<'plan> Original<'plan> {
     }
 
     pub(crate) async fn branch(self, operator: &Operator<'_>, instance: &Instance<Hosting>) -> Result<Option<ServerBranch>, DeploymentError> {
-        let refuse = |reason: String| unsupported_by(instance.name(), reason);
+        let refuse = |reason: String| DeploymentError::refused(instance.name(), reason);
         let source = self.operator(operator)?;
         let copied = subjects(&source);
         let own = instance.shares.iter().filter(|share| matches!(share.kind, ShareKind::Database { .. }) && !share.is_read() && copied.contains(&subject(&share.owner)));
@@ -116,7 +116,7 @@ impl<'plan> Original<'plan> {
         let missing = || refuse(format!("no branch holds sanitized archives of its databases. `backup create {} --sanitized` makes one", self.environment));
         let branches = newest(&state).into_values().map(|branch| (archived(branch.copy), branch)).filter(|(archives, _)| !archives.is_empty());
         let (archived, ArchiveBranch { copy, object, .. }) = branches.max_by_key(|(archives, _)| archives.len()).ok_or_else(missing)?;
-        let stated = operator.environment.instances.iter().find(|declared| instance.declared.as_ref() == Some(&declared.id)).and_then(|declared| declared.major);
+        let stated = instance.declared.as_ref().and_then(|id| operator.environment.instances.find(id)?.major);
         stated.is_none_or(|major| major == copy.major).ok_or_else(|| refuse(format!("the archives of {} are on PostgreSQL {}. State that `major`, or none", self.environment, copy.major)))?;
         let service = operator.accounts.database_account(instance.name(), archives).await?;
         let server = (&*service as &dyn Supplier<Server>).recorded(object).await?.ok_or_else(missing)?;
@@ -147,12 +147,12 @@ impl ServerBranch {
 
 impl Operator<'_> {
     pub(crate) async fn shared_branches(&self, owners: &BTreeSet<Address>) -> Result<Vec<SharedBranch>, DeploymentError> {
-        let policy = self.environment.backup.as_ref().ok_or_else(|| refused(self.name(), "declares no `backup`"))?;
+        let archives = Archives::open(&self.as_caller())?;
         let reading = self.run.bounded(async || {
-            let repository = self.as_caller().archive_folder(ArchiveFolder::Sanitized, &policy.store).await?;
+            let repository = archives.folder(ArchiveFolder::Sanitized).await?;
             let listed = repository.list(None, Versions::Current).await?.archives.into_iter().filter(|archive| archive.subject.name == ENTRY).unique_by(|archive| archive.subject.service.clone());
             let reading = stream::iter(listed).then(async |archive| {
-                let file = repository.download(&archive, NamedTempFile::new()?).await?;
+                let file = repository.download(&archive, NamedTempFile::new()?).await?.file;
                 Ok::<_, DeploymentError>(zirbana::decoding::read::<SharedBranch>(&fs_err::tokio::read(file.path()).await?)?)
             });
             reading.try_collect::<Vec<_>>().await
@@ -170,7 +170,7 @@ impl Operator<'_> {
         if !state.records.keys().any(|address| root().contains(address)) {
             return Ok(());
         }
-        let instances = placement(self.document, self.environment, &state.native())?.resources.instances;
+        let instances = state.intent(self)?.resources.instances;
         let pruning = self.claimed(Scope::write([root()]), format!("backup prune {}", self.name()), async |claimed| {
             let copier = Copier::new(claimed);
             copier.settle_branches().await?;
@@ -188,7 +188,7 @@ impl Claimed<'_, Context<'_>> {
         owners: &BTreeSet<Address>,
         expires: Option<Timestamp>,
     ) -> Result<(BTreeMap<Address, CopiedResource>, BTreeMap<Address, BranchedDatabase>), DeploymentError> {
-        let copier = Copier { claimed: *self, accounts: Accounts::caller(self.host) };
+        let copier = Copier { claimed: *self, accounts: Accounts::caller(self.run, self.host) };
         copier.settle_branches().await?;
         let copying = stream::iter(shared).then(async |SharedBranch { copy, object }| {
             let source = copier.source(&copy.instance, &copy.offering, object).await?;
@@ -200,7 +200,7 @@ impl Claimed<'_, Context<'_>> {
                 let tls = tls(trust.clone());
                 let addressed = copy.archives.iter().filter(|(owner, _)| owners.contains(*owner)).map(|(owner, BranchedArchive { archive, captured, database })| {
                     let connection = Connection { host, port: *port, tls: &tls, user: &login.user, password: &login.password, database, .. };
-                    let url = connection.url("").map_err(|unusable| refused(owner, format!("has no address on its branch: {unusable}")))?.to_string();
+                    let url = connection.url("").map_err(|unusable| DeploymentError::refused(owner, format!("has no address on its branch: {unusable}")))?.to_string();
                     let source = CopySource::Branch { name: environment.clone().into(), archive: *archive, server: object.identity.id.clone() };
                     let resource = CopiedResource { source, captured: *captured, cleared: None };
                     Ok::<_, DeploymentError>(((owner.clone(), resource), (owner.clone(), BranchedDatabase { url, environment: environment.clone().into(), expires })))
@@ -212,7 +212,7 @@ impl Claimed<'_, Context<'_>> {
         let copied = copying.try_collect::<Vec<_>>().await?.into_iter().flatten().unzip();
         let serving = shared.iter().map(|shared| &shared.copy.instance.0).collect();
         let reaped = copier.reap(&serving).await;
-        reaped.unwrap_or_else(|unreaped| tracing::warn!(error = %Report::new(unreaped), "a former branch of this checkout stays until its supplier ends it"));
+        reaped.unwrap_or_else(|unreaped| tracing::warn!(error = %unreaped, "a former branch of this checkout stays until its supplier ends it"));
         Ok(copied)
     }
 }
@@ -221,7 +221,7 @@ impl Claimed<'_, Context<'_>> {
 
 async fn latest(context: &Context<'_>, repository: &Repository, owners: &[&Address]) -> Result<BTreeMap<Address, Archive>, DeploymentError> {
     let selecting = context.run.bounded(async || {
-        let selecting = stream::iter(owners).then(async |owner| Ok::<_, DeploymentError>(repository.select(&subject(owner), &Selection::Latest).await?.map(|archive| ((*owner).clone(), archive))));
+        let selecting = stream::iter(owners).then(async |owner| Ok::<_, DeploymentError>(repository.find(&subject(owner), &Selection::Latest).await?.map(|archive| ((*owner).clone(), archive))));
         selecting.try_filter_map(async |found| Ok(found)).try_collect().await
     });
     selecting.await
@@ -229,31 +229,34 @@ async fn latest(context: &Context<'_>, repository: &Repository, owners: &[&Addre
 
 fn branched(archives: &BTreeMap<Address, Archive>) -> BTreeMap<Address, BranchedArchive> {
     let named = |owner| resource_name(owner, ServiceKind::Resource(ResourceKind::Postgres));
-    archives.iter().map(|(owner, Archive { id, captured, .. })| (owner.clone(), BranchedArchive { archive: *id, captured: *captured, database: named(owner) })).collect()
+    archives.iter().map(|(owner, Archive { id, captured, .. })| (owner.clone(), BranchedArchive { archive: id.uuid, captured: *captured, database: named(owner) })).collect()
 }
 
 impl Archives<'_> {
-    pub(super) async fn are_branches_behind<P>(&self, repository: &Repository, state: &Snapshot, instances: &[Instance<P>], is_past: impl Fn(Timestamp) -> bool) -> Result<bool, DeploymentError> {
+    pub(super) async fn are_branches_behind<P>(&self, repository: &Repository, state: &Snapshot, instances: &[Instance<P>], every: Interval) -> Result<bool, DeploymentError> {
         let current = newest(state);
         let comparing = stream::iter(copied(&self.operator, instances)).then(async |(instance, owners)| {
             let latest = branched(&latest(&self.operator, repository, &owners).await?);
             let branch = current.get(instance.name()).map(|branch| &branch.copy.archives);
             let changed = latest.iter().filter(|(owner, archive)| branch.and_then(|archives| archives.get(*owner)) != Some(*archive)).map(|(_, archive)| archive.captured).collect::<Vec<_>>();
-            Ok::<_, DeploymentError>(!changed.is_empty() && (changed.len() == owners.len() || changed.into_iter().any(&is_past)))
+            Ok::<_, DeploymentError>(!changed.is_empty() && (changed.len() == owners.len() || changed.into_iter().any(|at| is_past(at, every))))
         });
         Ok(comparing.try_collect::<Vec<_>>().await?.contains(&true))
     }
 
-    pub(super) async fn renew_branches<P>(&self, instances: &[Instance<P>], made: CreatedArchives) -> CreatedArchives {
+    pub(super) async fn renew_branches<P>(&self, instances: &[Instance<P>]) -> CreatedArchives {
         let Self { operator, policy, .. } = self;
-        let Some(offering) = &policy.branches else { return made };
+        let Some(offering) = &policy.branches else { return CreatedArchives::default() };
         let renewing = operator.claimed(Scope::write([root()]), format!("backup create {} --sanitized", operator.name()), async |claimed| {
             let copier = Copier::new(claimed);
             copier.settle_branches().await?;
-            let repository = operator.run.bounded(async || self.sanitized().await).await?;
+            let repository = operator.run.bounded(async || self.folder(ArchiveFolder::Sanitized).await).await?;
             let copied = copied(operator, instances).map(|(instance, owners)| (instance.name(), owners));
             let loading = stream::iter(copied).then(async |(instance, owners)| {
-                let loaded = DeploymentError::unless_ended(Box::pin(copier.load(offering, &repository, instance, &owners)).await)?;
+                let loaded = match Box::pin(copier.load(offering, &repository, instance, &owners)).await {
+                    Err(ended) if ended.find::<Ended>().is_some() => return Err(ended),
+                    loaded => DeploymentError::contained(loaded)?,
+                };
                 Ok::<_, DeploymentError>(loaded.err().map(|failure| failure.during(format!("renew the branch of {instance}"))))
             });
             let failures = loading.try_collect::<Vec<_>>().await?;
@@ -262,25 +265,14 @@ impl Archives<'_> {
             let reaped = reaped.err().map(|failure| failure.during("remove former branches of sanitized archives"));
             Ok(CreatedArchives { failures: failures.into_iter().flatten().chain(reaped).collect(), branches, ..CreatedArchives::default() })
         });
-        made.beside(renewing.await.unwrap_or_else(|failure| CreatedArchives { failures: vec![failure.during("renew the branches of sanitized archives")], ..CreatedArchives::default() }))
+        renewing.await.unwrap_or_else(|failure| CreatedArchives { failures: vec![failure.during("renew the branches of sanitized archives")], ..CreatedArchives::default() })
     }
-}
-
-pub(crate) async fn remove(
-    accounts: &Accounts,
-    offering: &HostedService,
-    object: &ObjectReference,
-    step: &mut Step<'_, Infrastructure, DeploymentError>,
-) -> Result<Outputs<Infrastructure>, DeploymentError> {
-    let service = accounts.database_account(&step.change.address, offering).await?;
-    step.remove(&*service as &dyn Supplier<Server>, object).await?;
-    Ok(Outputs::default())
 }
 
 impl Copier<'_> {
     async fn source(&self, instance: &Name, offering: &HostedService, object: &ObjectReference) -> Result<ServerClient, DeploymentError> {
         let opening = self.claimed.run.bounded(async || Ok::<_, DeploymentError>(ServerClient::open(self.accounts.database_account(instance, offering).await?, object).await?));
-        opening.await?.ok_or_else(|| refused(instance, format_args!("its branch {} is gone at the supplier. `backup create --sanitized` makes another", object.identity.id)))
+        opening.await?.ok_or_else(|| DeploymentError::refused(instance, format_args!("its branch {} is gone at the supplier. `backup create --sanitized` makes another", object.identity.id)))
     }
 
     async fn load(&self, offering: &HostedService, repository: &Repository, instance: &Name, owners: &[&Address]) -> Result<(), DeploymentError> {
@@ -290,14 +282,14 @@ impl Copier<'_> {
         if !archives.is_empty() && newest(state).get(instance).is_none_or(|branch| branch.copy.archives != archives) {
             let downloading = run.bounded(async || {
                 let downloading = stream::iter(&selected).then(async |(owner, archive)| {
-                    let file = repository.download(archive, NamedTempFile::new()?).await?;
+                    let file = repository.download(archive, NamedTempFile::new()?).await?.file;
                     let manifest = ArchivedDatabase::read(&mut File::from_std(file.reopen()?)).await?;
-                    Ok::<_, DeploymentError>(((owner.clone(), file), manifest.reader.major()))
+                    Ok::<_, DeploymentError>(((owner.clone(), file), manifest.major))
                 });
                 downloading.try_collect::<Vec<_>>().await
             });
             let (files, majors): (BTreeMap<_, _>, Vec<_>) = downloading.await?.into_iter().unzip();
-            let major = majors.into_iter().max().and_then(NonZero::new).ok_or_else(|| refused(instance, "has an archive that names no PostgreSQL version"))?;
+            let major = majors.into_iter().max().and_then(NonZero::new).ok_or_else(|| DeploymentError::refused(instance, "has an archive that names no PostgreSQL version"))?;
             let docker = run.bounded(async || self.claimed.local_docker().await).await?;
             let (root, major) = self.converge_root(offering, major).await?;
             let source = self.source(instance, offering, &root).await?;
@@ -307,7 +299,7 @@ impl Copier<'_> {
                 let (image, archives) = (pinned(postgres_image(&Installation::default())), &copied.order.archives);
                 let loading = async |server: Administration<'_>| {
                     for ((owner, BranchedArchive { database, .. }), file) in archives.iter().zip(files.values()) {
-                        let loaded = server.administrator.load((&docker, &image), File::from_std(file.reopen()?), (database, server.owner)).await;
+                        let loaded = server.administrator.load(&docker, &image, File::from_std(file.reopen()?), database, server.owner).await;
                         loaded.map_err(|failure| DeploymentError::from(failure).at(owner.clone()))?;
                     }
                     Ok(())
@@ -331,14 +323,14 @@ impl Copier<'_> {
 
     async fn settle_branches(&self) -> Result<(), DeploymentError> {
         let (state, address) = (self.claimed.state(), root());
-        let settled = match state.record(&address).and_then(Record::open).filter(|request| request.action != Action::Remove) {
+        let settled = match state.open(&address).filter(|request| request.action != Action::Remove) {
             Some(request) if request.is_sent() => self.order_root(request.resumed(address.clone())).await,
             Some(_) => Ok(self.claimed.claim.record(&address, |record| record.reject("the command ended before it ordered the server".to_owned())).await?),
             None => Ok(()),
         };
         self.forget(&address, settled).await?;
         let settling = stream::iter(state.unfinished_copies().filter(|copy| address.contains(copy))).then(async |copy| self.settle(&copy).await);
-        DeploymentError::all(settling.collect::<Vec<_>>().await.into_iter().filter_map(Result::err))
+        DeploymentError::collected(settling.collect::<Vec<_>>().await)
     }
 
     async fn reap(&self, serving: &BTreeSet<&Name>) -> Result<(), DeploymentError> {
@@ -356,10 +348,13 @@ impl Copier<'_> {
         let removing = stream::iter(leaving).then(async |ArchiveBranch { address, copy, object, .. }| {
             let removal = Change { within: Some(LONGEST), ..state.change(address.clone(), Action::Remove, Work::None) };
             let executor = Executor { claimed: self.claimed, .. };
-            let removed = executor.perform(removal, async |step| Box::pin(remove(&self.accounts, &copy.offering, object, step)).await).await;
-            self.forget(address, removed.map(drop)).await
+            let removing = executor.perform(removal, async |step| {
+                let service = self.accounts.database_account(address, &copy.offering).await?;
+                Box::pin(withdraw(step, &*service as &dyn Supplier<Server>, object, false)).await.map(|()| Outputs::default())
+            });
+            self.forget(address, removing.await.map(drop)).await
         });
-        DeploymentError::all(removing.collect::<Vec<_>>().await.into_iter().filter_map(Result::err))
+        DeploymentError::collected(removing.collect::<Vec<_>>().await)
     }
 
     // --- [ROOT]
@@ -370,32 +365,28 @@ impl Copier<'_> {
         let moved = recorded.filter(|server| !shares_storage(&server.offering, offering));
         moved.map_or(Ok(()), |server| {
             let reason = format!("is {}, and `branches` now names another region or organization. Leave `branches` out, run `destroy`, and state it again", server.offering);
-            Err(refused(&address, reason))
+            Err(DeploymentError::refused(&address, reason))
         })?;
         let major = recorded.map_or(major, |server| server.major);
         let work = ArchiveServer { resource: format!("copies-{}", self.claimed.name()), offering: offering.clone(), major };
         let action = if state.object(&address).is_some() { Action::Update } else { Action::Create };
         self.order_root(state.change(address.clone(), action, work.into())).await?;
-        Ok((self.claimed.state().object(&address).cloned().ok_or_else(|| refused(&address, "recorded no server"))?, major))
+        Ok((self.claimed.state().object(&address).cloned().ok_or_else(|| DeploymentError::refused(&address, "recorded no server"))?, major))
     }
 
     async fn order_root(&self, change: Change<Infrastructure>) -> Result<(), DeploymentError> {
         let (state, address) = (self.claimed.state(), root());
         let ordering = async |step: &mut Step<'_, Infrastructure, DeploymentError>| {
-            let order = step.request.work_of::<ArchiveServer>().cloned().ok_or_else(|| refused(&address, "orders no server for copies"))?;
+            let order = step.work::<ArchiveServer>()?;
             let service = self.accounts.database_account(&address, &order.offering).await?;
             let (servers, capacity, version): (&dyn Supplier<Server>, _, _) = (&*service, order.capacity(), order.major.to_string());
             let sources = sources(&order.offering).await?;
-            let object = match state.object(&address) {
-                Some(object) => object.clone(),
-                None => {
-                    let origin = servers::Origin::Empty { engine: Engine::Postgres, version: Some(&version), administrator: None };
-                    let request = servers::Request { name: &order.resource, origin, capacity: &capacity, network: None, sources: sources.as_ref(), expires_at: None };
-                    step.create(servers, request).await?.0
-                }
-            };
-            step.change(servers, &object, servers::Change { capacity: Some(&capacity), sources: sources.as_ref().map(SourceChange::Replace), .. }, None).await?;
-            Ok(Outputs::of::<ArchiveServer>(Supplied { object, origin: Origin::Create, details: () }))
+            let origin = servers::Origin::Empty { engine: Engine::Postgres, version: Some(&version), administrator: None };
+            let request = servers::Request { name: &order.resource, origin, capacity: &capacity, network: None, sources: sources.as_ref(), expires_at: None };
+            let change = servers::Change { capacity: Some(&capacity), sources: sources.as_ref().map(SourceChange::Replace), .. };
+            let create = async |step: &mut Step<'_, Infrastructure, DeploymentError>| Ok(step.create(servers, request).await?);
+            let (object, _) = state.obtain(servers, &Origin::Create, step, create, |_| Ok(Some(change))).await?;
+            Ok(acquired::<ArchiveServer, _>(step, object, &Origin::Create, ()))
         };
         Executor { claimed: self.claimed, .. }.perform(change, async |step| Box::pin(ordering(step)).await).await.map(drop)
     }

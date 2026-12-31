@@ -75,7 +75,7 @@ Calls to a supplier cannot start steps:
 ```compile_fail,E0499
 # use zirbana_jobs::{Delivery, EffectOutcome, JobsError, StepError};
 async fn charge(mut delivery: Delivery<'_>) -> Result<(), StepError<JobsError>> {
-    let lookup = async |_, _: Option<&str>| Ok::<_, JobsError>(EffectOutcome::Absent);
+    let lookup = async |_, _: Option<&str>| Ok::<_, JobsError>(None);
     let charge = delivery.step_external("charge", lookup, async |_| {
         delivery.step("label", async |_| Ok::<_, JobsError>(())).await?;
         Ok::<_, JobsError>(EffectOutcome::Applied { result: (), receipt: None })

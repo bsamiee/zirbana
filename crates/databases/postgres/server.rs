@@ -1,4 +1,4 @@
-use core::{net::IpAddr, num::NonZero, time::Duration};
+use core::{iter, net::IpAddr, num::NonZero, time::Duration};
 use std::{env, io};
 
 use backon::{BackoffBuilder, ExponentialBuilder};
@@ -11,7 +11,9 @@ use url::Host;
 
 use crate::connection::{Connection, Tls};
 use crate::errors::PostgresError;
-use crate::installation::{IDLE_IN_TRANSACTION, LOCK_TIMEOUT};
+use crate::hazards::split_path;
+use crate::installation::{IDLE_IN_TRANSACTION, LOCK_TIMEOUT, QualifiedName};
+use crate::pgbouncer::Pooler;
 #[cfg(feature = "docker")]
 use crate::{docker::Container, installation::ADMINISTRATOR};
 
@@ -20,6 +22,8 @@ use crate::{docker::Container, installation::ADMINISTRATOR};
 const ANSWERING: Duration = Duration::from_secs(15);
 
 pub(crate) const DRAIN: Duration = Duration::from_secs(30);
+
+pub(crate) const SILENCE: Duration = Duration::from_secs(10);
 
 pub(crate) const SESSION_SETTINGS: &[(&str, &str)] = &[
     ("statement_timeout", "0"),
@@ -44,21 +48,14 @@ pub(crate) const LOCAL_COMMIT: &str = "SET LOCAL synchronous_commit = local";
 #[derive(Debug, Clone, Copy)]
 pub enum Hosting {
     Managed,
-    SelfHosted { pooler: Option<NonZero<u16>> },
+    SelfHosted,
 }
 
 impl Hosting {
     pub(crate) const fn is_superuser(self) -> bool {
         match self {
             Self::Managed => false,
-            Self::SelfHosted { .. } => true,
-        }
-    }
-
-    pub const fn pooler(self) -> Option<NonZero<u16>> {
-        match self {
-            Self::Managed => None,
-            Self::SelfHosted { pooler } => pooler,
+            Self::SelfHosted => true,
         }
     }
 }
@@ -72,18 +69,12 @@ pub struct Server<'server> {
     pub system: Option<u64> = None,
     pub concurrency: NonZero<usize>,
     pub drain: Duration = DRAIN,
+    pub poolers: &'server [Pooler<'server>] = &[],
     #[cfg(feature = "docker")]
     pub container: Option<Container<'server>> = None,
 }
 
 impl Server<'_> {
-    pub const fn direct(mut self) -> Self {
-        if let Hosting::SelfHosted { pooler } = &mut self.hosting {
-            *pooler = None;
-        }
-        self
-    }
-
     pub fn options(&self, database: &str) -> Result<PgConnectOptions, PostgresError> {
         let options = Connection { database, ..self.administrator }.maintenance_options(LOCK_TIMEOUT)?;
         let assumed = cfg_select! {
@@ -93,10 +84,6 @@ impl Server<'_> {
         Ok(options.options(self.hosting.is_superuser().then_some(("session_preload_libraries", "")).into_iter().chain(assumed)))
     }
 
-    pub async fn with_session<T>(&self, database: &str, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
-        self.with_options(self.options(database)?, run).await
-    }
-
     pub async fn with_cluster<T>(&self, database: &str, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
         let session = async |connection: &mut PgConnection| {
             if self.system.is_some() {
@@ -104,7 +91,7 @@ impl Server<'_> {
             }
             run(connection).await
         };
-        self.with_session(database, session).await
+        self.with_options(self.options(database)?, session).await
     }
 
     pub async fn verify_login(&self, user: &str, password: &SecretString, database: &str) -> Result<(), PostgresError> {
@@ -147,8 +134,8 @@ impl Connection<'_> {
         let inherited = [("PGOPTIONS", true), ("PGHOSTADDR", address.is_none()), ("PGSSLCERT", is_encrypted), ("PGSSLKEY", is_encrypted)];
         let inherited = inherited.into_iter().filter(|&(name, is_read)| is_read && env::var_os(name).is_some_and(|value| !value.is_empty()));
         PostgresError::unless("client", inherited.map(|(name, _)| format!("has `{name}` set, which would change every session")))?;
-        let (host, authority) = (numeric.map_or_else(|| self.host.to_string(), |address| address.to_string()), self.tls.authority().unwrap_or_default());
-        let options = PgConnectOptions::new_without_pgpass().host(&host).port(self.reached_port()).username(self.user).password(self.password.expose_secret());
+        let authority = self.tls.authority().unwrap_or_default();
+        let options = PgConnectOptions::new_without_pgpass().host(&unbracketed(self.host)).port(self.reached_port()).username(self.user).password(self.password.expose_secret());
         let options = options.database(self.database).application_name(env!("CARGO_PKG_NAME")).ssl_mode(self.tls.ssl_mode().parse()?).ssl_root_cert_from_pem(authority.into());
         Ok(match address {
             Some(address) => options.hostaddr(address),
@@ -162,6 +149,13 @@ impl Connection<'_> {
     }
 
     pub async fn with_session<T>(&self, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<T, PostgresError> { with_connection(&self.options()?, run).await }
+}
+
+pub(crate) fn unbracketed(host: &Host<String>) -> String {
+    match host {
+        Host::Ipv6(address) => address.to_string(),
+        Host::Domain(_) | Host::Ipv4(_) => host.to_string(),
+    }
 }
 
 fn is_unanswered(failure: &sqlx::Error) -> bool {
@@ -238,9 +232,24 @@ pub(crate) async fn rolled_back<T, E: From<sqlx::Error>>(transaction: Transactio
 
 // --- [STATEMENTS]
 
+pub(crate) fn liveness(names: [&'static str; 4], silence: Duration) -> impl Iterator<Item = (&'static str, String)> {
+    const PROBES: u64 = 3;
+    let [idle, interval] = [2, 2 * PROBES].map(|parts| silence.as_secs().div_ceil(parts).max(1).to_string());
+    iter::zip(names, [idle, interval, PROBES.to_string(), milliseconds(silence).to_string()])
+}
+
 pub(crate) const fn milliseconds(duration: Duration) -> u128 { duration.as_nanos().div_ceil(Duration::from_millis(1).as_nanos()) }
 
 pub(crate) fn identifier(name: &str) -> String { format!("\"{}\"", name.replace('"', "\"\"")) }
+
+impl QualifiedName {
+    pub(crate) fn from_sql(path: &str) -> Option<Self> {
+        let unquoted = |part: &str| part.strip_prefix('"').and_then(|part| part.strip_suffix('"')).map_or_else(|| part.to_owned(), |quoted| quoted.replace("\"\"", "\""));
+        split_path(path).map(|[schema, name, _]| Self { schema: unquoted(schema), name: unquoted(name) })
+    }
+
+    pub(crate) fn sql(&self) -> String { format!("{}.{}", identifier(&self.schema), identifier(&self.name)) }
+}
 
 pub(crate) fn literal(text: &str) -> String { format!("'{}'", text.replace('\'', "''")) }
 

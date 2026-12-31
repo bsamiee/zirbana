@@ -5,6 +5,8 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use zirbana_terminal::process::ExitStatus;
 
+use crate::liveness::Start;
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -150,4 +152,6 @@ impl ServiceStatus {
     pub fn is_active(&self) -> bool { self.active.map_or(self.process != ProcessState::NotLoaded, |state| matches!(state, ActiveState::Active | ActiveState::Activating | ActiveState::Reloading)) }
 
     pub fn needs_stop(&self) -> bool { self.is_active() || self.process.pid().is_some() }
+
+    pub fn start(&self) -> Option<Start> { self.process.pid().map(|pid| Start { at: self.since, pid: Some(pid) }) }
 }

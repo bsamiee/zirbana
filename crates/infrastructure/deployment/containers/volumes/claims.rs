@@ -2,7 +2,6 @@ use core::time::Duration;
 
 use tokio::time::Instant;
 use zirbana::app::source::ImageDigest;
-use zirbana::declaration::Lookup;
 use zirbana::reference::{Address, ComputeTarget, FormerAddress, Id, Kind};
 use zirbana::volume::{Access, Storage, Volume};
 use zirbana_kubernetes::Namespace;
@@ -13,12 +12,12 @@ use zirbana_placement::catalog::file_tools;
 use zirbana_registry::PinnedImage;
 
 use super::require_in_place;
+use crate::DeploymentError;
 use crate::clusters::claim_name;
 use crate::errors::refused;
 use crate::operator::{Claimed, Operator};
-use crate::state::volumes::{NamedVolume, Place, Volumes};
+use crate::state::volumes::{Place, StoredVolume, Volumes};
 use crate::state::{Claim, Snapshot};
-use crate::{DeploymentError, RecordError};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -30,7 +29,7 @@ const PATIENCE: Duration = Duration::from_mins(5);
 pub(crate) struct ClaimedVolume {
     pub(crate) cluster: Id<{ Kind::Cluster }>,
     pub(crate) uid: String,
-    pub(crate) claim: claims::Claim,
+    pub(crate) claim: String,
     namespace: Namespace,
 }
 
@@ -38,7 +37,7 @@ pub(crate) struct ClaimedVolume {
 
 // --- [CLAIMS]
 
-fn requested<M>(volume: &Volume<M>) -> Result<claims::Storage, DeploymentError> {
+pub(crate) fn requested<M>(volume: &Volume<M>) -> Result<claims::Storage, DeploymentError> {
     let refuse = |reason: String| Err(refused(&(&volume.id).into(), reason));
     match (&volume.storage, volume.size) {
         (Some(Storage::Disk(disk)), _) =>
@@ -59,22 +58,20 @@ pub(crate) fn declared<M>(volumes: &Volumes, volume: &Volume<M>) -> Result<claim
     Ok(claims::Claim { name: claim_name(volumes, &volume.id), access, storage: requested(volume)? })
 }
 
-pub(crate) fn unsupported<M>(volume: &Volume<M>) -> Option<DeploymentError> { requested(volume).err() }
-
 impl Claimed<'_> {
     pub(crate) async fn provide_claim<M: Clone>(&self, cluster: &Id<{ Kind::Cluster }>, volume: &Volume<M>) -> Result<(), DeploymentError> {
         let (state, owner) = (self.state(), Address::from(&volume.id));
         let namespace = self.namespace(cluster).await?;
         let declared = declared(&state.volumes, volume)?;
         require_in_place(&state.volumes, volume, Some(ComputeTarget::from(cluster.clone())))?;
-        let (name, recorded) = (declared.name.clone(), state.volumes.named.get(&volume.id));
-        let known = recorded.and_then(NamedVolume::claim).map(|(_, uid)| uid);
+        let (name, recorded) = (declared.name.clone(), state.volumes.declared(&volume.id));
+        let known = recorded.and_then(StoredVolume::claim).map(|(_, uid)| uid);
         let present = namespace.claim(&name).await?.map(|present| present.uid);
         let is_replaced = known.is_some_and(|known| present.as_deref() != Some(known));
-        RecordError::retained(is_replaced.then(|| format!("claim {name} in {cluster} is not the one that holds {owner}, whose data is gone or stands elsewhere")))?;
+        DeploymentError::retained(is_replaced.then(|| format!("claim {name} in {cluster} is not the one that holds {owner}, whose data is gone or stands elsewhere")))?;
         let archive = recorded.and_then(|recorded| recorded.archive.clone()).or_else(|| state.archive_owners.get(&owner).cloned()).unwrap_or_else(|| FormerAddress::from(&volume.id));
         let provided = namespace.provide(&declared).await.map_err(|error| DeploymentError::from(error).at(owner))?;
-        let claimed = NamedVolume { volume: name, archive: Some(archive), place: Place::Claim { uid: provided.uid }, on: [cluster.clone().into()].into() };
+        let claimed = StoredVolume { volume: name, archive: Some(archive), place: Place::Claim { uid: provided.uid }, on: [cluster.clone().into()].into() };
         self.claim.record_volume(&volume.id, claimed).await
     }
 }
@@ -83,11 +80,9 @@ impl Claimed<'_> {
 
 impl Operator<'_> {
     pub(crate) async fn claimed_volume(&self, state: &Snapshot, id: &Id<{ Kind::Volume }>, claim: Option<&Claim>) -> Result<Option<ClaimedVolume>, DeploymentError> {
-        let Some((cluster, uid)) = state.volumes.named.get(id).and_then(NamedVolume::claim) else { return Ok(None) };
-        let volume = self.find::<Volume>(id).or_else(|| state.declared.as_deref()?.volumes.find(id));
-        let request = declared(&state.volumes, volume.ok_or_else(|| refused(&id.into(), "is not declared"))?)?;
+        let Some((stored, (cluster, uid))) = state.volumes.declared(id).and_then(|stored| Some((stored, stored.claim()?))) else { return Ok(None) };
         let namespace = self.namespace_behind(claim, cluster, state).await?;
-        Ok(Some(ClaimedVolume { cluster: cluster.clone(), uid: uid.to_owned(), claim: request, namespace }))
+        Ok(Some(ClaimedVolume { cluster: cluster.clone(), uid: uid.to_owned(), claim: stored.volume.clone(), namespace }))
     }
 }
 
@@ -96,11 +91,7 @@ impl ClaimedVolume {
         let ImageDigest { reference, digest } = file_tools();
         let tools = Program { image: PinnedImage::new(reference, digest.clone()), .. };
         let files = self.namespace.open_claim(&self.claim, &self.uid, &tools, Instant::now() + PATIENCE).await?;
-        let worked = work(&files).await;
-        let closed = files.close(Instant::now() + PATIENCE).await;
-        let worked = worked?;
-        closed?;
-        Ok(worked)
+        DeploymentError::cleaned(work(&files).await, files.close(Instant::now() + PATIENCE).await.map_err(DeploymentError::from))
     }
 
     pub(crate) async fn exchange(&self, name: &Folder) -> Result<(), DeploymentError> { self.opened(async |files| Ok(files.exchange(name, Instant::now() + PATIENCE).await?)).await }

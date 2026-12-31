@@ -1,14 +1,13 @@
 use core::{fmt, iter};
-use std::collections::HashMap;
+use std::{collections::HashMap, io::ErrorKind};
 
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
-use sqlx::postgres::types::Oid;
 use sqlx::postgres::{PgColumn, PgErrorPosition, PgStatement, PgTypeInfo, PgTypeKind};
 use sqlx::{AssertSqlSafe, Connection, Either, Executor, PgConnection, SqlSafeStr, Statement, TypeInfo, types::Json};
 
 use self::query_tree::{Definitions, Nullability, Query, Target};
-use crate::errors::{Cause, PostgresError, format_query_error, postgres_error};
+use crate::errors::{PostgresError, format_query_error, kind, postgres_error};
 use crate::installation::QualifiedName;
 use crate::server::{execute, rolled_back};
 
@@ -175,33 +174,6 @@ pub struct DescribeError {
     pub error: Box<sqlx::Error>,
 }
 
-// --- [ANALYSIS]
-
-struct Analysis {
-    name: String,
-    statement: PgStatement,
-    query: Option<Query>,
-}
-
-impl Analysis {
-    async fn read(connection: &mut PgConnection, name: String, sql: String) -> Result<Self, DescribeError> {
-        let sql = AssertSqlSafe(sql).into_sql_str();
-        let analyzing = async {
-            let mut transaction = connection.begin().await?;
-            let prepared = transaction.prepare(sql.clone()).await;
-            let statement = rolled_back(transaction, prepared).await?;
-            let query = query_tree(connection, &statement).await?;
-            Ok::<_, sqlx::Error>((statement, query))
-        };
-        match analyzing.await {
-            Ok((statement, query)) => Ok(Self { name, statement, query }),
-            Err(error) => Err(DescribeError { name, position: Position::new(&error, sql.as_str()), error: Box::new(error) }),
-        }
-    }
-
-    fn types(&self) -> impl Iterator<Item = &PgTypeInfo> { iter::chain(parameters(&self.statement), self.statement.columns().iter().map(sqlx::Column::type_info)) }
-}
-
 // --- [CATALOG]
 
 #[derive(Deserialize)]
@@ -220,12 +192,10 @@ struct Catalog {
 }
 
 impl Catalog {
-    async fn read(connection: &mut PgConnection, analyses: &[Analysis]) -> Result<Self, sqlx::Error> {
-        let types = analyses.iter().flat_map(Analysis::types).flat_map(components).filter_map(PgTypeInfo::oid).unique().collect_vec();
-        let origins = analyses.iter().flat_map(|analysis| analysis.statement.columns()).filter_map(PgColumn::relation_id);
-        let sources = analyses.iter().filter_map(|analysis| analysis.query.as_ref()).flat_map(Query::relations).map(Oid);
-        let tables = origins.chain(sources).unique().collect_vec();
-        let Json(catalog) = sqlx::query_scalar(include_str!("statements.sql")).bind(types).bind(tables).fetch_one(connection).await?;
+    async fn read(connection: &mut PgConnection, statement: &PgStatement, tree: Option<&str>) -> Result<Self, sqlx::Error> {
+        let types = iter::chain(parameters(statement), statement.columns().iter().map(sqlx::Column::type_info)).filter_map(PgTypeInfo::oid).collect_vec();
+        let origins = statement.columns().iter().filter_map(PgColumn::relation_id).collect_vec();
+        let Json(catalog) = sqlx::query_scalar(include_str!("statements.sql")).bind(types).bind(origins).bind(tree).fetch_one(connection).await?;
         Ok(catalog)
     }
 
@@ -248,17 +218,25 @@ impl Catalog {
             },
         })
     }
+}
 
-    fn description(&self, analysis: Analysis) -> Result<Description, sqlx::Error> {
-        let targets = analysis.query.iter().flat_map(|query| query.described(&self.definitions)).chain(iter::repeat(Target::default()));
-        let columns = iter::zip(analysis.statement.columns(), targets).map(|(column, Target { type_modifier, nullability })| {
-            let origin = || self.definitions.attribute(column.relation_id()?.0, column.relation_attribute_no()?)?.modifier;
-            let data_type = self.data_type(sqlx::Column::type_info(column), type_modifier.or_else(origin))?;
+impl Description {
+    async fn read(connection: &mut PgConnection, name: &str, sql: &str) -> Result<Self, sqlx::Error> {
+        let mut transaction = connection.begin().await?;
+        let prepared = transaction.prepare(AssertSqlSafe(sql.to_owned()).into_sql_str()).await;
+        let statement = rolled_back(transaction, prepared).await?;
+        let tree = query_tree(&mut *connection, &statement).await?;
+        let catalog = Catalog::read(connection, &statement, tree.as_deref()).await?;
+        let query = tree.as_deref().map(Query::parse).transpose().map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+        let targets = query.iter().flat_map(|query| query.described(&catalog.definitions)).chain(iter::repeat(Target::default()));
+        let columns = iter::zip(statement.columns(), targets).map(|(column, Target { type_modifier, nullability })| {
+            let origin = || catalog.definitions.attribute(column.relation_id()?.0, column.relation_attribute_no()?)?.modifier;
+            let data_type = catalog.data_type(sqlx::Column::type_info(column), type_modifier.or_else(origin))?;
             Ok(Column { name: sqlx::Column::name(column).to_owned(), data_type, is_nullable: nullability != Nullability::Nonnullable })
         });
         let columns = columns.collect::<Result<_, sqlx::Error>>()?;
-        let parameters = parameters(&analysis.statement).iter().map(|parameter| self.data_type(parameter, None)).collect::<Result<_, _>>()?;
-        Ok(Description { name: analysis.name, sql: analysis.statement.sql().as_str().to_owned(), parameters, columns })
+        let parameters = parameters(&statement).iter().map(|parameter| catalog.data_type(parameter, None)).collect::<Result<_, _>>()?;
+        Ok(Self { name: name.to_owned(), sql: sql.to_owned(), parameters, columns })
     }
 }
 
@@ -267,18 +245,17 @@ impl Catalog {
 pub async fn describe(connection: &mut PgConnection, statements: impl IntoIterator<Item = (String, String)>) -> Result<Descriptions, PostgresError> {
     let mut outcomes = Vec::new();
     for (name, sql) in statements {
-        match Analysis::read(connection, name, sql).await {
+        let described = Description::read(connection, &name, &sql).await;
+        match described.map_err(|error| DescribeError { name, position: Position::new(&error, &sql), error: Box::new(error) }) {
             Err(failure) if !is_rejection(&failure.error) => return Err(failure.into()),
             outcome => outcomes.push(outcome),
         }
     }
-    let (analyses, rejections): (Vec<_>, Vec<_>) = outcomes.into_iter().partition_result();
-    let catalog = Catalog::read(connection, &analyses).await?;
-    let statements = analyses.into_iter().map(|analysis| catalog.description(analysis)).collect::<Result<_, _>>()?;
+    let (statements, rejections) = outcomes.into_iter().partition_result();
     Ok(Descriptions { statements, rejections })
 }
 
-async fn query_tree(connection: &mut PgConnection, statement: &PgStatement) -> Result<Option<Query>, sqlx::Error> {
+async fn query_tree(connection: &mut PgConnection, statement: &PgStatement) -> Result<Option<String>, sqlx::Error> {
     const FUNCTION: &str = "
         SELECT format(E'SET TRANSACTION READ WRITE; CREATE FUNCTION pg_temp.described(%s) RETURNS SETOF record LANGUAGE sql BEGIN ATOMIC %s\\n; END',
                       string_agg(format_type(type, NULL), ', ' ORDER BY number), $2)
@@ -295,19 +272,10 @@ async fn query_tree(connection: &mut PgConnection, statement: &PgStatement) -> R
     let body = creating.await;
     match rolled_back(transaction, body).await {
         Err(error) if is_rejection(&error) => Ok(None),
-        body => Query::parse(&body?).map(Some).map_err(|error| sqlx::Error::Decode(Box::new(error))),
+        body => body.map(Some),
     }
 }
 
-fn is_rejection(error: &sqlx::Error) -> bool { postgres_error(error).is_some() && matches!(Cause::from(error), Cause::Refused | Cause::Forbidden) }
+fn is_rejection(error: &sqlx::Error) -> bool { postgres_error(error).is_some() && matches!(kind(error), ErrorKind::InvalidInput | ErrorKind::PermissionDenied) }
 
 fn parameters(statement: &PgStatement) -> &[PgTypeInfo] { statement.parameters().and_then(Either::left).unwrap_or_default() }
-
-fn components(type_info: &PgTypeInfo) -> Vec<&PgTypeInfo> {
-    let nested = match type_info.kind() {
-        PgTypeKind::Array(inner) | PgTypeKind::Domain(inner) | PgTypeKind::Range(inner) => components(inner),
-        PgTypeKind::Composite(fields) => fields.iter().flat_map(|(_, field)| components(field)).collect(),
-        PgTypeKind::Enum(_) | PgTypeKind::Simple | PgTypeKind::Pseudo => Vec::new(),
-    };
-    iter::once(type_info).chain(nested).collect()
-}

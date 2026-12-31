@@ -5,10 +5,9 @@ use std::io;
 use futures::future::join_all;
 use itertools::Itertools;
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::Deserializer;
+use serde::{Deserialize, Serialize};
 
-use crate::docker::programs::Session;
+use crate::docker::programs::{Session, decoded};
 use crate::errors::PostgresError;
 use crate::pgbackrest::Segment;
 use crate::replication::Lsn;
@@ -149,8 +148,4 @@ async fn relations(session: Session<'_>, files: &BTreeSet<File>) -> Result<BTree
         Ok::<_, PostgresError>(found.into_iter().map(table).collect_vec())
     });
     Ok(join_all(naming).await.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect())
-}
-
-fn decoded<T: DeserializeOwned>(tool: &'static str, printed: &[u8]) -> Result<Vec<T>, PostgresError> {
-    printed.split(|&byte| byte == b'\n').filter(|line| !line.is_empty()).map(|line| PostgresError::decode(tool, Deserializer::from_slice(line))).collect()
 }

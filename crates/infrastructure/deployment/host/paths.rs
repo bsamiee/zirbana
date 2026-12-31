@@ -11,7 +11,7 @@ macro_rules! product {
     };
 }
 
-pub const SESSION_NAME: &str = "session";
+pub(crate) const SESSION_NAME: &str = "session";
 
 pub const LIMA_INSTANCE: &str = product!();
 
@@ -53,10 +53,12 @@ pub enum Location<'name> {
     Data,
     Deadlines,
     Descriptions,
+    Disks,
     DockerLock,
     DockerReceipt,
     Engine { version: &'name str },
     Engines,
+    Filesystems,
     FixtureLock { instance: &'name str },
     Fixtures,
     Guest,
@@ -104,10 +106,12 @@ impl EngineHome<'_> {
             },
             Location::Deadlines => data("deadlines"),
             Location::Descriptions => data("descriptions"),
+            Location::Disks => data("disks"),
             Location::DockerLock => data("docker.lock"),
             Location::DockerReceipt => data("docker"),
             Location::Engine { version } => self.path(Location::Engines).join(version).join(product!()),
             Location::Engines => program("engine"),
+            Location::Filesystems => data("filesystems"),
             Location::FixtureLock { instance } => self.path(Location::Fixtures).join(format!("{instance}.lock")),
             Location::Fixtures => data("fixture"),
             Location::Guest => self.path(Location::Lima).join(LIMA_INSTANCE),
@@ -130,4 +134,4 @@ impl EngineHome<'_> {
     }
 }
 
-pub fn path_digest(path: &Path) -> String { hex::encode(&Sha256::digest(path.as_os_str().as_encoded_bytes()).0[..6]) }
+pub(crate) fn path_digest(path: &Path) -> String { hex::encode(&Sha256::digest(path.as_os_str().as_encoded_bytes()).0[..6]) }

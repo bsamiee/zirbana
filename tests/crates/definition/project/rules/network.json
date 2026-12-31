@@ -2,7 +2,19 @@
     "schema": "<version>",
     "backend": "studio",
     "state": { "related": { "s3Compatible": { "bucket": "studio", "endpoint": "http://objects.internal/", "region": "home" } } },
+    "mesh": { "wireguard.network": { "range": { "refused": "10.77.0.7/24" } } },
     "environments": [
+        { "id": "environment:plain" },
+        { "id": "environment:public", "mesh": { "wireguard.network": { "range": { "refused": "203.0.113.0/24" } } } },
+        {
+            "id": "environment:narrow",
+            "mesh": { "wireguard.network": { "range": { "refused": "10.77.0.0/30" } } },
+            "machines": [
+                { "id": "machine:one", "capacity": { "ssh": { "host": "one.internal" } } },
+                { "id": "machine:two", "capacity": { "ssh": { "host": "two.internal" } } },
+                { "id": "machine:three", "capacity": { "ssh": { "host": "three.internal" } } }
+            ]
+        },
         {
             "id": "environment:production",
             "mesh": { "wireguard.network": { "range": { "refused": "10.3.128.0/24" }, "relay": { "refused": "machine:ghost" } } },

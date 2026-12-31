@@ -1,12 +1,12 @@
 use core::{fmt, net::IpAddr, time::Duration};
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use itertools::Itertools;
 use rustls_pki_types::pem;
 use uuid::Uuid;
-use zirbana_machine::MachineError;
+use zirbana_machine::{Machine, MachineError};
 use zirbana_service_manager::ServiceError;
 
 use crate::Authentication;
@@ -39,7 +39,11 @@ pub enum MountRefusal {
     Unmounted,
     #[display("the server asks for a certificate of this machine")]
     Unidentified,
-    #[display("{}", other_transport(*expected, holder.as_deref()))]
+    #[display(
+        "it needs a connection {}, and got {}",
+        expected.map_or_else(|| "without encryption".to_owned(), |authentication| format!("with `{authentication}`")),
+        holder.as_ref().map_or_else(|| "another one".to_owned(), |holder| format!("the one that `{}` has to the same server", holder.display()))
+    )]
     OtherTransport { expected: Option<Authentication>, holder: Option<PathBuf> },
     #[display("its server does not answer")]
     Unresponsive,
@@ -58,20 +62,63 @@ impl MountRefusal {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+#[display("a look at its {files} files takes {:.1} s", took.as_secs_f64())]
+pub struct Look {
+    pub files: u64,
+    pub took: Duration,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
+#[non_exhaustive]
 pub enum VolumeRefusal {
-    #[display("its files are missing")]
-    Missing,
-    #[display("its removal is not finished")]
-    Removing,
-    #[display("another one is called `{name}`")]
-    Taken { name: String },
-    #[display("its lock file names no record")]
-    Unreadable,
-    #[display("its owner is not recorded")]
-    Unrecorded,
     #[display("nobody created it")]
     Vacant,
+    #[display("another owner has it")]
+    Taken,
+    #[display("its files are missing")]
+    Missing,
+    #[display("its lock file names no record")]
+    Unreadable,
+    #[display("it holds files that programs write. Versions need a volume of their own")]
+    Data,
+    #[display("it holds versions, which no program writes to. Other files need a volume of their own")]
+    Dataset,
+    #[display("programs still have it mounted at {}", _0.iter().map(|mount| mount.display()).format(", "))]
+    InUse(BTreeSet<PathBuf>),
+    #[display("a transfer into it still runs")]
+    Busy,
+    #[display("another machine took its lock and changed the record while this one was cut off. This call changed nothing. Make it again")]
+    Superseded,
+    #[display("its lock cannot be written: {_0}. The machine may have lost it in an outage and changed nothing. Make the call again, and look at the disk if that fails too")]
+    Unwritten(String),
+    #[display("its programs would stand still for longer than {limit:?}{}", look.iter().format_with("", |look, out| out(&format_args!(", as {look}"))))]
+    Slow { limit: Duration, look: Option<Look> },
+    #[display("its files changed while they were read")]
+    Changed,
+    #[display("it is no file, folder or link, so no version can hold it")]
+    Special,
+    #[display("it has no version {_0}")]
+    UnknownVersion(VersionId),
+    #[display("the archive holds version {found}, and not {expected}")]
+    OtherVersion { expected: VersionId, found: VersionId },
+    #[display("no archive is staged for restore {_0}")]
+    Unstaged(Uuid),
+}
+
+impl VolumeRefusal {
+    pub(crate) fn at(self, machine: &Machine, path: PathBuf) -> VolumeError { VolumeError::Volume { host: machine.host().into_owned(), path, refusal: self } }
+
+    const fn kind(&self) -> ErrorKind {
+        match self {
+            Self::InUse(_) | Self::Busy | Self::Changed => ErrorKind::ResourceBusy,
+            Self::Superseded | Self::Unwritten(_) => ErrorKind::Interrupted,
+            Self::Slow { .. } => ErrorKind::TimedOut,
+            Self::Data | Self::Dataset | Self::Special | Self::OtherVersion { .. } => ErrorKind::InvalidInput,
+            Self::Taken => ErrorKind::AlreadyExists,
+            Self::Vacant | Self::Missing | Self::Unreadable | Self::UnknownVersion(_) | Self::Unstaged(_) => ErrorKind::NotFound,
+        }
+    }
 }
 
 // --- [FAILURES]
@@ -97,8 +144,8 @@ impl HandshakeError {
             Self::Obstacles { .. } => ErrorKind::Unsupported,
             Self::Authorities { .. } => ErrorKind::AlreadyExists,
             Self::Unreadable(_) => ErrorKind::InvalidInput,
-            Self::Service(ServiceError::Machine(failure)) | Self::Machine(failure) => failure.kind(),
-            Self::Service(_) => ErrorKind::Other,
+            Self::Service(failure) => failure.kind(),
+            Self::Machine(failure) => failure.kind(),
         }
     }
 }
@@ -116,8 +163,8 @@ pub enum ServerError {
     Unidentified { directory: PathBuf },
     #[error("{owner} already exports `{}`. End its export first, or choose a directory beside it", directory.display())]
     Owned { directory: PathBuf, owner: Uuid },
-    #[error("this machine does not export `{}`. Ask the one that serves it", directory.display())]
-    NotExported { directory: PathBuf },
+    #[error("this machine exports nothing of {owner}. Ask the one that serves it")]
+    NotExported { owner: Uuid },
     #[error("the NFS server does not export `{}` to {client}{}", directory.display(), remarks(messages))]
     Closed { directory: PathBuf, client: IpAddr, messages: String },
     #[error("`{}` is still open to `{client}`, as `{}` is exported to it. Take that line out of `/etc/exports` and `/etc/exports.d`{}", directory.display(), export.display(), remarks(messages))]
@@ -140,16 +187,11 @@ impl ServerError {
             Self::Linked { .. } => ErrorKind::InvalidInput,
             Self::Owned { .. } | Self::Open { .. } => ErrorKind::AlreadyExists,
             Self::Handshake(failure) => failure.kind(),
-            Self::Service(ServiceError::Machine(failure)) | Self::Machine(failure) => failure.kind(),
-            Self::Closed { .. } | Self::Service(_) => ErrorKind::Other,
+            Self::Service(failure) => failure.kind(),
+            Self::Machine(failure) => failure.kind(),
+            Self::Closed { .. } => ErrorKind::Other,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Look {
-    pub files: u64,
-    pub took: Duration,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -157,26 +199,8 @@ pub struct Look {
 pub enum VolumeError {
     #[error("`{host}` cannot mount `{}`: {refusal}", path.display())]
     Mount { host: String, path: PathBuf, refusal: MountRefusal },
-    #[error("`{host}` cannot use volume `{name}` of `{}`: {refusal}", mount.display())]
-    Volume { host: String, mount: PathBuf, name: String, refusal: VolumeRefusal },
-    #[error("programs on `{host}` still have `{}` mounted at {}", path.display(), mounts.iter().map(|mount| mount.display()).format(", "))]
-    InUse { host: String, path: PathBuf, mounts: BTreeSet<PathBuf> },
-    #[error("a transfer into volume `{name}` still runs, as `{host}` sees it")]
-    Busy { host: String, name: String },
-    #[error("another machine took the lock at `{}` and changed the record while `{host}` was cut off. This call changed nothing. Make it again", lock.display())]
-    Superseded { host: String, lock: PathBuf },
-    #[error("`{host}` could not write to `{}`: {reason}. It may have lost this lock in an outage and changed nothing. Make the call again, and look at the disk if that fails too", lock.display())]
-    Unwritten { host: String, lock: PathBuf, reason: String },
-    #[error("the programs of volume `{name}` would stand still for longer than {limit:?}{}", on_look(*look, host))]
-    Slow { host: String, name: String, limit: Duration, look: Option<Look> },
-    #[error("the files of `{}` on `{host}` changed while they were read", path.display())]
-    Changed { host: String, path: PathBuf },
-    #[error("`{}` on `{host}` is no file, folder or link, so no version can hold it", path.display())]
-    SpecialFile { host: String, path: PathBuf },
-    #[error("volume `{name}` on `{host}` has no version {id}")]
-    UnknownVersion { host: String, name: String, id: VersionId },
-    #[error("no archive is staged for restore {id}")]
-    Unstaged { id: Uuid },
+    #[error("`{host}` cannot use `{}`: {refusal}", path.display())]
+    Volume { host: String, path: PathBuf, refusal: VolumeRefusal },
     #[error(transparent)]
     Handshake(#[from] HandshakeError),
     #[error(transparent)]
@@ -189,39 +213,14 @@ impl VolumeError {
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Mount { refusal, .. } => refusal.kind(),
-            Self::InUse { .. } | Self::Busy { .. } | Self::Changed { .. } => ErrorKind::ResourceBusy,
-            Self::Superseded { .. } | Self::Unwritten { .. } => ErrorKind::Interrupted,
-            Self::Slow { .. } => ErrorKind::TimedOut,
-            Self::SpecialFile { .. } => ErrorKind::InvalidInput,
-            Self::Volume { refusal: VolumeRefusal::Taken { .. }, .. } => ErrorKind::AlreadyExists,
-            Self::Volume { .. } | Self::UnknownVersion { .. } | Self::Unstaged { .. } => ErrorKind::NotFound,
+            Self::Volume { refusal, .. } => refusal.kind(),
             Self::Handshake(failure) => failure.kind(),
-            Self::Machine(failure) | Self::Service(ServiceError::Machine(failure)) => failure.kind(),
-            Self::Service(_) => ErrorKind::Other,
+            Self::Machine(failure) => failure.kind(),
+            Self::Service(failure) => failure.kind(),
         }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn on_look(look: Option<Look>, host: &str) -> impl fmt::Display {
-    fmt::from_fn(move |formatter| match look {
-        Some(Look { files, took }) => write!(formatter, ". `{host}` needs {:.1} s for a look at its {files} files", took.as_secs_f64()),
-        None => Ok(()),
-    })
-}
-
 fn remarks(messages: &str) -> impl fmt::Display { fmt::from_fn(move |formatter| messages.lines().try_for_each(|message| write!(formatter, "\n  {message}"))) }
-
-fn other_transport(expected: Option<Authentication>, holder: Option<&Path>) -> impl fmt::Display {
-    fmt::from_fn(move |formatter| {
-        match expected {
-            Some(authentication) => write!(formatter, "it needs a connection with `{authentication}`"),
-            None => write!(formatter, "it needs a connection without encryption"),
-        }?;
-        match holder {
-            Some(holder) => write!(formatter, ", and got the one that `{}` has to the same server", holder.display()),
-            None => write!(formatter, ", and got another one"),
-        }
-    })
-}

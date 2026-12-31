@@ -55,9 +55,9 @@ mod suppliers;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use errors::class::FailureClass;
-pub use errors::failure::{Failure, RunHandle, SuggestedArguments, SuggestedCall, SuggestedPlace, SuggestedRemoval, SuggestedRun};
-pub use errors::{Cancel, DeploymentError, ForeignError, RecordError, ScopedError};
+pub use errors::class::{Classified, FailureClass};
+pub use errors::failure::{Failure, RemovalSelection, RunHandle, SuggestedArguments, SuggestedCall, SuggestedPlace, SuggestedRemoval, SuggestedRun};
+pub use errors::{Cancel, Cause, DeploymentError, Ended, Regroup, Stale, during};
 pub use grants::imports::{Absence, ImportReport};
 pub use network::certificates::Alias;
 pub use network::certificates::renewals::RenewalWindow;

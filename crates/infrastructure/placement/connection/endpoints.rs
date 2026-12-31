@@ -33,7 +33,7 @@ impl Endpoint {
                     Transport::Tls(Trust::Server(authority)) => Tls::Server(authority.clone()),
                 };
                 let pooler = reached.get(POOLER).and_then(|pooler| pooler.socket.clone());
-                Some(Self::Database(DatabaseEndpoint { host, port, tls, pool: pooler.map(|Socket { host, port }| Pool::PgBouncer { host, port }) }))
+                Some(Self::Database(DatabaseEndpoint { host, port, tls, pool: pooler.map(|Socket { host, port }| Pool::Shared { host, port }) }))
             }
             ServiceKind::Resource(ResourceKind::Cache | ResourceKind::Kv) => {
                 let tls = match transport {

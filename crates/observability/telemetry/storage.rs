@@ -1,10 +1,9 @@
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use flate2::Compression;
 use flate2::bufread::{ZlibDecoder, ZlibEncoder};
 use jiff::Timestamp;
-use prost::bytes::Bytes;
 use sqlx::types::{Json, Text};
 use sqlx::{Row, Transaction};
 use sqlx_sqlite::{Sqlite, SqliteExecutor, SqliteRow};
@@ -13,8 +12,8 @@ use uuid::Uuid;
 
 use self::records::index_batch;
 use self::retention::expire_and_commit;
-use crate::protocol::encoding::read;
-use crate::{Batch, Protocol, Signal};
+use crate::payload::read;
+use crate::{Batch, Payload, Protocol, Provenance, Signal};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -25,7 +24,7 @@ mod journal;
 mod queries;
 mod records;
 mod retention;
-mod subscriptions;
+mod stack_traces;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -33,15 +32,6 @@ mod subscriptions;
 pub struct TelemetryStore {
     database: Database,
     arrivals: watch::Sender<i64>,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct Receipt<'source> {
-    pub(crate) identity: Option<Uuid> = None,
-    pub(crate) received: Timestamp,
-    pub(crate) origin: Timestamp,
-    pub(crate) refresh: bool = false,
-    pub(crate) checkpoint: Option<(&'source str, &'source str)> = None,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -55,8 +45,8 @@ pub enum StoreError {
     },
     #[error("observation query: {0}")]
     Query(String),
-    #[error("query the shared observation store")]
-    Receiver(#[source] Box<dyn core::error::Error + Send + Sync>),
+    #[error("no shared observation store {}", if .0.is_empty() { "is named".to_owned() } else { format!("answers {}", .0.join(", ")) })]
+    Unanswered(Vec<String>),
     #[error("the compressed {signal} batch exceeds its retention limit of {limit} bytes")]
     Oversized { signal: Signal, limit: u64 },
     #[error("telemetry delivery {sequence} was claimed by another sender before settlement")]
@@ -72,8 +62,9 @@ impl StoreError {
     pub const fn kind(&self) -> ErrorKind {
         match self {
             Self::Query(_) | Self::Oversized { .. } => ErrorKind::InvalidInput,
+            Self::Unanswered(stores) if stores.is_empty() => ErrorKind::InvalidInput,
             Self::Displaced { .. } => ErrorKind::Interrupted,
-            Self::Open { .. } | Self::Receiver(_) | Self::Database { .. } => ErrorKind::Other,
+            Self::Open { .. } | Self::Unanswered(_) | Self::Database { .. } => ErrorKind::Other,
         }
     }
 }
@@ -94,61 +85,64 @@ impl TelemetryStore {
     }
 
     pub async fn record(&self, batch: &Batch, received: Timestamp, identity: Option<Uuid>, destinations: &[&str]) -> Result<Option<i64>, StoreError> {
-        let receipt = Receipt { identity, received, origin: received, refresh: true, .. };
-        self.record_encoded(batch, batch.encode(Protocol::HttpProtobuf).map_err(encoding)?.into(), received, receipt, destinations).await
+        let provenance = identity.map(|id| Provenance { id, recorded: received, received: Some(received) });
+        self.write(batch, Payload { provenance, ..Payload::from(batch) }, received, None, destinations).await
     }
 
-    pub(crate) async fn record_encoded(&self, batch: &Batch, message: Bytes, now: Timestamp, receipt: Receipt<'_>, destinations: &[&str]) -> Result<Option<i64>, StoreError> {
-        let Receipt { identity, received, origin, refresh, checkpoint } = receipt;
-        if batch.is_empty() && checkpoint.is_none() {
-            return Ok(None);
-        }
-        let compressed = spawn_blocking(move || read(ZlibEncoder::new(&*message, Compression::new(3))));
+    pub(crate) async fn write(&self, batch: &Batch, payload: Payload, now: Timestamp, checkpoint: Option<(&str, &str)>, destinations: &[&str]) -> Result<Option<i64>, StoreError> {
+        let Payload { signal, protobuf, provenance } = payload;
+        let packing = spawn_blocking(move || Ok::<_, io::Error>((Uuid::new_v5(&Uuid::nil(), &protobuf), read(ZlibEncoder::new(&*protobuf, Compression::new(3)))?)));
+        let is_relayed = provenance.is_some_and(|stated| stated.received.is_none());
+        let received = provenance.and_then(|stated| stated.received).map_or(now, |received| received.min(now));
         let rows = batch.rows(received);
-        let payload = compressed.await.unwrap_or_else(|stopped| Err(stopped.into())).map_err(sqlx::Error::Io)?;
-        let (signal, mut transaction) = (Text(batch.signal()), self.begin().await?);
-        if let Some((source, position)) = checkpoint {
-            let saved = sqlx::query("INSERT INTO telemetry_checkpoint (source, position) VALUES (?, ?) ON CONFLICT DO UPDATE SET position = excluded.position");
-            saved.bind(source).bind(position).execute(&mut *transaction).await?;
-        }
+        let last = rows.iter().map(|row| row.last).max();
+        let (digest, content) = packing.await.unwrap_or_else(|stopped| Err(stopped.into())).map_err(sqlx::Error::Io)?;
+        let own = || Provenance { id: Uuid::new_v5(&digest, &last.map_or(received, Timestamp::from).as_nanosecond().to_be_bytes()), recorded: now, received: None };
+        let Provenance { id, recorded, .. } = provenance.unwrap_or_else(own);
+        let bytes = content.len() as u64;
+        let mut transaction = self.begin().await?;
+        let saving = "INSERT INTO telemetry_checkpoint (source, position) SELECT value ->> 0, value ->> 1 FROM json_each(?) WHERE TRUE ON CONFLICT DO UPDATE SET position = excluded.position";
+        sqlx::query(saving).bind(Json(checkpoint.as_slice())).execute(&mut *transaction).await?;
         if rows.is_empty() {
             expire_and_commit(transaction, now).await?;
             return Ok(None);
         }
-        let limit = sqlx::query_scalar::<_, Option<u64>>("SELECT bytes FROM retention WHERE subject = ?").bind(signal).fetch_one(&mut *transaction).await?;
-        let bytes = payload.len() as u64;
-        limit.filter(|limit| bytes > *limit).map_or(Ok(()), |limit| Err(StoreError::Oversized { signal: batch.signal(), limit }))?;
-        let stored = sqlx::query_as::<_, (i64, bool)>(
+        let exceeded = sqlx::query_scalar::<_, u64>("SELECT bytes FROM retention WHERE subject = ? AND bytes < ?").bind(Text(signal)).bind(bytes.cast_signed());
+        exceeded.fetch_optional(&mut *transaction).await?.map_or(Ok(()), |limit| Err(StoreError::Oversized { signal, limit }))?;
+        let storing = sqlx::query_as::<_, (i64, bool)>(
             "
-            DELETE FROM telemetry_delivery WHERE outcome IS NULL AND destination IN (SELECT value FROM json_each(?9)) AND batch IN (
-                SELECT sequence FROM telemetry_batch WHERE (signal, identity) = (?1, ?2) AND payload <> ?3 AND (?5 OR coalesce(origin, received) <= ?8)
+            DELETE FROM telemetry_delivery WHERE outcome IS NULL AND destination IN (SELECT value FROM json_each(?5)) AND batch IN (
+                SELECT sequence FROM telemetry_batch WHERE (signal, identity) = (?1, ?2) AND payload <> ?3 AND recorded <= ?4
             );
-            DELETE FROM telemetry_batch WHERE (signal, identity) = (?1, ?2) AND payload <> ?3 AND (?5 OR coalesce(origin, received) <= ?8);
-            INSERT INTO telemetry_batch (signal, identity, payload, received, first, last, origin) VALUES (?1, ?2, ?3, ?4, ?6, ?7, ?8)
-            ON CONFLICT (signal, identity) DO UPDATE SET refreshed = iif(?5, max(retention_start, excluded.received), refreshed),
-                origin = max(coalesce(origin, received), excluded.origin)
-            WHERE payload = excluded.payload
+            DELETE FROM telemetry_batch WHERE (signal, identity) = (?1, ?2) AND payload <> ?3 AND recorded <= ?4;
+            INSERT INTO telemetry_batch (signal, identity, payload, recorded, received, first, last) VALUES (?1, ?2, ?3, ?4, ?6, ?7, ?8)
+            ON CONFLICT (signal, identity) DO UPDATE SET refreshed = max(retention_start, excluded.received), recorded = max(recorded, excluded.recorded) WHERE payload = excluded.payload
             RETURNING sequence, NOT EXISTS (SELECT 1 FROM telemetry_source WHERE batch = sequence);
             ",
         );
-        let stored = stored.bind(signal).bind(Text(identity.unwrap_or_else(Uuid::now_v7))).bind(payload).bind(UnixNanos::from(received));
-        let stored = stored.bind(refresh).bind(rows.iter().map(|row| row.first).min()).bind(rows.iter().map(|row| row.last).max());
-        let Some((sequence, is_new)) = stored.bind(UnixNanos::from(origin)).bind(Json(destinations)).fetch_optional(&mut *transaction).await? else { return Ok(None) };
+        let storing = storing.bind(Text(signal)).bind(Text(id)).bind(content).bind(UnixNanos::from(recorded)).bind(Json(destinations)).bind(UnixNanos::from(received));
+        let storing = storing.bind(rows.iter().map(|row| row.first).min()).bind(last);
+        let Some((sequence, is_new)) = storing.fetch_optional(&mut *transaction).await? else { return Ok(None) };
         if is_new {
             index_batch(&mut transaction, sequence, &rows).await?;
         }
         let owed = sqlx::query(
             "
-            INSERT OR IGNORE INTO telemetry_destination (name, signal) SELECT value, ?2 FROM json_each(?4);
-            DELETE FROM telemetry_delivery
-            WHERE batch = ?1 AND destination IN (SELECT value FROM json_each(?4)) AND (outcome = 'copied' OR (outcome = 'relayed' AND NOT ?5));
-            INSERT OR IGNORE INTO telemetry_delivery (batch, signal, destination, bytes) SELECT ?1, ?2, value, ?3 FROM json_each(?4);
+            DELETE FROM telemetry_delivery WHERE batch = ?1 AND destination IN (SELECT value FROM json_each(?2)) AND (outcome = 'copied' OR (outcome = 'relayed' AND ?5));
+            INSERT OR IGNORE INTO telemetry_destination (name, signal) SELECT value, ?3 FROM json_each(?2);
+            INSERT OR IGNORE INTO telemetry_delivery (batch, signal, destination, bytes) SELECT ?1, ?3, value, ?4 FROM json_each(?2);
             ",
         );
-        owed.bind(sequence).bind(signal).bind(bytes.cast_signed()).bind(Json(destinations)).bind(refresh).execute(&mut *transaction).await?;
+        owed.bind(sequence).bind(Json(destinations)).bind(Text(signal)).bind(bytes.cast_signed()).bind(is_relayed).execute(&mut *transaction).await?;
         expire_and_commit(transaction, now).await?;
         self.arrivals.send_modify(|latest| *latest = sequence.max(*latest));
         Ok(is_new.then_some(sequence))
+    }
+
+    pub async fn abandon(&self, destination: &str, now: Timestamp) -> Result<(), StoreError> {
+        let mut transaction = self.begin().await?;
+        sqlx::query("DELETE FROM telemetry_destination WHERE name = ?").bind(destination).execute(&mut *transaction).await?;
+        Ok(expire_and_commit(transaction, now).await?)
     }
 
     async fn begin(&self) -> Result<Transaction<'static, Sqlite>, StoreError> {
@@ -179,8 +173,6 @@ async fn previous_unindexed_batch(database: impl SqliteExecutor<'_>) -> sqlx::Re
     sqlx::query(earlier).fetch_optional(database).await
 }
 
-fn encoding(source: serde_json::Error) -> sqlx::Error { sqlx::Error::Encode(source.into()) }
-
 fn decode_stored_batch(row: &SqliteRow) -> sqlx::Result<Batch> {
     let Text(signal) = row.try_get("signal")?;
     let message = read(ZlibDecoder::new(row.try_get::<&[u8], _>("payload")?))?;
@@ -191,11 +183,10 @@ fn decode_stored_batch(row: &SqliteRow) -> sqlx::Result<Batch> {
 
 pub use self::database::{Database, UnixNanos};
 #[cfg(feature = "export")]
-pub use self::delivery::{Export, RefusedBatch};
+pub use self::delivery::{Export, Forwarding, RefusedBatch, Subscription};
 pub use self::journal::JournalEntry;
 pub use self::queries::{
-    BatchFilter, CopyFilter, CopyUsage, ErrorFilter, ErrorGroup, Exception, Filter, FilterVisitor, Latency, Omitted, Page, Query, QueryKind, QueryReport, QueueFilter, QueueStatus, ReleaseFilter,
+    AnyFilter, AnyRecord, BatchFilter, CopyFilter, CopyUsage, ErrorFilter, ErrorGroup, Exception, Filter, Latency, Omitted, Page, Query, QueryKind, QueueFilter, QueueStatus, ReleaseFilter,
     ReleaseStatistics, RequestPeriod, RequestSource, RouteFilter, RouteStatistics, Sample, SeriesFilter, ServiceFilter, StoredBatch, StoredSeries, Trace, TraceEvent, TraceFilter, TraceSpan,
 };
 pub use self::retention::Retention;
-pub use self::subscriptions::Subscription;

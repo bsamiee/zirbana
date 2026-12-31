@@ -3,13 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufReader, Read};
 
 use jiff::Timestamp;
-use oci_spec::distribution::Reference;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use tokio::fs::File;
 use tokio::io::{AsyncWriteExt, copy};
 use tokio::task::spawn_blocking;
-use uuid::Uuid;
 use zirbana::app::process::Ready;
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::names::Name;
@@ -18,27 +16,26 @@ use zirbana::resource::bucket::Bucket;
 use zirbana::resource::postgres::Postgres;
 use zirbana::resource::{Kv, Request};
 use zirbana_backup::Subject;
-use zirbana_docker::{Docker, DockerError, ProjectClient};
+use zirbana_docker::ProjectClient;
 use zirbana_object_storage::{BucketArchive, BucketCapture, BucketError};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::services::{Instance, ServicePlacement, Share, ShareKind};
 use zirbana_postgres::backup;
+use zirbana_registry::{PinnedImage, RegistryError};
+use zirbana_valkey::Server;
 use zirbana_valkey::container::Dataset;
-use zirbana_valkey::{ADMINISTRATOR, Server};
-use zirbana_volumes::catalog::Volume;
-use zirbana_volumes::mounts::Mount;
 use zirbana_volumes::{Summary, VersionId};
 
-use super::refused;
+use super::lost_machine::Awaited;
+use super::{Exclusion, ExclusionReason};
 use crate::DeploymentError;
 use crate::containers::volumes::claims::ClaimedVolume;
-use crate::containers::volumes::open_directory;
-use crate::containers::volumes::records::RecordedVolume;
+use crate::containers::volumes::records::{Directory, RecordedVolume};
 use crate::host::paths::EngineHome;
 use crate::operator::{Context, Operator};
 use crate::services::{ServiceTarget, object_storage, valkey};
 use crate::state::record::Engine;
-use crate::state::volumes::{NamedVolume, VolumeEntry};
+use crate::state::volumes::VolumeEntry;
 use crate::state::work::continuity::{Data, Database, Omission, Resource, Selector};
 use crate::state::{Claim, Snapshot};
 
@@ -53,7 +50,7 @@ impl Database {
 
     pub(super) fn subject(&self) -> Subject { Subject { service: self.instance.to_string(), name: self.name.clone() } }
 
-    pub(super) fn unmanaged(&self) -> DeploymentError { refused(self, "is no PostgreSQL database or key-value store on a machine of the environment") }
+    pub(super) fn unmanaged(&self) -> DeploymentError { DeploymentError::refused(self, "is no PostgreSQL database or key-value store on a machine of the environment") }
 }
 
 impl From<Database> for Data {
@@ -81,17 +78,28 @@ impl Data {
 
     pub(crate) const fn database(&self) -> Option<&Database> { if let Self::Database(database) = self { Some(database) } else { None } }
 
+    pub(super) const fn is_postgres(&self) -> bool { matches!(self, Self::Database(_) | Self::Server(_)) }
+
+    pub(super) fn holds(&self, database: &Database) -> bool { self.database() == Some(database) || matches!(self, Self::Server(instance) if database.instance == *instance) }
+
     pub(crate) const fn owner(&self) -> Option<&Address> {
         match self {
-            Self::Database(_) | Self::KeyValue(_) | Self::Keys { .. } => None,
+            Self::Database(_) | Self::KeyValue(_) | Self::Keys { .. } | Self::Server(_) => None,
             Self::Bucket { owner, .. } | Self::Volume(owner) => Some(owner),
         }
     }
 
     pub(crate) const fn instance(&self) -> Option<&Name> {
         match self {
-            Self::Database(Database { instance, .. }) | Self::KeyValue(instance) | Self::Keys { instance, .. } | Self::Bucket { instance, .. } => Some(&instance.0),
+            Self::Database(Database { instance, .. }) | Self::KeyValue(instance) | Self::Keys { instance, .. } | Self::Bucket { instance, .. } | Self::Server(instance) => Some(&instance.0),
             Self::Volume(_) => None,
+        }
+    }
+
+    pub(crate) fn object(&self) -> Option<(&Name, &str)> {
+        match self {
+            Self::Database(Database { instance, name }) | Self::Keys { instance, namespace: name } | Self::Bucket { instance, name, .. } => Some((instance, name)),
+            Self::KeyValue(_) | Self::Volume(_) | Self::Server(_) => None,
         }
     }
 
@@ -99,55 +107,60 @@ impl Data {
 
     pub(super) fn volume<'state>(&self, state: &'state Snapshot) -> Option<VolumeEntry<'state>> {
         match self {
-            Self::Volume(owner) => state.volumes.named_at(owner).map(VolumeEntry::from),
-            Self::Database(_) | Self::KeyValue(_) | Self::Keys { .. } | Self::Bucket { .. } => None,
+            Self::Volume(owner) => state.volumes.at(owner),
+            Self::Database(_) | Self::KeyValue(_) | Self::Keys { .. } | Self::Bucket { .. } | Self::Server(_) => None,
         }
     }
 
-    pub(super) fn shared<'state>(&self, state: &'state Snapshot) -> Option<(&'state Id<{ Kind::Volume }>, &'state NamedVolume)> {
-        self.volume(state)?.named().filter(|(_, recorded)| recorded.shared().is_some() || recorded.claim().is_some())
+    pub(super) fn shared<'state>(&self, state: &'state Snapshot) -> Option<&'state Id<{ Kind::Volume }>> {
+        self.volume(state).filter(|volume| volume.shared_filesystem().is_some() || volume.claim().is_some())?.id()
     }
 
     pub(super) fn target(&self, state: &Snapshot) -> Result<ComputeTarget, DeploymentError> {
-        match self.volume(state).and_then(VolumeEntry::named).and_then(|(_, recorded)| recorded.claim()) {
+        match self.volume(state).and_then(|volume| volume.claim()) {
             Some((cluster, _)) => Ok(cluster.clone().into()),
-            None => Ok(Id::<{ Kind::Machine }>::try_from(self.machine(state)?.clone())?.into()),
+            None => Ok(Id::<{ Kind::Machine }>::from(self.machine(state)?.clone()).into()),
         }
     }
 
-    pub(crate) fn version(&self, state: &Snapshot) -> Option<VersionId> { Some(self.shared(state)?.1.published()?.version) }
+    pub(crate) fn version(&self, state: &Snapshot) -> Option<VersionId> { Some(self.volume(state)?.published()?.version) }
 
     pub(super) fn machine<'state>(&self, state: &'state Snapshot) -> Result<&'state Name, DeploymentError> {
         let volume = self.volume(state);
         let machine = match self.instance() {
             Some(instance) => state.writer(instance)?.machine.map(Id::name),
-            None => volume.and_then(|volume| volume.machine().or_else(|| volume.machines().find(|machine| !state.is_down(machine)))),
+            None => volume.and_then(|volume| volume.machine().or_else(|| volume.machines().find(|machine| !state.target(*machine).is_down()))),
         };
         machine.ok_or_else(|| match volume {
-            Some(volume) => refused(self, format_args!("is recorded as {volume}, and no machine in service has files of it that an archive could hold")),
-            None => refused(self, "has no recorded machine. Apply its current placement first"),
+            Some(volume) => DeploymentError::refused(self, format_args!("is recorded as {volume}, and no machine in service has files of it that an archive could hold")),
+            None => DeploymentError::refused(self, "has no recorded machine. Apply its current placement first"),
         })
     }
 
     pub(super) async fn docker(&self, context: &Context<'_>, state: &Snapshot) -> Result<ProjectClient, DeploymentError> {
-        context.docker(context.environment.map(|_| self.machine(state)).transpose()?, state).await
+        context.docker((!context.environment.is_local()).then(|| self.machine(state)).transpose()?, state).await
     }
 
     pub(crate) fn subject(&self, state: &Snapshot) -> Subject { Selector::from(self).subject(state) }
 
-    pub(crate) fn covered(&self, state: &Snapshot) -> bool {
-        let awaits_version = self.shared(state).is_some_and(|(_, recorded)| recorded.awaits_version());
-        !awaits_version && self.owner().is_none_or(|owner| covered(state, owner))
+    pub(crate) fn excluded(&self, state: &Snapshot) -> Option<ExclusionReason> { exclusion(state, self.owner()?) }
+
+    pub(crate) fn covered(&self, state: &Snapshot) -> bool { self.excluded(state).is_none() }
+
+    pub(super) fn outside(&self, state: &Snapshot, lost: &Awaited<'_>) -> Option<ExclusionReason> { self.excluded(state).or_else(|| lost.includes(self).then_some(ExclusionReason::Awaited)) }
+
+    pub(super) fn require_covered(&self, state: &Snapshot) -> Result<(), DeploymentError> {
+        self.excluded(state).map_or(Ok(()), |reason| Err(DeploymentError::refused(self, format_args!("is outside the coverage of archives ({reason})"))))
     }
 
     pub(super) async fn in_cluster(&self, operator: &Operator<'_>, state: &Snapshot, claim: Option<&Claim>) -> Result<Option<Opened<'static>>, DeploymentError> {
-        let Some((id, _)) = self.volume(state).and_then(VolumeEntry::named) else { return Ok(None) };
-        self.covered(state).ok_or_else(|| refused(self, "another resource owns its data or archive history"))?;
+        let Some(id) = self.volume(state).and_then(VolumeEntry::id) else { return Ok(None) };
+        self.require_covered(state)?;
         Ok(operator.claimed_volume(state, id, claim).await?.map(Box::new).map(Opened::Claim))
     }
 
     pub(crate) async fn open<'opened>(&'opened self, docker: &'opened ProjectClient, home: EngineHome<'_>, state: &'opened Snapshot) -> Result<Opened<'opened>, DeploymentError> {
-        let volume = self.volume(state).map(|volume| RecordedVolume::of(state, volume)).transpose()?;
+        let volume = self.volume(state).map(|volume| RecordedVolume::of(state, volume, None)).transpose()?;
         self.open_recorded(docker, home, state, volume.as_ref()).await
     }
 
@@ -158,27 +171,28 @@ impl Data {
         state: &'opened Snapshot,
         volume: Option<&RecordedVolume>,
     ) -> Result<Opened<'opened>, DeploymentError> {
-        self.covered(state).ok_or_else(|| refused(self, "another resource owns its data or archive history"))?;
+        self.require_covered(state)?;
         let server = |instance: &'opened Name| Ok::<_, DeploymentError>(ServiceTarget { docker, stored: state.writer(instance)? });
         let running = |instance: &'opened Name, is_expected: fn(&Engine) -> bool| {
             let target = server(instance)?;
             let engine = &target.stored.ownership()?.engine;
-            is_expected(engine).ok_or_else(|| refused(self, format_args!("its server runs {engine}. Apply the definition first")))?;
+            is_expected(engine).ok_or_else(|| DeploymentError::refused(self, format_args!("its server runs {engine}. Apply the definition first")))?;
             Ok::<_, DeploymentError>(target)
         };
         match self {
             Self::Database(Database { instance, name }) => Ok(Opened::Postgres { target: running(instance, |engine| matches!(engine, Engine::Postgres(_)))?, name }),
+            Self::Server(instance) => Ok(Opened::Server(running(instance, |engine| matches!(engine, Engine::Postgres(_)))?)),
             Self::KeyValue(instance) => Ok(Opened::KeyValue { target: running(instance, |engine| matches!(engine, Engine::KeyValue(_)))?, state }),
             Self::Keys { instance, namespace } => Ok(Opened::Keys { target: server(instance)?, namespace }),
             Self::Bucket { instance, name, .. } => Ok(Opened::Bucket { target: server(instance)?, name }),
             Self::Volume(owner) => {
-                let volume = volume.ok_or_else(|| refused(owner, "apply its volume before using its archives"))?;
-                let observed = volume.observe(docker, home).await?.ok_or_else(|| refused(owner, "its retained volume is missing"))?;
-                let source = volume.entry().named().map(|(_, recorded)| recorded.source());
-                let is_published = source.as_ref().is_some_and(|source| source.read_only);
-                (!is_published).ok_or_else(|| refused(owner, "holds versions, which never change. `zirbana volume publish` with `archive:UUID` brings the one of an archive back"))?;
-                let disk = volume.on_disk().map(|(mount, directory)| Box::new(VolumeOnDisk { owner: owner.clone(), mount: mount.clone(), directory }));
-                Ok(Opened::Volume { docker, observed: Box::new(observed), subpath: source.and_then(|source| source.subpath), disk })
+                let volume = volume.ok_or_else(|| DeploymentError::refused(owner, "apply its volume before using its archives"))?;
+                let observed = volume.observe(docker, home).await?.ok_or_else(|| DeploymentError::refused(owner, "its retained volume is missing"))?;
+                let source = volume.entry().source();
+                (!source.read_only)
+                    .ok_or_else(|| DeploymentError::refused(owner, "holds versions, which never change. `zirbana volume publish` with `archive:UUID` brings the one of an archive back"))?;
+                let disk = volume.on_disk().cloned().map(Box::new);
+                Ok(Opened::Volume { docker, observed: Box::new(observed), subpath: source.subpath, disk })
             }
         }
     }
@@ -193,6 +207,13 @@ pub(crate) struct Declared<'placed, P> {
 
 impl<P> Declared<'_, P> {
     pub(super) fn is_read(&self) -> bool { self.share.is_some_and(|(_, share)| share.is_read()) }
+
+    pub(super) fn exclusion(&self, state: &Snapshot, lost: &Awaited<'_>, environment: &Name) -> Option<Exclusion> {
+        let Self { data, owner, .. } = self;
+        let reason = data.outside(state, lost)?;
+        let instance = data.instance().or_else(|| data.machine(state).ok()).unwrap_or(environment);
+        Some(Exclusion { resource: owner.clone(), instance: instance.clone(), reason })
+    }
 }
 
 impl Omission {
@@ -211,30 +232,13 @@ impl Omission {
 
 // --- [CONTENTS]
 
-pub(crate) struct VolumeOnDisk {
-    owner: Address,
-    mount: Mount,
-    directory: Uuid,
-}
-
-impl VolumeOnDisk {
-    pub(super) async fn replace(&self, docker: &Docker, restore: Uuid, archive: File) -> Result<(), DeploymentError> {
-        let Self { owner, mount, directory } = self;
-        let Volume::Data(data) = open_directory(owner, &docker.host().machine, mount, *directory).await? else { return Err(refused(owner, "holds versions")) };
-        let restoration = data.restoration(restore);
-        let remarks = restoration.stage(archive).await?;
-        (!remarks.is_empty()).then(|| tracing::warn!(volume = %owner, remarks, "the disk cannot keep every attribute of the files in the archive"));
-        restoration.replace().await?;
-        Ok(restoration.discard().await?)
-    }
-}
-
 pub(crate) enum Opened<'opened> {
     Postgres { target: ServiceTarget<'opened>, name: &'opened str },
+    Server(ServiceTarget<'opened>),
     KeyValue { target: ServiceTarget<'opened>, state: &'opened Snapshot },
     Keys { target: ServiceTarget<'opened>, namespace: &'opened str },
     Bucket { target: ServiceTarget<'opened>, name: &'opened str },
-    Volume { docker: &'opened ProjectClient, observed: Box<bollard::models::Volume>, subpath: Option<String>, disk: Option<Box<VolumeOnDisk>> },
+    Volume { docker: &'opened ProjectClient, observed: Box<bollard::models::Volume>, subpath: Option<String>, disk: Option<Box<Directory>> },
     Claim(Box<ClaimedVolume>),
 }
 
@@ -242,11 +246,11 @@ impl fmt::Display for Opened<'_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Postgres { target, name } => write!(out, "{}/{name}", target.stored.name),
-            Self::KeyValue { target, .. } => target.stored.name.fmt(out),
+            Self::Server(target) | Self::KeyValue { target, .. } => target.stored.name.fmt(out),
             Self::Keys { target, namespace } => write!(out, "{}/{namespace}", target.stored.name),
             Self::Bucket { target, name } => write!(out, "bucket {name} on {}", target.stored.name),
             Self::Volume { observed, .. } => write!(out, "volume {}", observed.name),
-            Self::Claim(volume) => write!(out, "claim {} in {}", volume.claim.name, volume.cluster),
+            Self::Claim(volume) => write!(out, "claim {} in {}", volume.claim, volume.cluster),
         }
     }
 }
@@ -262,12 +266,11 @@ pub(crate) enum Contents {
 }
 
 impl Contents {
-    pub(crate) fn holds(&self, version: VersionId) -> bool { matches!(self, Self::Volume(Summary { id, .. }) if *id == version) }
+    pub(crate) const fn version(&self) -> Option<VersionId> { if let Self::Volume(Summary { id, .. }) = self { Some(*id) } else { None } }
 
-    pub(super) fn image(&self) -> Option<Result<Reference, DockerError>> {
+    pub(super) fn image(&self) -> Option<Result<PinnedImage, RegistryError>> {
         let (Self::Postgres(backup::Snapshot { image, .. }) | Self::KeyValue(Dataset { image, .. })) = self else { return None };
-        let reference = image.parse::<Reference>().ok().filter(|reference| reference.digest().is_some());
-        Some(reference.ok_or_else(|| DockerError::Missing { subject: format!("a portable repository digest of `{image}`") }))
+        Some(image.parse())
     }
 
     pub(super) fn require(&self, data: &Data) -> Result<(), DeploymentError> {
@@ -276,7 +279,7 @@ impl Contents {
             (Self::KeyValue(_), Data::KeyValue(_)) | (Self::Keys, Data::Keys { .. }) | (Self::Bucket(_), Data::Bucket { .. }) | (Self::Volume(_), Data::Volume(_)) => true,
             (Self::Postgres(_) | Self::KeyValue(_) | Self::Keys | Self::Bucket(_) | Self::Volume(_), _) => false,
         };
-        is_same.ok_or_else(|| refused(data, "the archive holds another kind of data or another database"))
+        is_same.ok_or_else(|| DeploymentError::refused(data, "the archive holds another kind of data or another database"))
     }
 
     pub(super) fn is_from(&self, engine: &Engine) -> bool {
@@ -309,7 +312,7 @@ pub(crate) fn declared<'placed, P: ServicePlacement + 'placed>(
     shared.chain(volumes)
 }
 
-pub(crate) fn sources<'placed, P: 'placed>(declared: impl IntoIterator<Item = Declared<'placed, P>>) -> BTreeMap<Data, BTreeSet<Address>> {
+pub(super) fn sources<'placed, P: 'placed>(declared: impl IntoIterator<Item = Declared<'placed, P>>) -> BTreeMap<Data, BTreeSet<Address>> {
     zirbana::errors::grouped(declared.into_iter().map(|Declared { data, owner, .. }| (data, [owner])))
 }
 
@@ -335,12 +338,16 @@ pub(super) fn archive_owner<'state>(state: &'state Snapshot, owner: &'state Addr
 
 pub(super) fn owns_archive(state: &Snapshot, owner: &Address) -> bool {
     let archive = archive_owner(state, owner);
-    state.volumes.named_at(owner).is_none_or(|(_, volume)| volume.archive.is_some()) && state.archive_owners.iter().all(|(current, original)| current == owner || original.0 != *archive)
+    state.volumes.at(owner).is_none_or(|volume| volume.archive.is_some()) && state.archive_owners.iter().all(|(current, original)| current == owner || original.0 != *archive)
 }
 
-pub(super) fn covered(state: &Snapshot, owner: &Address) -> bool {
-    let held_by_services = state.volumes.named_at(owner).is_some_and(|(_, recorded)| state.services.occupants(&recorded.volume).next().is_some());
-    owns_archive(state, owner) && !held_by_services
+pub(super) fn exclusion(state: &Snapshot, owner: &Address) -> Option<ExclusionReason> {
+    match state.volumes.at(owner) {
+        _ if !owns_archive(state, owner) => Some(ExclusionReason::Occupied),
+        Some(volume) if state.services.occupants(volume.name()).next().is_some() => Some(ExclusionReason::RetainedService),
+        Some(volume) if volume.awaits_version() => Some(ExclusionReason::Unpublished),
+        Some(_) | None => None,
+    }
 }
 
 impl Opened<'_> {
@@ -357,6 +364,7 @@ impl Opened<'_> {
                 let snapshot = Box::pin(dumping).await?;
                 (snapshot.captured, Contents::Postgres(snapshot))
             }
+            Self::Server(_) => return Err(DeploymentError::refused(self, "is archived as a whole by its continuous archive alone")),
             Self::KeyValue { target, .. } => {
                 let dataset = dataset(*target, &mut output, taken).await?;
                 (dataset.captured, Contents::KeyValue(dataset))
@@ -373,7 +381,7 @@ impl Opened<'_> {
                 let archiving = object_storage::connected(*target, async |server| {
                     let captured = Timestamp::now();
                     let snapshot = server.storage().snapshot_bucket(name, omits).await.map_err(bucket_error)?;
-                    let (is_versioned, archiving) = (snapshot.is_versioned(), snapshot.capture(file.reopen()?, target.docker.concurrency));
+                    let (is_versioned, archiving) = (snapshot.is_versioned(), snapshot.capture(file.reopen()?));
                     let archive = if is_versioned {
                         taken(captured);
                         archiving.await
@@ -406,9 +414,9 @@ impl Opened<'_> {
 }
 
 async fn dataset(target: ServiceTarget<'_>, output: &mut File, taken: impl FnOnce(Timestamp)) -> Result<Dataset, DeploymentError> {
-    let (container, login) = (target.container(), target.stored.administrator(ADMINISTRATOR)?);
-    let server = valkey::server(target, &container)?;
-    let copying = server.capture(login.into(), Ready::within().into(), async |dataset, snapshot| {
+    let (server, login) = (valkey::server(target)?, target.stored.administrator()?);
+    let container = server.container();
+    let copying = container.capture(login.into(), Ready::within().into(), async |dataset, snapshot| {
         taken(dataset.captured);
         snapshot.write(output).await?;
         Ok::<_, DeploymentError>(dataset)
@@ -428,7 +436,7 @@ pub(super) async fn summary(archive: impl Read + Send + 'static) -> Result<Summa
 pub(super) fn bucket_error(source: BucketError) -> DeploymentError {
     match source {
         BucketError::Transfer(source) => source.into(),
-        BucketError::Unsupported(_) | BucketError::Changed(_) | BucketError::Concurrent(_) | BucketError::Plan => refused("bucket transfer", source),
+        BucketError::Unsupported(_) | BucketError::Changed(_) | BucketError::Concurrent(_) | BucketError::Plan => DeploymentError::refused("bucket transfer", source),
         source => io::Error::other(source).into(),
     }
 }

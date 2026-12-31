@@ -4,29 +4,25 @@ use std::collections::BTreeMap;
 use reqwest::Method;
 use rstest::rstest;
 use serde_json::json;
-use zirbana_accounts::{Condition, Intent, Lookup, ObjectReference, Observation, Provider, Refusal, Supplier};
-use zirbana_accounts_tests::{Internet, Outcome, accounts, keeps_the_contract};
+use zirbana_accounts::{Lookup, Observation, Provider, Refusal, Supplier};
+use zirbana_accounts_tests::{Internet, Outcome, accounts, census, keeps_the_contract};
 use zirbana_managed_databases::ServerClient;
 use zirbana_managed_databases::pools::{self, Allotment, Pool, Pooler};
 use zirbana_managed_databases::servers::{Route, Server};
 
-use crate::scenarios::{CLUSTER, OWNER, opened, supplied};
-use crate::servers::observed_server;
+use crate::scenarios::{CLUSTER, opened, supplied};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn connections(count: u32) -> NonZero<u32> { NonZero::new(count).unwrap_or(NonZero::<u32>::MIN) }
 
-const fn asked<'input>(server: &'input Observation<Server>, user: &'input str, size: NonZero<u32>) -> pools::Request<'input> { pools::Request { server, database: "orders", user, size, .. } }
-
 fn allotted<'input>(users: &[&'input str], size: u32) -> Allotment<'input> { Allotment { users: users.to_vec(), size: connections(size) } }
 
 fn sized<const COUNT: usize>(pools: [(&str, u32); COUNT]) -> BTreeMap<String, u32> { pools.map(|(user, size)| (user.to_owned(), size)).into() }
 
-async fn sizes(client: &ServerClient) -> Outcome<BTreeMap<String, u32>> {
-    let listed = client.service.pools_of(CLUSTER).await?;
-    Ok(listed.into_iter().filter_map(|pool| Some((pool.observed.user?, pool.observed.size.get()))).collect())
-}
+async fn listed(client: &ServerClient) -> Outcome<Vec<Observation<Pool>>> { Ok(census(&*client.service.pools(&client.server).ok_or("the supplier has no pools")?).await?) }
+
+async fn sizes(client: &ServerClient) -> Outcome<BTreeMap<String, u32>> { Ok(listed(client).await?.into_iter().filter_map(|pool| Some((pool.observed.user?, pool.observed.size.get()))).collect()) }
 
 fn with_pools(pools: &[(&str, u32)], run: impl AsyncFnOnce(&Internet, &ServerClient, Pooler<'_>) -> Outcome) -> Outcome {
     supplied(Provider::Digitalocean, async |internet, service| {
@@ -34,7 +30,7 @@ fn with_pools(pools: &[(&str, u32)], run: impl AsyncFnOnce(&Internet, &ServerCli
         let client = opened(&service, &servers.read(Lookup::Id(CLUSTER)).await?.ok_or("the cluster is missing")?, None).await?;
         let pooler = client.pooler(Route::Public);
         for &(user, size) in pools {
-            pooler.serve(asked(&client.server, user, connections(size)), None).await?;
+            pooler.serve(user, "orders", &allotted(&[user], size)).await?;
         }
         run(internet, &client, pooler).await
     })
@@ -45,27 +41,25 @@ fn with_pools(pools: &[(&str, u32)], run: impl AsyncFnOnce(&Internet, &ServerCli
 #[test]
 fn a_pool_keeps_the_contract() -> Outcome {
     with_pools(&[], async |internet, client, _| {
-        let pools = client.service.pools().ok_or("the supplier has no pools")?;
-        keeps_the_contract::<Pool, _>(internet, pools, async || Ok(client.server.clone()), |server| asked(server, "shop", connections(4))).await
+        let pools = client.service.pools(&client.server).ok_or("the supplier has no pools")?;
+        keeps_the_contract::<Pool, _>(internet, &*pools, async || Ok(connections(4)), |size| pools::Request { user: "shop", database: "orders", size: *size }).await
     })
 }
 
 #[test]
-fn a_change_of_a_pool_is_the_same_while_its_server_restarts() -> Outcome {
-    let server = observed_server(Condition::Ready);
-    let restarting = Observation { condition: Condition::Pending, ..server.clone() };
-    let object = &Pool::of_user(&ObjectReference::new::<Server>(server.identity.clone(), None), "shop");
-    let order = |server, size| Intent::<Pool>::Change { object, change: &asked(server, "shop", connections(size)), forced: None }.order(OWNER);
-    let first = order(&server, 20)?;
-    assert_eq!([order(&restarting, 20)?.has_same_ask(&first), order(&server, 10)?.has_same_ask(&first)], [true, false], "the same size while the server restarts, and another size");
-    Ok(())
+fn a_pool_follows_its_login_to_another_database() -> Outcome {
+    with_pools(&[("shop", 4)], async |_, client, pooler| {
+        pooler.serve("shop", "sales", &allotted(&["shop"], 4)).await?;
+        assert_eq!(listed(client).await?.iter().map(|pool| pool.observed.database.as_str()).collect::<Vec<_>>(), ["sales"]);
+        Ok(())
+    })
 }
 
 #[test]
 fn a_login_shares_the_pool_of_the_one_it_replaces_until_that_one_leaves() -> Outcome {
     with_pools(&[("shop", 20)], async |_, client, pooler| {
         for _ in 0..2 {
-            let pooled = pooler.serve(asked(&client.server, "shop_next", connections(20)), Some("shop")).await?.ok_or("the login has no pool")?;
+            let pooled = pooler.serve("shop_next", "orders", &allotted(&["shop", "shop_next"], 20)).await?.ok_or("the login has no pool")?;
             assert_eq!((pooled.endpoint.host.to_string(), pooled.endpoint.port.get()), ("db.example.com".to_owned(), 25_061));
             assert_eq!(sizes(client).await?, sized([("shop", 10), ("shop_next", 10)]), "connections while both logins work");
         }
@@ -104,12 +98,14 @@ fn pools_grow_into_what_another_one_left_and_give_way_to_one_that_grows() -> Out
 #[case::another_mode("shop", "session")]
 fn a_pool_that_somebody_gave_to_another_login_or_mode_outlives_its_own(#[case] user: &str, #[case] mode: &str) -> Outcome {
     with_pools(&[("shop", 4)], async |_, client, pooler| {
-        let pools = client.service.pools_of(CLUSTER).await?;
+        let pools = listed(client).await?;
         let name = pools.first().and_then(|pool| pool.name.as_deref()).ok_or("the pool is missing")?;
         let given = json!({ "mode": mode, "db": "orders", "user": user, "size": 4 });
         accounts::digitalocean(None)?.client.submit(Method::PUT, ["databases", CLUSTER, "pools", name], Some(&given)).await?;
-        let refusals = pooler.close(["shop"]).await.into_iter().map(|(_, error)| error.refusal()).collect::<Vec<_>>();
-        assert_eq!((refusals, client.service.pools_of(CLUSTER).await?.len()), (vec![Some(Refusal::Replaced)], 1), "the answer to its former owner, and the pools left");
+        let served = pooler.serve("shop", "orders", &allotted(&["shop"], 8)).await.map_err(|error| error.refusal());
+        let closed = pooler.close(["shop"]).await.into_iter().map(|(_, error)| error.refusal()).collect::<Vec<_>>();
+        assert_eq!((served, closed), (Err(Some(Refusal::Replaced)), vec![Some(Refusal::Replaced)]), "the answers to its former owner");
+        assert_eq!(sizes(client).await?, sized([(user, 4)]), "the pool that is left");
         Ok(())
     })
 }

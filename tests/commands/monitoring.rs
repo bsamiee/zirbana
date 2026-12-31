@@ -1,153 +1,184 @@
-use core::sync::atomic::{AtomicBool, Ordering};
-use core::{assert_matches, error::Error, net::SocketAddr, num::NonZero, pin::pin, time::Duration};
+use core::sync::atomic::{AtomicU16, Ordering};
+use core::{assert_matches, iter, net::SocketAddr, num::NonZero, time::Duration};
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, ErrorKind};
+use std::net;
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, channel};
 
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures::{Stream, StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use rstest::rstest;
-use rustix::process::{Pid, kill_process};
-use serde::Deserialize;
+use rustix::process::Signal;
 use serde_json::{Value, json};
-use strum::VariantArray;
 use sysexits::ExitCode;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::process::{Child, Command};
-use tokio::sync::mpsc::unbounded_channel;
+use tokio::process::Command;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
-use zirbana::monitoring::DefaultAlert;
+use zirbana_accounts_tests::Outcome;
+use zirbana_declarations::{
+    Backend, BurnRate, Collection, ContinuousArchiving, Environment, Machine, Objective, Process, Visibility, alert, alert_receiver, alert_webhook, app, backend, backups, collection, environment,
+    external_zone, ingress, machine, monitoring, node, objective, observation_store, probe, requests, route, s3_compatible, ssh,
+};
+use zirbana_deployment::Context;
+use zirbana_deployment::host::engine::Engine;
+use zirbana_deployment::host::{Host, Run};
+use zirbana_deployment::observation::metrics::{Daemons, Sources};
+use zirbana_deployment::observation::monitoring::Monitor;
 use zirbana_faults::wire::served;
 use zirbana_monitoring::MonitoringStore;
-use zirbana_monitoring::alerts::{Alert, AlertState, Coverage, DeliveryState, Evaluation, Notification, Occurrence, Recipient, Severity};
+use zirbana_monitoring::alerts::{Alert, AlertState, Coverage, DeliveryState, Evaluation, Notification, Occurrence, Severity};
 use zirbana_monitoring::probes::{CheckResult, FailureKind, ProbeIdentity};
+use zirbana_placement_tests::{observed, solved};
+use zirbana_project_tests::document;
 use zirbana_telemetry::storage::{Database, Query, Sample, SeriesFilter, StoreError, StoredSeries};
-use zirbana_telemetry::{Batch, Protocol, ServiceIdentity, Signal, TelemetryStore};
+use zirbana_telemetry::{Batch, Protocol, ServiceIdentity, TelemetryStore};
 
-use super::{CommandOutput, PROBE, Project};
+use super::{Invocation, PROBE, Project, Running, WITHIN};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const HISTORY: &str = "observations.sqlite3";
 const MACHINE: &str = "web";
 const FAST: &str = "--alert=fast=0.1:1m:1m";
+const TAKEOVER: Duration = Duration::from_mins(1);
 
-async fn telemetry<'argument>(project: &Project, arguments: impl IntoIterator<Item = &'argument str>) -> io::Result<CommandOutput> {
-    Command::from(project.probing(arguments)).args(["--every", "1s", "--history", HISTORY]).kill_on_drop(true).output().await.map(CommandOutput::from)
+// --- [SITES]
+
+struct Site {
+    address: String,
+    page: Arc<AtomicU16>,
+    notifications: UnboundedReceiver<Notification>,
+    _serving: JoinSet<io::Result<()>>,
 }
 
-async fn failed_probe(project: &Project, endpoint: &str) -> Result<MonitoringStore, Box<dyn Error>> {
-    let probed = telemetry(project, ["probe", endpoint]).await?;
+impl Site {
+    async fn down(first_answer: StatusCode) -> io::Result<Self> {
+        let (sender, notifications) = unbounded_channel();
+        let [page, answer] = [StatusCode::SERVICE_UNAVAILABLE, first_answer].map(|status| Arc::new(AtomicU16::new(status.as_u16())));
+        let shown = Arc::clone(&page);
+        let receiving = async move |Json(notification): Json<Notification>| {
+            drop(sender.send(notification));
+            StatusCode::from_u16(answer.swap(StatusCode::OK.as_u16(), Ordering::Relaxed)).unwrap_or_default()
+        };
+        let router = Router::new().route("/", get(async move || StatusCode::from_u16(shown.load(Ordering::Relaxed)).unwrap_or_default())).route("/alerts", post(receiving));
+        let (address, serving) = served(router).await?;
+        Ok(Self { address, page, notifications, _serving: serving })
+    }
+
+    fn recover(&self) { self.page.store(StatusCode::OK.as_u16(), Ordering::Relaxed); }
+
+    fn alerts(&self) -> String { format!("{}/alerts", self.address) }
+
+    async fn told(&mut self, rule: &str) -> Outcome<Notification> {
+        let telling = async {
+            loop {
+                match self.notifications.recv().await {
+                    Some(notification) if notification.alert.rule != rule => (),
+                    told => break told,
+                }
+            }
+        };
+        Ok(timeout(TAKEOVER, telling).await?.ok_or("the receiver has ended")?)
+    }
+
+    fn received(&mut self) -> Vec<Notification> { iter::from_fn(|| self.notifications.try_recv().ok()).collect() }
+}
+
+// --- [COMMANDS]
+
+fn telemetry(project: &Project, arguments: &[&str]) -> Command { project.probing(&[arguments, &["--every", "1s", "--history", HISTORY]].concat()) }
+
+fn evaluation(project: &Project, objective: &str, receiver: &Site, alert: Option<&str>) -> Command {
+    telemetry(project, &[&["slo", objective, "--target", "0.9", "--window", "1m", "--webhook", &receiver.alerts()], alert.as_slice()].concat())
+}
+
+async fn failed_probe(project: &Project, site: &Site) -> Outcome<MonitoringStore> {
+    let probed = telemetry(project, &["probe", &site.address]).within(WITHIN).await?;
     let store = MonitoringStore::new(&project.path(HISTORY));
     let recorded = store.results(PROBE, Timestamp::UNIX_EPOCH..Timestamp::MAX).await?.into_iter().exactly_one().map_err(|_| "expected one probe result")?;
-    assert_eq!((probed.status, recorded.failure), (Ok(ExitCode::Unavailable), Some(FailureKind::Status(StatusCode::METHOD_NOT_ALLOWED))), "{probed:?}");
+    assert_eq!((ExitCode::try_from(probed.status)?, recorded.failure), (ExitCode::Unavailable, Some(FailureKind::Status(StatusCode::SERVICE_UNAVAILABLE))), "{probed:?}");
     store.record_checks(PROBE, [CheckResult { started: recorded.started - SignedDuration::from_secs(1), ..recorded }]).await?;
     Ok(store)
 }
 
-async fn receiving(response: StatusCode) -> io::Result<(String, Receiver<Notification>, JoinSet<io::Result<()>>)> {
-    let (sender, received) = channel();
-    let kept = async move |Json(notification): Json<Notification>| sender.send(notification).map(|()| response).map_err(|_| StatusCode::GONE);
-    let (endpoint, serving) = served(Router::new().route("/alerts", post(kept))).await?;
-    Ok((format!("{endpoint}/alerts"), received, serving))
+// --- [SIGNALS]
+
+fn reported<'attribute>(resources: impl IntoIterator<Item = (Vec<(&'attribute str, &'attribute str)>, Value)>) -> Outcome<Batch> {
+    let named = |(key, text): (&str, &str)| json!({ "key": key, "value": { "stringValue": text } });
+    let groups = resources.into_iter().map(|(attributes, metric)| {
+        let identity = [("service.namespace", PROBE.namespace), ("deployment.environment.name", PROBE.environment)];
+        json!({ "resource": { "attributes": iter::chain(identity, attributes).map(named).collect::<Value>() }, "scopeMetrics": [{ "metrics": [metric] }] })
+    });
+    let request = json!({ "resourceMetrics": groups.collect::<Value>() });
+    Batch::decode(zirbana_telemetry::Signal::Metrics, Protocol::HttpJson, request.to_string().as_bytes()).map_err(|error| -> Box<dyn core::error::Error> { error })
 }
 
-async fn evaluate(project: &Project, objective: &str, receiver: &str, alert: Option<&str>) -> io::Result<CommandOutput> {
-    let stated = ["slo", objective, "--target", "0.9", "--window", "1m", "--webhook", receiver];
-    telemetry(project, stated.into_iter().chain(alert)).await
+fn gauge(name: &str, unit: &str, at: Timestamp, value: f64) -> Value {
+    json!({ "name": name, "unit": unit, "gauge": { "dataPoints": [{ "timeUnixNano": at.as_nanosecond().to_string(), "asDouble": value }] } })
+}
+
+fn collected(host: &str, at: Timestamp, (container, success): (&str, f64)) -> Outcome<Batch> {
+    let sampled = |success| gauge("collection.success", "1", at, success);
+    let usage = vec![("host.name", host), ("collection.source", "container-usage"), ("container.id", container)];
+    reported([(vec![("host.name", host), ("collection.source", "host")], sampled(1.0)), (usage, sampled(success))])
 }
 
 // --- [MONITORS]
 
-fn collection(host: &str, at: Timestamp, container: &str, is_sampled: bool) -> Result<Batch, Box<dyn Error>> {
-    let reading = |source: &str, id: Option<&str>, value: f64| {
-        let resource = [("service.namespace", PROBE.namespace), ("deployment.environment.name", PROBE.environment), ("host.name", host), ("collection.source", source)];
-        let attributes = resource.into_iter().chain(id.map(|id| ("container.id", id))).map(|(key, text)| json!({ "key": key, "value": { "stringValue": text } })).collect::<Vec<_>>();
-        let points = [json!({ "timeUnixNano": at.as_nanosecond().to_string(), "asDouble": value })];
-        json!({ "resource": { "attributes": attributes }, "scopeMetrics": [{ "metrics": [{ "name": "collection.success", "unit": "1", "gauge": { "dataPoints": points } }] }] })
-    };
-    let request = json!({ "resourceMetrics": [reading("host", None, 1.0), reading("container-usage", Some(container), f64::from(u8::from(is_sampled)))] });
-    Batch::decode(Signal::Metrics, Protocol::HttpJson, &serde_json::to_vec(&request)?).map_err(|error| -> Box<dyn Error> { error })
+fn unused_addresses<const COUNT: usize>() -> io::Result<[SocketAddr; COUNT]> {
+    let reserved = [(); COUNT].try_map(|()| net::TcpListener::bind("127.0.0.1:0"))?;
+    reserved.each_ref().try_map(net::TcpListener::local_addr)
 }
 
-fn answers(counted: impl IntoIterator<Item = (Timestamp, u64, u64)>) -> Result<Batch, Box<dyn Error>> {
-    let named = |(key, text): (&str, &str)| json!({ "key": key, "value": { "stringValue": text } });
-    let route = [("service.name", "ingress"), ("server.address", "shop.example.com"), ("http.route", "/"), ("route.target", "app:shop/process:web")];
-    let resource = [("service.namespace", PROBE.namespace), ("deployment.environment.name", PROBE.environment), ("host.name", MACHINE)].into_iter().chain(route).map(named).collect::<Vec<_>>();
-    let points = counted.into_iter().map(|(at, fast, slow)| {
-        json!({
-            "attributes": [{ "key": "http.response.status_code", "value": { "intValue": "200" } }], "startTimeUnixNano": "1", "timeUnixNano": at.as_nanosecond().to_string(),
-            "count": (fast + slow).to_string(), "bucketCounts": [fast.to_string(), slow.to_string(), "0"], "explicitBounds": [0.3, 1.0]
-        })
-    });
-    let histogram = json!({ "aggregationTemporality": 2, "dataPoints": points.collect::<Vec<_>>() });
-    let metric = json!({ "name": "http.server.request.duration", "unit": "s", "histogram": histogram });
-    let request = json!({ "resourceMetrics": [{ "resource": { "attributes": resource }, "scopeMetrics": [{ "metrics": [metric] }] }] });
-    Batch::decode(Signal::Metrics, Protocol::HttpJson, &serde_json::to_vec(&request)?).map_err(|error| -> Box<dyn Error> { error })
+fn host(name: &str) -> Machine { machine(name, ssh(format!("{name}.example.net"))) }
+
+fn watched(production: Environment) -> Backend { backend(PROBE.namespace).environments(production) }
+
+fn receiving(site: &Site) -> Environment { environment(PROBE.environment).receivers(alert_receiver("ops", alert_webhook(site.alerts())).timeout("5s")) }
+
+fn uptime(site: &Site, window: &str) -> Objective { objective("uptime", probe(&site.address, "1s"), 0.9, "1m").alerts(BurnRate::new("fast", 0.1, window, window)) }
+
+fn stores<const COUNT: usize>(every: &str, listening: [(&Machine, SocketAddr); COUNT]) -> Collection {
+    collection().every(every).stores(listening.map(|(machine, listen)| observation_store(machine, listen.to_string(), format!("http://{listen}"))))
 }
 
-fn paging(endpoint: &str, webhook: &str, window: &str, ahead: &[&str]) -> Value {
-    let alert = json!({ "name": "fast", "budget": 0.1, "short": window, "long": window });
-    json!({
-        "turns": { "judging": ahead, "probing": ahead },
-        "receivers": { "declaration": [{ "name": "ops", "transport": { "alertWebhook": { "endpoint": webhook } }, "timeout": "5s" }], "secrets": {} },
-        "objectives": [{ "name": "uptime", "of": { "probe": { "endpoint": endpoint, "every": "1s" } }, "target": 0.9, "window": "1m", "alerts": [alert] }]
-    })
+fn sampling(project: &Project) -> Sources { Sources::from(Daemons { home: project.folder.path().to_owned(), ..Daemons::default() }) }
+
+fn monitor(project: &Project, on: &str, watched: &Backend, sources: Option<Sources>) -> Outcome<Running> {
+    let document = document(watched)?;
+    let named = document.environments.first().ok_or("the backend declares an environment")?;
+    let engine = Engine::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))?;
+    let host = Host::new(project.folder.path().to_owned(), project.home.path().to_owned(), engine);
+    let run = Run::new("apply", host.started);
+    let operator = Context::new(&run, &host, &document).operator(named.id.name())?;
+    let placement = solved(&document, named, observed(named))?;
+    let monitor = Monitor::new(&operator, &placement, &format!("machine:{on}").parse()?, project.path(HISTORY))?.ok_or_else(|| format!("{on} has nothing to watch"))?;
+    project.write("monitor.json", &serde_json::to_string(&monitor.sampling(sources))?)?;
+    project.engine(&["internal", "maintain", "monitor"]).arg(project.path("monitor.json")).start()
 }
 
-fn sharing(host: &str, stores: &[(&str, SocketAddr)], project: &Project) -> Value {
-    let stores = stores.iter().map(|(host, listen)| json!({ "on": format!("machine:{host}"), "listen": listen, "endpoint": format!("http://{listen}") })).collect::<Vec<_>>();
-    let sources = json!({ "servers": { "instances": {} }, "queues": [], "hosted": {}, "daemons": { "home": project.path(""), "login": null, "services": [] }, "routes": [], "endpoints": [] });
-    json!({ "host": host, "stores": stores, "collecting": { "keep": {}, "forwarding": null, "sources": sources } })
-}
-
-fn monitor(project: &Project, period: Duration, shared: &Value, alerting: &Value) -> io::Result<Child> {
-    let merged = |base: &Value, changes: &Value| [base, changes].into_iter().filter_map(Value::as_object).flatten().map(|(name, value)| (name.clone(), value.clone())).collect::<Value>();
-    let idle = json!({
-        "turns": { "judging": [], "probing": [] }, "definitions": ["metrics", "machines"], "measurements": null, "accept_within": period, "retain": period, "defaults": DefaultAlert::VARIANTS,
-        "rules": [], "receivers": { "declaration": [], "secrets": {} }, "routes": [], "objectives": [], "report": null
-    });
-    let alone = json!({
-        "backend": PROBE.namespace, "environment": PROBE.environment, "host": MACHINE, "database": project.path(HISTORY), "period": period, "stores": [], "collecting": null,
-        "alerting": merged(&idle, alerting)
-    });
-    let settings = merged(&alone, shared);
-    let path = project.path("monitor.json");
-    fs_err::write(&path, settings.to_string())?;
-    Command::from(project.engine(&["internal", "maintain", "monitor"])).arg(path).kill_on_drop(true).spawn()
-}
-
-fn evaluations(telemetry: &TelemetryStore) -> impl Stream<Item = Result<StoredSeries, StoreError>> {
+async fn evaluated(telemetry: &TelemetryStore, count: usize) -> io::Result<StoredSeries> {
     let reports = telemetry.follow(Query::from(SeriesFilter { metric: Some("monitoring.success".to_owned()), ..SeriesFilter::default() }));
-    reports.map_ok(|page| stream::iter(page.records).map(Ok::<_, StoreError>)).try_flatten()
+    let reports = reports.map_ok(|page| stream::iter(page.records).map(Ok::<_, StoreError>)).try_flatten().take(count);
+    reports.try_collect::<Vec<_>>().await.map_err(io::Error::other)?.pop().ok_or_else(|| ErrorKind::UnexpectedEof.into())
 }
+
+async fn alerts(store: &MonitoringStore) -> Result<Vec<Occurrence>, StoreError> { Ok(store.history(true, None, NonZero::<u32>::MAX, Timestamp::now()).await?.alerts) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 // --- [COMMANDS]
 
 #[tokio::test]
-async fn a_rejected_machine_batch_records_the_failed_attempt_at_its_original_time() -> Result<(), Box<dyn Error>> {
-    #[derive(Deserialize)]
-    struct Attempt {
-        observed: Timestamp,
-    }
-    #[derive(Deserialize)]
-    struct Machine {
-        host: Attempt,
-    }
-    #[derive(Deserialize)]
-    struct Report {
-        machines: BTreeMap<String, Machine>,
-    }
-
-    let project = Project::declaring(&json!({}))?;
+async fn a_rejected_machine_batch_records_the_failed_attempt_at_its_original_time() -> Outcome {
+    let project = Project::declaring(&backend("tools"))?;
     let path = project.path(HISTORY);
     let store = TelemetryStore::new(&path);
     store.expire(Timestamp::now()).await?;
@@ -158,108 +189,97 @@ async fn a_rejected_machine_batch_records_the_failed_attempt_at_its_original_tim
     )
     .execute(Database::new(&path, "").writer().await?)
     .await?;
-    let answer = Command::from(project.engine(&["metrics", "--retain", "--history", HISTORY, "--json"])).kill_on_drop(true).output().await?;
-    let report = CommandOutput::from(answer).report::<Report>(ExitCode::Unavailable)?;
-    let (host, machine) = report.machines.into_iter().exactly_one().map_err(|_| "expected a local machine sample")?;
-    let origin = ServiceIdentity { host: Some(host), ..ServiceIdentity::default() };
-    let query = Query { origin, filter: SeriesFilter { metric: Some("collection.success".to_owned()), ..SeriesFilter::default() }, ..Query::default() };
+    let (status, report) = project.engine(&["metrics", "--retain", "--history", HISTORY]).answered::<Value>().await?;
+    let (host, machine) = report["machines"].as_object().into_iter().flatten().exactly_one().map_err(|_| "expected a local machine sample")?;
+    let origin = ServiceIdentity { host: Some(host.clone()), ..ServiceIdentity::default() };
+    let query = Query { origin, ..Query::from(SeriesFilter { metric: Some("collection.success".to_owned()), ..SeriesFilter::default() }) };
     let marker = store.read(&query, Timestamp::now()).await?.records.into_iter().exactly_one().map_err(|_| "expected one retained machine attempt")?;
-    let source = marker.resource.get("collection.source").and_then(Value::as_str);
-    assert_matches!((source, marker.samples.as_slice()), (Some("host"), [Sample { at, value: Some(0.0), .. }]) if *at == machine.host.observed, "{marker:?}");
+    assert_eq!((status, marker.has("collection.source", "host")), (ExitCode::Unavailable, true), "{marker:?}");
+    assert_matches!(marker.samples.as_slice(), [Sample { at, value: Some(0.0), .. }] if json!(at) == machine[0]["observed"], "{marker:?}");
     Ok(())
 }
 
 #[rstest]
-#[case::too_early(StatusCode::TOO_EARLY, ExitCode::TempFail, true)]
-#[case::failed_precondition(StatusCode::PRECONDITION_FAILED, ExitCode::DataErr, false)]
+#[case::too_early(StatusCode::TOO_EARLY, ExitCode::TempFail, DeliveryState::Pending)]
+#[case::failed_precondition(StatusCode::PRECONDITION_FAILED, ExitCode::DataErr, DeliveryState::Refused)]
 #[tokio::test]
-async fn a_webhook_failure_reports_whether_delivery_will_retry(#[case] status: StatusCode, #[case] exit: ExitCode, #[case] retry: bool) -> Result<(), Box<dyn Error>> {
-    let project = Project::new(&[])?;
-    let (endpoint, calls, _serving) = receiving(status).await?;
-    let store = failed_probe(&project, &endpoint).await?;
-    let answer = evaluate(&project, "pages", &endpoint, Some(FAST)).await?;
-    let sent = calls.try_iter().exactly_one().map_err(|_| "expected one notification")?;
-    let alerts = store.history(false, None, NonZero::<u32>::MAX, Timestamp::now()).await?.alerts;
-    let Recipient { firing: delivery, .. } = alerts.into_iter().flat_map(|alert| alert.recipients.into_values()).exactly_one().map_err(|_| "expected one webhook delivery")?;
-    let will_retry = delivery.state == DeliveryState::Pending;
-    assert_eq!((delivery.id, answer.status, will_retry), (sent.delivery, Ok(exit), retry), "{answer:?} {delivery:?}");
+async fn a_webhook_failure_reports_whether_delivery_will_retry(#[case] answer: StatusCode, #[case] exit: ExitCode, #[case] left: DeliveryState) -> Outcome {
+    let (project, mut site) = (Project::new(&[])?, Site::down(answer).await?);
+    let store = failed_probe(&project, &site).await?;
+    let evaluated = evaluation(&project, "pages", &site, Some(FAST)).within(WITHIN).await?;
+    let occurrences = alerts(&store).await?;
+    let deliveries = occurrences.iter().flat_map(|alert| alert.recipients.values()).map(|recipient| (recipient.firing.id, recipient.firing.state)).collect_vec();
+    let sent = site.received().into_iter().map(|sent| (sent.delivery, left)).collect_vec();
+    assert_eq!((ExitCode::try_from(evaluated.status)?, sent.len(), &deliveries), (exit, 1, &sent), "{evaluated:?}");
     Ok(())
 }
 
 #[tokio::test]
-async fn an_objective_without_rules_ends_its_own_alert_and_none_of_another_over_the_same_probe() -> Result<(), Box<dyn Error>> {
-    let project = Project::new(&[])?;
-    let ((phone, calls, _ringing), (desk, tickets, _filing)) = (receiving(StatusCode::OK).await?, receiving(StatusCode::OK).await?);
+async fn an_objective_without_rules_ends_its_own_alert_and_none_of_another_over_the_same_probe() -> Outcome {
+    let (project, mut phone, mut desk) = (Project::new(&[])?, Site::down(StatusCode::OK).await?, Site::down(StatusCode::OK).await?);
     failed_probe(&project, &phone).await?;
     for (objective, receiver, alert) in [("pages", &phone, Some(FAST)), ("tickets", &desk, Some(FAST)), ("tickets", &desk, None)] {
-        let answer = evaluate(&project, objective, receiver, alert).await?;
-        assert_eq!(answer.status, Ok(ExitCode::Ok), "{objective} with {alert:?}: {}", answer.stderr);
+        evaluation(&project, objective, receiver, alert).text().await?;
     }
-    let told = |received: &Receiver<Notification>| received.try_iter().map(|sent| (sent.alert.rule, sent.firing)).collect::<Vec<_>>();
+    let told = [&mut phone, &mut desk].map(|receiver| receiver.received().into_iter().map(|sent| (sent.alert.rule, sent.firing)).collect_vec());
     let fast = |is_firing: bool| ("fast".to_owned(), is_firing);
-    assert_eq!((told(&calls), told(&tickets)), (vec![fast(true)], vec![fast(true), fast(false)]));
+    assert_eq!(told, [vec![fast(true)], vec![fast(true), fast(false)]]);
     Ok(())
 }
 
 // --- [SERVICE]
 
 #[rstest]
-#[case::former_container_failed(false, true, 1.0)]
-#[case::present_container_failed(true, false, 0.0)]
+#[case::former_container_failed(0.0, 1.0)]
+#[case::present_container_failed(1.0, 0.0)]
 #[tokio::test]
-async fn a_monitor_is_healthy_by_the_latest_sample_of_a_machine(#[case] former: bool, #[case] present: bool, #[case] health: f64) -> Result<(), Box<dyn Error>> {
+async fn a_monitor_is_healthy_by_the_latest_sample_of_a_machine(#[case] former: f64, #[case] present: f64) -> Outcome {
     let project = Project::new(&[])?;
-    let telemetry = TelemetryStore::new(&project.path(HISTORY));
-    let now = Timestamp::now();
-    for (age, container, is_sampled) in [(20, "former", former), (10, "present", present)] {
+    let (telemetry, now) = (TelemetryStore::new(&project.path(HISTORY)), Timestamp::now());
+    for (age, container) in [(20, ("former", former)), (10, ("present", present))] {
         let at = now - SignedDuration::from_secs(age);
-        telemetry.record(&collection(MACHINE, at, container, is_sampled)?, at, None, &[]).await?;
+        telemetry.record(&collected(MACHINE, at, container)?, at, None, &[]).await?;
     }
-    let _monitor = monitor(&project, Duration::from_mins(1), &json!({}), &json!({ "measurements": { "hosts": [MACHINE], "scrapes": [] } }))?;
-    let worker = timeout(Duration::from_secs(20), pin!(evaluations(&telemetry)).next()).await?.ok_or("the monitor recorded no health")??;
-    assert_eq!(worker.samples.last().and_then(|sample| sample.value), Some(health), "{worker:?}");
+    let mut monitor = monitor(&project, MACHINE, &watched(environment(PROBE.environment).machines(host(MACHINE)).collection(collection())), None)?;
+    let health = monitor.until(evaluated(&telemetry, 1)).await??;
+    assert_eq!(health.samples.last().and_then(|sample| sample.value), Some(present), "{health:?}");
     Ok(())
 }
 
 #[rstest]
-#[case::lost(false, &[("machine-silent", Some("db"))])]
-#[case::switched_off(true, &[])]
+#[case::lost(&[], &[("machine-silent", Some("db"))])]
+#[case::switched_off(&["db"], &[])]
 #[tokio::test]
-async fn a_silent_machine_is_an_alert_of_its_own_unless_it_was_switched_off_and_the_monitor_stays_healthy(
-    #[case] is_off: bool,
-    #[case] expected: &[(&str, Option<&str>)],
-) -> Result<(), Box<dyn Error>> {
-    let project = Project::new(&[])?;
-    let (now, minute) = (Timestamp::now(), Duration::from_mins(1));
-    let off = is_off.then_some(("db", now)).into_iter().collect::<BTreeMap<_, _>>();
-    fs_err::write(project.path("machines.json"), json!({ "through": now, "waiting": {}, "reached": [], "off": off }).to_string())?;
+async fn a_silent_machine_is_an_alert_of_its_own_unless_it_was_switched_off_and_the_monitor_stays_healthy(#[case] off: &[&str], #[case] expected: &[(&str, Option<&str>)]) -> Outcome {
+    let (project, now) = (Project::new(&[])?, Timestamp::now());
+    let off = off.iter().map(|machine| (machine, now)).collect::<BTreeMap<_, _>>();
+    project.write("leader.json", &json!({ "session": null, "former": null, "through": now, "waiting": {}, "reached": [], "off": off }).to_string())?;
     let history = project.path(HISTORY);
-    let telemetry = TelemetryStore::new(&history);
-    let sampled = now - SignedDuration::from_mins(6);
-    telemetry.record(&collection("db", sampled, "app", true)?, sampled, None, &[]).await?;
-    let store = MonitoringStore::new(&history);
+    let (telemetry, store, sampled) = (TelemetryStore::new(&history), MonitoringStore::new(&history), now - SignedDuration::from_mins(6));
+    telemetry.record(&collected("db", sampled, ("app", 1.0))?, sampled, None, &[]).await?;
     let subject = [("host.name", "db"), ("metric", "collection.success")].map(|(label, value)| (label.to_owned(), value.to_owned())).into();
-    let seen = json!({ "threshold": { "absent": { "held": 5 * minute } }, "latest": [now - SignedDuration::from_mins(6), 1.0] });
+    let seen = json!({ "threshold": { "absent": { "held": Duration::from_mins(5) } }, "latest": [sampled, 1.0] });
     let known = Alert { rule: "sampled".to_owned(), subject, state: AlertState::Clear, severity: Severity::Warning, since: None, evidence: seen };
     let evaluation = Evaluation { rules: ["sampled".to_owned()].into(), alerts: vec![known], coverage: Coverage::default() };
-    store.observe(&format!("{}/{}/monitor/metrics", PROBE.namespace, PROBE.environment), &evaluation, now - SignedDuration::from_mins(5), &[]).await?;
-    let changes = json!({ "measurements": { "hosts": ["db", MACHINE], "scrapes": [] }, "rules": [{ "rule": "sampled=absent:5m", "metric": "collection.success" }] });
-    let _monitor = monitor(&project, Duration::from_secs(1), &json!({}), &changes)?;
+    store.observe(&format!("{}/{}/monitor/evaluation/metrics", PROBE.namespace, PROBE.environment), &evaluation, now - SignedDuration::from_mins(5), &[]).await?;
+
+    let ([db, web], [listen]) = (["db", MACHINE].map(host), unused_addresses()?);
+    let production = environment(PROBE.environment).machines([&db, &web]).collection(stores("1s", [(&web, listen)])).alerts(alert("sampled=absent:5m", "collection.success"));
+    let mut monitor = monitor(&project, MACHINE, &watched(production), None)?;
     let sampling = async {
         loop {
             let at = Timestamp::now();
-            telemetry.record(&collection(MACHINE, at, "app", true)?, at, None, &[]).await?;
+            telemetry.record(&collected(MACHINE, at, ("app", 1.0))?, at, None, &[]).await?;
             sleep(Duration::from_millis(500)).await;
         }
     };
-    let reported = tokio::select! {
+    let health = tokio::select! {
         ended = sampling => return ended,
-        reported = timeout(Duration::from_secs(30), evaluations(&telemetry).take(9).try_collect::<Vec<_>>()) => reported??,
+        health = monitor.until(evaluated(&telemetry, 9)) => health??,
     };
-    let worker = reported.last().ok_or("the monitor recorded no health")?;
-    let alerts = store.history(true, None, NonZero::<u32>::MAX, Timestamp::now()).await?.alerts;
-    let open = alerts.iter().map(|alert| (alert.alert.rule.as_str(), alert.alert.subject.get("host.name").map(String::as_str))).collect::<Vec<_>>();
-    assert_eq!((worker.samples.last().and_then(|sample| sample.value), &*open), (Some(1.0), expected), "{alerts:?}");
+    let open = alerts(&store).await?;
+    let named = open.iter().map(|alert| (alert.alert.rule.as_str(), alert.alert.subject.get("host.name").map(String::as_str))).collect_vec();
+    assert_eq!((health.samples.last().and_then(|sample| sample.value), named.as_slice()), (Some(1.0), expected), "{open:?}");
     Ok(())
 }
 
@@ -267,179 +287,136 @@ async fn a_silent_machine_is_an_alert_of_its_own_unless_it_was_switched_off_and_
 #[case::within_the_objective(200.0, &[])]
 #[case::beyond_it(400.0, &["recovery-point-late"])]
 #[tokio::test]
-async fn changes_that_no_archive_holds_in_time_are_an_alert(#[case] age: f64, #[case] expected: &[&str]) -> Result<(), Box<dyn Error>> {
+async fn changes_that_no_archive_holds_in_time_are_an_alert(#[case] age: f64, #[case] expected: &[&str]) -> Outcome {
     let project = Project::new(&[])?;
     let (history, now) = (project.path(HISTORY), Timestamp::now());
     let telemetry = TelemetryStore::new(&history);
-    let resource = [("service.namespace", PROBE.namespace), ("deployment.environment.name", PROBE.environment), ("host.name", MACHINE), ("service.name", "main")];
-    let attributes = resource.map(|(key, text)| json!({ "key": key, "value": { "stringValue": text } }));
-    let points = json!([{ "timeUnixNano": now.as_nanosecond().to_string(), "asDouble": age }]);
-    let metric = json!({ "name": "postgresql.archiver.recovery_point.age", "unit": "s", "gauge": { "dataPoints": points } });
-    let request = json!({ "resourceMetrics": [{ "resource": { "attributes": attributes }, "scopeMetrics": [{ "metrics": [metric] }] }] });
-    let archived = Batch::decode(Signal::Metrics, Protocol::HttpJson, &serde_json::to_vec(&request)?).map_err(|error| -> Box<dyn Error> { error })?;
+    let archived = reported([(vec![("host.name", MACHINE), ("service.name", "main")], gauge("postgresql.archiver.recovery_point.age", "s", now, age))])?;
     telemetry.record(&archived, now, None, &[]).await?;
-    telemetry.record(&collection(MACHINE, now, "app", true)?, now, None, &[]).await?;
-    let changes = json!({ "measurements": { "hosts": [MACHINE], "scrapes": [] }, "recovery_point": Duration::from_mins(5) });
-    let _monitor = monitor(&project, Duration::from_mins(1), &json!({}), &changes)?;
-    timeout(Duration::from_secs(20), pin!(evaluations(&telemetry)).next()).await?.ok_or("the monitor recorded no health")??;
-    let alerts = MonitoringStore::new(&history).history(true, None, NonZero::<u32>::MAX, Timestamp::now()).await?.alerts;
-    assert_eq!(alerts.iter().map(|alert| alert.alert.rule.as_str()).collect::<Vec<_>>(), expected, "{alerts:?}");
+    telemetry.record(&collected(MACHINE, now, ("app", 1.0))?, now, None, &[]).await?;
+    let archiving = backups(s3_compatible("archives", "https://objects.test", "here")).continuous(ContinuousArchiving::new("14d").recovery_point_objective("5m"));
+    let production = environment(PROBE.environment).machines(host(MACHINE)).collection(collection()).backup(archiving);
+    monitor(&project, MACHINE, &watched(production), None)?.until(evaluated(&telemetry, 1)).await??;
+    let open = alerts(&MonitoringStore::new(&history)).await?;
+    assert_eq!(open.iter().map(|alert| alert.alert.rule.as_str()).collect_vec(), expected, "{open:?}");
     Ok(())
 }
 
 #[tokio::test]
-async fn a_running_monitor_sends_an_alert_and_its_retry_before_the_next_evaluation() -> Result<(), Box<dyn Error>> {
-    let project = Project::new(&[])?;
-    let (sender, mut notifications) = unbounded_channel();
-    let is_ready = Arc::new(AtomicBool::new(false));
-    let answer = async move |Json(notification): Json<Notification>| {
-        drop(sender.send(notification));
-        if is_ready.swap(true, Ordering::Relaxed) { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }
-    };
-    let (endpoint, _serving) = served(Router::new().route("/alerts", post(answer))).await?;
-    let _monitor = monitor(&project, Duration::from_hours(1), &json!({}), &paging(&format!("{endpoint}/alerts"), &format!("{endpoint}/alerts"), "1m", &[]))?;
-    let mut next = async || Ok::<_, Box<dyn Error>>(timeout(Duration::from_secs(20), notifications.recv()).await?.ok_or("the receiver ended")?);
-    let (first, retry) = (next().await?, next().await?);
-    assert_eq!((first.alert.rule.as_str(), first.firing, &retry), ("fast", true, &first));
+async fn an_objective_over_requests_counts_the_slow_ones_of_each_period() -> Outcome {
+    const MINUTE: i64 = 60;
+    let (project, mut site, now) = (Project::new(&[])?, Site::down(StatusCode::OK).await?, Timestamp::now());
+    let minute = Timestamp::from_second(now.as_second().div_euclid(MINUTE) * MINUTE)?;
+    let ended = |ago: i64| minute - SignedDuration::from_secs(ago * MINUTE + MINUTE / 2);
+    let points = (1..=10_i64).map(|passed| {
+        let slow = 50 * (passed - 5).max(0);
+        let counts = [100 * passed - slow, slow, 0].map(|count| count.to_string());
+        json!({
+            "attributes": [{ "key": "http.response.status_code", "value": { "intValue": "200" } }], "startTimeUnixNano": "1", "timeUnixNano": ended(10 - passed).as_nanosecond().to_string(),
+            "count": (100 * passed).to_string(), "bucketCounts": counts, "explicitBounds": [0.3, 1.0]
+        })
+    });
+    let histogram = json!({ "aggregationTemporality": 2, "dataPoints": points.collect::<Value>() });
+    let attributes = vec![("host.name", MACHINE), ("service.name", "ingress"), ("server.address", "shop.example.com"), ("http.route", "/"), ("route.target", "app:shop/process:web")];
+    let answers = reported([(attributes, json!({ "name": "http.server.request.duration", "unit": "s", "histogram": histogram }))])?;
+    TelemetryStore::new(&project.path(HISTORY)).record(&answers, now, None, &[]).await?;
+
+    let (web, shop) = (host(MACHINE), app("shop", node("shop")).processes("web", Process::new().port(8080)));
+    let answers = objective("answers", requests(shop.select("web")).within("300ms"), 0.9, "10m").alerts(BurnRate::new("slow", 0.1, "2m", "5m"));
+    let entered = receiving(&site).machines(&web).zone(external_zone("shop.internal")).ingress(ingress(&web)).routes(route(shop.select("web")).visibility(Visibility::Private));
+    let told = monitor(&project, MACHINE, &watched(entered.objectives(answers)).apps(&shop), None)?.until(site.told("slow")).await??;
+    assert!(told.firing, "{told:?}");
+    let identity = ProbeIdentity { name: "answers", location: MACHINE, ..PROBE };
+    let recorded = MonitoringStore::new(&project.path(HISTORY)).results(identity, minute - SignedDuration::from_mins(7)..minute - SignedDuration::from_mins(3)).await?;
+    let late = Some(FailureKind::Late);
+    assert_eq!(recorded.into_iter().map(|result| (result.requests, result.failed, result.failure)).collect_vec(), [(100, 0, None), (100, 0, None), (100, 50, late), (100, 50, late)]);
     Ok(())
 }
 
 #[tokio::test]
-async fn a_taken_port_keeps_a_monitor_from_receiving_but_no_alert_from_being_sent() -> Result<(), Box<dyn Error>> {
-    let project = Project::new(&[])?;
-    let (sender, mut notifications) = unbounded_channel();
-    let answer = async move |Json(notification): Json<Notification>| drop(sender.send(notification));
-    let (endpoint, _serving) = served(Router::new().route("/alerts", post(answer))).await?;
+async fn a_monitor_on_a_taken_port_sends_an_alert_and_its_retry_receives_once_the_port_is_free_and_ends_when_told_to() -> Outcome {
+    let (project, mut site) = (Project::new(&[])?, Site::down(StatusCode::SERVICE_UNAVAILABLE).await?);
     let taken = TcpListener::bind("127.0.0.1:0").await?;
     let listen = taken.local_addr()?;
-    let endpoint = format!("{endpoint}/alerts");
-    let _monitor = monitor(&project, Duration::from_hours(1), &sharing(MACHINE, &[(MACHINE, listen)], &project), &paging(&endpoint, &endpoint, "1m", &[]))?;
-    let first = timeout(Duration::from_secs(20), notifications.recv()).await?.ok_or("the receiver ended")?;
-    assert_eq!((first.alert.rule.as_str(), first.firing), ("fast", true));
+    let web = host(MACHINE);
+    let production = receiving(&site).machines(&web).collection(stores("1h", [(&web, listen)])).objectives(uptime(&site, "1m"));
+    let mut monitor = monitor(&project, MACHINE, &watched(production), Some(sampling(&project)))?;
+    let (first, retry) = (monitor.until(site.told("fast")).await??, monitor.until(site.told("fast")).await??);
+    assert_eq!((first.firing, &retry), (true, &first), "both before the next evaluation");
     drop(taken);
     let received = async {
         while TcpStream::connect(listen).await.is_err() {
             sleep(Duration::from_millis(100)).await;
         }
     };
-    Ok(timeout(Duration::from_secs(20), received).await?)
+    monitor.until(received).await?;
+    monitor.signal(Signal::TERM)?;
+    let ended = monitor.ended(Duration::from_secs(5)).await?;
+    assert!(ended.status.success(), "{ended:?}");
+    Ok(())
 }
 
 #[tokio::test]
-async fn an_alert_of_a_lost_monitor_is_ended_by_the_next_one_and_told_once() -> Result<(), Box<dyn Error>> {
-    let (first, next) = (Project::new(&[])?, Project::new(&[])?);
-    let (sender, mut notifications) = unbounded_channel();
-    let is_up = Arc::new(AtomicBool::new(false));
-    let is_answering = Arc::clone(&is_up);
-    let page = get(async move || if is_answering.load(Ordering::Relaxed) { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE });
-    let alerts = post(async move |Json(notification): Json<Notification>| drop(sender.send(notification)));
-    let (site, _serving) = served(Router::new().route("/", page).route("/alerts", alerts)).await?;
-    let mut told = async || Ok::<_, Box<dyn Error>>(timeout(Duration::from_secs(60), notifications.recv()).await?.ok_or("the receiver ended")?);
+async fn a_monitor_that_cannot_keep_its_history_ends_with_the_reason_though_it_could_go_on_judging() -> Outcome {
+    let (project, site) = (Project::new(&[])?, Site::down(StatusCode::OK).await?);
+    let path = project.path(HISTORY);
+    TelemetryStore::new(&path).expire(Timestamp::now()).await?;
+    let refusing = "CREATE TRIGGER reject_a_limit BEFORE INSERT ON retention WHEN NEW.subject = 'metrics' BEGIN SELECT RAISE(ABORT, 'storage full'); END";
+    sqlx::raw_sql(refusing).execute(Database::new(&path, "").writer().await?).await?;
+    let production = receiving(&site).machines(host(MACHINE)).objectives(uptime(&site, "1m"));
+    let ended = monitor(&project, MACHINE, &watched(production), Some(sampling(&project)))?.ended(WITHIN).await?;
+    assert_eq!((ended.status.success(), str::from_utf8(&ended.stderr)?.contains("storage full")), (false, true), "{ended:?}");
+    Ok(())
+}
 
-    let reserved = [TcpListener::bind("127.0.0.1:0").await?, TcpListener::bind("127.0.0.1:0").await?];
-    let [east, west] = [reserved[0].local_addr()?, reserved[1].local_addr()?];
-    drop(reserved);
-    let stores = [("east", east), ("west", west)];
-    let watching = |ahead: &[&str]| paging(&site, &format!("{site}/alerts"), "10s", ahead);
-    let mut lost = monitor(&first, Duration::from_hours(1), &sharing("east", &stores, &first), &watching(&[]))?;
-    let _next = monitor(&next, Duration::from_hours(1), &sharing("west", &stores, &next), &watching(&["east"]))?;
-    let opened = told().await?;
+// --- [LOST_MACHINES]
+
+#[tokio::test]
+async fn an_alert_of_a_lost_monitor_is_ended_by_the_next_one_and_told_once() -> Outcome {
+    let (first, next, mut site) = (Project::new(&[])?, Project::new(&[])?, Site::down(StatusCode::OK).await?);
+    let ([east, west], [here, there]) = (["east", "west"].map(host), unused_addresses()?);
+    let shared = stores("1h", [(&east, here), (&west, there)]);
+    let watched = watched(receiving(&site).machines([&east, &west]).collection(shared).objectives(uptime(&site, "10s")));
+    let lost = monitor(&first, "east", &watched, Some(sampling(&first)))?;
+    let _next = monitor(&next, "west", &watched, Some(sampling(&next)))?;
+    let opened = site.told("fast").await?;
     let known = MonitoringStore::new(&next.path(HISTORY));
     let taught = async {
         let is_told = |alert: &Occurrence| alert.recipients.values().any(|recipient| recipient.firing.state == DeliveryState::Accepted);
-        while !known.history(true, None, NonZero::<u32>::MAX, Timestamp::now()).await?.alerts.iter().any(is_told) {
+        while !alerts(&known).await?.iter().any(is_told) {
             sleep(Duration::from_millis(100)).await;
         }
         Ok::<_, StoreError>(())
     };
-    timeout(Duration::from_secs(60), taught).await??;
+    timeout(TAKEOVER, taught).await??;
 
-    lost.kill().await?;
-    is_up.store(true, Ordering::Relaxed);
-    let ended = told().await?;
+    lost.killed().await?;
+    site.recover();
+    let ended = site.told("fast").await?;
     assert_eq!((opened.firing, ended.firing, ended.occurrence), (true, false, opened.occurrence), "{opened:?} {ended:?}");
     Ok(())
 }
 
 #[tokio::test]
-async fn an_objective_over_requests_counts_the_slow_ones_of_each_period() -> Result<(), Box<dyn Error>> {
-    const MINUTE: i64 = 60;
-    let project = Project::new(&[])?;
-    let (sender, mut notifications) = unbounded_channel();
-    let answer = async move |Json(notification): Json<Notification>| drop(sender.send(notification));
-    let (endpoint, _serving) = served(Router::new().route("/alerts", post(answer))).await?;
-    let now = Timestamp::now();
-    let minute = Timestamp::from_second(now.as_second().div_euclid(MINUTE) * MINUTE)?;
-    let counted = (1..=10).scan((0, 0), |(fast, slow), passed| {
-        let late = if passed > 5 { 50 } else { 0 };
-        (*fast, *slow) = (*fast + 100 - late, *slow + late);
-        Some((minute - SignedDuration::from_secs((10 - passed) * MINUTE + MINUTE / 2), *fast, *slow))
-    });
-    TelemetryStore::new(&project.path(HISTORY)).record(&answers(counted)?, now, None, &[]).await?;
-
-    let webhook = format!("{endpoint}/alerts");
-    let mut alerting = paging(&webhook, &webhook, "1m", &[]);
-    let slow = json!({ "name": "slow", "budget": 0.1, "short": "2m", "long": "5m" });
-    alerting["objectives"] = json!([{ "name": "answers", "of": { "requests": { "to": "app:shop/process:web", "within": "300ms" } }, "target": 0.9, "window": "10m", "alerts": [slow] }]);
-    let _monitor = monitor(&project, Duration::from_mins(1), &json!({}), &alerting)?;
-    let told = timeout(Duration::from_secs(20), notifications.recv()).await?.ok_or("the receiver ended")?;
-    let identity = ProbeIdentity { name: "answers", location: MACHINE, ..PROBE };
-    let recorded = MonitoringStore::new(&project.path(HISTORY)).results(identity, minute - SignedDuration::from_mins(7)..minute - SignedDuration::from_mins(3)).await?;
-    let recorded = recorded.into_iter().map(|result| (result.requests, result.failed, result.failure)).collect::<Vec<_>>();
-    let late = Some(FailureKind::Late);
-    assert_eq!((told.alert.rule.as_str(), told.firing), ("slow", true));
-    assert_eq!(recorded, [(100, 0, None), (100, 0, None), (100, 50, late), (100, 50, late)]);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_monitor_whose_objective_probes_ends_as_soon_as_it_is_told_to() -> Result<(), Box<dyn Error>> {
-    let project = Project::new(&[])?;
-    let (sender, mut probes) = unbounded_channel();
-    let answer = get(async move || sender.send(()).map_err(|_| StatusCode::GONE));
-    let (endpoint, _serving) = served(Router::new().route("/", answer)).await?;
-    let mut monitor = monitor(&project, Duration::from_hours(1), &json!({}), &paging(&endpoint, &endpoint, "1m", &[]))?;
-    timeout(Duration::from_secs(20), probes.recv()).await?.ok_or("the endpoint ended")?;
-    let pid = monitor.id().and_then(|id| Pid::from_raw(id.cast_signed())).ok_or("the monitor ended by itself")?;
-    kill_process(pid, rustix::process::Signal::TERM)?;
-    let ended = timeout(Duration::from_secs(5), monitor.wait()).await??;
-    assert!(ended.success(), "{ended}");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_store_ends_the_alert_of_a_lost_machine_that_probed_the_routes() -> Result<(), Box<dyn Error>> {
-    let (store, outside) = (Project::new(&[])?, Project::new(&[])?);
-    let (sender, mut notifications) = unbounded_channel();
-    let is_up = Arc::new(AtomicBool::new(false));
-    let is_answering = Arc::clone(&is_up);
-    let page = get(async move || if is_answering.load(Ordering::Relaxed) { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE });
-    let alerts = post(async move |Json(notification): Json<Notification>| drop(sender.send(notification)));
-    let (site, _serving) = served(Router::new().route("/", page).route("/alerts", alerts)).await?;
-    let mut told = async || loop {
-        let notification = timeout(Duration::from_secs(60), notifications.recv()).await?.ok_or("the receiver ended")?;
-        if notification.alert.rule == "route-unreachable" {
-            break Ok::<_, Box<dyn Error>>(notification);
-        }
+async fn a_store_ends_the_alert_of_a_lost_machine_that_probed_from_outside_and_takes_over_no_probe_tied_to_it() -> Outcome {
+    let (store, away, mut site) = (Project::new(&[])?, Project::new(&[])?, Site::down(StatusCode::OK).await?);
+    let ([east, outside], [listen]) = (["east", "outside"].map(host), unused_addresses()?);
+    let production = receiving(&site).machines([&east, &outside]).collection(stores("1s", [(&east, listen)])).monitoring(monitoring().probe_from(&outside));
+    let watched = watched(production.objectives([uptime(&site, "10s"), objective("tied", probe(&site.address, "1s").on(&outside), 0.9, "1m")]));
+    let _store = monitor(&store, "east", &watched, Some(sampling(&store)))?;
+    let lost = monitor(&away, "outside", &watched, Some(sampling(&away)))?;
+    let known = MonitoringStore::new(&store.path(HISTORY));
+    let is_probed_here = async |name| {
+        let results = known.results(ProbeIdentity { name, location: "east", ..PROBE }, Timestamp::UNIX_EPOCH..Timestamp::MAX).await?;
+        Outcome::Ok(results.iter().any(|check| !check.is_imported))
     };
 
-    let reserved = TcpListener::bind("127.0.0.1:0").await?;
-    let stores = [("east", reserved.local_addr()?)];
-    drop(reserved);
-    let routes = json!([{ "endpoint": site, "target": "app:shop/process:web", "question": "Page" }]);
-    let judging = json!({
-        "turns": { "judging": [], "probing": ["outside"] }, "measurements": { "hosts": ["east", "outside"], "scrapes": [] }, "definitions": ["metrics", "machines", "routes"], "routes": routes,
-        "receivers": paging(&site, &format!("{site}/alerts"), "1m", &[])["receivers"]
-    });
-    let (period, now) = (Duration::from_secs(5), Timestamp::now());
-    TelemetryStore::new(&store.path(HISTORY)).record(&collection("outside", now, "app", true)?, now, None, &[]).await?;
-    let _store = monitor(&store, period, &sharing("east", &stores, &store), &judging)?;
-    let mut lost = monitor(&outside, period, &sharing("outside", &stores, &outside), &json!({ "turns": { "probing": [] }, "routes": routes }))?;
-    let opened = told().await?;
-    assert_eq!(opened.notice.evidence.pointer("/probe/location"), Some(&json!("outside")), "{opened:?}");
-    lost.kill().await?;
-    is_up.store(true, Ordering::Relaxed);
-    let ended = told().await?;
+    let opened = site.told("fast").await?;
+    assert_eq!([is_probed_here("uptime").await?, is_probed_here("tied").await?], [false; 2], "the store probes beside the machine outside: {opened:?}");
+    lost.killed().await?;
+    site.recover();
+    let ended = site.told("fast").await?;
     assert_eq!((opened.firing, ended.firing, ended.occurrence), (true, false, opened.occurrence), "{opened:?} {ended:?}");
+    assert_eq!([is_probed_here("uptime").await?, is_probed_here("tied").await?], [true, false], "what the store probes in place of the lost machine");
     Ok(())
 }

@@ -1,76 +1,39 @@
-use core::ops::Range;
-use core::{iter, mem};
+use core::iter;
 
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use uuid::Uuid;
+use zirbana::quantities::Duration;
 use zirbana::reference::Address;
 use zirbana::schedule::{Overlap, Schedule};
-use zirbana_jobs::Cron;
 
 use crate::state::invocations::{Calendar, Invocation, Skip, Status, Stop, Timeline, Withdrawal, WorkloadRun};
-use crate::state::work::registration::{Executable, Registration};
+use crate::state::work::registration::Registration;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const DUE_BATCH: usize = 128;
-
 pub(super) const RETAINED_RUNS: usize = 128;
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [OBSERVATIONS]
-
-pub(super) enum Observed {
-    Awaiting,
-    Unsupervised,
-    Running(Option<Timestamp>),
-    Ended(Status),
-}
-
-pub(super) enum Next {
-    Record(Status),
-    Resume,
-    Rest,
-}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [INVOCATIONS]
 
 impl Invocation {
-    pub(super) fn next(&self, observed: Observed, now: Timestamp) -> Next {
-        let status = match (&self.run.status, observed) {
-            (_, Observed::Awaiting) | (Status::Queued | Status::Exited { .. } | Status::Skipped { .. } | Status::Unknown { .. }, Observed::Running(_)) => return Next::Rest,
-            (_, Observed::Unsupervised) => return Next::Resume,
-            (_, Observed::Ended(status)) => status,
-            (&Status::Stopping { began, reason }, Observed::Running(since)) => Status::Stopping { began: since.or(began), reason },
-            (&(Status::Starting { sent: began } | Status::Running { began }), Observed::Running(since)) => self.running(since.unwrap_or(began), now),
-        };
-        (status != self.run.status).then_some(status).map_or(Next::Rest, Next::Record)
-    }
-
-    fn running(&self, began: Timestamp, now: Timestamp) -> Status {
-        let limit = match self.registration.executable {
-            Executable::Daemon(_) => self.registration.timeout,
-            Executable::Container(_) => None,
-        };
-        match limit {
-            Some(limit) if now.duration_since(began) >= *limit.as_ref() => Status::Stopping { began: Some(began), reason: Stop::Timeout },
-            Some(_) | None => Status::Running { began },
+    pub(super) fn running(&self, since: Option<Timestamp>, limit: Option<Duration>) -> Status {
+        let now = Timestamp::now();
+        match self.run.status {
+            Status::Stopping { began, reason } => Status::Stopping { began: since.or(began).or(Some(now)), reason },
+            Status::Starting { sent: began } | Status::Running { began } => {
+                let began = since.unwrap_or(began);
+                let is_overdue = limit.is_some_and(|limit| now.duration_since(began) >= *limit.as_ref());
+                if is_overdue { Status::Stopping { began: Some(began), reason: Stop::Timeout } } else { Status::Running { began } }
+            }
+            Status::Queued | Status::Exited { .. } | Status::Skipped { .. } | Status::Unknown { .. } => self.run.status.clone(),
         }
     }
 
     pub(super) const fn withdrawn(&self) -> Option<Status> {
         if let Status::Stopping { reason: Stop::Withdrawn(withdrawal), .. } = self.run.status { Some(Status::Skipped { reason: Skip::Withdrawn(withdrawal) }) } else { None }
-    }
-
-    fn lost(&self) -> Status {
-        match self.run.status {
-            Status::Queued => Status::Skipped { reason: Skip::Withdrawn(Withdrawal::Removed) },
-            Status::Starting { .. } | Status::Running { .. } | Status::Stopping { .. } | Status::Exited { .. } | Status::Skipped { .. } | Status::Unknown { .. } =>
-                Status::Unknown { reason: "the place it was sent to is no longer recorded".to_owned(), output: None },
-        }
     }
 
     pub(super) const fn is_overdue(&self) -> bool { matches!(self.run.status, Status::Stopping { reason: Stop::Timeout, .. }) }
@@ -82,25 +45,11 @@ impl Invocation {
 
 impl Calendar {
     const fn new(registered: Timestamp) -> Self { Self { registered, through: registered, occupied: Vec::new() } }
-
-    fn occupy(&mut self, cron: &Cron, interval: Range<Timestamp>) {
-        let is_open = cron.preceding(interval.end).is_some_and(|at| at > self.through && interval.contains(&at));
-        self.occupied.extend(is_open.then_some(interval));
-    }
-
-    fn advance(&mut self, through: Timestamp) {
-        self.through = through;
-        self.occupied.retain(|interval| interval.end > through);
-    }
 }
 
 // --- [TIMELINES]
 
 impl Timeline {
-    pub(super) const fn is_used(&self) -> bool { self.calendar.is_some() || !self.runs.is_empty() }
-
-    pub(super) fn take_receipts(&mut self) -> Vec<WorkloadRun> { mem::take(&mut self.receipts) }
-
     pub(super) fn pending(&self) -> impl Iterator<Item = &Invocation> { self.runs.values().filter(|invocation| invocation.run.status.is_pending()) }
 
     pub(super) fn queued(&self) -> impl Iterator<Item = &Invocation> { self.pending().filter(|invocation| matches!(invocation.run.status, Status::Queued)) }
@@ -137,23 +86,22 @@ impl Timeline {
         let Some(Schedule { cron, missed, .. }) = &registration.schedule else { return };
         let through = self.through(registration);
         let run = |at, status| WorkloadRun { id: Uuid::now_v7(), workload: workload.clone(), target: registration.target.clone(), requested: now, due: Some(at), status };
-        let due = cron.due(*missed, Some(through), now - SignedDuration::from_mins(1), now).take(DUE_BATCH).collect::<Vec<_>>();
+        let due = cron.due(*missed, Some(through), now - SignedDuration::from_mins(1), now).take(RETAINED_RUNS).collect::<Vec<_>>();
         let passed = due.first().map_or_else(|| cron.newest(now), |first| cron.preceding(*first));
         let passed = iter::successors(passed, |at| cron.preceding(*at)).take_while(|at| *at > through).take(RETAINED_RUNS).collect::<Vec<_>>();
         let latest = due.last().or_else(|| passed.first()).copied().unwrap_or(through);
         self.calendar = self.calendar.take().filter(|calendar| calendar.registered == registration.registered).or_else(|| Some(Calendar::new(registration.registered)));
         self.receipts.extend(passed.into_iter().map(|at| run(at, Status::Skipped { reason: Skip::Missed })));
         due.into_iter().for_each(|at| drop(self.enqueue(registration, run(at, Status::Queued))));
-        self.calendar.iter_mut().for_each(|calendar| calendar.advance(latest));
+        self.calendar.iter_mut().for_each(|calendar| {
+            calendar.through = latest;
+            calendar.occupied.retain(|interval| interval.end > latest);
+        });
     }
 
     // --- [QUEUE]
 
-    pub(super) fn request(&mut self, workload: &Address, registration: &Registration, id: Uuid, now: Timestamp) -> WorkloadRun {
-        self.enqueue(registration, WorkloadRun { id, workload: workload.clone(), target: registration.target.clone(), requested: now, due: None, status: Status::Queued })
-    }
-
-    fn enqueue(&mut self, registration: &Registration, run: WorkloadRun) -> WorkloadRun {
+    pub(super) fn enqueue(&mut self, registration: &Registration, run: WorkloadRun) -> WorkloadRun {
         let is_occupied =
             |at: &Timestamp| self.calendar.iter().filter(|calendar| calendar.registered == registration.registered).flat_map(|calendar| &calendar.occupied).any(|interval| interval.contains(at));
         if registration.overlap() == Overlap::Skip && (self.pending().next().is_some() || run.due.as_ref().is_some_and(is_occupied)) {
@@ -176,18 +124,12 @@ impl Timeline {
         }
         if let (Status::Exited { ended, .. }, Some(schedule)) = (&run.status, &registration.schedule) {
             let calendar = self.calendar.get_or_insert_with(|| Calendar::new(registration.registered));
-            if calendar.registered == registration.registered {
-                calendar.occupy(&schedule.cron, run.due.unwrap_or(run.requested)..*ended);
-            }
+            let interval = run.due.unwrap_or(run.requested)..*ended;
+            let is_open = schedule.cron.preceding(*ended).is_some_and(|at| at > calendar.through && interval.contains(&at));
+            calendar.occupied.extend((is_open && calendar.registered == registration.registered).then_some(interval));
         }
         self.receipts.push(run.clone());
         run.status = run.status.without_output();
-    }
-
-    pub(super) fn created(&mut self, id: Uuid, container: String) {
-        if let Some(invocation) = self.runs.get_mut(&id) {
-            invocation.container = Some(container);
-        }
     }
 
     fn transition(&mut self, next: impl Fn(&Invocation) -> Option<Status>) {
@@ -202,7 +144,9 @@ impl Timeline {
     }
 
     pub(super) fn abandon(&mut self, is_lost: impl Fn(&Registration) -> bool) {
-        self.transition(|invocation| is_lost(&invocation.registration).then(|| invocation.lost()));
+        let unknown = || Status::Unknown { reason: "the place it was sent to is no longer recorded".to_owned(), output: None };
+        let lost = |run: &WorkloadRun| if run.status == Status::Queued { Status::Skipped { reason: Skip::Withdrawn(Withdrawal::Removed) } } else { unknown() };
+        self.transition(|invocation| is_lost(&invocation.registration).then(|| lost(&invocation.run)));
         self.runs.retain(|_, invocation| !is_lost(&invocation.registration));
     }
 

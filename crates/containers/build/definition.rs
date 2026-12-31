@@ -1,6 +1,7 @@
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt, stream};
 use gix::ObjectId;
@@ -13,9 +14,13 @@ use zirbana_registry::{Host, PinnedImage};
 use crate::dockerfile::identity;
 use crate::ecosystems::recipe::{DEPENDENCIES, Inputs, Purpose, Recipe, SOURCES, file_server};
 use crate::ecosystems::{Application, EcosystemError, Evaluation, join_within};
-use crate::image::{BuildContext, Content, Dockerfile};
-use crate::source::{Snapshot, SourceError, WorkingTree};
-use crate::variables::{VariableError, VariableName};
+use crate::image::{BuildContext, Content, Dockerfile, Image};
+use crate::source::{Reading, Snapshot, SourceError, WorkingTree};
+use crate::variables::{Variable, VariableName};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const BUILD_CONTEXT: &str = "context";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -24,158 +29,70 @@ pub(crate) struct Tree(pub(crate) ObjectId);
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ImageDefinition<Files = Snapshot> {
-    pub(crate) build: BuildDefinition<Files>,
-    pub(crate) labels: BTreeMap<String, String>,
+pub struct Capture<Files = Snapshot> {
+    pub(crate) definition: Definition,
+    pub(crate) context: Files,
+    pub(crate) contexts: BTreeMap<String, Files>,
 }
 
-impl<Files> ImageDefinition<Files> {
-    pub(crate) fn try_map<Other, E>(&self, mut map: impl FnMut(&Files) -> Result<Other, E>) -> Result<ImageDefinition<Other>, E> {
-        Ok(ImageDefinition { build: self.build.try_map(&mut map)?, labels: self.labels.clone() })
-    }
-
-    pub(crate) fn map<Other>(&self, map: impl Fn(&Files) -> Other) -> ImageDefinition<Other> {
-        let Ok(mapped) = self.try_map(|files| Ok::<_, !>(map(files)));
-        mapped
-    }
+impl<Files: Serialize> Capture<Files> {
+    pub fn digest(&self) -> Digest { identity(self) }
 }
 
-impl ImageDefinition {
+impl Capture {
     const KEY: &str = "x.image-definition.capture";
+
+    pub(crate) fn generated(image: &Image, dockerfile: String, native: bool, variables: BTreeMap<VariableName, Variable>, context: Snapshot) -> Self {
+        let definition = Definition { dockerfile, origin: Origin::Generated { native }, target: None, contexts: BTreeMap::new(), variables, labels: image.labels.clone() };
+        Self { definition, context, contexts: BTreeMap::new() }
+    }
 
     pub(crate) fn recorded(annotations: &BTreeMap<String, String>) -> Option<Digest> { annotations.get(Self::KEY)?.parse().ok() }
 
     pub(crate) fn record(&self) -> (String, String) { (Self::KEY.to_owned(), self.digest().to_string()) }
 
-    pub(crate) fn stored(&self) -> ImageDefinition<Tree> { self.map(|files| Tree(files.tree())) }
+    pub const fn context(&self) -> &Snapshot { &self.context }
 
-    pub(crate) fn digest(&self) -> Digest { self.stored().digest() }
-}
-
-impl ImageDefinition<Tree> {
-    pub(crate) fn digest(&self) -> Digest { identity(self) }
+    pub(crate) fn folders(&self) -> Vec<(String, &Snapshot)> {
+        iter::chain([(BUILD_CONTEXT.to_owned(), &self.context)], self.contexts.iter().map(|(name, files)| (nested(BUILD_CONTEXT, name), files))).collect()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct BuildDefinition<Files = Snapshot> {
-    pub(crate) files: Files,
+pub(crate) struct Definition {
     pub(crate) dockerfile: String,
-    pub(crate) origin: DockerfileOrigin<Files>,
-    pub(crate) variables: Variables,
+    pub(crate) origin: Origin,
+    pub(crate) target: Option<String>,
+    pub(crate) contexts: BTreeMap<String, Context>,
+    pub(crate) variables: BTreeMap<VariableName, Variable>,
+    pub(crate) labels: BTreeMap<String, String>,
 }
 
-impl<Files> BuildDefinition<Files> {
-    pub(crate) const fn declared(&self) -> Option<&DeclaredDockerfile<Files>> {
-        match &self.origin {
-            DockerfileOrigin::Declared(declared) => Some(declared),
-            DockerfileOrigin::Generated { .. } => None,
-        }
-    }
+impl Definition {
+    pub(crate) const fn is_generated(&self) -> bool { matches!(self.origin, Origin::Generated { .. }) }
 
-    pub(crate) const fn cross_compiles(&self) -> bool {
-        match self.origin {
-            DockerfileOrigin::Generated { native } => native,
-            DockerfileOrigin::Declared(_) => false,
-        }
-    }
-
-    // --- [CONTEXTS]
-
-    pub(crate) fn contexts(&self) -> impl Iterator<Item = (&str, &ContextDefinition<Files>)> {
-        self.declared().into_iter().flat_map(|declared| &declared.contexts).map(|(name, context)| (name.as_str(), context))
-    }
-
-    pub(crate) fn with_apps(&self) -> Vec<&Self> {
-        let apps = self.contexts().filter_map(|(_, context)| match context {
-            ContextDefinition::App(app) => Some(app.with_apps()),
-            ContextDefinition::Folder(_) | ContextDefinition::Image(_) => None,
+    pub(crate) fn apps(&self) -> Vec<&Self> {
+        let used = self.contexts.values().filter_map(|context| match context {
+            Context::App(app) => Some(app.apps()),
+            Context::Folder | Context::Image(_) => None,
         });
-        iter::chain([self], apps.flatten()).collect()
-    }
-
-    pub(crate) fn folders(&self, name: &str) -> Vec<(String, &Files)> {
-        let contexts = self.contexts().flat_map(|(context, definition)| {
-            let name = context_name(name, context);
-            match definition {
-                ContextDefinition::App(app) => app.folders(&name),
-                ContextDefinition::Folder(files) => vec![(name, files)],
-                ContextDefinition::Image(_) => Vec::new(),
-            }
-        });
-        iter::chain([(name.to_owned(), &self.files)], contexts).collect()
-    }
-
-    fn try_map<Other, E>(&self, map: &mut impl FnMut(&Files) -> Result<Other, E>) -> Result<BuildDefinition<Other>, E> {
-        let files = map(&self.files)?;
-        let origin = match &self.origin {
-            DockerfileOrigin::Generated { native } => DockerfileOrigin::Generated { native: *native },
-            DockerfileOrigin::Declared(DeclaredDockerfile { filename, context, contexts, target }) => {
-                let contexts = contexts.iter().map(|(name, context)| {
-                    let context = match context {
-                        ContextDefinition::App(app) => ContextDefinition::App(Box::new(app.try_map(map)?)),
-                        ContextDefinition::Folder(files) => ContextDefinition::Folder(map(files)?),
-                        ContextDefinition::Image(image) => ContextDefinition::Image(image.clone()),
-                    };
-                    Ok((name.clone(), context))
-                });
-                DockerfileOrigin::Declared(DeclaredDockerfile { filename: filename.clone(), context: context.clone(), contexts: contexts.collect::<Result<_, E>>()?, target: target.clone() })
-            }
-        };
-        Ok(BuildDefinition { files, dockerfile: self.dockerfile.clone(), origin, variables: self.variables.clone() })
-    }
-}
-
-impl BuildDefinition {
-    pub(crate) const fn generated(dockerfile: String, native: bool, variables: Variables, files: Snapshot) -> Self {
-        Self { files, dockerfile, origin: DockerfileOrigin::Generated { native }, variables }
-    }
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Variables {
-    pub(crate) arguments: BTreeMap<VariableName, String>,
-    pub(crate) secrets: BTreeSet<VariableName>,
-}
-
-impl Variables {
-    pub(crate) fn of(content: &Content) -> Result<Self, VariableError> {
-        match content {
-            Content::Application(Application { arguments, secrets, .. })
-            | Content::Files { from: Some(Application { arguments, secrets, .. }), .. }
-            | Content::Dockerfile(Dockerfile { arguments, secrets, .. }) => match secrets.iter().find(|name| arguments.contains_key(*name)) {
-                Some(name) => Err(VariableError::Public { name: name.clone() }),
-                None => Ok(Self { arguments: arguments.clone(), secrets: secrets.clone() }),
-            },
-            Content::Files { from: None, .. } => Ok(Self::default()),
-        }
+        iter::chain([self], used.flatten()).collect()
     }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) enum DockerfileOrigin<Files = Snapshot> {
-    Declared(DeclaredDockerfile<Files>),
+pub(crate) enum Origin {
+    Declared { filename: String, context: PathBuf },
     Generated { native: bool },
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct DeclaredDockerfile<Files = Snapshot> {
-    pub(crate) filename: String,
-    pub(crate) context: PathBuf,
-    #[serde(default = "BTreeMap::new", skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) contexts: BTreeMap<String, ContextDefinition<Files>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) target: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) enum ContextDefinition<Files = Snapshot> {
-    App(Box<BuildDefinition<Files>>),
-    Folder(Files),
+pub(crate) enum Context {
+    App(Box<Definition>),
+    Folder,
     Image(PinnedImage),
 }
 
@@ -184,65 +101,79 @@ pub(crate) enum ContextDefinition<Files = Snapshot> {
 // --- [WORKING_TREE]
 
 impl WorkingTree {
-    pub(crate) async fn define<E>(&self, content: &Content, generated: &BTreeMap<String, String>, run: &impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<BuildDefinition, E>
+    pub async fn capture<E>(&self, image: &Image, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Capture, E>
     where E: From<EcosystemError> + From<SourceError> {
-        let (variables, generated) = (Variables::of(content).map_err(EcosystemError::from)?, generated_files(generated)?);
-        let (application, folder) = match content {
-            Content::Application(application) => (application, None),
-            Content::Files { folder, from: Some(application) } => (application, Some(folder.as_path())),
-            Content::Files { folder, from: None } => {
+        self.define(image, &run).await
+    }
+
+    pub(crate) async fn define<E>(&self, image: &Image, run: &impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Capture, E>
+    where E: From<EcosystemError> + From<SourceError> {
+        let generated = generated_files(&image.generated)?;
+        let (dockerfile, native, variables, context) = match &image.content {
+            Content::Application(application) => {
+                let recipe = self.recipe(application, Purpose::Release, run).await?;
+                let [dependencies, sources] = self.inputs(&recipe, generated).await?;
+                (recipe.release(), recipe.native, application.variables.clone(), self.compose(vec![(DEPENDENCIES, dependencies), (SOURCES, sources)]).await?)
+            }
+            Content::Files(folder) => {
                 let folder = join_within("", folder)?;
-                let files = self.scope(BTreeSet::from([PathBuf::from(&folder)])).await?.with_files(generated).await?;
-                return Ok(BuildDefinition::generated(file_server(Some(&folder)), true, variables, files));
+                let served = self.scope(BTreeSet::from([PathBuf::from(&folder)])).await?.with_files(generated).await?;
+                (file_server(&folder), true, BTreeMap::new(), served)
             }
-            Content::Dockerfile(dockerfile) => return self.declared(dockerfile, variables, generated, run).await,
+            Content::Dockerfile(dockerfile) => return self.declared(image, dockerfile, generated, run).await,
         };
-        let recipe = application.recipe(Purpose::Release, self.manifests().await?, run).await?.serving(application, folder)?;
-        let [dependencies, sources] = self.contexts(&recipe, generated).await?;
-        let files = self.compose(vec![(DEPENDENCIES, dependencies), (SOURCES, sources)]).await?;
-        Ok(BuildDefinition::generated(recipe.release(), recipe.native, variables, files))
+        Ok(Capture::generated(image, dockerfile, native, variables, context))
     }
 
-    async fn declared<E>(
-        &self,
-        Dockerfile { path, context, contexts, target, .. }: &Dockerfile,
-        variables: Variables,
-        generated: BTreeMap<String, Vec<u8>>,
-        run: &impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>,
-    ) -> Result<BuildDefinition, E>
-    where
-        E: From<EcosystemError> + From<SourceError>,
-    {
-        let path = join_within("", path)?;
-        let (parent, filename) = path.rsplit_once('/').unwrap_or(("", &path));
-        let context = PathBuf::from(context.as_ref().map(|folder| join_within("", folder)).transpose()?.unwrap_or_else(|| parent.to_owned()));
-        generated.keys().try_for_each(|name| Path::new(name).starts_with(&context).ok_or_else(|| EcosystemError::OutsideContext { path: name.into(), context: context.clone() }))?;
-        let contexts = stream::iter(contexts).then(async |(name, context)| Ok::<_, E>((familiar_name(name)?, self.context_definition(context, run).await?)));
-        let contexts = contexts.try_collect::<BTreeMap<_, _>>().await?;
-
-        let tree = self.with_files(generated).await?;
-        let dockerfile = tree.text(PathBuf::from(&path)).await?;
-        let ignore_files = vec![Path::new(&path).with_added_extension("dockerignore"), context.join(".dockerignore")];
-        let files = tree.context(context.clone(), ignore_files).await?;
-        let origin = DockerfileOrigin::Declared(DeclaredDockerfile { filename: filename.to_owned(), context, contexts, target: target.clone() });
-        Ok(BuildDefinition { files, dockerfile, origin, variables })
-    }
-
-    async fn context_definition<E>(&self, context: &BuildContext, run: &impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<ContextDefinition, E>
+    async fn declared<E>(&self, image: &Image, dockerfile: &Dockerfile, generated: BTreeMap<String, Vec<u8>>, run: &impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Capture, E>
     where E: From<EcosystemError> + From<SourceError> {
-        Ok(match context {
-            BuildContext::App { content, generated } => ContextDefinition::App(Box::new(Box::pin(self.define(content, generated, run)).await?)),
-            BuildContext::Folder(folder) => {
-                let folder = PathBuf::from(join_within("", folder)?);
-                ContextDefinition::Folder(self.context(folder.clone(), vec![folder.join(".dockerignore")]).await?)
-            }
-            BuildContext::Image(image) => ContextDefinition::Image(image.clone()),
-        })
+        let (path, folder) = (join_within("", &dockerfile.path)?, dockerfile.folder()?);
+        generated.keys().try_for_each(|name| Path::new(name).starts_with(&folder).ok_or_else(|| EcosystemError::OutsideContext { path: name.into(), context: folder.clone() }))?;
+        let reading = stream::iter(&dockerfile.contexts).then(async |(name, context)| {
+            let name = familiar_name(name)?;
+            let (context, folders) = match context {
+                BuildContext::App(app) => {
+                    let Capture { definition, context, contexts } = Box::pin(self.define(app, run)).await?;
+                    let deeper = contexts.into_iter().map(|(deeper, files)| (nested(&name, &deeper), files));
+                    (Context::App(Box::new(definition)), iter::chain([(name.clone(), context)], deeper).collect())
+                }
+                BuildContext::Folder(folder) => {
+                    let folder = PathBuf::from(join_within("", folder)?);
+                    (Context::Folder, vec![(name.clone(), self.context(&self.source, folder.clone(), vec![folder.join(".dockerignore")]).await?)])
+                }
+                BuildContext::Image(image) => (Context::Image(image.clone()), Vec::new()),
+            };
+            Ok::<_, E>(((name, context), folders))
+        });
+        let (contexts, folders): (BTreeMap<_, _>, Vec<_>) = reading.try_collect::<Vec<_>>().await?.into_iter().unzip();
+
+        let source = self.source.with_files(generated).await?;
+        let text = self.text(&source, PathBuf::from(&path)).await?;
+        let ignore_files = vec![Path::new(&path).with_added_extension("dockerignore"), folder.join(".dockerignore")];
+        let context = self.context(&source, folder.clone(), ignore_files).await?;
+        let origin = Origin::Declared { filename: path.rsplit('/').next().unwrap_or(&path).to_owned(), context: folder };
+        let definition = Definition { dockerfile: text, origin, target: dockerfile.target.clone(), contexts, variables: dockerfile.variables.clone(), labels: image.labels.clone() };
+        Ok(Capture { definition, context, contexts: folders.into_iter().flatten().collect() })
+    }
+
+    pub(crate) async fn recipe<E>(&self, application: &Application, purpose: Purpose, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Arc<Recipe>, E>
+    where E: From<EcosystemError> + From<SourceError> {
+        let manifests = self.manifests().await?;
+        let is_known = |known: &&Reading| (&known.application, known.purpose, &known.manifests) == (application, purpose, manifests);
+        let known = self.readings.lock().iter().find(is_known).map(|known| Arc::clone(&known.recipe));
+        if let Some(recipe) = known {
+            return Ok(recipe);
+        }
+        let recipe = Arc::new(application.recipe(purpose, manifests, run).await?);
+        let mut readings = self.readings.lock();
+        readings.retain(|known| known.manifests == *manifests);
+        readings.push(Reading { application: application.clone(), purpose, manifests: Arc::clone(manifests), recipe: Arc::clone(&recipe) });
+        Ok(recipe)
     }
 
     pub(crate) async fn select(&self, inputs: &Inputs) -> Result<Snapshot, SourceError> { self.scope(inputs.select(self.paths())).await?.with_files(inputs.texts.clone()).await }
 
-    pub(crate) async fn contexts(&self, recipe: &Recipe, generated: BTreeMap<String, Vec<u8>>) -> Result<[Snapshot; 2], SourceError> {
+    pub(crate) async fn inputs(&self, recipe: &Recipe, generated: BTreeMap<String, Vec<u8>>) -> Result<[Snapshot; 2], SourceError> {
         let dependencies = self.select(&recipe.dependencies.inputs).await?;
         Ok([dependencies, self.select(&recipe.build.inputs).await?.with_files(generated).await?])
     }
@@ -254,7 +185,7 @@ pub(crate) fn generated_files(generated: &BTreeMap<String, String>) -> Result<BT
 
 // --- [NAMES]
 
-pub(crate) fn context_name(parent: &str, name: &str) -> String { format!("{parent}/{name}") }
+pub(crate) fn nested(parent: &str, name: &str) -> String { format!("{parent}#{name}") }
 
 pub(crate) fn familiar_name(context: &str) -> Result<String, EcosystemError> {
     let reference = context.parse::<Reference>().map_err(EcosystemError::malformed(format!("the name of the build context `{context}`")))?;

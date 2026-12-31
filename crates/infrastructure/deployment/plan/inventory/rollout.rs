@@ -92,7 +92,7 @@ struct Host<'host> {
 }
 
 impl Host<'_> {
-    async fn service(&self, instance: &Instance<Hosting>, engine: ServiceEngine) -> Result<(Service, Findings), DeploymentError> {
+    async fn service(&self, instance: &Instance<Hosting>, engine: ServiceEngine) -> Result<Findings, DeploymentError> {
         let Self { draft, connectivity: Connectivity { placement, state, .. }, on, engine: Engine { docker, observed, .. }, memory, .. } = *self;
         let (project, target, address) = (&draft.project, instance.name(), instance.address());
         let unit = project.container_name(target);
@@ -121,7 +121,7 @@ impl Host<'_> {
             }
             None => {
                 let source = Instance { hosting: engine, shares: Vec::new(), ..instance.clone() };
-                (drafted(docker, &source, memory)?.first().image.clone(), None)
+                (drafted(docker, &source)?.image, None)
             }
         };
         let digest = image.digest.to_string();
@@ -165,32 +165,28 @@ impl Host<'_> {
         let unresolved_maintenance = unresolved.filter(|(_, reasons)| !reasons.is_empty()).collect();
         let outdated_collations = observed.databases.into_iter().filter_map(|(name, database)| Some((name, database.outdated_collation?))).collect();
         let service = Service { image: image.reference.whole(), pull, running_image, volume, created, disk, parameters, extensions, outdated_collations, outdated_indexes, unresolved_maintenance };
-        Ok((service, findings))
+        findings.extend([(on.clone(), target.clone(), service)]);
+        Ok(findings)
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Draft<'_> {
-    pub(crate) async fn servers(&self, connectivity: &Connectivity<'_>, exchange: &MessageExchange) -> (Findings, Vec<(Name, Name, Service)>) {
+    pub(crate) async fn servers(&self, connectivity: &Connectivity<'_>, exchange: &MessageExchange) -> Findings {
         let Connectivity { placement, state, .. } = connectivity;
         let members = placement.resources.instances.iter().flat_map(|instance| instance.hosting.machines().map(move |on| (instance, on)));
         let managed = members.filter_map(|(instance, on)| {
-            let memory = placement.memory.get(&instance.address()).and_then(|budgets| budgets.get(on)).copied();
-            let engine = self.machines.get(on.name())?.engine.as_ref()?;
+            let memory = placement.memory.get(on).and_then(|budgets| budgets.get(&instance.address())).copied();
+            let engine = self.connections.engine(on.name())?;
             Some((instance, instance.hosting.engine()?, Host { draft: self, connectivity, exchange, on: on.name(), engine, memory }))
         });
-        let served = each(managed, self.run.parallel, async |(instance, engine, host)| (instance, host.on, Box::pin(host.service(instance, engine)).await)).await;
-        let mut findings = Findings::default();
-        let services = served.into_iter().filter_map(|(instance, on, review)| {
-            let (service, others) = findings.settle(instance.address(), review)?;
-            findings.extend([others]);
-            Some((on.clone(), instance.name().clone(), service))
-        });
-        let services = services.collect();
-        let is_new = |address: &Address| state.record(address).is_none_or(|record| record.current.is_none()) && !self.inventory.observations.contains_key(address) && !findings.observes(address);
-        let first = self.artifacts.schemas.first().filter(|(owner, _)| is_new(owner)).map(|(owner, observation)| (owner.clone(), observation)).collect::<Vec<_>>();
+        let served = each(managed, self.run.parallel, async |(instance, engine, host)| Box::pin(host.service(instance, engine)).await.map_err(|error| error.at(instance.address())));
+        let mut findings = served.await.into_iter().collect::<Findings>();
+        let observed = findings.observations().map(|(address, _)| address).chain(self.inventory.observations.keys()).collect::<BTreeSet<_>>();
+        let is_new = |address: &Address| state.record(address).is_none_or(|record| record.current.is_none()) && !observed.contains(address);
+        let first = self.artifacts.schemas.first(&placement.resources.instances).filter(|(owner, _)| is_new(owner)).map(|(owner, observation)| (owner.clone(), observation)).collect::<Vec<_>>();
         findings.extend(first);
-        (findings, services)
+        findings
     }
 }

@@ -10,14 +10,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::Path;
 
-use petgraph::data::{Element, FromElements};
-use petgraph::graph::{DiGraph, NodeIndex};
-use petgraph::visit::{Dfs, EdgeFiltered, EdgeRef, Visitable, Walker};
+use itertools::Itertools;
 use serde::Deserialize;
-use serde_with::{As, MapSkipError, Same};
+use serde_with::{As, FromInto, MapSkipError, PickFirst, Same};
 
 use super::package_manager::PackageManager;
-use crate::ecosystems::{EcosystemError, Marker, Project, join, join_within};
+use crate::ecosystems::{EcosystemError, Marker, Project, closure, join, join_within};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -29,34 +27,28 @@ pub(super) enum Group {
     Development,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Reference {
-    Text(String),
-    Resolved {
-        specifier: Option<String>,
-        version: Option<String>,
-        #[serde(default, with = "As::<MapSkipError<Same, Same>>")]
-        with: BTreeMap<String, String>,
-    },
+impl Group {
+    pub(super) const ALL: [Self; 2] = [Self::Production, Self::Development];
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Reference {
+    specifier: Option<String>,
+    version: Option<String>,
+    #[serde(with = "As::<MapSkipError<Same, Same>>")]
+    with: BTreeMap<String, String>,
 }
 
 impl Reference {
-    fn specifier(&self) -> Option<&str> {
-        match self {
-            Self::Text(specifier) => Some(specifier),
-            Self::Resolved { specifier, .. } => specifier.as_deref(),
-        }
-    }
-
-    fn version(&self) -> Option<&str> { if let Self::Resolved { version, .. } = self { version.as_deref() } else { None } }
-
-    fn resolved(&self) -> Option<&str> { self.version().or(self.specifier()) }
-
-    fn bindings(&self) -> impl Iterator<Item = (&String, &String)> { if let Self::Resolved { with, .. } = self { Some(with) } else { None }.into_iter().flatten() }
+    fn resolved(&self) -> Option<&str> { self.version.as_deref().or(self.specifier.as_deref()) }
 }
 
-#[serde_with::apply(BTreeMap<String, Reference> => #[serde(with = "As::<MapSkipError<Same, Same>>")])]
+impl From<String> for Reference {
+    fn from(specifier: String) -> Self { Self { specifier: Some(specifier), ..Self::default() } }
+}
+
+#[serde_with::apply(BTreeMap<String, Reference> => #[serde(with = "As::<MapSkipError<Same, PickFirst<(Same, FromInto<String>)>>>")])]
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Groups {
@@ -101,9 +93,12 @@ impl Package {
 }
 
 struct Entry {
-    key: String,
     package: Package,
     dependencies: Vec<(Group, String)>,
+}
+
+impl Entry {
+    fn requires(&self, groups: &[Group]) -> impl Iterator<Item = &String> { self.dependencies.iter().filter(|(group, _)| groups.contains(group)).map(|(_, key)| key) }
 }
 
 // --- [LOCKFILES]
@@ -111,65 +106,56 @@ struct Entry {
 pub(super) struct Lockfile {
     pub(super) manager: PackageManager,
     pub(super) release: Option<String>,
-    packages: DiGraph<Package, Group>,
-    application: NodeIndex,
-    root: Option<NodeIndex>,
+    pub(super) root: Option<String>,
+    application: String,
+    entries: BTreeMap<String, Entry>,
+    members: BTreeMap<String, String>,
 }
 
 impl Lockfile {
     pub(super) fn read(project: &Project<'_>, include_root: bool, lock: &Marker<'_, PackageManager>) -> Result<Self, EcosystemError> {
+        let Project { path, root, .. } = project;
         let (release, entries) = match lock.tool {
-            PackageManager::Pnpm => pnpm::read(&project.root, lock)?,
-            PackageManager::Bun => (None, bun::read(&project.root, lock)?),
+            PackageManager::Pnpm => pnpm::read(root, lock)?,
+            PackageManager::Bun => (None, bun::read(root, lock)?),
             PackageManager::Yarn => (None, yarn::read(project, lock)?),
-            PackageManager::Npm => (None, npm::read(&project.root, lock)?),
+            PackageManager::Npm => (None, npm::read(root, lock)?),
         };
-        let keys = entries.iter().enumerate().map(|(index, entry)| (entry.key.as_str(), index)).collect::<BTreeMap<_, _>>();
-        let members = entries.iter().enumerate().filter_map(|(index, entry)| Some((entry.package.member()?, index))).collect::<BTreeMap<_, _>>();
-        let member = |folder: &str| members.get(folder).copied().map(NodeIndex::new);
-        let application = member(&project.path).ok_or_else(|| project.unlisted())?;
-        let root = member(&project.root).filter(|root| *root != application && (include_root || lock.tool.installs_root()));
-
-        let edges = entries.iter().enumerate().flat_map(|(source, entry)| {
-            let original = if let Package::Copied(folder) = &entry.package { members.get(folder.as_str()) } else { None };
-            let dependencies = entry.dependencies.iter().filter_map(|(group, key)| Some((*group, keys.get(key.as_str())?)));
-            dependencies.chain(original.map(|target| (Group::Production, target))).map(move |(weight, &target)| Element::Edge { source, target, weight })
-        });
-        let edges = edges.collect::<Vec<_>>();
-        let packages = DiGraph::from_elements(entries.into_iter().map(|entry| Element::Node { weight: entry.package }).chain(edges));
-        Ok(Self { manager: lock.tool, release, packages, application, root })
+        let members = entries.iter().filter_map(|(key, entry)| Some((entry.package.member()?.to_owned(), key.clone()))).collect::<BTreeMap<_, _>>();
+        let application = members.get(path).cloned().ok_or_else(|| project.unlisted())?;
+        let is_installed = root != path && members.contains_key(root) && (include_root || lock.tool != PackageManager::Pnpm);
+        Ok(Self { manager: lock.tool, release, root: is_installed.then(|| root.clone()), application, entries, members })
     }
 
-    // --- [MEMBERS]
+    pub(super) fn members(&self) -> impl Iterator<Item = &str> { self.members.keys().map(String::as_str) }
 
-    pub(super) fn members(&self) -> impl Iterator<Item = &str> { self.packages.node_weights().filter_map(Package::member) }
-
-    pub(super) fn name(&self, folder: &str) -> Option<&str> { self.packages.node_weights().find(|package| package.member() == Some(folder))?.name() }
-
-    pub(super) fn root(&self) -> Option<&str> { self.packages.node_weight(self.root?)?.member() }
+    pub(super) fn name(&self, folder: &str) -> Option<&str> { self.entries.get(self.members.get(folder)?)?.package.name() }
 
     // --- [CLOSURES]
 
     pub(super) fn reached(&self, groups: &[Group]) -> Vec<&Package> {
-        let tools = self.root.into_iter().flat_map(|root| self.packages.edges(root)).filter(|edge| groups.contains(edge.weight())).map(|edge| edge.target());
-        self.closure(iter::once(self.application).chain(tools).collect(), groups)
+        let root = self.root.as_ref().and_then(|root| self.entries.get(self.members.get(root)?));
+        self.closure(iter::once(&self.application).chain(root.into_iter().flat_map(|root| root.requires(groups))), groups)
     }
 
-    pub(super) fn levels<'member>(&self, members: BTreeSet<&'member str>) -> Vec<BTreeSet<&'member str>> {
-        let indices = self.packages.node_indices().filter_map(|index| Some((*members.get(self.packages[index].member()?)?, index)));
-        let closure = |index| self.closure(vec![index], &[Group::Production, Group::Development]).into_iter().filter_map(Package::member).collect::<BTreeSet<_>>();
-        let closures = indices.map(|(member, index)| (member, closure(index))).collect::<BTreeMap<_, _>>();
-        let needs = |member: &str, other: &str| closures.get(member).is_some_and(|closure| closure.contains(other));
-        let waiting = |pending: &BTreeSet<&'member str>| {
-            let waits = |member: &&str| pending.iter().any(|other| needs(member, other) && !needs(other, member));
-            pending.iter().copied().filter(waits).collect::<BTreeSet<_>>()
+    pub(super) fn levels<'member>(&self, members: &BTreeSet<&'member str>) -> BTreeMap<usize, Vec<&'member str>> {
+        let needs = |key| self.closure(iter::once(key), &Group::ALL).into_iter().filter_map(|package| members.get(package.member()?).copied()).collect::<BTreeSet<_>>();
+        let libraries = members.iter().filter_map(|&member| Some((member, needs(self.members.get(member)?))));
+        libraries.sorted_by_key(|(_, needs)| needs.len()).fold(BTreeMap::<_, Vec<_>>::new(), |mut levels, (member, needs)| {
+            let level = levels.iter().rfind(|(_, built)| built.iter().any(|library| needs.contains(library))).map_or(0, |(level, _)| level + 1);
+            levels.entry(level).or_default().push(member);
+            levels
+        })
+    }
+
+    fn closure<'lock>(&'lock self, start: impl Iterator<Item = &'lock String>, groups: &[Group]) -> Vec<&'lock Package> {
+        let required = |key: &'lock String| {
+            let entry = self.entries.get(key);
+            let original = entry.and_then(|entry| if let Package::Copied(folder) = &entry.package { self.members.get(folder) } else { None });
+            entry.into_iter().flat_map(|entry| entry.requires(groups)).chain(original).collect::<Vec<_>>()
         };
-        iter::successors(Some(members), |pending| Some(waiting(pending))).take_while(|pending| !pending.is_empty()).map(|pending| &pending - &waiting(&pending)).collect()
-    }
-
-    fn closure(&self, start: Vec<NodeIndex>, groups: &[Group]) -> Vec<&Package> {
-        let installed = EdgeFiltered::from_fn(&self.packages, |edge| groups.contains(edge.weight()));
-        Dfs::from_parts(start, installed.visit_map()).iter(&installed).map(|index| &self.packages[index]).collect()
+        let Ok(reached) = closure(start, |&key| Ok::<_, !>(required(key)), Vec::clone);
+        reached.into_keys().filter_map(|key| Some(&self.entries.get(key)?.package)).collect()
     }
 }
 

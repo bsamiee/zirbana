@@ -1,4 +1,4 @@
-#![feature(exit_status_error)]
+#![feature(default_field_values, exit_status_error, nonpoison_mutex, sync_nonpoison)]
 
 use std::{io, os::fd::OwnedFd};
 
@@ -9,6 +9,7 @@ use rustix::termios::{Winsize, tcsetwinsize};
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod host;
+mod logs;
 mod process;
 mod raw_mode;
 mod standard_streams;

@@ -152,6 +152,8 @@ pub enum BackupKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum Problem<'archive> {
+    #[display("The server archives nothing, as `archive_mode` is off there. It turns on once the server starts with the settings of its archive")]
+    SwitchedOff,
     #[display("No usable WAL between {after} and {before}, so nothing can be replayed across it")]
     Gap { after: Segment, before: Segment },
     #[display("The server counts {_0} as archived, and the archive does not hold it. Compare the store and path of both")]
@@ -186,6 +188,7 @@ impl Archive {
             Some(backup) => (backup.completed < late).then_some(Problem::Overdue(backup)),
         };
         chain!(
+            self.writer.is_some_and(|writer| writer.archived_through.is_none()).then_some(Problem::SwitchedOff),
             interruption,
             self.with_writer().filter_map(|(cluster, writer)| writer?.missing_in(cluster)).map(Problem::Elsewhere),
             self.clusters.iter().flat_map(Cluster::gaps),

@@ -1,17 +1,16 @@
 use core::{mem::discriminant, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::ErrorKind;
 use std::path::Path;
 
 use bollard::models::{DeviceInfo, DeviceRequest, HostConfig};
-use futures::{StreamExt, TryStreamExt, future, stream};
+use futures::future;
 use itertools::Itertools;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_machine::{Machine, MachineError};
 
-use crate::client::Docker;
+use crate::client::{Docker, run_bounded};
 use crate::containers::{Container, summary_id};
 use crate::errors::DockerError;
 
@@ -34,29 +33,12 @@ pub enum Holder {
     Process(u32),
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum DeviceError {
-    #[error("`{host}` has no usable Docker inventory of individual GPUs")]
-    Inventory { host: String },
-    #[error("the GPU assignments for container `{container}` are unknown")]
-    Assignments { container: String },
-    #[error("workload `{workload}` requests {requested} GPUs, with {available} available")]
-    Capacity { workload: String, requested: NonZero<u16>, available: usize },
-    #[error(transparent)]
-    Machine(#[from] MachineError),
-    #[error(transparent)]
-    Docker(#[from] DockerError),
-}
-
-impl DeviceError {
-    pub fn kind(&self) -> ErrorKind {
-        match self {
-            Self::Machine(source) => source.kind(),
-            Self::Docker(source) => source.kind(),
-            Self::Capacity { .. } => ErrorKind::InvalidInput,
-            Self::Assignments { .. } | Self::Inventory { .. } => ErrorKind::Other,
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("workload `{workload}` requests {requested} GPUs, with {available} available")]
+pub struct Shortage {
+    pub workload: String,
+    pub requested: NonZero<u16>,
+    pub available: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -109,7 +91,7 @@ fn is_gpu(name: &str) -> bool { name.split_once('=').is_some_and(|(kind, _)| kin
 // --- [OBSERVATION]
 
 impl Accelerators {
-    pub async fn observe(docker: &Docker, machine: &Machine, discovered: Option<&[DeviceInfo]>, bound: NonZero<usize>, workload: impl Fn(&Container) -> Option<&str>) -> Result<Self, DeviceError> {
+    pub async fn observe(docker: &Docker, machine: &Machine, discovered: Option<&[DeviceInfo]>, bound: NonZero<usize>, workload: impl Fn(&Container) -> Option<&str>) -> Result<Self, DockerError> {
         const SPECIFICATION: &str = "exec nvidia-ctk cdi generate --format=json --device-name-strategy=index --device-name-strategy=type-index --device-name-strategy=uuid";
         const PROCESSES: &str = r#"
             output=$(nvidia-smi --query-compute-apps=pid,gpu_uuid --format=csv,noheader) || exit
@@ -120,17 +102,20 @@ impl Accelerators {
         if offered.is_empty() {
             return Ok(Self::default());
         }
-        let (containers, reports) = future::join(active(docker, bound), machine.batch([SPECIFICATION, PROCESSES])).await;
+        let running = async {
+            let listed = docker.running_containers().await?;
+            run_bounded(listed.iter().map(async |held| docker.container(summary_id(held)?).await).collect(), bound).await
+        };
+        let (containers, reports) = future::join(running, machine.batch([SPECIFICATION, PROCESSES])).await;
         let (containers, [specification, processes]) = (containers?, reports?);
-        let gpus = parse_cdi_devices(machine, &machine.require_success(specification, SPECIFICATION)?)?;
-        let processes = machine.require_success(processes, "nvidia-smi --query-compute-apps")?;
+        let (gpus, processes) = (parse_cdi_devices(machine, &specification?)?, processes?);
         let devices = individual_devices(&offered, &gpus);
-        (!devices.is_empty()).ok_or_else(|| DeviceError::Inventory { host: machine.host().into_owned() })?;
-        let assigned = containers.iter().map(|(id, container)| {
+        (!devices.is_empty()).ok_or_else(|| DockerError::missing(format!("inventory of individual GPUs of {}", machine.host())))?;
+        let assigned = containers.iter().flatten().filter(|container| container.is_active()).map(|container| {
             let holder = workload(container).map_or_else(|| Holder::Container(container.name.clone()), |name| Holder::Workload(name.to_owned()));
-            Ok((id.as_str(), (holder, assigned(container, &gpus, &devices)?)))
+            Ok((container.id.as_str(), (holder, assigned(container, &gpus, &devices)?)))
         });
-        let assigned = assigned.collect::<Result<BTreeMap<_, _>, DeviceError>>()?;
+        let assigned = assigned.collect::<Result<BTreeMap<_, _>, DockerError>>()?;
         let instances = gpus.iter().filter(|(name, _)| matches!(Identity::of(name), Some(Identity::Instance(_)))).flat_map(|(_, nodes)| nodes).collect::<BTreeSet<_>>();
         let processes = String::from_utf8_lossy(&processes);
         let used = processes.lines().map(|line| {
@@ -156,16 +141,9 @@ impl Accelerators {
     }
 }
 
-async fn active(docker: &Docker, bound: NonZero<usize>) -> Result<BTreeMap<String, Container>, DockerError> {
-    let listed = docker.running_containers().await?;
-    let ids = listed.iter().map(|summary| summary_id(summary).map(str::to_owned)).collect::<Result<Vec<_>, _>>()?;
-    let inspected = stream::iter(ids).map(async |id| Ok::<_, DockerError>(docker.container(&id).await?.filter(Container::is_active).map(|container| (id, container))));
-    inspected.buffer_unordered(bound.get()).try_filter_map(async |container| Ok(container)).try_collect().await
-}
-
-fn assigned<'gpu>(container: &Container, gpus: &'gpu BTreeMap<String, BTreeSet<String>>, devices: &BTreeMap<&'gpu BTreeSet<String>, &str>) -> Result<BTreeSet<&'gpu String>, DeviceError> {
+fn assigned<'gpu>(container: &Container, gpus: &'gpu BTreeMap<String, BTreeSet<String>>, devices: &BTreeMap<&'gpu BTreeSet<String>, &str>) -> Result<BTreeSet<&'gpu String>, DockerError> {
     let (host, environment) = (container.inspection.host_config.as_ref(), container.inspection.config.as_ref().and_then(|config| config.env.as_deref()));
-    let unknown = || DeviceError::Assignments { container: container.name.clone() };
+    let unknown = || DockerError::missing(format!("GPUs of container {}", container.name));
     let stated = host.map_or_default(|host| requested(host, environment));
     let named = stated.iter().filter(|name| is_gpu(name)).map(|name| gpus.get(name).ok_or_else(unknown)).collect::<Result<Vec<_>, _>>()?;
     let paths = host.into_iter().flat_map(mapped);
@@ -221,11 +199,11 @@ impl Accelerators {
         u32::try_from(self.free().count() + kept).unwrap_or(u32::MAX)
     }
 
-    pub fn claim(&self, requests: &BTreeMap<String, NonZero<u16>>) -> Result<BTreeMap<String, DeviceRequest>, DeviceError> {
+    pub fn claim(&self, requests: &BTreeMap<String, NonZero<u16>>) -> Result<BTreeMap<String, DeviceRequest>, Shortage> {
         let mut free = self.free();
         let claimed = requests.iter().map(|(workload, &requested)| {
             let devices = self.kept(workload, requested).chain(free.by_ref()).take(requested.get().into()).cloned().collect::<Vec<_>>();
-            (devices.len() == usize::from(requested.get())).ok_or_else(|| DeviceError::Capacity { workload: workload.clone(), requested, available: devices.len() })?;
+            (devices.len() == usize::from(requested.get())).ok_or_else(|| Shortage { workload: workload.clone(), requested, available: devices.len() })?;
             let request = DeviceRequest { driver: Some("cdi".to_owned()), count: Some(0), device_ids: Some(devices), ..DeviceRequest::default() };
             Ok((workload.clone(), request))
         });

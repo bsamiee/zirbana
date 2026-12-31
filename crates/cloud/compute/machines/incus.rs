@@ -11,8 +11,8 @@ use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::incus::{Endpoint, Member, MemberStatus, Project, Row, Status};
-use zirbana_accounts::{Condition, Guarantees, Idempotency, Kind, Location, Lookup, Natives, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Submission};
+use zirbana_accounts::incus::{Endpoint, Member, MemberStatus, PROVIDER, Project, Row, Status};
+use zirbana_accounts::{Condition, Kind, Location, Lookup, Natives, Observation, Operation, Owner, ProviderError, Refusal, Submission};
 
 use self::devices::{Properties, launched};
 use super::{Change, DiskRetention, Lifecycle, LocalStorage, Machine, MachineDisk, NetworkInterface, Power, PowerState, Recovery, Request, Size};
@@ -28,8 +28,6 @@ pub mod snapshots;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(crate) const PROVIDER: Provider = Provider::Incus;
-
 const CPU_LIMIT: &str = "limits.cpu";
 const MEMORY_LIMIT: &str = "limits.memory";
 
@@ -38,9 +36,10 @@ const MEMORY_LIMIT: &str = "limits.memory";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
     pub image: String,
-    pub remote: Option<Url>,
-    pub network: Option<String>,
-    pub profiles: Option<Vec<String>>,
+    pub remote: Option<Url> = None,
+    pub profiles: Option<Vec<String>> = None,
+    pub network: Option<String> = None,
+    pub ip_forwarding: bool = false,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
@@ -51,22 +50,28 @@ pub(crate) enum InstanceType {
     VirtualMachine,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct Settings {
+    architecture: String,
+    config: Option<Properties>,
+    description: String,
+    devices: Option<BTreeMap<String, Properties>>,
+    ephemeral: bool,
+    profiles: Option<Vec<String>>,
+    stateful: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Instance {
-    location: String,
+    pub(crate) location: String,
     #[serde(rename = "status_code")]
     status: Status,
     #[serde(rename = "type")]
     kind: InstanceType,
-    architecture: String,
-    config: Option<Properties>,
-    devices: Option<BTreeMap<String, Properties>>,
-    description: String,
-    ephemeral: bool,
-    profiles: Option<Vec<String>>,
-    stateful: bool,
+    #[serde(flatten)]
+    settings: Settings,
     expanded_config: Option<Properties>,
-    expanded_devices: Option<BTreeMap<String, Properties>>,
+    pub(crate) expanded_devices: Option<BTreeMap<String, Properties>>,
     last_used_at: Option<Timestamp>,
     state: Option<State>,
     snapshots: Option<Vec<Row<snapshots::Snapshot>>>,
@@ -79,24 +84,17 @@ pub struct Instance {
 impl Instance {
     pub(crate) fn device(&self, label: &str) -> Option<&Properties> { self.expanded_devices.as_ref()?.get(label) }
 
+    pub(crate) fn uuid(&self) -> Option<&str> { self.settings.config.as_ref()?.text("volatile.uuid") }
+
     pub(crate) fn detached(&self, label: &str) -> Option<Value> {
-        let Self { architecture, config, devices, description, ephemeral, profiles, stateful, .. } = self;
-        let mut devices = devices.clone()?;
-        devices.remove(label)?;
-        Some(json!({
-            "architecture": architecture,
-            "config": config,
-            "devices": devices,
-            "description": description,
-            "ephemeral": ephemeral,
-            "profiles": profiles,
-            "stateful": stateful,
-        }))
+        let mut settings = self.settings.clone();
+        settings.devices.as_mut()?.remove(label)?;
+        Some(json!(settings))
     }
 
     fn config(&self, id: &str) -> Result<&Properties, ProviderError> {
         let silent = Refusal::State("the member does not answer, and its instances can still run");
-        self.config.as_ref().ok_or_else(|| PROVIDER.refuse(format_args!("{id} on cluster member {}", self.location), silent))
+        self.settings.config.as_ref().ok_or_else(|| PROVIDER.refuse(format_args!("{id} on cluster member {}", self.location), silent))
     }
 
     fn guest(&self) -> Health {
@@ -104,18 +102,18 @@ impl Instance {
         match self.status {
             Status::Ready => Health::Healthy,
             Status::Running if has_agent => Health::Healthy,
-            Status::Error if self.config.is_some() => Health::Impaired { since: None, reason: Some("its QEMU process does not answer".to_owned()) },
-            _ => Health::Undetermined,
+            Status::Error if self.settings.config.is_some() => Health::Impaired { since: None, reason: Some("its QEMU process does not answer".to_owned()) },
+            Status::Stopped | Status::Running | Status::Frozen | Status::Error | Status::Success | Status::Failure | Status::Cancelled | Status::Other(_) => Health::Undetermined,
         }
     }
 
     const fn power(&self) -> PowerState {
         match self.status {
-            Status::Stopped if self.stateful => PowerState::Suspended,
+            Status::Stopped if self.settings.stateful => PowerState::Suspended,
             Status::Stopped => PowerState::Stopped,
             Status::Running | Status::Ready => PowerState::Running,
             Status::Frozen => PowerState::Paused,
-            _ => PowerState::Unknown,
+            Status::Error | Status::Success | Status::Failure | Status::Cancelled | Status::Other(_) => PowerState::Unknown,
         }
     }
 }
@@ -157,12 +155,10 @@ struct Alias {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait]
 impl Kind<Project> for Machine {
     type Native = Row<Instance>;
 
     const ENDPOINT: Endpoint = Endpoint { names: &["instances"], query: &[("recursion", "1")] };
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
 
     fn id(_: &Project, _: &Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(Owner::name("vm", owner))) }
 
@@ -172,7 +168,7 @@ impl Kind<Project> for Machine {
 
     async fn fetch(project: &Project, id: &str) -> Result<Option<Self::Native>, ProviderError> {
         match project.fetch(<Self as Kind<Project>>::ENDPOINT, id).await {
-            Err(error) if error.status().is_some_and(|status| status.is_server_error()) => {
+            Err(error) if error.status() == zirbana_accounts::Status::Unknown => {
                 let listed = project.client.rows(["instances"], [("recursion", "2"), ("filter", &format!("name eq {id}"))]).try_filter(|row: &Self::Native| ready(row.id == id)).try_next().await;
                 listed.ok().flatten().map(Some).ok_or(error)
             }
@@ -211,14 +207,14 @@ impl Kind<Project> for Machine {
         let machine = Self {
             state: native.status.to_string(),
             power,
-            lifecycle: if native.ephemeral { Lifecycle::Ephemeral } else { Lifecycle::Persistent { local: LocalStorage::None } },
+            lifecycle: if native.settings.ephemeral { Lifecycle::Ephemeral } else { Lifecycle::Persistent { local: LocalStorage::None } },
             recovery: native.former_host.map(Recovery::FormerHost),
             size: Some(native.kind.to_string()),
             hardware: Hardware {
                 vcpus: vcpus(config.text(CPU_LIMIT).unwrap_or("1")),
                 memory_bytes: limit.or_else(|| state.memory?.total.filter(|&bytes| bytes > 0)),
-                architectures: vec![architecture(&native.architecture)],
-                ..Hardware::default()
+                architectures: vec![architecture(&native.settings.architecture)],
+                ..
             },
             disks: disks.collect(),
             interfaces: cards().map(|(label, _)| NetworkInterface { id: label.clone(), primary: false }).collect(),
@@ -226,19 +222,19 @@ impl Kind<Project> for Machine {
             private,
             ..
         };
-        let name = Some(native.description).filter(|text| !text.is_empty()).unwrap_or_else(|| id.clone());
+        let name = Some(native.settings.description).filter(|text| !text.is_empty()).unwrap_or_else(|| id.clone());
         Ok(Observation { name: Some(name), location, ..Observation::new(id, immutable, owner, condition, machine) })
     }
 
-    async fn find_order(project: &Project, _: &Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { project.ordered(&Owner::name("vm", owner)).await }
+    async fn find_order(project: &Project, request: &Self::Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { project.ordered::<Self>(request, owner).await }
 
     fn check(_: &Project, request: &Request<'_>) -> Result<(), ProviderError> {
-        request.boot.kind.is_none().ok_or_else(|| PROVIDER.refuse(request.name, Refusal::Unsupported("the storage pool fixes the kind of a disk")))?;
-        network(request).and(limits(request.size)).map(drop)
+        request.order.boot.kind.is_none().ok_or_else(|| PROVIDER.refuse(request.name, Refusal::Unsupported("the storage pool fixes the kind of a disk")))?;
+        request.launch::<Launch>(PROVIDER).and(limits(&request.order.size)).map(drop)
     }
 
-    async fn create(project: &Project, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let (launch, network, limits) = (request.launch::<Launch>(PROVIDER)?, network(&request)?, limits(request.size)?);
+    async fn create(project: &Project, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let (launch, limits) = (request.launch::<Launch>(PROVIDER)?, limits(&request.order.size)?);
         let body = async {
             let profiles = project.client.list::<Profile>(["profiles"], [("recursion", "1")]);
             let (found, profiles) = join(launch_source(project, &launch.image, launch.remote.as_ref()), profiles).await;
@@ -251,20 +247,20 @@ impl Kind<Project> for Machine {
                 "description": request.name,
                 "type": InstanceType::VirtualMachine,
                 "source": source,
-                "config": limits.owned(owner).with([("cloud-init.user-data", request.user_data())]),
-                "devices": launched(&inherited.into_iter().flatten().collect(), project.pool.as_deref(), network, &request, owner)?,
+                "config": limits.owned(owner).with([("cloud-init.user-data", request.login.user_data(request.port))]),
+                "devices": launched(&inherited.into_iter().flatten().collect(), project.pool.as_deref(), &request, owner)?,
                 "profiles": names,
                 "start": true,
             }))
         };
-        project.order::<Self>(Owner::name("vm", owner), body).await
+        project.order::<Self>(&request, owner, body).await
     }
 
     async fn mark(project: &Project, machine: &Observation<Self>, owner: Uuid) -> Result<Operation, ProviderError> {
-        edit(project, machine, |_| Ok(Some((Method::PATCH, json!({ "config": Properties::default().owned(owner) }))))).await
+        project.revise(Method::PATCH, machine, |_: Instance| Ok(Some(json!({ "config": Properties::default().owned(owner) })))).await
     }
 
-    async fn apply(project: &Project, machine: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
+    async fn apply(project: &Project, machine: &Observation<Self>, change: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
         let id = &machine.identity.id;
         match change {
             Change::Power(power) => {
@@ -273,27 +269,27 @@ impl Kind<Project> for Machine {
                     (Power::On, _) | (Power::Off, PowerState::Suspended) => "start",
                     (Power::Off | Power::Cut, _) => "stop",
                 };
-                act(project, id, action, *power == Power::Cut).await
+                project.client.submit(Method::PUT, ["instances", id, "state"], Some(&json!({ "action": action, "force": *power == Power::Cut }))).await
             }
             Change::Resize(size) => {
                 let limits = limits(size)?;
-                edit(project, machine, |_| Ok(Some((Method::PATCH, json!({ "config": limits }))))).await
+                project.revise(Method::PATCH, machine, |_: Instance| Ok(Some(json!({ "config": limits })))).await
             }
             Change::Retain(disposition) => {
                 disks::check_exclusive(project, machine, Some(*disposition)).await?;
                 let is_dependent = disposition.data == DiskRetention::Delete;
-                edit(project, machine, |instance| {
-                    let changed = machine.observed.disks.iter().filter(|disk| disk.retention != disposition.for_disk(disk)).map(|disk| {
-                        (!disk.boot).ok_or_else(|| PROVIDER.refuse(id, Refusal::Unsupported("Incus deletes the instance's root volume with the instance")))?;
-                        let label = disk.interface.as_deref().ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
-                        let device = instance.device(label).filter(|device| device.volume().map(|volume| volume.to_string()) == disk.id);
-                        let device = device.ok_or_else(|| PROVIDER.refuse(label, "the device no longer holds this volume"))?;
-                        Ok((label, device.clone().with([("dependent", is_dependent)])))
-                    });
-                    let devices = changed.collect::<Result<BTreeMap<_, _>, ProviderError>>()?;
-                    Ok(Some((Method::PATCH, json!({ "devices": devices }))))
-                })
-                .await
+                project
+                    .revise(Method::PATCH, machine, |instance: Instance| {
+                        let changed = disposition.changes(&machine.observed).map(|(disk, _)| {
+                            let label = disk.interface.as_deref().ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
+                            let device = instance.device(label).filter(|device| device.volume().map(|volume| volume.to_string()) == disk.id);
+                            let device = device.ok_or_else(|| PROVIDER.refuse(label, "the device no longer holds this volume"))?;
+                            Ok((label, device.clone().with([("dependent", is_dependent)])))
+                        });
+                        let devices = changed.collect::<Result<BTreeMap<_, _>, ProviderError>>()?;
+                        Ok(Some(json!({ "devices": devices })))
+                    })
+                    .await
             }
         }
     }
@@ -302,7 +298,7 @@ impl Kind<Project> for Machine {
 
     async fn delete(project: &Project, machine: &Observation<Self>, request: Uuid) -> Result<Operation, ProviderError> {
         match (machine.observed.lifecycle, machine.observed.power) {
-            (Lifecycle::Ephemeral, power) if power != PowerState::Stopped => act(project, &machine.identity.id, "stop", true).await,
+            (Lifecycle::Ephemeral, power) if power != PowerState::Stopped => Self::apply(project, machine, &Change::Power(Power::Cut), request).await,
             _ => Natives::<Self::Native>::erase(project, <Self as Kind<Project>>::ENDPOINT, machine, request).await,
         }
     }
@@ -317,7 +313,7 @@ impl Compute for Project {
         let Row { native, .. } = Machine::fetch(self, id).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
         let guest = native.guest();
         let Some(name) = member(&native.location).region else { return Ok(Report { host: Health::Healthy, guest, .. }) };
-        let Member { status, message, .. } = self.client.member(&name).await?.ok_or_else(|| PROVIDER.refuse(name, Refusal::Absent))?;
+        let Member { status, message, .. } = self.client.find::<Member>(["cluster", "members", &name]).await?.ok_or_else(|| PROVIDER.refuse(name, Refusal::Absent))?;
         let (host, events) = match status {
             MemberStatus::Online => (Health::Healthy, Some(Vec::new())),
             MemberStatus::Offline => (Health::Impaired { since: None, reason: Some(message) }, None),
@@ -328,18 +324,10 @@ impl Compute for Project {
     }
 }
 
-async fn act(project: &Project, id: &str, action: &str, force: bool) -> Result<Operation, ProviderError> {
-    project.client.submit(Method::PUT, ["instances", id, "state"], Some(&json!({ "action": action, "force": force }))).await
-}
-
-fn network<'input>(request: &Request<'input>) -> Result<Option<&'input str>, ProviderError> {
-    request.networks(PROVIDER, request.launch::<Launch>(PROVIDER)?.network.as_deref(), None).map(|(network, _)| network)
-}
-
 async fn former_host(project: &Project, instance: &Instance) -> Option<String> {
-    let origin = instance.config.as_ref()?.text("volatile.evacuate.origin")?;
+    let origin = instance.settings.config.as_ref()?.text("volatile.evacuate.origin")?;
     let started = instance.last_used_at.filter(|at| *at > Timestamp::UNIX_EPOCH)?;
-    match join(project.client.booted_at(origin), project.client.members()).await {
+    match join(project.booted_at(origin), project.members()).await {
         (Ok(booted), Ok(members)) if booted.is_some_and(|booted| booted > started) =>
             members.into_iter().find(|member| member.status == MemberStatus::Offline && member.server_name != instance.location).map(|member| member.server_name),
         (Ok(_) | Err(_), _) => Some(origin.to_owned()),
@@ -361,12 +349,6 @@ async fn launch_source(project: &Project, image: &str, remote: Option<&Url>) -> 
         return Ok((json!({ "type": "image", "fingerprint": local.fingerprint }), local.profiles));
     };
     Ok((json!({ "type": "image", "alias": image, "server": server.as_str(), "protocol": "simplestreams" }), None))
-}
-
-pub(crate) async fn edit(project: &Project, machine: &Observation<Machine>, change: impl FnOnce(&Instance) -> Result<Option<(Method, Value)>, ProviderError>) -> Result<Operation, ProviderError> {
-    let Row { id, etag, native } = Machine::current(project, machine).await?;
-    let Some((method, body)) = change(&native)? else { return Ok(Operation::default()) };
-    project.update::<Machine>(method, &id, etag, &body).await
 }
 
 pub(crate) fn member(location: &str) -> Location { Location { region: Some(location).filter(|name| !matches!(*name, "" | "none")).map(str::to_owned), zone: None } }

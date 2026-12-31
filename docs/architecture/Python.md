@@ -65,7 +65,7 @@ Writers know names, types and values. Behavior belongs in Python that people edi
 
 ### [03.2]-[NAMES]
 
-Keys come from a definition in any language. Turn a key into an identifier in one function, `python_identifier`, for definitions, readers and queries alike, and decide each clash below before you write a file.
+Keys come from a definition in any language. Turn a key into an identifier in one function, [`identifier`](../../crates/definition/bindings/python.rs), for definitions, readers and queries alike, and decide each clash below before you write a file.
 
 | [INDEX] | [KEY]                                         | [IN_PYTHON]                             | [OUTPUT]                                 |
 | :-----: | :-------------------------------------------- | :-------------------------------------- | :--------------------------------------- |

@@ -58,8 +58,8 @@ pub enum SshError {
         #[source]
         source: Option<Box<Self>>,
     },
-    #[error("terminal I/O with SSH on `{host}` failed")]
-    ShellIo { host: String, source: TerminalError },
+    #[error(transparent)]
+    Terminal(#[from] TerminalError),
     #[error(
         "`{host}` opened no SSH {}: {}{}",
         target.as_ref().map_or_else(|| "session".to_owned(), |target| format!("channel to {target}")),
@@ -119,7 +119,7 @@ impl SshError {
             },
             Self::AgentIdentity { .. } | Self::Algorithm { .. } | Self::Argument { .. } => ErrorKind::InvalidInput,
             Self::Decode { .. } | Self::KnownHostsLine { .. } => ErrorKind::InvalidData,
-            Self::ShellIo { source, .. } => source.kind(),
+            Self::Terminal(source) => source.kind(),
             Self::PeerDisconnect(_) | Self::Command { .. } | Self::NoExitStatus { .. } | Self::Forward { .. } | Self::AgentIdentities { .. } => ErrorKind::Other,
         }
     }

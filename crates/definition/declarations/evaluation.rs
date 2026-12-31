@@ -1,4 +1,6 @@
 use core::iter;
+use core::panic::Location;
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{ExitCode, Termination};
@@ -7,7 +9,7 @@ use std::{env, fs};
 use serde_json::{Value, json};
 
 use crate::Backend;
-use crate::declaration::{Content, Declaration, Producer, Site};
+use crate::declaration::{Body, Content, Declaration};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -16,7 +18,7 @@ use crate::declaration::{Content, Declaration, Producer, Site};
 #[derive(Clone, Default)]
 struct Place<'backend> {
     path: Vec<Value>,
-    site: Option<Site>,
+    site: Option<&'static Location<'static>>,
     above: Vec<&'backend Declaration>,
 }
 
@@ -66,14 +68,14 @@ impl Part {
 
     fn list<'backend>(items: &'backend [Content], place: &Place<'backend>) -> Self { Self::gather(items.iter().enumerate().map(|(index, item)| item.write(&place.at(index))), Value::Array) }
 
-    fn record<'backend>(fields: impl Iterator<Item = (&'backend str, &'backend Content)>, place: &Place<'backend>) -> Self {
-        let (names, rows): (Vec<_>, Vec<_>) = fields.map(|(name, value)| (name.to_owned(), value.write(&place.at(name)))).unzip();
+    fn record<'backend>(fields: &'backend BTreeMap<String, Content>, place: &Place<'backend>) -> Self {
+        let (names, rows): (Vec<_>, Vec<_>) = fields.iter().map(|(name, value)| (name.clone(), value.write(&place.at(name.as_str())))).unzip();
         Self::gather(rows.into_iter(), |contents| names.into_iter().zip(contents).collect())
     }
 
     fn tagged(self, tag: &str) -> Self { Self { content: iter::once((tag.to_owned(), self.content)).collect(), ..self } }
 
-    fn located(self, place: &Place<'_>, site: Site) -> Self { Self { positions: iter::once(json!([place.path, site.file(), site.line()])).chain(self.positions).collect(), ..self } }
+    fn located(self, place: &Place<'_>, site: &Location<'_>) -> Self { Self { positions: iter::once(json!([place.path, site.file(), site.line()])).chain(self.positions).collect(), ..self } }
 }
 
 // --- [VALUES]
@@ -82,30 +84,55 @@ impl Content {
     fn write<'backend>(&'backend self, place: &Place<'backend>) -> Part {
         match self {
             Self::Json(content) => content.clone().into(),
-            Self::Address(address) | Self::Recorded(address) => Value::from(address.as_str()).into(),
             Self::List(items) => Part::list(items, place),
-            Self::Map(_) => Part::record(self.rows(), place),
+            Self::Map(fields) => Part::record(fields, place),
             Self::Tagged(tag, content) => content.write(&place.at(*tag)).tagged(tag),
             Self::Join(parts) => Part::list(parts, &place.at("join").at("parts")).tagged("parts").tagged("join"),
+            Self::Address(address, None) => Value::from(address.as_str()).into(),
+            Self::Address(address, Some(site)) => Part::from(Value::from(address.as_str())).located(place, site),
             Self::Declared(declaration) => declaration.write(place),
             Self::Handle(declaration) => declaration.refer(place),
-            Self::Reference(address) => place.written(address.clone().map(Value::from)),
-            Self::Output(producer, field) => place.output(producer.address(field, place), field),
+            Self::Output(producer, field) => place.output(producer.addressed(|declaration| declaration.supplied(field, place)), field),
             Self::Setting(declaration) => place.output(declaration.requested(&declaration.name(), place), "value"),
             Self::Invalid(text) => place.refuse(text),
+        }
+    }
+
+    fn addressed(&self, own: impl FnOnce(&Declaration) -> Result<String, String>) -> Result<String, String> {
+        match self {
+            Self::Declared(declaration) | Self::Handle(declaration) | Self::Setting(declaration) => own(declaration),
+            Self::Address(address, _) => Ok(address.clone()),
+            Self::Invalid(reason) => Err(reason.clone()),
+            Self::Json(_) | Self::List(_) | Self::Map(_) | Self::Tagged(..) | Self::Join(_) | Self::Output(..) => Err("a value that has no address".to_owned()),
         }
     }
 }
 
 impl Declaration {
+    // --- [PARTS]
+
+    fn rows(&self) -> impl Iterator<Item = (&str, &Self)> {
+        let fields = self.content.rows().flat_map(|(_, field)| field.rows());
+        fields.filter_map(|(key, row)| Some((key, row.declaration()?)))
+    }
+
+    fn keys(&self, identity: u64) -> Vec<&str> { self.rows().filter(|(_, row)| row.identity == identity).map(|(key, _)| key).collect() }
+
+    fn declarations(&self) -> impl Iterator<Item = &Self> {
+        let lists = self.content.rows().filter_map(|(_, field)| if let Content::List(items) = field { Some(items) } else { None });
+        lists.flatten().filter_map(Content::declaration)
+    }
+
+    // --- [VALUES]
+
     fn write<'backend>(&'backend self, place: &Place<'backend>) -> Part {
         let place = place.within(self);
-        self.kind.tag.map_or_else(|| self.content.write(&place), |tag| self.content.write(&place.at(tag)).tagged(tag)).located(&place, self.site)
+        self.tag.map_or_else(|| self.content.write(&place), |tag| self.content.write(&place.at(tag)).tagged(tag)).located(&place, self.site)
     }
 
     fn refer<'backend>(&'backend self, place: &Place<'backend>) -> Part {
-        let app = place.above.iter().rev().find(|declaration| declaration.has_rows());
-        let address = match (self.reference(), self.owner.as_deref(), self.kind.segment, app) {
+        let app = place.above.iter().rev().find(|declaration| declaration.rows().next().is_some());
+        let address = match (self.reference(), self.owner.as_deref(), self.segment, app) {
             (Some(reference), ..) => Ok(reference),
             (None, None, None, _) => return self.write(place),
             (None, None, Some(_), Some(app)) => match app.keys(self.identity).as_slice() {
@@ -114,13 +141,14 @@ impl Declaration {
             },
             (None, Some(_), ..) | (None, None, Some(_), None) => self.requested(&self.name(), place),
         };
-        let part = place.written(address.map(Value::from));
-        if self.is_recorded() { part.located(place, self.site) } else { part }
+        place.written(address.map(Value::from))
     }
+
+    // --- [ADDRESSES]
 
     fn requested(&self, name: &str, place: &Place<'_>) -> Result<String, String> {
         let owners = self.owner.as_deref().map_or_else(|| place.owners(self.identity), |owner| vec![owner]);
-        let segment = self.kind.segment.unwrap_or_default();
+        let segment = self.segment.unwrap_or_default();
         let addresses = owners.iter().flat_map(|owner| owner.keys(self.identity).into_iter().map(|key| format!("{}/{segment}:{key}", owner.name()))).collect::<Vec<_>>();
         match (addresses.as_slice(), owners.as_slice()) {
             ([address], _) => Ok(address.clone()),
@@ -129,26 +157,24 @@ impl Declaration {
             (several, _) => Err(format!("{name}, which is {}. Take it from one app, as `api.select(&db)` does", several.join(" and "))),
         }
     }
-}
 
-impl Declaration {
-    pub(crate) fn requested_address(&self) -> io::Result<String> { self.reference().map_or_else(|| self.requested(&self.name(), &Place::default()), Ok).map_err(unresolved) }
-}
-
-impl Producer {
-    fn address(&self, field: &str, place: &Place<'_>) -> Result<String, String> {
-        match self {
-            Self::Address(address) => address.clone(),
-            Self::Declared(declaration) => declaration.address().map_or_else(|| declaration.requested(&format!("{}.{field}", declaration.name()), place), |address| Ok(address.to_owned())),
-        }
+    fn supplied(&self, field: &str, place: &Place<'_>) -> Result<String, String> {
+        self.address().filter(|_| self.tag.is_none()).map_or_else(|| self.requested(&format!("{}.{field}", self.name()), place), Ok)
     }
 }
 
-impl Content {
+impl<Mark> Body<Mark> {
     pub(crate) fn document(&self) -> io::Result<Value> { self.evaluate().map(|(content, _)| content) }
 
+    pub(crate) fn address(&self) -> String { self.0.addressed(|declaration| declaration.address().ok_or_else(|| declaration.name())).unwrap_or_else(|name| name) }
+
+    pub(crate) fn requested_address(&self) -> io::Result<String> {
+        let address = self.0.addressed(|declaration| declaration.reference().map_or_else(|| declaration.requested(&declaration.name(), &Place::default()), Ok));
+        address.map_err(|reason| io::Error::other(format!("no single address belongs to {reason}")))
+    }
+
     fn evaluate(&self) -> io::Result<(Value, Vec<Value>)> {
-        let Part { content, positions, refusals } = self.write(&Place::default());
+        let Part { content, positions, refusals } = self.0.write(&Place::default());
         if refusals.is_empty() { Ok((content, positions)) } else { Err(io::Error::other(refusals.join("\n"))) }
     }
 }
@@ -157,7 +183,7 @@ impl Termination for Backend {
     #[expect(clippy::print_stderr, reason = "The engine reads why a definition failed from standard error")]
     #[expect(clippy::disallowed_methods, reason = "The engine passes the folder for the document as the only argument")]
     fn report(self) -> ExitCode {
-        Content::declared(self).evaluate().and_then(|(content, positions)| write(env::args_os().nth(1).map(PathBuf::from), &content, &positions)).map_or_else(
+        self.0.evaluate().and_then(|(content, positions)| write(env::args_os().nth(1).map(PathBuf::from), &content, &positions)).map_or_else(
             |error| {
                 eprintln!("{error}");
                 ExitCode::FAILURE
@@ -168,11 +194,6 @@ impl Termination for Backend {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn unresolved(mut reason: String) -> io::Error {
-    reason.insert_str(0, "no single address belongs to ");
-    io::Error::other(reason)
-}
 
 fn under(keys: &[&str], advice: &str) -> String { if keys.is_empty() { "under no key".to_owned() } else { format!("as {}. {advice}", keys.join(" and ")) } }
 

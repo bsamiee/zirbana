@@ -4,34 +4,21 @@ use std::collections::BTreeSet;
 use async_trait::async_trait;
 use hex_literal::hex;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
-use reqwest::{Method, StatusCode};
-use secrecy::SecretString;
+use reqwest::Method;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::{Identity, Kind, Mutations, Observation, Owner, ProviderError, Refusal, Supplier};
+use zirbana_accounts::{Identity, Kind, Mutations, Observation, Owner, ProviderError, Refusal, Status, Supplier};
 use zirbana_filesystem::Download;
 use zirbana_machine::facts::Distribution;
 use zirbana_machine::packages::{Repository, Software};
 use zirbana_machine::{Machine, MachineError};
 
 use super::{PROVIDER, Tailnet};
-use crate::control_plane::{Client, ControlPlane};
+use crate::control_plane::{Client, ControlPlane, EnrollmentKey};
 use crate::mesh::{Detachment, Enrollment, MeshError, Prerequisite};
 use crate::peers::Peer;
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const CLIENT: Client = Client {
-    software: Software { name: "tailscale", packages: &["tailscale"], .. },
-    repository,
-    unit: "tailscaled.service",
-    resume: &["tailscale", "up"],
-    status: &["tailscale", "status", "--json", "--peers=false"],
-    state: "/var/lib/tailscale",
-    remains: &[],
-};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -68,10 +55,10 @@ struct NetworkProfile {
 
 impl Account {
     async fn partition(machine: &Machine, requests: &BTreeSet<Uuid>) -> Result<(Vec<Self>, Vec<Self>), MeshError> {
-        match CLIENT.report::<IgnoredAny>(machine).await {
+        match Tailnet::CLIENT.report::<IgnoredAny>(machine).await {
             Ok(_) => (),
             Err(MeshError::Detached { reason: Detachment::Absent, .. }) => return Ok((Vec::new(), Vec::new())),
-            Err(MeshError::Detached { .. }) => machine.root().exec(["systemctl", "start", "--", CLIENT.unit]).await.map(drop)?,
+            Err(MeshError::Detached { .. }) => machine.root().exec(["systemctl", "start", "--", Tailnet::CLIENT.unit]).await.map(drop)?,
             Err(error) => return Err(error),
         }
         let accounts = machine.decode::<Vec<Self>>("accounts of Tailscale", &local_api(machine, "GET", "").await?)?;
@@ -87,13 +74,20 @@ impl Account {
 
 #[async_trait]
 impl ControlPlane for Tailnet {
-    const CLIENT: Client = CLIENT;
+    const CLIENT: Client = Client {
+        software: Software { name: "tailscale", packages: &["tailscale"], .. },
+        repository,
+        unit: "tailscaled.service",
+        status: &["tailscale", "status", "--json", "--peers=false"],
+        state: "/var/lib/tailscale",
+        remains: &[],
+    };
     const RANGES: &'static [IpNet] = &[IpNet::V4(Ipv4Net::new_assert(Ipv4Addr::new(100, 64, 0, 0), 10)), IpNet::V6(Ipv6Net::new_assert(Ipv6Addr::new(0xFD7A, 0x115C, 0xA1E0, 0, 0, 0, 0, 0), 48))];
 
     async fn missing(&self) -> Result<BTreeSet<Prerequisite>, ProviderError> {
         let Some(_) = self.tags.first() else { return Ok(BTreeSet::from([Prerequisite::Tag])) };
         match self.policy().await {
-            Err(error) if error.status() == Some(StatusCode::FORBIDDEN) => Ok(BTreeSet::new()),
+            Err(error) if error.status() == Status::Forbidden => Ok(BTreeSet::new()),
             policy => {
                 let owned = policy?.owned_tags();
                 Ok(self.tags.difference(&owned).cloned().map(Prerequisite::TagOwner).collect())
@@ -102,7 +96,7 @@ impl ControlPlane for Tailnet {
     }
 
     async fn identify(&self, machine: &Machine) -> Result<Observation<Peer>, MeshError> {
-        let Report { backend_state } = CLIENT.report(machine).await?;
+        let Report { backend_state } = Self::CLIENT.report(machine).await?;
         let account = machine.decode::<Account>("account of Tailscale", &local_api(machine, "GET", "current").await?)?;
         if backend_state == BackendState::NeedsLogin || account.id.is_empty() {
             return Err(MeshError::detached(machine.host(), None, Detachment::Absent));
@@ -118,14 +112,10 @@ impl ControlPlane for Tailnet {
     }
 
     async fn log_in(&self, machine: &Machine, enrollment: &Enrollment<'_>) -> Result<(), MeshError> {
-        #[derive(Deserialize)]
-        struct Key {
-            key: SecretString,
-        }
         let (request, seconds, hostname) = (enrollment.request, enrollment.within.as_secs().max(1), hostname(enrollment));
         let device = json!({ "ephemeral": false, "preauthorized": true, "reusable": false, "tags": self.tags });
         let body = json!({ "description": hostname, "expirySeconds": seconds, "capabilities": { "devices": { "create": device } } });
-        let Key { key } = self.api.write(Method::POST, ["tailnet", &self.name, "keys"], &body).await?;
+        let key = self.api.write::<EnrollmentKey>(Method::POST, ["tailnet", &self.name, "keys"], &body).await?;
         let (former, _) = Account::partition(machine, &[request].into()).await?;
         for account in &former {
             self.api.delete(["device", &account.node_id]).await?;
@@ -140,7 +130,7 @@ impl ControlPlane for Tailnet {
             format!("--hostname={hostname}"),
             format!("--timeout={seconds}s"),
         ];
-        Client::log_in(machine, command, &key).await
+        Client::log_in(machine, command, key).await
     }
 
     async fn configure(&self, machine: &Machine, enrollment: &Enrollment<'_>, member: &Identity) -> Result<(), MeshError> {
@@ -156,6 +146,8 @@ impl ControlPlane for Tailnet {
         }
         Ok(())
     }
+
+    async fn take_over(&self, machine: &Machine, _: Uuid, request: Uuid) -> Result<(), MeshError> { Ok(machine.root().exec(["tailscale", "set", &format!("--nickname={request}")]).await.map(drop)?) }
 
     async fn log_out(&self, machine: &Machine, requests: &BTreeSet<Uuid>, _: bool) -> Result<bool, MeshError> {
         let (own, others) = Account::partition(machine, requests).await?;

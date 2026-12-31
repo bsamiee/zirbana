@@ -1,6 +1,5 @@
 use core::{convert::identity, mem::DropGuard, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
 
 use bollard::errors::Error;
 use bollard::models::ContainerCreateBody;
@@ -9,11 +8,10 @@ use futures::TryStreamExt;
 use futures::future::{OptionFuture, join_all};
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
-use tokio::runtime::Handle;
 
-use super::{Container, State, attachment::Attached};
-use crate::client::{Docker, ProjectClient, within};
-use crate::errors::{DockerError, NotReady};
+use super::{Container, State, attachment::Attached, supervision::Outcome, temporary::reached};
+use crate::client::{Docker, ProjectClient, hosts::SYSTEM_SOCKET, within};
+use crate::errors::DockerError;
 use crate::ownership::Project;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -21,7 +19,8 @@ use crate::ownership::Project;
 #[derive(Debug)]
 #[must_use]
 pub struct Paused {
-    halt: DropGuard<Halt, fn(Halt)>,
+    docker: Docker,
+    halt: DropGuard<Halt, Box<dyn FnOnce(Halt) + Send + Sync>>,
     missed: BTreeSet<String>,
 }
 
@@ -29,8 +28,8 @@ impl Paused {
     pub const fn missed(&self) -> &BTreeSet<String> { &self.missed }
 
     pub async fn resume(self) -> Result<BTreeSet<String>, DockerError> {
-        let Self { halt, missed } = self;
-        let ran = halt.end(&halt.docker).await?;
+        let Self { docker, halt, missed } = self;
+        let ran = halt.end(&docker).await?;
         drop(DropGuard::dismiss(halt));
         Ok(&ran | &missed)
     }
@@ -38,37 +37,28 @@ impl Paused {
 
 #[derive(Debug)]
 struct Halt {
-    docker: Docker,
-    runtime: Handle,
     containers: BTreeMap<String, Option<Timestamp>>,
     waker: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Limit {
+    Ahead,
+    Kept,
+    Broken,
+}
+
 impl Halt {
     async fn end(&self, docker: &Docker) -> Result<BTreeSet<String>, DockerError> {
-        let limited = OptionFuture::from(self.waker.as_ref().map(|waker| docker.end_waker(waker))).await.unwrap_or(Ok(false));
-        let resuming = self.containers.iter().map(async |(id, started)| match docker.container(id).await? {
+        let limit = OptionFuture::from(self.waker.as_ref().map(|waker| docker.end_waker(waker))).await.unwrap_or(Ok(Limit::Ahead));
+        let (is_woken, has_passed) = (matches!(limit, Ok(Limit::Kept)), matches!(limit, Ok(Limit::Kept | Limit::Broken)));
+        let resuming = self.containers.iter().filter(|_| !is_woken).map(async |(id, started)| match docker.container(id).await? {
             Some(current) if is_paused(&current) && current.started == *started => docker.wake(id).await.map(|was_paused| (!was_paused).then(|| id.clone())),
             Some(_) | None => Ok(Some(id.clone())),
         });
         let (ran, failures): (Vec<_>, Vec<_>) = join_all(resuming).await.into_iter().partition_result();
-        let has_passed = limited.as_ref().is_ok_and(|has_passed| *has_passed);
-        DockerError::all(limited.err().into_iter().chain(failures))?;
+        DockerError::all(limit.err().into_iter().chain(failures))?;
         Ok(if has_passed { self.containers.keys().cloned().collect() } else { ran.into_iter().flatten().collect() })
-    }
-
-    fn release(self) {
-        let (docker, runtime) = (self.docker.clone(), self.runtime.clone());
-        docker.release_later(&runtime, async move |docker: Docker| {
-            let resumed = self.end(&docker).await;
-            resumed.map_or_else(
-                |failure| {
-                    let containers = self.containers.keys().join(" ");
-                    tracing::warn!(error = %Report::new(failure), containers, "containers can stay paused until `docker unpause` wakes them");
-                },
-                drop,
-            );
-        });
     }
 }
 
@@ -91,8 +81,9 @@ impl ProjectClient {
             });
             let (found, refused): (Vec<_>, Vec<_>) = join_all(pausing).await.into_iter().filter_map(Result::transpose).partition_result();
             let (containers, missed) = found.into_iter().partition_map(identity);
-            let halt = Halt { docker: docker.docker.unfenced(), runtime: Handle::current(), containers, waker };
-            let paused = Paused { halt: DropGuard::new(halt, Halt::release), missed };
+            let left = "containers can stay paused until `docker unpause` wakes them";
+            let halt = docker.guard(Halt { containers, waker }, left, async move |docker: Docker, halt: Halt| halt.end(&docker).await.map(drop));
+            let paused = Paused { docker: docker.docker.unfenced(), halt, missed };
             match DockerError::all(refused) {
                 Ok(()) => Ok(paused),
                 Err(refused) => Err(refused.beside(paused.resume().await.err())),
@@ -102,24 +93,25 @@ impl ProjectClient {
     }
 
     async fn wake_after(&self, containers: &BTreeSet<String>, limit: Duration) -> Result<String, DockerError> {
-        const WAKE: &str = r#"engine_request() { curl --silent --fail --output /dev/null --unix-socket /var/run/docker.sock "$@"; }
+        const WAKE: &str = r#"engine_request() { curl --silent --fail --output /dev/null --unix-socket "$socket" "$@"; }
+wake() {
+    engine_request --request POST "http://engine/containers/$1/unpause" ||
+        curl --silent --unix-socket "$socket" "http://engine/containers/$1/json" | grep -E '"Paused":false|"No such container' >/dev/null
+}
+socket=$1 limit=$2
+shift 2
 engine_request http://engine/_ping
 echo $?
-sleep "$1"
-shift
-for container do engine_request --request POST "http://engine/containers/$container/unpause" & done
-wait"#;
+sleep "$limit"
+for container do wake "$container" & requests="$requests $!"; done
+for request in $requests; do wait "$request" || failed=1; done
+exit "${failed:-0}""#;
         let seconds = format!("{:.3}", limit.as_secs_f64());
-        let words = ["sh", "-c", WAKE, "sh", &seconds].into_iter().chain(containers.iter().map(String::as_str)).map(str::to_owned);
+        let words = ["sh", "-c", WAKE, "sh", SYSTEM_SOCKET, &seconds].into_iter().chain(containers.iter().map(String::as_str)).map(str::to_owned);
         let program = ContainerCreateBody { entrypoint: Some(words.collect()), labels: Some(Project::helper(self.project.namespace.clone()).labels()), ..ContainerCreateBody::default() };
         let answered = async |Attached { id, mut output, .. }: Attached| {
             let printed = within(self.response_limit(), &id, output.try_next()).await?.map(|frame| String::from_utf8_lossy(frame.as_ref()).trim().to_owned());
-            let reason = match printed.as_deref().map(str::parse::<u32>) {
-                Some(Ok(0)) => return Ok(()),
-                Some(Ok(status)) => NotReady::Failed { command: "curl".to_owned(), status, output: None },
-                Some(Err(_)) | None => NotReady::Exited { exit: None, output: printed },
-            };
-            Err(DockerError::NotReady { name: id, reason })
+            reached(&id, printed.as_deref())
         };
         self.start_with_engine(CreateContainerOptions::default(), program, answered).await.map(|(id, ())| id)
     }
@@ -128,9 +120,14 @@ wait"#;
 impl Docker {
     async fn can_run(&self, id: &str) -> Result<bool, DockerError> { Ok(self.container(id).await?.as_ref().is_some_and(Container::is_active)) }
 
-    async fn end_waker(&self, waker: &str) -> Result<bool, DockerError> {
+    async fn end_waker(&self, waker: &str) -> Result<Limit, DockerError> {
         let is_waiting = self.container(waker).await?.as_ref().is_some_and(Container::is_running);
-        self.remove_by_force(waker).await.map(|()| !is_waiting)
+        self.remove(waker).await?;
+        Ok(match self.vanished(waker).await? {
+            Outcome::Exited { exit, .. } if exit.is_success() => Limit::Kept,
+            _ if is_waiting => Limit::Ahead,
+            _ => Limit::Broken,
+        })
     }
 
     pub async fn resume(&self, containers: &BTreeSet<String>) -> Result<(), DockerError> {

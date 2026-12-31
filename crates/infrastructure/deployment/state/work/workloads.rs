@@ -4,13 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana::app::process::Lifecycle;
 use zirbana::app::source::ImageDigest;
 use zirbana::container;
 use zirbana::quantities::Duration;
 use zirbana::reference::{Address, ComputeTarget, Id, Kind, RecordedAddress, RecordedName};
 use zirbana_placement::{candidates::Assignment, resources};
 use zirbana_provisioning::record::Request;
+use zirbana_service_manager::runs::Exit;
 use zirbana_state::exchange::Receipt;
 use zirbana_state::records::Fingerprint;
 
@@ -87,30 +87,28 @@ impl Exclusive {
     }
 }
 
-#[stored]
-pub enum ProcessOutputs {
-    Copies(Containers),
-    Task(TaskRun),
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Rewrite, derive_more::Deref, derive_more::From)]
 #[serde(transparent)]
 pub struct Containers(pub BTreeMap<ComputeTarget, BTreeMap<String, String>>);
 
-#[stored]
+#[stored(strum::EnumTryAs)]
 pub enum Attempt {
-    Due(Address),
+    Due(Purpose),
     Started(TaskRun),
-    Retired(Purpose),
 }
 
 impl Attempt {
+    pub(crate) const fn purpose(&self) -> &Purpose {
+        match self {
+            Self::Due(purpose) | Self::Started(TaskRun { purpose, .. }) => purpose,
+        }
+    }
+
     pub(super) const fn stage(&self) -> &'static str {
         match self {
             Self::Due(_) => "due",
             Self::Started(TaskRun { exit: None, .. }) => "started",
             Self::Started(TaskRun { exit: Some(_), .. }) => "ended",
-            Self::Retired(_) => "retired",
         }
     }
 
@@ -131,17 +129,13 @@ pub struct TaskRun {
     pub exit: Option<Exit>,
 }
 
-#[stored(schemars::JsonSchema)]
-pub struct Exit {
-    pub status: u32,
-    pub cause: Option<String>,
-}
-
-#[stored(schemars::JsonSchema)]
+#[stored(schemars::JsonSchema, strum::EnumTryAs)]
 pub enum Purpose {
     Release { contents: Fingerprint, data: Fingerprint },
     Seed(Address),
 }
+
+zirbana::Rewrite! { Infrastructure: Exit }
 
 // --- [CONTAINERS]
 
@@ -149,7 +143,7 @@ pub enum Purpose {
 pub struct Container {
     pub on: Assignment,
     #[serde(flatten)]
-    pub declared: container::Container<Lifecycle<NonZero<u16>>, (), Option<ImageDigest>>,
+    pub declared: container::Container<(), Option<ImageDigest>>,
     pub journal: bool = false,
     pub routed: bool = false,
     pub program: Program,

@@ -7,7 +7,7 @@ use schemars::{generate::SchemaSettings, transform::RecursiveTransform};
 use semver::VersionReq;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
-use crate::app::App;
+use crate::app::{App, process::Process};
 use crate::builds::Builds;
 use crate::declaration::Lookup;
 use crate::decoding::read;
@@ -17,10 +17,10 @@ use crate::errors::InvalidValue;
 use crate::hosting::HostedService;
 use crate::reference::ProcessReference;
 use crate::registry::{Connection, ImageRepository, RegistryHost};
-use crate::schema::{Annotation, builder, omit_null, record};
+use crate::schema::{Annotation, builder, exemplify_described, omit_null, record};
 use crate::secrets::Sources;
 use crate::telemetry::Telemetry;
-use crate::{local::Local, names::Name, network::Mesh, provider::Store, quantities::Duration};
+use crate::{local::Configuration, local::Local, names::Name, network::Mesh, provider::Store, quantities::Duration};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -74,8 +74,9 @@ pub struct Document {
     pub registries: BTreeMap<RegistryHost, Connection> = BTreeMap::new(),
     #[schemars(description = "Default hosted services by resource category. Named environments can override individual categories.")]
     pub hosted: Vec<HostedService> = Vec::new(),
-    #[schemars(description = "Configuration for running the backend on the development computer.")]
-    pub local: Local = Local { .. },
+    #[schemars(description = "Configuration for running the backend on the development computer.", with = "Configuration")]
+    #[serde(default)]
+    pub local: Local,
     #[schemars(description = "Apps defined in this backend. Named environments run every app by default.")]
     pub apps: Vec<App> = Vec::new(),
     #[schemars(description = "Named deployment environments, such as staging and production.")]
@@ -89,7 +90,7 @@ pub struct Document {
 }
 
 impl Document {
-    pub const fn new(backend: Name) -> Self { Self { schema: Version(Cow::Borrowed(Version::VERSION)), backend, .. } }
+    pub fn new(backend: Name) -> Self { Self { schema: Version(Cow::Borrowed(Version::VERSION)), backend, local: Local::default(), .. } }
 
     pub fn built_apps<'document>(&'document self, app: &'document App) -> Vec<&'document App> { self.with_contexts(Vec::new(), app) }
 
@@ -101,6 +102,8 @@ impl Document {
         used.fold([built, vec![app]].concat(), |built, used| self.with_contexts(built, used))
     }
 
+    pub fn process(&self, reference: &ProcessReference) -> Option<&Process> { self.apps.find(&reference.app)?.process(&reference.process) }
+
     pub fn callers(&self, process: &ProcessReference) -> impl Iterator<Item = &App> { self.apps.iter().filter(move |app| app.calls(process)) }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, serde_path_to_error::Error<serde_json::Error>> { read(bytes) }
@@ -109,6 +112,6 @@ impl Document {
 
     pub fn schema() -> schemars::Schema {
         let settings = SchemaSettings::draft2020_12().with(|settings| settings.untagged_enum_variant_titles = true);
-        settings.with_transform(RecursiveTransform(omit_null)).into_generator().into_root_schema_for::<Self>()
+        settings.with_transform(RecursiveTransform(omit_null)).with_transform(RecursiveTransform(exemplify_described)).into_generator().into_root_schema_for::<Self>()
     }
 }

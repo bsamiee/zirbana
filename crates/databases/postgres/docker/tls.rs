@@ -4,11 +4,10 @@ use std::collections::BTreeSet;
 use ipnet::{IpNet, Ipv4Net};
 use itertools::{Either, Itertools};
 use secrecy::{ExposeSecret, SecretString};
-use zirbana_docker::containers::Signal;
-use zirbana_docker::containers::files::{FileUpdate, Upload, UploadChange};
+use zirbana_docker::containers::files::{Upload, UploadChange};
 
-use super::{Container, containers::upload};
-use crate::{configuration, errors::PostgresError};
+use super::containers::upload;
+use crate::configuration;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -47,8 +46,6 @@ impl ServerTls {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [FILES]
-
 pub(super) fn server(tls: Option<&ServerTls>, data_directory: &str) -> [Upload; 3] {
     let inherited = format!("include {data_directory}/pg_hba.conf\n");
     let (settings, certificate, rules) = match tls {
@@ -75,15 +72,3 @@ pub(super) fn pooler(tls: Option<&ServerTls>, own: impl IntoIterator<Item: Displ
 }
 
 pub(super) fn own_networks(pooler: &zirbana_docker::containers::Container) -> impl Iterator<Item = IpNet> { iter::once(Ipv4Net::from(Ipv4Addr::LOCALHOST).into()).chain(pooler.subnets()) }
-
-// --- [ADMISSION]
-
-impl Container<'_> {
-    pub(super) async fn admit(&self, tls: &ServerTls) -> Result<(), PostgresError> {
-        let unit = self.pooler_name();
-        let Some(pooler) = self.docker.container(&unit).await?.filter(zirbana_docker::containers::Container::is_running) else { return Ok(()) };
-        let [.., rules] = self::pooler(Some(tls), own_networks(&pooler));
-        self.docker.update_files(&unit, &FileUpdate { uploads: vec![rules], .. }).await?;
-        Ok(self.docker.signal(&unit, Signal::Hup).await?)
-    }
-}

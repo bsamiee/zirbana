@@ -1,15 +1,18 @@
 use core::mem::{Discriminant, discriminant};
-use core::num::NonZero;
+use core::{net::Ipv4Addr, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use ipnet::IpNet;
 use rstest::rstest;
 use serde_json::json;
 use tokio::runtime::Builder;
-use zirbana_accounts::{ProviderError, Refusal, aws, aws_sdk::AccessKey};
+use zirbana_accounts::{Condition, Observation, ProviderError, Refusal, Resource, aws, aws_sdk::AccessKey};
 use zirbana_accounts_tests::{Objects, Outcome, Shelf, accounts, online};
 use zirbana_virtual_networks::networks::Networks;
-use zirbana_virtual_networks::resources::{IngressRule, Ipv6Access, Protocol};
+use zirbana_virtual_networks::resources::{
+    IngressRule, Integrity, Ipv6Access, NatGateway, NatGatewayCapabilities, NatGatewayRequest, Network, NetworkCapabilities, NetworkRanges, Placement, Protocol, TimeoutSeconds,
+};
 use zirbana_virtual_networks::topology::{NatSpec, NetworkSpec, Observed, SubnetSpec, Topology};
 
 use super::fixtures::{azure, digitalocean, google, spec, topology, with_subnet};
@@ -45,6 +48,7 @@ fn refused(declared: Result<Topology, ProviderError>) -> Outcome<(String, Discri
 #[case::an_ipv6_range_nobody_assigns(digitalocean, || Ok(NetworkSpec { ipv6: true, ..spec("10.20.0.0/16", &[])? }), "network of shop", Refusal::Unsupported)]
 #[case::internal_ipv6_in_a_network_without_it(google, || shop(SubnetSpec { ipv6: Some(Ipv6Access::Internal), ..SubnetSpec::default() }), "subnet 10.20.1.0/24 of shop", Refusal::Invalid)]
 #[case::a_subnet_too_small_for_its_supplier(azure, || spec("10.20.0.0/16", &["10.20.1.0/30"]), "10.20.1.0/30", Refusal::Unsupported)]
+#[case::a_small_subnet_beside_the_first(digitalocean, || spec("10.20.0.0/16", &["10.20.1.0/24", "10.20.2.0/25"]), "the network", Refusal::Unsupported)]
 #[case::a_rule_its_supplier_does_not_filter(
     azure,
     || Ok(NetworkSpec { ingress: Some(BTreeSet::from([IngressRule { protocol: Protocol::Icmp, source: "::/0".parse()? }])), ..spec("10.20.0.0/16", &[])? }),
@@ -120,7 +124,7 @@ fn networks_that_cannot_stand_together_are_refused_without_a_request(
 fn a_new_nat_gateway_needs_a_zone_that_makes_one(#[case] own: &str, #[case] beside: Option<&str>, #[case] is_made: bool) -> Outcome {
     let zones = |objects: &mut Objects| {
         for (zone, state) in [("us-west-2a", "available"), ("us-west-2b", "available"), ("us-west-2d", "constrained")] {
-            objects.stock("AvailabilityZones", &format!("AvailabilityZones/{zone}"), &json!({ "zoneName": zone, "zoneState": state }));
+            objects.stock(&format!("AvailabilityZones/{zone}"), &json!({ "zoneName": zone, "zoneState": state }));
         }
     };
     online(Shelf::aws(zones), async |internet| {
@@ -134,4 +138,31 @@ fn a_new_nat_gateway_needs_a_zone_that_makes_one(#[case] own: &str, #[case] besi
         assert!(refused.is_none_or(|reason| reason.contains("us-west-2d (zones that have one: us-west-2a, us-west-2b)")), "the plan names the zones to choose from");
         Ok(())
     })
+}
+
+#[rstest]
+#[case::one_of_two(NetworkRanges::Declared, &["10.20.0.0/16"], false)]
+#[case::one_that_nobody_declares(NetworkRanges::Declared, &["10.40.0.0/16"], true)]
+#[case::an_ipv6_range_that_nobody_declares(NetworkRanges::Declared, &["10.20.0.0/16", "10.30.0.0/16", "2001:db8::/56"], true)]
+#[case::none_where_it_needs_one(NetworkRanges::Single, &[], false)]
+fn a_network_takes_the_ranges_it_lacks_and_loses_none(#[case] ranges: NetworkRanges, #[case] held: &[&str], #[case] is_refused: bool) -> Outcome {
+    let parsed = |ranges: &[&str]| ranges.iter().map(|range| range.parse()).collect::<Result<BTreeSet<IpNet>, _>>();
+    let declared = NetworkSpec { prefixes: parsed(&["10.20.0.0/16", "10.30.0.0/16"])?, ..spec("10.20.0.0/16", &[])? };
+    let found = Observation::new("shop", "shop", None, Condition::Ready, Network { prefixes: parsed(held)?, ..Network::default() });
+    let comparison = Network::compare(&found, &&declared, NetworkCapabilities { ranges, ..NetworkCapabilities::default() });
+    assert_eq!((comparison.differences.iter().map(|difference| &*difference.field).collect::<Vec<_>>(), comparison.refusal.is_some()), (vec!["prefixes"], is_refused));
+    Ok(())
+}
+
+#[rstest]
+#[case::in_no_subnet(Integrity::Intact, None, Some("b"), "uplink", true)]
+#[case::in_one_nobody_declares(Integrity::Intact, Some("a"), None, "uplink", true)]
+#[case::and_leaves_its_address_to_the_next_one(Integrity::Stale, Some("a"), Some("b"), "integrity", false)]
+fn a_nat_gateway_stands(#[case] integrity: Integrity, #[case] held: Option<&str>, #[case] uplink: Option<&str>, #[case] difference: &str, #[case] is_refused: bool) {
+    let placement = Placement { network: "shop".to_owned(), subnet: None, default_gateway: false };
+    let addresses = BTreeSet::from([Ipv4Addr::new(203, 0, 113, 9)]);
+    let gateway = NatGateway { integrity, size: None, placements: BTreeSet::from([placement]), uplink: held.map(str::to_owned), addresses, timeouts: TimeoutSeconds::default() };
+    let found = Observation::new("out", "out", None, (integrity == Integrity::Intact).into(), gateway);
+    let comparison = NatGateway::compare(&found, &NatGatewayRequest { network: "shop", subnet: "private", uplink, .. }, NatGatewayCapabilities::default());
+    assert_eq!((comparison.differences.iter().map(|difference| &*difference.field).collect::<Vec<_>>(), comparison.refusal.is_some()), (vec![difference], is_refused));
 }

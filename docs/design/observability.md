@@ -90,7 +90,7 @@ Receiver acknowledgments follow a batch's SQLite commit. The receiver allows eig
 
 `telemetry releases production` imports release operations from deployment state. The release ID becomes the trace ID and `deployment.id`. A finished release has `deployment.status`. A request contributes a log and, once finished, a span under the release that made it. The import skips requests outside releases.
 
-Most addresses retain only their latest request in deployment state. Import after each deployment to preserve request history before later changes replace it. Later imports add newly observed records. Use the release ID for telemetry queries. To [follow or resume an interrupted deployment](releases.md#03-interruption), keep the run ID from the progress events.
+Most addresses retain only their latest request in deployment state. Import after each deployment to preserve request history before later changes replace it. Later imports add newly observed records. With `--otlp`, a destination added later also gets the records that the history kept of each release still in deployment state. Use the release ID for telemetry queries. To [follow or resume an interrupted deployment](releases.md#03-interruption), keep the run ID from the progress events.
 
 ### [02.2]-[SESSIONS]
 
@@ -171,7 +171,7 @@ Tasks of an environment omit machine and release, and local processes omit the m
 
 `telemetry serve --otlp shop/production` forwards incoming batches to the collector in its own `OTEL_EXPORTER_OTLP_*` settings. Choose a collector outside this listener. Every five seconds it retries pending work in the same file for that destination name, including exports from commands. Changing the URL under the same name sends outstanding batches to the new URL.
 
-Temporary failures leave batches for the next export to that name, oldest first per signal. A permanent refusal ends retries. A lost response can repeat a batch. The shared receiver recognizes a repeated batch while it retains the same identity and payload. A shared store has the name `shop/production/<machine>` there. Use `telemetry retention --abandon shop/production` to stop retrying a removed destination in this file.
+Temporary failures leave batches for the next export to that name, oldest first per signal. A permanent refusal ends retries. A lost response can repeat a batch. The shared receiver recognizes it by its content while it retains the batch. A shared store has the name `shop/production/<machine>` there. Use `telemetry retention --abandon shop/production` to stop retrying a removed destination in this file.
 
 ```sh
 zirbana telemetry query exports --shared production --signal logs
@@ -214,7 +214,7 @@ collection(observationStore(east, '10.20.0.4:4318', 'http://10.20.0.4:4318'), ob
 - If the port of a store is taken, it tries again every five seconds. Its machine collects, evaluates and delivers alerts meanwhile
 - What the first store took and had not passed on to `telemetry` when it was lost stays on its disk until it is back. The other stores have it
 
-Collectors read project container output and supervised service logs from the system journal. Lines of JSON keep the severity, trace and exception they state. A line of a daemon that states no severity takes the priority of its journal entry. Collectors start at the log retention horizon, commit the cursor with the records and resume after it on restart. Where the journal has dropped entries before their collection, a `collection.failed` log marks the gap. An entry too large for the history leaves such a log in its place, and collection goes on behind it.
+Collectors read project container output and supervised service logs from the system journal. Lines of JSON keep the severity, trace and exception they state. A line of a daemon that states no severity takes the priority of its journal entry. Collectors start at the log retention horizon, commit the cursor with the records and resume after it on restart. Where the journal has dropped entries before their collection, a `collection.failed` log marks the gap. An entry too large for the history leaves an error of its program in its place, and collection goes on behind it.
 
 Set `collection.keep` per signal on each machine, including the shared receiver. `size` limits compressed payload bytes, including pending batches. SQLite indexes and other overhead take additional space. Stores refuse individual batches larger than the limit. After removing expired batches, each store enforces `size` by dropping batches in order of receipt. Lower batch sequences expire first on a tie.
 
@@ -222,13 +222,13 @@ Set `collection.keep` per signal on each machine, including the shared receiver.
 
 Each store has an ID and names it in every answer. A collector that meets a store for the first time sends new batches first, then its retained history from the newest batch backwards. This covers a new shared receiver, a store that moves to another host, and a machine that was replaced under its name and answers with an empty store. Changing only the URL on the same host leaves completed deliveries alone.
 
-For batches with the same signal and ID, the receiver compares receipt times at the source. Copies with an earlier source time cannot replace a correction, even when both times are ahead of the receiver's clock. Live batches age from first receipt at the receiver. Historical copies skip onward export and age from the earlier of the sending store's receipt and arrival at the new receiver. Repeating the same payload leaves its retention deadline unchanged.
+For batches with the same signal and ID, the receiver compares receipt times at the source. Copies with an earlier source time cannot replace a correction, even when both times are ahead of the receiver's clock. Live batches age from first receipt at the receiver. Historical copies skip onward export and age from the earlier of the sending store's receipt and arrival at the new receiver. A live batch that arrives again is kept once, from its last arrival.
 
 Keep the former receiver running as a collector so it can send its history and pending batches to the new receiver. With `telemetry` configured, the new receiver can finish an export the former receiver still owes, even when the new host already holds the batch. Each collector keeps receipts for completed external exports while it retains the batch. When the former receiver was lost, the new one gets what each collector retained. Signals that apps sent to the lost receiver alone are lost with it.
 
 On the former host, use `telemetry query exports --history <path>` with the project's `observations.sqlite3` to see batches still waiting there. The new receiver has everything once no sender has any pending. Its `--shared` report covers its own queues.
 
-Shared stores that left the declaration still get what waits for them, until they have all or the batches expire. Removing `telemetry` abandons outstanding exports to it. To stop all collection and monitoring, remove the declarations that enable them and apply the whole environment. The SQLite files remain on each machine.
+What waits for a shared store that left the declaration goes to the first one declared in its place, which passes it on. While none is declared, it goes to the external receiver, or to the former store where there is neither. Removing `telemetry` abandons outstanding exports to it. Machines learn a new declaration one after another. A batch that reaches a new shared store before that store knows of its role stays there and does not reach the external receiver. To stop all collection and monitoring, remove the declarations that enable them and apply the whole environment. The SQLite files remain on each machine.
 
 ## [04]-[PROBES_AND_ALERTS]
 
@@ -241,7 +241,7 @@ zirbana telemetry slo pages --namespace shop --environment production --name sto
     --target 0.999 --window 30d --alert page=0.02:5m:1h --webhook https://alerts.example.com/zirbana
 ```
 
-`telemetry probe` runs once. With `--watch` it repeats at `--every`, one minute by default. The timeout defaults to that interval. HTTP and HTTPS issue a GET without following redirects and expect 200 through 226. Use `--expect-from` and `--expect-to` to change that range. `tcp://` opens a connection to a specified port. `tls://` also verifies the handshake and records certificate expiry when available.
+`telemetry probe` runs once. With `--watch` it repeats at `--every`, one minute by default. The timeout defaults to that interval. HTTP and HTTPS issue a GET without following redirects and expect 200 through 226. Use `--expect-from` and `--expect-to` to change that range. `tcp://` opens a connection to a specified port. `tls://` also verifies the handshake and records certificate expiry when available. `grpc://` and `grpcs://` ask the gRPC health protocol about the service in the path, or about the whole server without one.
 
 `telemetry slo` uses seven days unless `--window` sets another duration. Any failure in an interval counts once against availability. An interval without a probe is unobserved. The result stays undetermined while those intervals could change it. Here `page` fires when one hour spends more than 2% of the 30-day error budget and the last five minutes exceed the equivalent rate. A single failed minute in the last five meets both conditions.
 
@@ -290,14 +290,16 @@ export const production = environment(
 ```
 
 With shared stores, the first of them that answers evaluates the combined history, probes and delivers alerts. The others follow what it knows and take over within seconds of its loss, with open alerts, silences, acknowledgements and the budgets of objectives:
+- Stores that start or restart together find each other first, as one is lost only after ten seconds without an answer
 - Stores that cannot reach each other all evaluate, as a repeated alert is better than a missing one
-- Once such stores meet again, the older alert is told and the younger one stays quiet
+- Once such stores meet again, the older alert is told and the younger one stays quiet, unless its receiver accepted that one before
 - Alerts that wait for their receiver when a store is lost go out from the next one, and arrive twice if they were sent in its last seconds
 - After an outage or a split of the network, stores first take in what the others hold, for a minute at most, then take their turn
 - Alerts that a store hears of from another one wait there for a minute per place in the order, so that the one that found them can tell first
+- That minute counts from the end of a silence, the next attempt or the time a receiver asked for
 - Without a shared store, each machine evaluates its own history, and the first one in name order hears the controllers
 
-Public routes are probed from `monitoring.probeFrom`, else by the first store in service that is no entrance. If all stores are entrances, the first other machine in name order probes. Once a chosen machine is silent, the stores probe in its place. Wildcard hostnames are left out, as they name no host to connect to. Probes accept HTTP 200 through 451, so a 404 can show reachability. A process with [`api: grpc(...)`](definition.md#062-described_processes) whose route has no path is asked through the gRPC health protocol, as for its readiness. Machines without a store only probe. The store that evaluates gets their results through its history and tells of them, so it can also end the alert of a machine that is lost.
+Public routes are probed from `monitoring.probeFrom`, else by the first store in service that is no entrance. If all stores are entrances, the first other machine in name order probes. Once the latest sample of a chosen machine is too old for the default metric rules below, the stores probe in its place. A store that has just started waits as long to hear of that machine. Wildcard hostnames are left out, as they name no host to connect to. Probes accept HTTP 200 through 451, so a 404 can show reachability. A process with [`api: grpc(...)`](definition.md#062-described_processes) whose route has no path is asked through the gRPC health protocol, as for its readiness. Machines without a store only probe. The store that evaluates gets their results through its history and tells of them, so it can also end the alert of a machine that is lost.
 
 Count probes or requests in an `objective`:
 - `probe(url, every)` uses the stricter probe defaults above. Its burn-rate rules are evaluated after each check, on `on` or where routes are probed
@@ -306,7 +308,7 @@ Count probes or requests in an `objective`:
 
 Requests are counted per collection period, and each period becomes one record of the monitor. A window of 30 days so needs no telemetry of 30 days. The newest whole period stays out until the next one, as readings of other entrances can still arrive. A period nobody read counts as an average one of unknown outcome, one without requests not at all. Without a shared store, each entrance judges the requests it served itself.
 
-Default metric rules accept samples up to 3 collection periods old. Disable a default with `monitoring.disabled` or replace it with an `alert` of the same name.
+Default metric rules accept samples up to 3 collection periods old, or with a period below 20 seconds, up to 2 periods and 20 seconds. In that time a machine can deliver a sample to a store although one request failed. Disable a default with `monitoring.disabled` or replace it with an `alert` of the same name.
 
 | [INDEX] | [RULE]                 | [CONDITION]                                                                                               |
 | :-----: | :--------------------- | :-------------------------------------------------------------------------------------------------------- |
@@ -320,7 +322,7 @@ Default metric rules accept samples up to 3 collection periods old. Disable a de
 |  [08]   | `collection-late`      | Same silence, while a controller still reaches the machine over SSH                                       |
 |  [09]   | `recovery-point-late`  | Changes past [`recoveryPointObjective`](backup-and-movement.md#021-continuous_archives) are in no archive |
 
-Machines and scrape targets are unread unless their latest `collection.success` within 3 collection periods is a success. Alerts about an unread one turn undetermined unless they fire. Alerts about the others can recover meanwhile. `absent` rules open nothing for an unread machine, as `machine-silent` reports it.
+Machines and scrape targets are unread unless their latest `collection.success` within this time is a success. Alerts about an unread one turn undetermined unless they fire. Alerts about the others can recover meanwhile. `absent` rules open nothing for an unread machine, as `machine-silent` reports it.
 
 `machine-silent` and `collection-late` need a shared store, as each monitor otherwise reads its own machine alone. The five periods begin anew when a monitor starts.
 
@@ -335,9 +337,9 @@ Whichever monitor evaluates also pings. It first needs a fresh `monitoring.succe
 Pings continue while alerts fire. They stop once an alert has waited for longer than `every` and no receiver accepted it, as when a key was revoked, since no alert could report that. Acknowledged alerts do not count, and silenced ones begin to wait when the silence ends. `alert list` shows why the receivers refused.
 
 - `evaluation` and `routes` must be reported within 2 collection periods
-- Each `objective:<name>` must be reported within twice its interval plus its timeout
+- Each `objectives/<name>` must be reported within twice its interval plus its timeout
 - Once a leader of the current enrollment is known, `controller:<session>` must be reported by the leader within one lease period
-- Probes of a machine without a store get 4 collection periods at least, as the stores take over after 3
+- What a machine without a store or a single other store probes gets one collection period more than the age up to which samples count, at least
 - Objectives with `on` are not needed once that machine is reported as silent
 
 Monitors learn who leads from each report of the leader, from the installation of the first controller before it starts, and from each `apply`. An installation goes on when a monitor does not answer, as the leader tells it later. When a first installation fails or is interrupted, pings can wait for a leader that never came. Repeat the command, or run `controller remove` for that machine.
@@ -366,7 +368,7 @@ Partial reports can open drift alerts for known differences and still allow repa
 
 Controllers track each source from the first scheduled start at or after enrollment. Once a run's `within` expires, a missing scheduled copy can trigger `backup-late` even when the next run already produced a fresh copy. The alert names the missed start. A later complete review with a newer copy clears it. On-demand copies do not count.
 
-If the listing is incomplete, the controller waits for a complete reading before judging the affected source. The controller skips intervals that pruning could have emptied. Changing the schedule starts a new review period. Deployment state carries the last reviewed interval and any missed run awaiting a reply from the monitor.
+If the listing is incomplete, the controller waits for a complete reading before judging the affected source. The controller skips intervals that pruning could have emptied. Changing the schedule starts a new review period. Deployment state carries the last review that a monitor accepted, so a missed run is reported again until one has it.
 
 Set `monitoring.rehearsals` to restore the newest available archive into a disposable instance on the first machine that evaluates alerts, or on `rehearsals.on`. With [`continuous`](backup-and-movement.md#021-continuous_archives), each PostgreSQL server is also replayed to its newest instant, and `rehearsal-late` names the server where that no longer works. A long rehearsal holds up no review of backups. The attempt interval `every` also sets the default time limit `within`. Deployment state records the archive, attempt and last successful restore separately, with the time that restore took. `freshFor` measures age since the last success or, before the first success, since enrollment. A failed attempt leaves that timestamp intact.
 
@@ -387,19 +389,19 @@ Declare an `alertReceiver` with a stable name and transport. Its `minimum` defau
 
 Occurrences span one firing interval for a rule and subject. A newly eligible receiver can receive the firing notification on the next live evaluation if the alert still fires. Recovery follows the original receiver and endpoint. Removing a receiver or changing its endpoint can leave deliveries pending for the original destination.
 
-PagerDuty uses the occurrence ID as its deduplication key for trigger and resolve events. When a trigger exceeds 512,000 bytes, the sender omits `custom_details` before sending it. The monitor retains the evidence.
+PagerDuty uses the occurrence ID as its deduplication key for trigger and resolve events. When a trigger exceeds 512,000 bytes, `custom_details` has the beginning of the alert as text, in `excerpt`. The monitor retains the evidence.
 
-Temporary failures retry with the same delivery ID, after a second at first and after five minutes at most. If a receiver sends `Retry-After`, no alert goes to it before that time. A lost response can cause duplicates.
+Temporary failures retry with the same delivery ID, after a second at first and after five minutes at most. If a receiver sends `Retry-After`, no store sends it an alert before that time. A lost response can cause duplicates.
 
-HTTP 4xx responses other than 408, 409, 425 and 429, and permanent SMTP failures, are refusals. The monitor offers a refused notification again every 15 minutes while the alert fires, and after the alert ended if no receiver accepted it. An alert therefore arrives once the receiver works again.
+Redirects, HTTP 4xx responses other than 408, 409, 425 and 429, and permanent SMTP failures are refusals. The monitor offers a refused notification again every 15 minutes while the alert fires, and after the alert ended if no receiver accepted it. An alert therefore arrives once the receiver works again.
 
-Slack notifications split into parts of up to 4,000 characters. The monitor waits a second after each message, as Slack takes no more. Each part includes the occurrence ID. Before sending a part, the monitor records its number and how many earlier parts Slack confirmed. After restart it skips those confirmed parts. Delivery requires confirmation of every part.
+Slack gets each notification as one message of up to 150,000 characters. For longer evidence, its last line says how much more the monitor has. The monitor waits a second after each message, as Slack takes no more.
 
-After a lost reply or interruption, `zirbana alert list production` identifies the unconfirmed part, which a retry sends again. Slack may then show it twice. Other receivers take one part with a key by which they can recognize the repeat. Part numbers start at 1. In `--json` output, `"completedParts": 2` and `"inDoubt": true` mean Slack confirmed parts 1 and 2 and may have posted part 3. Confirmation clears the doubt. Refusal on retry leaves the earlier outcome unknown.
+After a lost reply or interruption, a retry sends the notification again. Webhooks, PagerDuty and mail get a key by which they can recognize the repeat, and Slack may show it twice. `zirbana alert list production` says of such a delivery that it may have arrived. In `--json` output, `"inDoubt": true` means the same. Confirmation clears the doubt. Refusal on retry leaves the earlier outcome unknown.
 
-When an alert ends, the monitor sends recovery if Slack confirmed any part of the firing notification or may have posted one. For example, if Slack never replied to part 1 and refused the retry, the monitor still sends recovery.
+When an alert ends, the monitor sends recovery to each receiver that took the firing notification or may have. For example, if Slack never replied to the first attempt and refused the retry, the monitor still sends recovery.
 
-After sending an unconfirmed part to Slack again, the deployed monitor logs a warning with the receiver, delivery ID, occurrence ID and part number. For a manual evaluation, use `telemetry alert production --progress text` to see the warning on standard error.
+After sending a notification to Slack again, the deployed monitor logs a warning with the receiver, delivery ID and occurrence ID. For a manual evaluation, use `telemetry alert production --progress text` to see the warning on standard error.
 
 ### [04.7]-[INCIDENTS]
 
@@ -413,7 +415,7 @@ These commands reach deployed monitors over SSH. Each machine keeps probe result
 
 `alert list` shows active silences, up to 100 occurrences per machine by default and the evidence for each occurrence. Drift alerts show recorded, observed and declared values. Omit `--active` to include alerts that recovered after repair. Use `--since` and `--limit` to narrow the list. Use `--machine` to read one host, including a former monitor still in the environment. A partial response names unread machines.
 
-For each receiver, the report lists firing and recovery deliveries separately as accepted, pending, sending, refused or suppressed. With `--json`, `recipients` of an alert has an entry for each, with the name in `receiver`, the delivery of the `firing` and that of the `recovery` once there is one. Each delivery has its `state`, its `attempts`, the receipt or failure of the last one in `outcome`, and in `at` the time of the next attempt while it is pending or refused. A pending delivery can wait past that time for an earlier notification, a silence or the receiver's rate limit.
+For each receiver, the report lists firing and recovery deliveries separately as accepted, pending, sending, throttled or refused, or as withheld with the reason: acknowledged, ended in a silence, ended after its refusal, or a repeat of the occurrence it names. With `--json`, `recipients` of an alert has an entry for each, with the name in `receiver`, the delivery of the `firing` and that of the `recovery` once there is one. Each delivery has its `state`, its `attempts`, the receipt or failure of the last one in `outcome`, the reason in `withheld`, and in `at` the time of the next attempt while it is pending, throttled or refused. A pending delivery can wait past that time for an earlier notification, a silence or the receiver's rate limit.
 
 Acknowledgement suppresses further firing notifications for that occurrence. A silence delays matching notifications while evaluation continues. If the alert recovers during the silence, receivers that saw or may have seen the firing still get recovery. Set `monitoring.keep` to change the default 90 days of recovered occurrences. Pending deliveries can keep them longer.
 

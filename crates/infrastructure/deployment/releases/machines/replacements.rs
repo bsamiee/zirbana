@@ -11,7 +11,6 @@ use zirbana_provisioning::record::Request;
 
 use super::operation;
 use crate::DeploymentError;
-use crate::continuity::refused;
 use crate::machines::servers::is_ordered;
 use crate::operator::Operator;
 use crate::state::Snapshot;
@@ -27,47 +26,45 @@ pub(super) const UNORDERED: &str = "its definition orders no server";
 
 // --- [REQUESTS]
 
-pub(super) fn require_replaceable(state: &Snapshot, machine: &Machine, is_planned: bool) -> Result<(), DeploymentError> {
+pub(super) fn require_replaceable(state: &Snapshot, machine: &Machine, operation: &MachineOperation) -> Result<(), DeploymentError> {
     let local = state.volumes.owners_on(machine.id.name());
-    is_ordered(machine).ok_or_else(|| refused(&machine.id, UNORDERED))?;
-    let is_kept = (is_planned || matches!(state.availability(machine), Availability::Off { .. })) && !local.is_empty();
-    (!is_kept).ok_or_else(|| refused(&machine.id, format_args!("is not lost and holds {}. Move that to another machine first", local.iter().format(", "))))
+    is_ordered(machine).ok_or_else(|| DeploymentError::refused(&machine.id, UNORDERED))?;
+    let is_lost = matches!(operation, MachineOperation::Loss(_)) && !matches!(state.target(machine).availability, Availability::Off { .. });
+    (is_lost || local.is_empty()).ok_or_else(|| DeploymentError::refused(&machine.id, format_args!("is not lost and holds {}. Move that to another machine first", local.iter().format(", "))))
 }
 
 impl Operator<'_> {
     pub(crate) async fn replacement(&self, state: &Snapshot, machine: &Machine, abandoned: &BTreeSet<Address>) -> Result<Option<MachineOperation>, DeploymentError> {
-        let planned = MachineOperation::from(MachineChange::Replacement);
+        let planned = || MachineOperation::from(MachineChange::Replacement { drained: false });
         let requested = match state.machine_operation(machine.id.name()).map(|open| (open.operation, open.stage)) {
             None | Some((MachineOperation::Change(MachineChange::Drain { .. }), _)) => {
                 let lost = |reason| MachineLoss { since: Timestamp::now(), confirmation: Confirmation::Supplier { reason }, abandons: Some(abandoned.clone()), .. }.into();
-                self.confirmed_loss(state, machine).await?.map_or_else(|| planned.clone(), lost)
+                self.confirmed_loss(state, machine).await?.map_or_else(planned, lost)
             }
-            Some((MachineOperation::Loss(loss), None | Some(MachineStage::Fencing | MachineStage::Starting { .. } | MachineStage::Reserving { .. }))) =>
+            Some((MachineOperation::Loss(loss), MachineStage::Fencing | MachineStage::Starting { .. } | MachineStage::Reserving)) =>
                 MachineLoss { abandons: Some(abandoned.clone()), ..loss.clone() }.into(),
-            Some((MachineOperation::Change(MachineChange::Replacement), Some(MachineStage::Drained))) => planned.clone(),
-            Some((MachineOperation::Change(MachineChange::Replacement), _) | (_, Some(MachineStage::Replacing { .. }))) => return Ok(None),
-            Some(_) => return Err(refused(&machine.id, "is in the middle of another change. `zirbana machine status` shows it")),
+            Some((MachineOperation::Change(MachineChange::Replacement { .. }), MachineStage::Drained)) => planned(),
+            Some((MachineOperation::Change(MachineChange::Replacement { .. }), _) | (_, MachineStage::Replacing { .. })) => return Ok(None),
+            Some(_) => return Err(DeploymentError::refused(&machine.id, "is in the middle of another change. `zirbana machine status` shows it")),
         };
-        require_replaceable(state, machine, requested == planned)?;
+        require_replaceable(state, machine, &requested)?;
         Ok(Some(requested))
     }
 
     // --- [ORDERS]
 
     pub(super) async fn order_server(&self, machine: &Machine, state: &Snapshot, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Box<Successor>, DeploymentError> {
-        let topology = self.topology(state, None);
-        let object = Box::pin(self.supply_server(machine, |identities| topology.attachment(&machine.id, identities), step, state)).await?;
+        let object = Box::pin(self.supply_server(machine, step, state)).await?;
         Ok(Box::new(Successor { order: machine.into(), object }))
     }
 
     pub(crate) async fn settle_successor(&self, state: &Snapshot, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let address = &step.change.address;
-        let machine = self.environment.machines.iter().find(|machine| operation(machine) == *address).ok_or_else(|| refused(address, "has no recorded declaration"))?;
-        let drained = matches!(step.request.receipt_of::<MachineOperation>(), Some(MachineStage::Ordering { drained: true }));
+        let machine = self.environment.machines.iter().find(|machine| operation(machine) == *address).ok_or_else(|| DeploymentError::refused(address, "has no recorded declaration"))?;
         let successor = self.order_server(machine, state, step).await?;
         let next = format!("holds server {}, and `zirbana machine replace {} {}` goes on with it", successor.object.identity.id, self.name(), machine.id);
-        step.submit(MachineStage::Connecting { successor, drained }).await?;
-        Err(refused(address, next))
+        step.submit(MachineStage::Connecting(successor)).await?;
+        Err(DeploymentError::refused(address, next))
     }
 }
 

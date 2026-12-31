@@ -26,7 +26,7 @@ pub trait Shared {
 
     fn recycle(&self, value: &Self::Value) -> impl Future<Output = Result<Option<Self::Value>, Self::Error>> { ready(Ok(Some(value.clone()))) }
 
-    fn close(&self, _: &Self::Key) -> impl Future<Output = Result<(), Self::Error>> { ready(Ok(())) }
+    fn close(&self, _: &Self::Key, _: Option<&Self::Value>) -> impl Future<Output = Result<(), Self::Error>> { ready(Ok(())) }
 }
 
 pub impl(self) trait Drain<Error> {
@@ -59,7 +59,7 @@ pub enum State {
 enum Slot<V> {
     Closed,
     Open(V),
-    Unclosed(Option<String>),
+    Unclosed(Option<V>, Option<String>),
 }
 
 #[derive(Debug, Clone)]
@@ -92,13 +92,13 @@ impl<S: Shared> Pool<S> {
         let mut slot = slot.lock().await;
         let recycled = match &*slot {
             Slot::Open(value) => self.shared.recycle(value).await?,
-            Slot::Closed | Slot::Unclosed(_) => None,
+            Slot::Closed | Slot::Unclosed(..) => None,
         };
         let value = match recycled {
             Some(value) => value,
             None => {
                 self.close(&membership.key, &mut slot).await?;
-                *slot = Slot::Unclosed(None);
+                *slot = Slot::Unclosed(None, None);
                 open().await?
             }
         };
@@ -123,9 +123,15 @@ impl<S: Shared> Pool<S> {
     }
 
     async fn close(&self, key: &S::Key, slot: &mut Slot<S::Value>) -> Result<(), S::Error> {
-        if !matches!(slot, Slot::Closed) {
-            *slot = Slot::Unclosed(None);
-            self.shared.close(key).await.inspect_err(|error| *slot = Slot::Unclosed(Some(Report::new(error).to_string())))?;
+        let left = match mem::replace(slot, Slot::Closed) {
+            Slot::Closed => None,
+            Slot::Open(value) => Some(Some(value)),
+            Slot::Unclosed(value, _) => Some(value),
+        };
+        if let Some(value) = left {
+            *slot = Slot::Unclosed(value.clone(), None);
+            let closed = self.shared.close(key, value.as_ref()).await;
+            closed.inspect_err(|error| *slot = Slot::Unclosed(value, Some(Report::new(error).to_string())))?;
             *slot = Slot::Closed;
         }
         self.places.lock().extract_if(key..=key, |_, place| place.members.strong_count() == 0).for_each(drop);
@@ -138,7 +144,7 @@ impl<S: Shared> Pool<S> {
         let state = |place: &Place<S::Value>| match place.slot.try_lock().as_deref() {
             Err(_) | Ok(Slot::Closed) => State::Changing,
             Ok(Slot::Open(_)) => State::Open,
-            Ok(Slot::Unclosed(reason)) => State::Unclosed(reason.clone()),
+            Ok(Slot::Unclosed(_, reason)) => State::Unclosed(reason.clone()),
         };
         self.places.lock().iter().map(|(key, place)| (key.clone(), Occupancy { members: place.members.strong_count(), state: state(place) })).collect()
     }

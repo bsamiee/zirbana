@@ -1,17 +1,15 @@
-use core::{fmt, iter, time::Duration};
+use core::{fmt, iter};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 use itertools::Itertools;
-use nonempty_collections::NEVec;
 use sections::Setting;
 use zbus_systemd::unit_name_escape;
 use zirbana_machine::files::Content;
 
 use crate::errors::ServiceError;
-use crate::service::FileKind;
 use crate::supervision::{Field, Manager, Scope};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -60,6 +58,17 @@ impl UnitName {
         let prefix = Some(unit_name_escape(&bytes)).filter(|prefix| !prefix.is_empty()).unwrap_or(Cow::Borrowed("-"));
         Self::new(&prefix, unit_type)
     }
+
+    pub(crate) fn install_target(&self, scope: Scope) -> Self {
+        let target = match (self.unit_type, scope) {
+            (UnitType::Timer, _) => "timers",
+            (_, Scope::User) => "default",
+            (_, Scope::System) => "multi-user",
+        };
+        Self::new(target, UnitType::Target)
+    }
+
+    pub(crate) fn link(&self, folder: &Path, target: &Self) -> PathBuf { folder.join(format!("{target}.wants")).join(self.to_string()) }
 
     fn checked(&self) -> Result<String, String> {
         const LONGEST: usize = 255;
@@ -160,25 +169,34 @@ impl Unit {
         }
     }
 
-    pub fn contents(&self) -> Result<String, ServiceError> { self.file().map(|file| file.to_string()).map_err(|value| refused(&self.name(), value)) }
-
-    pub(crate) fn file(&self) -> Result<UnitFile, String> {
-        self.name().checked()?;
-        let definition = match &self.definition {
-            Definition::Automount(unit) => unit.directives(),
-            Definition::Mount(unit) => unit.directives(),
-            Definition::Service(unit) => unit.directives(),
-            Definition::Slice(unit) => unit.directives(),
-            Definition::Target(_) => Ok(Vec::new()),
-            Definition::Timer(unit) => unit.directives(),
+    pub fn contents(&self) -> Result<String, ServiceError> {
+        let directives = || {
+            self.name().checked()?;
+            let definition = match &self.definition {
+                Definition::Automount(unit) => unit.directives(),
+                Definition::Mount(unit) => unit.directives(),
+                Definition::Service(unit) => unit.directives(),
+                Definition::Slice(unit) => unit.directives(),
+                Definition::Target(_) => Ok(Vec::new()),
+                Definition::Timer(unit) => unit.directives(),
+            };
+            let targets = self.wanted_by.encode()?.into_iter().map(|value| Directive { section: "Install".to_owned(), name: "WantedBy".to_owned(), value });
+            Ok(self.options.directives()?.into_iter().chain(definition?).chain(targets).collect::<Vec<_>>())
         };
-        let targets = self.wanted_by.encode()?.into_iter().map(|value| Directive { section: "Install".to_owned(), name: "WantedBy".to_owned(), value });
-        Ok(UnitFile(self.options.directives()?.into_iter().chain(definition?).chain(targets).collect()))
+        directives().map(|directives| UnitFile(directives).to_string()).map_err(|value| refused(&self.name(), value))
+    }
+
+    pub(crate) fn files(&self, folder: &Path) -> Result<Vec<(PathBuf, Content)>, ServiceError> {
+        let name = self.name();
+        let (path, contents) = (folder.join(name.to_string()), self.contents()?);
+        let links = self.wanted_by.iter().map(|target| (name.link(folder, target), Content::Link(path.clone())));
+        Ok(links.chain([(path.clone(), Content::file(contents, 0o644))]).collect())
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DropIn {
+    pub name: String,
     pub unit: UnitName,
     pub options: UnitOptions = UnitOptions { .. },
     pub exec_start: Option<Exec> = None,
@@ -205,28 +223,29 @@ impl DropIn {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TransientService {
-    pub name: String,
-    pub exec_start: NEVec<NEVec<String>>,
-    pub exec_start_post: Vec<NEVec<String>> = Vec::new(),
-    pub exec_stop_post: Vec<NEVec<String>> = Vec::new(),
-    pub timeout_start: Option<Duration> = None,
-    pub environment: BTreeMap<String, String> = BTreeMap::new(),
-    pub after: BTreeSet<UnitName> = BTreeSet::new(),
+#[derive(Debug, Clone, Copy, derive_more::From)]
+pub enum Declaration<'unit> {
+    Unit(&'unit Unit),
+    DropIn(&'unit DropIn),
+}
+
+impl Declaration<'_> {
+    fn unit(self) -> UnitName {
+        match self {
+            Self::Unit(unit) => unit.name(),
+            Self::DropIn(drop_in) => drop_in.unit.clone(),
+        }
+    }
+
+    fn files(self, folder: &Path) -> Result<Vec<(PathBuf, Content)>, ServiceError> {
+        match self {
+            Self::Unit(unit) => unit.files(folder),
+            Self::DropIn(drop_in) => Ok(vec![(folder.join(format!("{}.d/{}.conf", drop_in.unit, drop_in.name)), drop_in.content()?)]),
+        }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn wants_link(unit: &Path, scope: Scope) -> PathBuf { unit.with_file_name(format!("{}.target.wants", install_target(unit, scope))).join(unit.file_name().unwrap_or_default()) }
-
-pub(crate) fn install_target(unit: &Path, scope: Scope) -> &'static str {
-    match (FileKind::of(unit), scope) {
-        (Some(FileKind::Timer), _) => "timers",
-        (_, Scope::User) => "default",
-        (_, Scope::System) => "multi-user",
-    }
-}
 
 fn refused(unit: &UnitName, value: String) -> ServiceError { ServiceError::Unsupported { service: unit.to_string(), field: Field::Text, manager: Manager::Systemd, value } }
 

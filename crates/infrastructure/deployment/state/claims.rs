@@ -1,7 +1,7 @@
+use core::borrow::Borrow;
 use core::fmt::Display;
 use core::{future::ready, pin::pin, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
 use std::io;
 use std::sync::nonpoison::Mutex;
 use std::sync::{Arc, OnceLock};
@@ -17,20 +17,21 @@ use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider;
-use zirbana::reference::{Address, Kind, LOCAL, Renames, Rewriter, Segment};
+use zirbana::reference::{Address, Kind, Renames, Rewriter, Segment};
+use zirbana::values::View;
 use zirbana_docker::ProjectClient;
 use zirbana_kubernetes::Cluster;
 use zirbana_provisioning::execution;
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::Record;
-use zirbana_state::records::{Draft, Fingerprint};
+use zirbana_state::records::Fingerprint;
 use zirbana_state::{Files, Holder, Partition, Readers, Scope, StateFailure, StateKey, Store};
 
 use super::invocations::Ledger;
 use super::partitions::Partitioned;
 use super::renames::conflict;
 use super::work::Infrastructure;
-use super::{Snapshot, controllers, environment_address, is_stored_alike};
+use super::{Snapshot, controllers, environment_address};
 use crate::accounts::credentials::{ROOT_KEY, Secret};
 use crate::accounts::{AccountError, Secrets};
 use crate::host::ownership::checkout;
@@ -42,17 +43,13 @@ use crate::{Cancel, DeploymentError};
 
 // --- [RENAMES]
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct WorkloadRenames {
     renames: Renames,
     created: bool,
 }
 
 zirbana::Rewrite! { Infrastructure: WorkloadRenames }
-
-impl PartialEq for WorkloadRenames {
-    fn eq(&self, other: &Self) -> bool { is_stored_alike(self, other) }
-}
 
 struct Relocation {
     next: zirbana_state::Snapshot<Address, Snapshot>,
@@ -78,8 +75,12 @@ impl<'claim> Review<'claim> {
     }
 
     pub(crate) async fn accept(self) -> Result<&'claim Claim, StateFailure> {
+        self.claim.require_current().await?;
+        self.rename().await
+    }
+
+    pub(crate) async fn rename(self) -> Result<&'claim Claim, StateFailure> {
         let Self { store, environment, holder, claim, relocation } = self;
-        claim.require_current().await?;
         store.rename(environment, holder, claim, relocation).await?;
         Ok(claim)
     }
@@ -103,7 +104,7 @@ pub struct ClaimStore {
 impl ClaimStore {
     pub fn new(store: impl Store + 'static, backend: &Name, key: Option<StateKey>) -> Self { Self::over(Arc::new(store), backend, key) }
 
-    pub(crate) fn previews(&self) -> Self { Self { environments: self.environments.child(".previews"), renames: Arc::default() } }
+    pub(crate) fn previews(&self) -> Self { Self { environments: self.environments.child(".previews"), ..self.clone() } }
 
     pub(crate) fn preview_index(&self) -> Partition { self.environments.child(".preview-index") }
 
@@ -119,10 +120,7 @@ impl ClaimStore {
 
     pub(crate) fn local(document: &Document, host: &Host) -> Self { Self::checkout(EngineHome::User(&host.home), &checkout(&document.backend, &host.root).name).renaming(document) }
 
-    pub(crate) async fn declared(document: &Document, host: &Host, environment: Option<&zirbana::environment::Environment>) -> Result<Self, DeploymentError> {
-        let held = OptionFuture::from(document.state.as_ref().map(|_| Secrets::state(document, environment, host))).await.transpose()?.unwrap_or_default();
-        Self::declared_with(document, host, &held).await
-    }
+    pub(crate) async fn declared(view: &View<'_>, run: &Run, host: &Host) -> Result<Self, DeploymentError> { Self::declared_with(view.document, host, &credentials(view, run, host).await?).await }
 
     pub(crate) async fn declared_with(document: &Document, host: &Host, held: &Secrets) -> Result<Self, DeploymentError> {
         let key = document
@@ -140,18 +138,18 @@ impl ClaimStore {
         Ok(Self::over(stored(document.state.as_ref(), host, held).await?, &document.backend, key).renaming(document))
     }
 
-    pub(crate) async fn unread(document: &Document, host: &Host, environment: Option<&zirbana::environment::Environment>) -> Result<Self, DeploymentError> {
-        let held = OptionFuture::from(document.state.as_ref().map(|_| Secrets::state(document, environment, host))).await.transpose()?.unwrap_or_default();
-        Ok(Self::over(stored(document.state.as_ref(), host, &held).await?, &document.backend, None))
+    pub(crate) async fn unread(view: &View<'_>, run: &Run, host: &Host) -> Result<Self, DeploymentError> {
+        let held = credentials(view, run, host).await?;
+        Ok(Self::over(stored(view.document.state.as_ref(), host, &held).await?, &view.document.backend, None))
     }
 
     pub fn renaming(self, document: &Document) -> Self {
-        let renames = document.views().map(|view| (view.environment.map_or_else(|| literal!(Name, LOCAL), |environment| environment.id.name().clone()), view.renames()));
+        let renames = document.views().map(|view| (view.environment.id.name().clone(), view.renames()));
         let renames = renames.filter(|(_, renames)| !renames.is_empty());
         Self { renames: Arc::new(renames.collect()), ..self }
     }
 
-    pub(crate) async fn environments(&self) -> Result<BTreeSet<Name>, StateFailure> { Ok(self.environments.stored().await?.iter().filter_map(|root| Name::try_new(root.filename()?).ok()).collect()) }
+    pub(crate) async fn environments(&self) -> Result<BTreeSet<Name>, StateFailure> { Ok(self.environments.children().await?.into_keys().filter_map(|name| Name::try_new(name).ok()).collect()) }
 
     pub(crate) fn environment(&self, name: &Name) -> Partition { Partition { root: self.environments.root.clone().join(name.as_ref()), ..self.environments.clone() } }
 
@@ -164,10 +162,8 @@ impl ClaimStore {
         Ok(Observation { snapshot, holders: claims.into_iter().map(|(holder, _)| holder).collect(), readers })
     }
 
-    pub async fn open(&self, environment: &Name, scope: Scope, holder: &Holder) -> Result<Claim, StateFailure> { self.open_until(environment, scope, holder, ready(())).await }
-
-    pub(crate) async fn open_until(&self, environment: &Name, scope: Scope, holder: &Holder, stop: impl Future) -> Result<Claim, StateFailure> {
-        let (claim, relocation) = boxed(|| self.acquire(environment, scope, holder, stop)).await?;
+    pub async fn open(&self, environment: &Name, scope: Scope, holder: &Holder) -> Result<Claim, StateFailure> {
+        let (claim, relocation) = boxed(|| self.acquire(environment, scope, holder, ready(()))).await?;
         match boxed(|| self.rename(environment, holder, &claim, relocation)).await {
             Ok(()) => Ok(claim),
             Err(error) => {
@@ -182,11 +178,11 @@ impl ClaimStore {
         let mut required = scope.clone();
         loop {
             let (asked, stop) = (required.clone(), stop.as_mut());
-            let claim = boxed(|| named.claim_until::<Address, Snapshot>(asked, holder, stop)).await?;
+            let claim = boxed(|| named.claim::<Address, Snapshot>(asked, holder).until(stop).into_future()).await?;
             match boxed(|| self.relocation(environment, claim.found())).await {
                 Ok(relocation) if required.is_everything() || relocation.is_none() && workload_renames(claim.found()).is_none() => {
-                    let outside = (required == scope).then(|| joined(Snapshot::default(), claim.found(), |address| !scope.covers(address)));
-                    break Ok((Claim { scope, holder: holder.clone(), held: claim, view: Mutex::new(View { outside, joined: None }), begun: OnceLock::new() }, relocation));
+                    let view = Reading::new((required == scope).then_some(&scope), claim.found());
+                    break Ok((Claim { scope, holder: holder.clone(), held: claim, view: Mutex::new(view), begun: OnceLock::new() }, relocation));
                 }
                 Ok(_) => {
                     claim.release().await?;
@@ -202,7 +198,7 @@ impl ClaimStore {
 
     async fn awaited<T>(&self, run: &Run, scope: &Scope, entering: impl AsyncFn(Duration) -> Result<T, StateFailure>) -> Result<T, DeploymentError> {
         let lease = self.environments.lease;
-        let is_command = run.waits() && scope.excess(&operating()).is_some();
+        let is_command = run.waits && scope.excess(&Scope::write([Segment::Operation])).is_some();
         let entered = run.bounded(async || Ok::<_, DeploymentError>(entering(Duration::ZERO).await)).await?;
         let held = match entered {
             Err(held @ StateFailure::Held { .. }) if is_command => held,
@@ -217,12 +213,6 @@ impl ClaimStore {
             }),
             entered = boxed(|| entering(lease)) => entered.map_err(DeploymentError::from),
         }
-    }
-
-    pub(crate) async fn claimed<T>(&self, run: &Run, environment: &Name, scope: Scope, holder: &Holder, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let claim = self.awaited(run, &scope, async |patience| self.open_until(environment, scope.clone(), holder, sleep(patience)).await).await?;
-        let result = boxed(|| work(&claim)).await;
-        claim.finish(result).await
     }
 
     pub(crate) async fn reviewed<T>(
@@ -240,9 +230,6 @@ impl ClaimStore {
 
     async fn relocation(&self, environment: &Name, recorded: &zirbana_state::Snapshot<Address, Snapshot>) -> Result<Option<Relocation>, StateFailure> {
         let Some(renames) = self.renames.get(environment) else { return Ok(None) };
-        if let Some(conflict) = renames.conflict() {
-            return Err(StateFailure::conflict(conflict, "has conflicting aliases. Each former address must lead to one current declaration"));
-        }
         let relocating = renames
             .affects(&[Kind::App, Kind::Container, Kind::Daemon, Kind::Machine])
             .then(async || Ledger::of(&self.environment(environment)).identities(workload_renames(recorded).map(|pending| &pending.renames), renames).await);
@@ -282,12 +269,18 @@ impl ClaimStore {
                     let part = next.get(&root);
                     let workload_renames = Some(WorkloadRenames { renames: renames.clone(), created: part.is_none() });
                     let marked = Snapshot { workload_renames, ..part.cloned().unwrap_or_default() };
-                    let prepare = async || recorded.update(|draft| draft.replace(&next).and_then(|()| draft.set(root.clone(), Some(marked)))).await;
+                    let prepare = async || {
+                        let preparing = recorded.update(|state| {
+                            *state = next.clone();
+                            state.set(root.clone(), Some(marked));
+                        });
+                        preparing.await
+                    };
                     ledger.rename(&renames, holder, prepare).await?;
                     controllers::rename(&main, &renames, holder).await?;
                     recorded.set(root, part.cloned()).await?;
                 }
-                None => recorded.update(|draft| draft.replace(&next)).await?,
+                None => recorded.update(|state| *state = next).await?,
             }
             moving.iter().for_each(|(former, current)| tracing::info!(%environment, %former, %current, "renamed"));
         }
@@ -303,17 +296,21 @@ pub struct Claim {
     scope: Scope,
     holder: Holder,
     held: zirbana_state::Claim<Address, Snapshot>,
-    view: Mutex<View>,
-    begun: OnceLock<(Uuid, Option<Fingerprint>)>,
+    view: Mutex<Reading>,
+    begun: OnceLock<(Option<Uuid>, Option<Fingerprint>)>,
 }
 
 #[derive(Debug)]
-struct View {
+struct Reading {
     outside: Option<Snapshot>,
     joined: Option<(u64, Arc<Snapshot>)>,
 }
 
-impl View {
+impl Reading {
+    fn new(claimed: Option<&Scope>, state: &zirbana_state::Snapshot<Address, Snapshot>) -> Self {
+        Self { outside: claimed.map(|claimed| joined(Snapshot::default(), state, |address| !claimed.covers(address))), joined: None }
+    }
+
     fn state(&mut self, claimed: &zirbana_state::Snapshot<Address, Snapshot>) -> Arc<Snapshot> {
         let known = self.joined.take_if(|(version, _)| *version == claimed.version());
         let (_, state) = self.joined.insert(known.unwrap_or_else(|| (claimed.version(), Arc::new(joined(self.outside.clone().unwrap_or_default(), claimed, |_| true)))));
@@ -322,10 +319,7 @@ impl View {
 
     fn refresh(&mut self, (read, current): (&Scope, &zirbana_state::Snapshot<Address, Snapshot>), claimed: &Scope) {
         self.joined = None;
-        self.outside = self.outside.take().map(|mut outside| {
-            Partitioned::retain(&mut outside, |address| !read.covers(address));
-            joined(outside, current, |address| !claimed.covers(address))
-        });
+        self.outside = self.outside.take().map(|outside| joined(outside.only(|address| !read.covers(address)), current, |address| !claimed.covers(address)));
     }
 }
 
@@ -345,15 +339,7 @@ impl execution::Ledger<Infrastructure> for Claim {
 impl Claim {
     pub fn state(&self) -> Arc<Snapshot> { self.view.lock().state(&self.held.state()) }
 
-    pub(crate) async fn finish<T>(self, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        match (result, self.release().await) {
-            (Err(source), Err(unreleased)) => Err(source.cleanup(unreleased)),
-            (result, released) => {
-                released.unwrap_or_else(|error| tracing::warn!(error = %Report::new(error), "could not release the claim. Its addresses are free once this program ends"));
-                result
-            }
-        }
-    }
+    pub(crate) async fn finish<T>(self, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> { self.held.during(async |_| result).await }
 
     pub(crate) fn operations(&self) -> impl Stream<Item = Result<Arc<Snapshot>, StateFailure>> {
         const INTERVAL: Duration = Duration::from_secs(5);
@@ -366,7 +352,7 @@ impl Claim {
 
     pub(crate) async fn current(&self) -> Result<Arc<Snapshot>, StateFailure> { self.refreshed(operations()).await }
 
-    pub(crate) async fn current_at(&self, address: &Address) -> Result<Arc<Snapshot>, StateFailure> { self.refreshed(operations().reading([address])).await }
+    pub(crate) async fn current_at(&self, addresses: &BTreeSet<Address>) -> Result<Arc<Snapshot>, StateFailure> { self.refreshed(operations().reading(addresses)).await }
 
     async fn refreshed(&self, scope: Scope) -> Result<Arc<Snapshot>, StateFailure> {
         let current = self.held.partition().read(&scope).await?;
@@ -376,41 +362,50 @@ impl Claim {
 
     pub(crate) const fn scope(&self) -> &Scope { &self.scope }
 
-    pub(crate) async fn beside(&self, operations: BTreeSet<Address>) -> Result<Self, StateFailure> {
-        let scope = Scope::write(operations);
-        let claim = self.held.partition().claim_until(scope.clone(), &self.holder, self.held.ended()).await?;
-        Ok(Self { scope, holder: self.holder.clone(), held: claim, view: Mutex::new(View { outside: Some(Snapshot::default()), joined: None }), begun: OnceLock::new() })
+    pub(crate) async fn beside<T>(&self, parts: impl IntoIterator<Item: Borrow<Address>>, work: impl AsyncFnOnce(&Self) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        self.claiming(parts, self.held.ended(), work).await
+    }
+
+    pub(crate) async fn briefly<T>(&self, parts: impl IntoIterator<Item: Borrow<Address>>, work: impl AsyncFnOnce(&Self) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        self.claiming(parts, ready(()), work).await
+    }
+
+    async fn claiming<T>(&self, parts: impl IntoIterator<Item: Borrow<Address>>, stop: impl Future, work: impl AsyncFnOnce(&Self) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        let unclaimed = parts.into_iter().map(|part| part.borrow().clone()).filter(|part| !self.writes(part)).collect::<BTreeSet<_>>();
+        if unclaimed.is_empty() {
+            return work(self).await;
+        }
+        let scope = Scope::write(&unclaimed);
+        let held = self.held.partition().claim(scope.clone(), &self.holder).until(stop).await?;
+        let view = Mutex::new(Reading::new(Some(&scope), held.found()));
+        let claim = Self { scope, holder: self.holder.clone(), held, view, begun: OnceLock::new() };
+        let worked = boxed(|| work(&claim)).await;
+        let worked = claim.finish(worked).await;
+        DeploymentError::cleaned(worked, self.current_at(&unclaimed).await.map(drop).map_err(DeploymentError::from))
     }
 
     pub(crate) fn writes(&self, address: &impl Display) -> bool { self.scope.writes(address) }
 
-    fn require_write(&self, address: &Address) -> Result<(), StateFailure> { self.writes(address).ok_or_else(|| StateFailure::conflict(address, "is outside the claimed addresses")) }
-
     async fn narrow(&self) -> Result<(), StateFailure> {
         let is_wider = self.view.lock().outside.is_none();
         let narrowing = is_wider.then(async || {
-            let outside = joined(Snapshot::default(), &self.held.state(), |address| !self.scope.covers(address));
+            let view = Reading::new(Some(&self.scope), &self.held.state());
             self.held.narrow(self.scope.clone()).await?;
-            *self.view.lock() = View { outside: Some(outside), joined: None };
+            *self.view.lock() = view;
             Ok(())
         });
         OptionFuture::from(narrowing).await.unwrap_or(Ok(()))
     }
 
-    pub async fn update<T, E>(&self, change: impl FnOnce(&mut Snapshot) -> Result<T, E>) -> Result<T, E>
-    where E: From<StateFailure> {
-        boxed(|| self.held.update(|state| self.revise(state, None, change))).await
+    pub async fn update<T>(&self, change: impl FnOnce(&mut Snapshot) -> T) -> Result<T, StateFailure> { self.try_update(|state| Ok(change(state))).await }
+
+    pub async fn try_update<T, E: From<StateFailure>>(&self, change: impl FnOnce(&mut Snapshot) -> Result<T, E>) -> Result<T, E> {
+        boxed(|| self.held.try_update(|state| self.revise(state, None, change))).await
     }
 
-    pub(crate) async fn forget(&self, address: &Address) -> Result<(), StateFailure> {
-        let forgetting = self.update(|state| {
-            state.records.remove(address);
-            Ok(())
-        });
-        forgetting.await
-    }
+    pub(crate) async fn forget(&self, address: &Address) -> Result<(), StateFailure> { self.update(|state| drop(state.records.remove(address))).await }
 
-    fn revise<T, E>(&self, state: &mut Draft<'_, Address, Snapshot>, approved: Option<Fingerprint>, change: impl FnOnce(&mut Snapshot) -> Result<T, E>) -> Result<T, E>
+    fn revise<T, E>(&self, state: &mut zirbana_state::Snapshot<Address, Snapshot>, approved: Option<Fingerprint>, change: impl FnOnce(&mut Snapshot) -> Result<T, E>) -> Result<T, E>
     where E: From<StateFailure> {
         let base = self.view.lock().state(state);
         let mut draft = Snapshot::clone(&base);
@@ -419,28 +414,28 @@ impl Claim {
         Ok(output)
     }
 
-    fn place_changes(&self, state: &mut Draft<'_, Address, Snapshot>, base: &Snapshot, draft: Snapshot, approved: Option<Fingerprint>) -> Result<(), StateFailure> {
+    fn place_changes(&self, state: &mut zirbana_state::Snapshot<Address, Snapshot>, base: &Snapshot, draft: Snapshot, approved: Option<Fingerprint>) -> Result<(), StateFailure> {
         draft.volumes.require_exclusive()?;
         let changed = Partitioned::changed(&draft, base).collect::<BTreeSet<_>>();
         let mut parts = draft.split(|address| changed.contains(address));
-        changed.into_iter().try_for_each(|address| {
+        changed.into_iter().for_each(|address| {
             let part = parts.remove(&address);
             let begun = part.as_ref().and_then(|part| part.releases.begun(&address)).filter(|release| base.releases.begun(&address) != Some(*release));
             let approved = approved.or_else(|| begun?.approval(&address));
-            self.place(state, address, part, approved)
-        })
+            self.place(state, address, part, approved);
+        });
+        Ok(())
     }
 
-    fn place(&self, state: &mut Draft<'_, Address, Snapshot>, address: Address, part: Option<Snapshot>, approved: Option<Fingerprint>) -> Result<(), StateFailure> {
-        self.require_write(&address)?;
+    fn place(&self, state: &mut zirbana_state::Snapshot<Address, Snapshot>, address: Address, part: Option<Snapshot>, approved: Option<Fingerprint>) {
         let review = self.begun.get().map_or(approved, |(_, review)| *review);
         let part = part.map(|part| Snapshot { changed_by: review.into_iter().map(|review| (address.clone(), review)).collect(), ..part });
-        replace(state, address, part)
+        replace(state, address, part);
     }
 
     pub(crate) async fn record<T>(&self, address: &Address, change: impl FnOnce(&mut Record<Infrastructure>) -> T) -> Result<T, StateFailure> {
         let settling = boxed(|| {
-            self.held.update(|state| {
+            self.held.try_update(|state| {
                 let mut part = state.get(address).cloned().unwrap_or_default();
                 let mut record = part.record(address).cloned().unwrap_or_default();
                 let open = record.open().map(|request| request.id);
@@ -454,7 +449,7 @@ impl Claim {
                     None if part.record(address) == Some(&record) => (),
                     None => {
                         part.settle(address, record);
-                        self.place(state, address.clone(), Some(part), approved)?;
+                        self.place(state, address.clone(), Some(part), approved);
                     }
                 }
                 Ok(output)
@@ -469,21 +464,17 @@ impl Claim {
 
     pub(crate) fn lease(&self) -> Duration { self.held.partition().lease }
 
-    pub fn begin(&self, release: Uuid, review: Option<Fingerprint>) { _ = self.begun.set((release, review)); }
+    pub fn begin(&self, release: Uuid, review: Option<Fingerprint>) { _ = self.begun.set((Some(release), review)); }
 
-    pub(crate) fn begun(&self) -> Option<Uuid> { self.begun.get().map(|&(release, _)| release) }
+    pub(crate) fn approve(&self, review: Fingerprint) { _ = self.begun.set((None, Some(review))); }
 
-    pub(crate) async fn admit(&self) -> Result<(), StateFailure> { self.held.fence()().await }
+    pub(crate) fn begun(&self) -> Option<Uuid> { self.begun.get()?.0 }
 
-    pub(crate) fn fenced(&self, docker: ProjectClient) -> ProjectClient {
-        let fence = self.held.fence();
-        docker.fenced(move || Box::pin(fence().map_err(Into::into)))
-    }
+    pub(crate) async fn admit(&self) -> Result<(), StateFailure> { self.held.admit().await }
 
-    pub(crate) fn fenced_cluster(&self, cluster: Cluster) -> Cluster {
-        let fence = self.held.fence();
-        cluster.fenced(move || Box::pin(fence().map_err(Into::into)))
-    }
+    pub(crate) fn fenced(&self, docker: ProjectClient) -> ProjectClient { docker.with(|docker| docker.fenced(self.held.fence())) }
+
+    pub(crate) fn fenced_cluster(&self, cluster: Cluster) -> Cluster { cluster.fenced(self.held.fence()) }
 
     pub async fn release(self) -> Result<(), StateFailure> { self.held.release().await }
 }
@@ -494,9 +485,7 @@ impl Claim {
 
 fn operations() -> Scope { Scope::default().reading([Segment::Operation]) }
 
-fn operating() -> Scope { Scope::write([Segment::Operation]) }
-
-fn replace(state: &mut Draft<'_, Address, Snapshot>, address: Address, next: Option<Snapshot>) -> Result<(), StateFailure> {
+fn replace(state: &mut zirbana_state::Snapshot<Address, Snapshot>, address: Address, next: Option<Snapshot>) {
     let recorded = |part: Option<&Snapshot>| {
         let record = part.and_then(|part| part.records.get(&address)).filter(|_| matches!(address.segments(), [Segment::App(_), Segment::Release]));
         let releases = record.into_iter().flat_map(Record::requests).filter(|request| request.action != Action::Remove);
@@ -505,8 +494,8 @@ fn replace(state: &mut Draft<'_, Address, Snapshot>, address: Address, next: Opt
     };
     let (mut former, stays) = (recorded(state.get(&address)), recorded(next.as_ref()));
     former.retain(|request, _| !stays.contains_key(request));
-    Snapshot { former, ..Snapshot::default() }.split(|_| true).into_iter().try_for_each(|(address, part)| state.set(address, Some(part)))?;
-    state.set(address, next)
+    Snapshot { former, ..Snapshot::default() }.split(|_| true).into_iter().for_each(|(address, part)| state.set(address, Some(part)));
+    state.set(address, next);
 }
 
 // --- [SNAPSHOTS]
@@ -530,6 +519,10 @@ fn joined(mut joined: Snapshot, state: &zirbana_state::Snapshot<Address, Snapsho
 }
 
 // --- [ACCESS]
+
+async fn credentials(view: &View<'_>, run: &Run, host: &Host) -> Result<Secrets, AccountError> {
+    OptionFuture::from(view.document.state.as_ref().map(|_| Secrets::read(view.secret_sources().state, &run.reads, host))).await.transpose().map(Option::unwrap_or_default)
+}
 
 pub(crate) async fn stored(store: Option<&provider::Store>, host: &Host, held: &Secrets) -> Result<Arc<dyn Store>, DeploymentError> {
     let Some(store) = store else { return Ok(Arc::new(Files::new(EngineHome::User(&host.home).path(Location::Store)))) };

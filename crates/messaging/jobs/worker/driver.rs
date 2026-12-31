@@ -26,12 +26,11 @@ impl Worker {
         let shared = Arc::new(Mutex::new(WorkerState::new(Arc::clone(&config), Instant::now())));
         let state = Arc::downgrade(&shared);
         let (reports, activity) = watch::channel(WorkerActivity::default());
-        let (worker, stop) = (WorkerRecord { id, config, activity: activity.clone() }, stopping.clone());
-        #[cfg(feature = "postgres")]
-        let postgres = store.postgres().cloned();
+        let (store, worker, stop) = (Arc::new(store), WorkerRecord { id, config, activity: activity.clone() }, stopping.clone());
+        let shared_store = Arc::clone(&store);
         let task = tokio::spawn(async move {
             worker.config.check_schedules()?;
-            let (store, worker) = (&store, &worker);
+            let (store, worker) = (&*store, &worker);
             let driving = async move {
                 let mut requests = FuturesUnordered::<BoxFuture<'_, Input>>::new();
                 let mut stop_requested = pin!(stop.cancelled().fuse());
@@ -47,7 +46,6 @@ impl Worker {
                         match command {
                             Command::Ready => _ = wake_poll.try_send(()),
                             Command::Answer(reply, answer) => drop(reply.send(answer)),
-                            Command::Completed(reply, answer) => drop(reply.send(answer)),
                             Command::Record { request, step } =>
                                 requests.push(Box::pin(async move { Input::Recorded { delivery: step.lease.delivery, request, record: store.record_step(&step).await } })),
                             Command::Lease(request) => requests.push(Box::pin(async move { Input::Leased(store.lease(&request, worker).await) })),
@@ -77,14 +75,8 @@ impl Worker {
             let (ended, ()) = tokio::join!(driving, store.observe(worker));
             ended
         });
-        let stopped = task.map(|joined| joined.unwrap_or_else(|source| Err(JobsError::WorkerStopped { source: Some(Arc::new(source)) }))).boxed().shared();
-        let link = Link {
-            inputs,
-            stopping,
-            stopped,
-            #[cfg(feature = "postgres")]
-            postgres,
-        };
+        let stopped = task.map(|joined| joined.unwrap_or_else(|source| Err(JobsError::WorkerStopped { source: Arc::new(source) }))).boxed().shared();
+        let link = Link { inputs, stopping, stopped, store: shared_store };
         Self { id, link: Arc::new(link), activity, slots, state, readiness: sync::Mutex::new(readiness) }
     }
 }

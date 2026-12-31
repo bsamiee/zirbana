@@ -1,6 +1,5 @@
 use core::{net::IpAddr, time::Duration};
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -119,7 +118,7 @@ impl Firewall<'_> {
             let ruleset = owners.ruleset(machine)?.observe(machine).await?;
             Ok(Some(Installed { owners, ruleset }))
         };
-        machine.root().while_locked(Path::new(LOCK), observing, FirewallError::from).await
+        machine.root().while_locked(LOCK, observing).await?
     }
 
     pub async fn reconcile(self, change: Change, policy: &Policy, within: Duration) -> Result<Policy, FirewallError> {
@@ -147,6 +146,6 @@ impl Firewall<'_> {
             owners.ruleset(machine)?.install(machine, within).await?;
             Ok(next.clone())
         };
-        machine.root().while_locked(Path::new(LOCK), changing, FirewallError::from).await
+        machine.root().while_locked(LOCK, changing).await?
     }
 }

@@ -4,24 +4,20 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use itertools::Itertools;
-use petgraph::graphmap::DiGraphMap;
-use petgraph::visit::{Dfs, Walker};
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
-use tokio::task::spawn_blocking;
 use toml::Value;
+use zirbana::errors::grouped;
 use zirbana_filesystem::existing;
 
-use super::{Workspace, nearest};
-use crate::access::Library;
-use crate::errors::{ProjectError, inaccessible, refused};
+use super::{Workspace, first, nearest};
+use crate::errors::{ProjectError, blocking, inaccessible, refused, taken};
 use crate::python::LAYOUT;
+use crate::reachability::reachable;
 use crate::reader::{Language, Reader};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const LIBRARY: &str = "zirbana";
-const MARKER: &str = "__init__.py";
 const REQUIREMENTS: &str = "requirements.txt";
 const LOCKFILES: [&str; 4] = ["uv.lock", "poetry.lock", "pylock.toml", REQUIREMENTS];
 
@@ -102,7 +98,7 @@ impl From<Value> for Dependencies {
 
 pub(super) async fn locate(workspace: &Workspace<'_>, folder: &Path, has_clients: bool) -> Result<Reader, ProjectError> {
     let (project, root) = (folder.to_owned(), workspace.root.clone());
-    spawn_blocking(move || locate_in_folder(&project, &root, has_clients)).await.map_err(|stopped| inaccessible(folder)(stopped.into()))?
+    blocking(folder, move || locate_in_folder(&project, &root, has_clients)).await
 }
 
 fn locate_in_folder(folder: &Path, root: &Path, has_clients: bool) -> Result<Reader, ProjectError> {
@@ -117,13 +113,9 @@ fn locate_in_folder(folder: &Path, root: &Path, has_clients: bool) -> Result<Rea
     let mut unlisted = written.filter_map(|resources| Some(format!("{}.{resources}", package?))).filter(|resources| !listed.contains(&resources.as_str()));
     unlisted.next().map_or(Ok(()), |resources| Err(refused(file, format_args!("lists the packages a build holds. Add `{resources}` to `tool.setuptools.packages`"))))?;
     let resources = parent.join(LAYOUT.folder);
-    let module = resources.with_extension("py");
-    if exists_as(&module, fs::Metadata::is_file)? {
-        return Err(ProjectError::Taken { target: resources, holder: format!("the Python module `{}`", module.display()) });
-    }
-    let features = distributions(project, folder, root)?;
-    let library = if features.contains(LIBRARY) { Library::Referenced } else { Library::Embedded };
-    Ok(Reader { features, ..Reader::within(&parent, Language::Python, library) })
+    let module = first([resources.with_extension("py")], fs::Metadata::is_file)?;
+    module.map_or(Ok(()), |module| Err(taken(&resources, format_args!("the Python module `{}`", module.display()))))?;
+    Ok(Reader::within(&parent, Language::Python, distributions(project, folder, root)?))
 }
 
 fn decode<T: DeserializeOwned>(file: &Path, text: &str) -> Result<T, ProjectError> {
@@ -133,8 +125,8 @@ fn decode<T: DeserializeOwned>(file: &Path, text: &str) -> Result<T, ProjectErro
 
 fn module_folder(file: &Path, folder: &Path, project: &Pyproject) -> Result<PathBuf, ProjectError> {
     let packages = project.packages().into_iter().map(|package| folder.join(package)).collect_vec();
-    if let Some(package) = first_entry(&packages, "", fs::Metadata::is_dir)? {
-        return Ok(package.clone());
+    if let Some(package) = first(packages.iter().cloned(), fs::Metadata::is_dir)? {
+        return Ok(package);
     }
     let source = folder.join("src");
     let (in_source, in_folder) = (directory_entries(&source)?, directory_entries(folder)?);
@@ -144,8 +136,9 @@ fn module_folder(file: &Path, folder: &Path, project: &Pyproject) -> Result<Path
     let below = |entries: &BTreeSet<PathBuf>| entries.iter().filter(is_code).map(|child| directory_entries(child)).flatten_ok().collect::<Result<Vec<_>, _>>();
     let (below_source, below_folder) = (below(&in_source)?, below(&in_folder)?);
     let candidates = iter::chain(&in_source, &below_source).chain(&in_folder).chain(&below_folder).filter(is_code);
-    let package = first_entry(candidates, MARKER, fs::Metadata::is_file)?.or(packages.first().filter(|_| !has_source_scripts && !has_scripts));
-    package.cloned().ok_or_else(|| refused(file, format_args!("installs no package for `{}`. Move its modules into one, or set `{setting} = false`", LAYOUT.folder)))
+    let marker = first(candidates.map(|folder| folder.join("__init__.py")), fs::Metadata::is_file)?;
+    let package = marker.as_deref().and_then(Path::parent).or(packages.first().filter(|_| !has_source_scripts && !has_scripts).map(PathBuf::as_path));
+    package.map(Path::to_owned).ok_or_else(|| refused(file, format_args!("installs no package for `{}`. Move its modules into one, or set `{setting} = false`", LAYOUT.folder)))
 }
 
 fn distributions(project: &Pyproject, folder: &Path, root: &Path) -> Result<BTreeSet<String>, ProjectError> {
@@ -156,11 +149,9 @@ fn distributions(project: &Pyproject, folder: &Path, root: &Path) -> Result<BTre
     };
     let stated = project.project.dependencies.iter().map(String::as_str).chain(pinned.lines()).filter_map(certain_requirement);
     let declared = iter::chain(stated, project.tool.poetry.iter().flat_map(|poetry| &poetry.dependencies.certain).cloned()).collect_vec();
-    let packages = lock.package.iter().map(|package| (distribution(&package.name), &package.dependencies.certain)).collect_vec();
-    let edges = packages.iter().flat_map(|(package, dependencies)| dependencies.iter().map(move |dependency| (package.as_str(), dependency.as_str())));
-    let graph: DiGraphMap<&str, ()> = DiGraphMap::from_edges(edges);
-    let brought = declared.iter().flat_map(|name| Dfs::new(&graph, name.as_str()).iter(&graph).map(str::to_owned).collect_vec());
-    Ok(brought.chain(lock.packages.certain.iter().cloned()).collect())
+    let packages = grouped::<_, _, Vec<_>>(lock.package.iter().map(|package| (distribution(&package.name), &package.dependencies.certain)));
+    let brought = reachable(declared.iter().chain(&lock.packages.certain), |name| packages.get(name).into_iter().flatten().copied());
+    Ok(brought.into_iter().cloned().collect())
 }
 
 // --- [DEPENDENCIES]
@@ -177,12 +168,6 @@ fn distribution(name: &str) -> String { name.split(['-', '_', '.']).filter(|word
 fn certain_requirement(requirement: &str) -> Option<String> {
     let name = requirement.trim_start().split(|character: char| !(character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.'))).next();
     name.filter(|name| !name.is_empty() && !requirement.contains(';')).map(distribution)
-}
-
-fn exists_as(path: &Path, is: fn(&fs::Metadata) -> bool) -> Result<bool, ProjectError> { Ok(existing(fs_err::metadata(path)).map_err(inaccessible(path))?.is_some_and(|metadata| is(&metadata))) }
-
-fn first_entry<'path>(paths: impl IntoIterator<Item = &'path PathBuf>, name: &str, is: fn(&fs::Metadata) -> bool) -> Result<Option<&'path PathBuf>, ProjectError> {
-    paths.into_iter().map(|path| exists_as(&path.join(name), is).map(|exists| exists.then_some(path))).find_map(Result::transpose).transpose()
 }
 
 fn directory_entries(folder: &Path) -> Result<BTreeSet<PathBuf>, ProjectError> {

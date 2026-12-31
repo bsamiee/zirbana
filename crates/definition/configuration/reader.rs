@@ -1,4 +1,3 @@
-use core::iter;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -9,10 +8,11 @@ use crate::access::{Access, Library};
 use crate::descriptions::Interface;
 use crate::errors::RenderError;
 use crate::queries::Query;
-use crate::writer::{Content, Writer};
-use crate::{csharp::CSharp, python::Python, rust::Rust, typescript::JavaScript, typescript::TypeScript};
+use crate::{csharp, python, rust, typescript};
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [LANGUAGES]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Language {
@@ -24,20 +24,30 @@ pub enum Language {
 }
 
 impl Language {
-    const fn writer(self) -> &'static dyn Writer {
+    pub(crate) const fn layout(self) -> &'static Layout {
         match self {
-            Self::TypeScript => &TypeScript,
-            Self::JavaScript => &JavaScript,
-            Self::Python => &Python,
-            Self::Rust => &Rust,
-            Self::CSharp => &CSharp,
+            Self::TypeScript | Self::JavaScript => &typescript::LAYOUT,
+            Self::Python => &python::LAYOUT,
+            Self::Rust => &rust::LAYOUT,
+            Self::CSharp => &csharp::LAYOUT,
         }
     }
 
-    pub fn library(self) -> String { self.writer().library() }
-
-    pub fn client_types(self) -> Option<String> { self.writer().client_types() }
+    pub fn library(self) -> Vec<(&'static str, String)> { (self.layout().sources)() }
 }
+
+pub(crate) type Files = Result<Vec<(PathBuf, String)>, NEVec<RenderError>>;
+
+pub(crate) struct Layout {
+    pub(crate) folder: &'static str,
+    pub(crate) reader: &'static str,
+    pub(crate) library: &'static str,
+    pub(crate) copies_fixtures: bool,
+    pub(crate) sources: fn() -> Vec<(&'static str, String)>,
+    pub(crate) render: fn(&Path, &Access<'_>) -> Files,
+}
+
+// --- [READERS]
 
 #[derive(Debug, Clone, Copy)]
 pub struct Inputs<'read> {
@@ -56,17 +66,13 @@ pub struct Reader {
 }
 
 impl Reader {
-    pub(crate) fn within(parent: &Path, language: Language, library: Library) -> Self {
-        let layout = language.writer().layout();
-        Self { path: parent.join(layout.folder).join(layout.reader), language, library, .. }
+    pub(crate) fn within(parent: &Path, language: Language, features: impl IntoIterator<Item = String>) -> Self {
+        let (layout, features) = (language.layout(), features.into_iter().collect::<BTreeSet<_>>());
+        let library = if features.contains(layout.library) { Library::Referenced } else { Library::Embedded };
+        Self { path: parent.join(layout.folder).join(layout.reader), language, library, features, .. }
     }
 
     pub fn render(&self, document: &Document, app: &App, inputs: Inputs<'_>) -> Result<Vec<(PathBuf, String)>, NEVec<RenderError>> {
-        let writer = self.language.writer();
-        let layout = writer.layout();
-        let access = &Access::new(document, app, inputs, self.library, layout.copies_fixtures, &self.features);
-        let beside = layout.beside.iter().filter(|(content, _)| content.is_written(access)).map(|&(content, file)| (content, self.path.with_file_name(file)));
-        let contents = iter::chain([(Content::Reader, self.path.clone())], beside);
-        contents.map(|(content, path)| writer.write(content, path, access)).collect::<Result<Vec<_>, _>>().map(|files| files.concat())
+        (self.language.layout().render)(&self.path, &Access::new(document, app, inputs, self))
     }
 }

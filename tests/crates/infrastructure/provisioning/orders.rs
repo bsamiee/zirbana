@@ -1,603 +1,333 @@
-use core::{assert_matches, cell::Cell, num::NonZero, ops::Range, time::Duration};
+use core::{cell::Cell, error::Error, iter, ops::Range, time::Duration};
 use std::collections::BTreeSet;
 
 use rstest::rstest;
 use secrecy::SecretString;
-use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep};
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use zirbana_accounts::{Idempotency, ObjectReference, Observation, Owner, Progress, Refusal, Supplier};
-use zirbana_faults::{Fault, SweepError, sweep};
-use zirbana_provisioning::errors::{self, Failure};
-use zirbana_provisioning::execution::{Execution, Finding, Run, Unfinished};
-use zirbana_provisioning::graph::{Action, Change, Graph};
+use zirbana_accounts::{Guarantees, Idempotency, Identity, ObjectReference, Observation, Owner, Ownership, Refusal};
+use zirbana_faults::{Failpoint, Fault};
+use zirbana_provisioning::errors::{Failure, Pending};
+use zirbana_provisioning::execution::Finding;
+use zirbana_provisioning::graph::{Action, Change, Conflict, Graph};
 use zirbana_provisioning::outputs::{Outputs, Secret};
 use zirbana_provisioning::record::{Record, Request, Waiting};
-use zirbana_state::{Claim, Partition, Scope, StateFailure};
-use zirbana_state_tests::{Memory, holder, over};
+use zirbana_provisioning::resources::Resources;
+use zirbana_provisioning::supplier::Origin;
+use zirbana_state::{Scope, StateFailure};
+use zirbana_state_tests::holder;
 
-use crate::servers::{Server, Servers, Update};
-use crate::{TestError, TestResources, change, claim_state};
+use crate::procedures::Stage;
+use crate::run;
+use crate::servers::{Answer, NO_CAPACITY, PROVIDER, SIGNATURE, Server, Servers, lost};
+use crate::site::{CREATE, Call, HOUR, MINUTE, Machines, Outcome, Site, Work, address};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const ENTER: Call = Call::Enter(Stage::Ordering { offer: 1 });
+
+const NO_ROOM: Outcome = Outcome::Refused(Some(Refusal::State(NO_CAPACITY)));
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Outcome {
-    Completed,
-    Withheld,
-    Awaiting,
-    Open,
-    Stale,
-    Unfinished,
-    Underway,
-    Unresolved,
-    Rejected,
-    Refused(Refusal),
+enum Hold {
+    Managed,
+    Unmarked,
+    Left,
+    Ordered,
+    Nothing,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum Order {
-    Create(u32),
-    CreateTwo,
-    CreateThenResize,
-    ReplaceAndRemoveAbandoned,
-    Adopt,
-    AdoptThenResize,
-    AdoptOrCreate,
-    Resize,
-    ResizeOnceStopped,
-    ResizeAndStart,
-    Release,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum PriorRequest {
-    Completed,
-    Cut,
-    ReadRefused,
+enum Event {
+    Answer(Answer),
+    Limit(u32),
+    Insert(Option<Owner>),
+    Alter(fn(&mut Observation<Server>)),
+    Wait(Duration),
+    Cut(Work, Fault, usize),
+    Apply(Work, Option<Finding>, Outcome),
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn owned_server(servers: &Servers) -> ObjectReference { servers.insert(Server::new(1), Some(Owner::Request(Uuid::from_u128(7)))) }
+fn cut(work: impl Into<Work>, fault: Fault, call: usize) -> Event { Event::Cut(work.into(), fault, call) }
 
-fn stopped_server(servers: &Servers) -> ObjectReference { servers.insert(Server::new(1).updated(Update::Stop), Some(Owner::Request(Uuid::from_u128(7)))) }
+fn apply(work: impl Into<Work>, outcome: Outcome) -> Event { Event::Apply(work.into(), None, outcome) }
 
-fn nothing() -> Finding { Finding::Nothing("the account shows no server".to_owned()) }
+fn settle(work: impl Into<Work>, finding: Finding, outcome: Outcome) -> Event { Event::Apply(work.into(), Some(finding), outcome) }
 
-fn plan(order: Order) -> Change<TestResources<String, Order>> { change("server".to_owned(), Action::Create, order) }
+fn adopt(id: &str) -> Call { Call::Obtain(Origin::Adopt { id: id.to_owned(), mark: None }) }
 
-fn record(claim: &Claim<String, Record<TestResources<String, Order>>>) -> Record<TestResources<String, Order>> { claim.state().get(&"server".to_owned()).cloned().unwrap_or_default() }
+fn existing(id: &str) -> Call { Call::Obtain(Origin::Existing(id.to_owned())) }
 
-async fn execute(
-    claim: &Claim<String, Record<TestResources<String, Order>>>,
-    servers: &Servers,
-    plan: Change<TestResources<String, Order>>,
-    held: Option<&ObjectReference>,
-    settles: Option<Finding>,
-) -> Result<Outcome, TestError> {
-    let supplier: &dyn Supplier<Server> = servers;
-    let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(claim), settles, .. };
-    let needs = plan.dependencies.keys().cloned().map(|address| change(address, Action::Keep, plan.work));
-    let graph = Graph::new(needs.chain([plan.clone()]), claim.state().iter())?;
-    let execution = graph.execute(&run, async |step| {
-        match (step.change.work, held) {
-            (Order::Create(size), _) => drop(step.create(servers, size).await?),
-            (Order::CreateTwo, _) => {
-                step.create(servers, 1).await?;
-                step.create(servers, 2).await?;
-            }
-            (Order::CreateThenResize, _) => {
-                let (created, _) = step.create(servers, 1).await?;
-                match step.change(servers, &created, Update::Resize(2), None).await {
-                    Err(Failure::Effect(unread)) if unread.refusal() != Some(Refusal::State("stop the server before resizing")) => return Err(TestError::Supplier(Failure::Effect(unread))),
-                    resized => {
-                        let stopped = step.change(servers, &created, Update::Stop, None).await;
-                        resized.and(stopped)?;
-                    }
-                }
-            }
-            (Order::ReplaceAndRemoveAbandoned, _) => {
-                step.create(servers, 3).await?;
-                for (object, _) in step.abandoned(servers).await? {
-                    step.remove(servers, &object).await?;
-                }
-            }
-            (Order::Adopt, Some(held)) => drop(step.adopt(servers, &held.identity.id, None).await?),
-            (Order::AdoptThenResize, Some(held)) => {
-                let (adopted, _) = step.adopt(servers, &held.identity.id, None).await?;
-                step.change(servers, &adopted, Update::Resize(2), None).await?;
-            }
-            (Order::AdoptOrCreate, _) =>
-                if step.adopt(servers, "object-9", None).await.is_err() {
-                    step.create(servers, 1).await?;
-                },
-            (Order::Resize, Some(held)) => {
-                step.change(servers, held, Update::Stop, Some(Update::ForceStop)).await?;
-                step.change(servers, held, Update::Resize(2), None).await?;
-            }
-            (Order::ResizeOnceStopped, Some(held)) => {
-                if supplier.require(held).await.map_err(Failure::Effect)?.observed.running {
-                    step.change(servers, held, Update::Stop, None).await?;
-                }
-                step.change(servers, held, Update::Resize(2), None).await?;
-            }
-            (Order::ResizeAndStart, Some(held)) =>
-                for update in [Update::Stop, Update::Resize(2), Update::Start] {
-                    step.change(servers, held, update, None).await?;
-                },
-            (Order::Release, Some(held)) => step.release(servers, held).await?,
-            (Order::Adopt | Order::AdoptThenResize | Order::Resize | Order::ResizeOnceStopped | Order::ResizeAndStart | Order::Release, None) => return Err(TestError::Fixture),
-        }
-        Ok(Outputs::default())
-    });
-    let Execution { completed, mut unfinished } = execution.await;
-    let ended = unfinished.remove(&plan.address);
-    assert!(unfinished.is_empty(), "unexpected dependency failures: {unfinished:?}");
-    match ended {
-        None => completed.contains_key(&plan.address).then_some(Outcome::Completed).ok_or(TestError::Fixture),
-        Some(Unfinished::Withheld(_)) => Ok(Outcome::Withheld),
-        Some(Unfinished::Pending(_)) => Ok(Outcome::Awaiting),
-        Some(Unfinished::Failed(TestError::Change(error) | TestError::Supplier(Failure::Change(error)))) => match error.fault {
-            errors::Fault::Stale => Ok(Outcome::Stale),
-            errors::Fault::Open => Ok(Outcome::Open),
-            errors::Fault::Unfinished(errors::Pending::Underway { .. }) => Ok(Outcome::Underway),
-            errors::Fault::Unfinished(_) => Ok(Outcome::Unfinished),
-            errors::Fault::Unresolved(_) => Ok(Outcome::Unresolved),
-            errors::Fault::Rejected { .. } => Ok(Outcome::Rejected),
-            fault => Err(errors::ChangeError { fault, ..error }.into()),
-        },
-        Some(Unfinished::Failed(TestError::Supplier(Failure::Effect(error)))) => error.refusal().map(Outcome::Refused).ok_or_else(|| Failure::Effect(error).into()),
-        Some(Unfinished::Failed(error)) => Err(error),
+fn rejected(reason: &str) -> Outcome { Outcome::Rejected(reason.to_owned()) }
+
+fn abandoned(failure: Option<&str>) -> Outcome { Outcome::Abandoned(vec![("object-1".to_owned(), failure.map(str::to_owned))]) }
+
+fn awaiting(reason: &str) -> Outcome { Outcome::Pending(Pending::Awaiting(reason.to_owned())) }
+
+fn nothing(reason: &str) -> Finding { Finding::Nothing(reason.to_owned()) }
+
+fn secret(key: &str) -> Secret { Secret::from(SecretString::from(key)) }
+
+fn hold(record: &Record<Machines>, found: &Observation<Server>) -> Hold {
+    let is_left = record.abandoned.iter().filter_map(Request::object).any(|object| object.identity == found.identity);
+    match record.outputs().and_then(Machines::object).filter(|object| object.identity == found.identity) {
+        Some(object) if object.owner.is_some() && object.owner == found.owning_request() => Hold::Managed,
+        Some(_) => Hold::Unmarked,
+        None if is_left => Hold::Left,
+        None if record.open().is_some_and(|open| open.claims_supplier(PROVIDER, None, found)) => Hold::Ordered,
+        None => Hold::Nothing,
     }
-}
-
-async fn cut(fault: Fault, claim: &Claim<String, Record<TestResources<String, Order>>>, servers: &Servers, plan: Change<TestResources<String, Order>>) -> Result<(), TestError> {
-    let point = fault.at(servers.first_order());
-    let ended = point.run(execute(claim, &servers.behind(&point), plan, None, None)).await;
-    ended.is_none().ok_or(TestError::Fixture)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
+// --- [ADMISSION]
+
 #[rstest]
-#[case::stale_basis(PriorRequest::Completed, |change, _| Change { work: Order::Create(2), ..change }, Outcome::Stale, &[1])]
-#[case::current_basis(PriorRequest::Completed, |change, basis| Change { work: Order::Create(2), basis, ..change }, Outcome::Completed, &[1, 2])]
-#[case::cut_order_of_another_size(PriorRequest::Cut, |change, _| Change { work: Order::Create(2), ..change }, Outcome::Open, &[1])]
-#[case::cut_order_in_another_account(PriorRequest::Cut, |change, _| Change { scope: Some("other".to_owned()), ..change }, Outcome::Open, &[1])]
-#[case::cut_order_with_a_new_dependency(PriorRequest::Cut, |change, _| Change { dependencies: [("network".to_owned(), BTreeSet::new())].into(), ..change }, Outcome::Open, &[1])]
-#[case::cut_order_that_may_be_replaced_with_a_new_dependency(PriorRequest::Cut,
-    |change, _| Change { supersedes: true, dependencies: [("network".to_owned(), BTreeSet::new())].into(), ..change }, Outcome::Completed, &[1])]
-#[case::cut_order_that_may_be_replaced_with_a_new_input(PriorRequest::Cut,
-    |change, _| Change { supersedes: true, dependencies: [("network".to_owned(), BTreeSet::new())].into(), inputs: ["network".to_owned()].into(), ..change }, Outcome::Open, &[1])]
-#[case::completed_new_dependency(PriorRequest::Completed, |change, _| Change { dependencies: [("network".to_owned(), BTreeSet::new())].into(), ..change }, Outcome::Stale, &[1])]
-#[case::keep_during_unanswered_order(PriorRequest::Cut, |change, _| Change { action: Action::Keep, ..change }, Outcome::Open, &[1])]
-#[case::unsent_request(PriorRequest::ReadRefused, |change, _| Change { work: Order::Create(2), ..change }, Outcome::Completed, &[2])]
+#[case::another_size_than_the_former_basis_had(Answer::Done, |change, _| Change { work: Work::from([Call::Create(2)]), ..change }, "disk-7", Outcome::Stale)]
+#[case::another_size_on_the_present_basis(Answer::Done, |change, basis| Change { work: Work::from([Call::Create(2)]), basis, ..change }, "disk-7", Outcome::Completed)]
+#[case::another_dependency_than_the_former_basis_had(Answer::Done, |change, _| Change { dependencies: [("network".to_owned(), BTreeSet::new())].into(), ..change }, "disk-7", Outcome::Stale)]
+#[case::the_disk_that_an_open_request_needs_grew(Answer::Awaiting(MINUTE), |change, _| change, "disk-7", Outcome::Completed)]
+#[case::another_size_than_an_open_order(Answer::Awaiting(MINUTE), |change, _| Change { work: Work::from([Call::Create(2)]), ..change }, "disk-7", Outcome::Open)]
+#[case::another_account_than_an_open_order(Answer::Awaiting(MINUTE), |change, _| Change { scope: Some("other".to_owned()), ..change }, "disk-7", Outcome::Open)]
+#[case::nothing_to_change_during_an_open_order(Answer::Awaiting(MINUTE), |change, _| Change { action: Action::Keep, ..change }, "disk-7", Outcome::Open)]
+#[case::another_dependency_than_an_open_order(Answer::Awaiting(MINUTE), |change, _| Change { dependencies: [("network".to_owned(), BTreeSet::new())].into(), ..change }, "disk-7", Outcome::Open)]
+#[case::another_dependency_where_the_order_may_be_replaced(Answer::Awaiting(MINUTE),
+    |change, _| Change { conflict: Conflict::Supersede, dependencies: [("network".to_owned(), BTreeSet::new())].into(), ..change }, "disk-7", Outcome::Completed)]
+#[case::another_disk_where_the_order_may_be_replaced(Answer::Awaiting(MINUTE), |change, _| Change { conflict: Conflict::Supersede, ..change }, "disk-8", Outcome::Open)]
+#[case::another_disk_than_a_request_without_an_order(Answer::Refused, |change, _| change, "disk-8", Outcome::Open)]
+#[case::another_disk_where_that_request_may_be_replaced(Answer::Refused, |change, _| Change { conflict: Conflict::Supersede, ..change }, "disk-8", Outcome::Completed)]
 #[tokio::test(start_paused = true)]
-async fn a_new_plan_must_match_the_recorded_basis_and_any_open_request(
-    #[case] prior: PriorRequest,
-    #[case] next: fn(Change<TestResources<String, Order>>, Option<Uuid>) -> Change<TestResources<String, Order>>,
+async fn a_plan_must_match_the_recorded_basis_and_the_open_request(
+    #[case] answer: Answer,
+    #[case] edit: fn(Change<Machines>, Option<Uuid>) -> Change<Machines>,
+    #[case] disk: &str,
     #[case] expected: Outcome,
-    #[case] sizes: &[u32],
-) -> Result<(), TestError> {
-    let (claim, servers, first) = (claim_state().await?, Servers::new(Idempotency::None), plan(Order::Create(1)));
-    match prior {
-        PriorRequest::Completed => assert_eq!(execute(&claim, &servers, first.clone(), None, None).await?, Outcome::Completed),
-        PriorRequest::Cut => cut(Fault::CrashAfter, &claim, &servers, first.clone()).await?,
-        PriorRequest::ReadRefused => {
-            servers.refuse_reads(Some(Refusal::State("closed")));
-            assert_eq!(execute(&claim, &servers, first.clone(), None, None).await?, Outcome::Refused(Refusal::State("closed")));
-            servers.refuse_reads(None);
-        }
-    }
-    let previous = record(&claim);
-    let revised = next(first, previous.basis());
-    assert_eq!(execute(&claim, &servers, revised, None, None).await?, expected, "plan acceptance must match execution");
-    assert_eq!(servers.objects().iter().map(|found| found.observed.size).collect::<Vec<_>>(), sizes);
-    Ok(())
-}
-
-#[rstest]
-#[case::unreadable_account(Order::Create(1), |servers: &Servers| { servers.refuse_reads(Some(Refusal::State("closed"))); None }, Outcome::Refused(Refusal::State("closed")), 0, false)]
-#[case::failed_creation_with_object(Order::Create(1), |servers: &Servers| { servers.set_outcome(Progress::Failed { reason: "no capacity".to_owned() }, true); None }, Outcome::Rejected, 1, true)]
-#[case::expired_operation(Order::Create(1), |servers: &Servers| { servers.set_outcome(Progress::Expired, false); None }, Outcome::Unresolved, 1, false)]
-#[case::pending_approval(Order::Create(1), |servers: &Servers| { servers.set_outcome(Progress::Awaiting("a signature".to_owned()), false); None }, Outcome::Awaiting, 1, false)]
-#[case::resize_refused_after_creation(Order::CreateThenResize, |_: &Servers| None, Outcome::Refused(Refusal::State("stop the server before resizing")), 2, true)]
-#[case::unowned_server(Order::Adopt, |servers: &Servers| Some(servers.insert(Server::new(1), None)), Outcome::Completed, 1, true)]
-#[case::resize_refused_after_adoption(Order::AdoptThenResize, |servers: &Servers| Some(servers.insert(Server::new(1), None)),
-    Outcome::Refused(Refusal::State("stop the server before resizing")), 1, true)]
-#[case::creation_as_nothing_was_there_to_adopt(Order::AdoptOrCreate, |_: &Servers| None, Outcome::Completed, 1, true)]
-#[case::foreign_owner(Order::Adopt, |servers: &Servers| Some(owned_server(servers)), Outcome::Refused(Refusal::Foreign), 0, false)]
-#[case::replaced_server(Order::Resize, |servers: &Servers| { let held = owned_server(servers); servers.alter(&held.identity.id,
-    |found| found.identity.immutable.push('2')); Some(held) }, Outcome::Refused(Refusal::Replaced), 0, false)]
-#[case::ownership_changed(Order::Resize, |servers: &Servers| { let held = owned_server(servers); servers.alter(&held.identity.id,
-    |found| found.owner = Some(Owner::Request(Uuid::nil()))); Some(held) }, Outcome::Refused(Refusal::Foreign), 0, false)]
-#[tokio::test(start_paused = true)]
-async fn supplier_outcome_determines_the_recorded_object_and_open_request(
-    #[case] order: Order,
-    #[case] prepared: fn(&Servers) -> Option<ObjectReference>,
-    #[case] expected: Outcome,
-    #[case] sent: usize,
-    #[case] holds: bool,
-) -> Result<(), TestError> {
-    let (claim, servers) = (claim_state().await?, Servers::new(Idempotency::None));
-    let held = prepared(&servers);
-    let outcome = execute(&claim, &servers, plan(order), held.as_ref(), None).await?;
-    let recorded = record(&claim);
-    let is_open = matches!(expected, Outcome::Unresolved | Outcome::Awaiting);
-    let is_completed = expected == Outcome::Completed;
-    assert_eq!((outcome, servers.sent().len(), recorded.open().is_some()), (expected, sent, is_open), "{recorded:?}");
-    assert_eq!((recorded.basis().is_some(), recorded.abandoned.len()), (is_completed, usize::from(holds && !is_completed)), "{recorded:?}");
-    let requires_action = recorded.open().and_then(Request::waiting).as_ref().is_some_and(Waiting::requires_action);
-    assert_eq!(requires_action, expected == Outcome::Awaiting, "{recorded:?}");
-    let submitted = sent > 0 || matches!(order, Order::Adopt);
-    assert_eq!(recorded.requests().count(), usize::from(submitted), "{recorded:?}");
-    Ok(())
-}
-
-#[rstest]
-#[case::previous_creation_succeeded(Progress::Finished, &[1, 3])]
-#[case::previous_creation_failed(Progress::Failed { reason: "no capacity".to_owned() }, &[3])]
-#[tokio::test(start_paused = true)]
-async fn failed_replacements_remain_recorded_until_cleanup(
-    #[case] earlier: Progress,
-    #[case] sizes: &[u32],
-    #[values(Order::Create(2), Order::CreateThenResize)] order: Order,
-    #[values(Fault::LostRequest, Fault::LostReply, Fault::CrashBefore, Fault::CrashAfter)] fault: Fault,
-) -> Result<(), SweepError<TestError>> {
-    sweep(fault, 1, async |point| {
-        let (memory, servers) = (Memory::default(), Servers::new(Idempotency::Name));
-        let environment = over(memory.clone());
-        let acquire = async || environment.claim::<_, Record<TestResources<String, Order>>>(Scope::everything(), &holder("ann")).await;
-        let former = acquire().await?;
-        servers.set_outcome(earlier.clone(), true);
-        execute(&former, &servers, plan(Order::Create(1)), None, None).await?;
-        let basis = record(&former).basis();
-        former.release().await?;
-        let replacing = |with| Change { action: Action::Replace, basis, ..plan(with) };
-        servers.set_outcome(if matches!(order, Order::Create(_)) { Progress::Failed { reason: "no capacity".to_owned() } } else { Progress::Finished }, true);
-        let interrupted = async { execute(&over(memory.behind(point)).claim(Scope::everything(), &holder("ann")).await?, &servers.behind(point), replacing(order), None, None).await };
-        drop(point.run(interrupted).await);
-        sleep(environment.lease * 2).await;
-        let claim = acquire().await?;
-        let retry = execute(&claim, &servers, replacing(order), None, None).await?;
-        assert_matches!(retry, Outcome::Rejected | Outcome::Refused(_), "{point}");
-        let failed = record(&claim);
-        let live = failed.live().map(|request| request.id).collect::<Vec<_>>();
-        let owners = servers.objects().iter().filter_map(Observation::owning_request).collect::<BTreeSet<_>>();
-        assert_eq!((failed.basis(), failed.open().is_some(), live.len(), live.into_iter().collect()), (basis, false, owners.len(), owners), "{point}: {failed:?}");
-        servers.set_outcome(Progress::Finished, true);
-        assert_eq!(execute(&claim, &servers, replacing(Order::ReplaceAndRemoveAbandoned), None, None).await?, Outcome::Completed, "{point}");
-        let remaining = servers.objects().iter().map(|found| found.observed.size).collect::<Vec<_>>();
-        let current = record(&claim);
-        assert_eq!((current.abandoned.len(), remaining.as_slice()), (0, sizes), "{point}: {current:?}");
-        Ok(())
-    })
-    .await
-    .map(drop)
-}
-
-#[rstest]
-#[tokio::test(start_paused = true)]
-async fn an_interrupted_cleanup_still_removes_the_server_of_each_failed_order(
-    #[values(Fault::LostRequest, Fault::LostReply, Fault::CrashBefore, Fault::CrashAfter)] fault: Fault,
-) -> Result<(), SweepError<TestError>> {
-    sweep(fault, 1, async |point| {
-        let (memory, servers) = (Memory::default(), Servers::new(Idempotency::Name));
-        let environment = over(memory.clone());
-        let claim = environment.claim(Scope::everything(), &holder("ann")).await?;
-        servers.set_outcome(Progress::Failed { reason: "no capacity".to_owned() }, true);
-        assert_eq!(execute(&claim, &servers, plan(Order::Create(1)), None, None).await?, Outcome::Rejected);
-        let replacing = Change { action: Action::Replace, basis: record(&claim).basis(), ..plan(Order::Create(2)) };
-        assert_eq!(execute(&claim, &servers, replacing.clone(), None, None).await?, Outcome::Rejected);
-        claim.release().await?;
-        servers.set_outcome(Progress::Finished, true);
-        let cleanup = Change { work: Order::ReplaceAndRemoveAbandoned, ..replacing };
-        let interrupted = async { execute(&over(memory.behind(point)).claim(Scope::everything(), &holder("ann")).await?, &servers.behind(point), cleanup.clone(), None, None).await };
-        drop(point.run(interrupted).await);
-        sleep(environment.lease * 2).await;
-        let claim = environment.claim(Scope::everything(), &holder("ann")).await?;
-        assert_eq!(execute(&claim, &servers, cleanup, None, None).await?, Outcome::Completed, "{point}");
-        let sizes = servers.objects().iter().map(|found| found.observed.size).collect::<Vec<_>>();
-        assert_eq!((sizes.as_slice(), record(&claim).abandoned.len()), ([3].as_slice(), 0), "{point}");
-        Ok(())
-    })
-    .await
-    .map(drop)
-}
-
-#[rstest]
-#[case::two_creations_of_one_kind(Order::CreateTwo, &[Server::new(1), Server::new(2)])]
-#[case::change_that_a_restart_leaves_out(Order::ResizeOnceStopped, &[Server { size: 2, running: false }])]
-#[tokio::test(start_paused = true)]
-async fn each_repeated_call_finds_its_own_order_after_a_cut(
-    #[case] order: Order,
-    #[case] expected: &[Server],
-    #[values(Fault::LostRequest, Fault::LostReply, Fault::CrashBefore, Fault::CrashAfter)] fault: Fault,
-) -> Result<(), SweepError<TestError>> {
-    sweep(fault, 1, async |point| {
-        let (memory, servers) = (Memory::default(), Servers::new(Idempotency::Name));
-        let environment = over(memory.clone());
-        let held = (order == Order::ResizeOnceStopped).then(|| owned_server(&servers));
-        let interrupted = async { execute(&over(memory.behind(point)).claim(Scope::everything(), &holder("ann")).await?, &servers.behind(point), plan(order), held.as_ref(), None).await };
-        drop(point.run(interrupted).await);
-        sleep(environment.lease * 2).await;
-        let claim = environment.claim(Scope::everything(), &holder("ann")).await?;
-        assert_eq!(execute(&claim, &servers, plan(order), held.as_ref(), None).await?, Outcome::Completed, "{point}");
-        assert_eq!(servers.objects().iter().map(|found| found.observed).collect::<Vec<_>>(), expected, "{point}");
-        Ok(())
-    })
-    .await
-    .map(drop)
-}
-
-#[rstest]
-#[case::which_was_not_needed(Order::ResizeAndStart, stopped_server, Server::new(2),
-    |server: Server, update: Update| if matches!(update, Update::Stop) { Err(Refusal::State("in use")) } else { Ok(server.updated(update)) })]
-#[case::which_had_to_be_forced(Order::Resize, owned_server, Server { size: 2, running: false },
-    |server: Server, update: Update| Ok(if matches!(update, Update::Stop) { server } else { server.updated(update) }))]
-#[tokio::test(start_paused = true)]
-async fn a_resize_cut_at_any_call_repeats_the_stop_as_it_was(
-    #[case] order: Order,
-    #[case] prepared: fn(&Servers) -> ObjectReference,
-    #[case] expected: Server,
-    #[case] update: fn(Server, Update) -> Result<Server, Refusal>,
-    #[values(Fault::LostRequest, Fault::LostReply, Fault::CrashBefore, Fault::CrashAfter)] fault: Fault,
-) -> Result<(), SweepError<TestError>> {
-    sweep(fault, 1, async |point| {
-        let (memory, servers) = (Memory::default(), Servers::new(Idempotency::Name).with_update(update));
-        let (environment, held) = (over(memory.clone()), prepared(&servers));
-        let resizing = async |environment: &Partition, servers: &Servers| {
-            let claim = environment.claim(Scope::everything(), &holder("ann")).await?;
-            execute(&claim, servers, Change { within: Some(Duration::from_mins(2)), ..plan(order) }, Some(&held), None).await
-        };
-        drop(point.run(resizing(&over(memory.behind(point)), &servers.behind(point))).await);
-        sleep(environment.lease * 2).await;
-        assert_eq!(resizing(&environment, &servers).await?, Outcome::Completed, "{point}");
-        assert_eq!(servers.objects().iter().map(|found| found.observed).collect::<Vec<_>>(), [expected], "{point}");
-        Ok(())
-    })
-    .await
-    .map(drop)
-}
-
-#[rstest]
-#[case::beside_a_current_server(true)]
-#[case::as_the_only_server_of_the_record(false)]
-#[tokio::test(start_paused = true)]
-async fn an_adopted_server_that_a_failed_request_leaves_is_released_and_stays(#[case] has_current: bool) -> Result<(), TestError> {
-    let (claim, servers) = (claim_state().await?, Servers::new(Idempotency::None));
-    if has_current {
-        assert_eq!(execute(&claim, &servers, plan(Order::Create(1)), None, None).await?, Outcome::Completed);
-    }
-    let replacing = |order, basis| Change { action: Action::Replace, basis, ..plan(order) };
-    let (basis, adopted) = (record(&claim).basis(), servers.insert(Server::new(1), None));
-    let refused = execute(&claim, &servers, replacing(Order::AdoptThenResize, basis), Some(&adopted), None).await?;
-    assert_eq!(refused, Outcome::Refused(Refusal::State("stop the server before resizing")));
-    assert_eq!((record(&claim).basis(), record(&claim).abandoned.len()), (basis, 1), "the current server stays beside the adopted one");
-    assert_eq!(execute(&claim, &servers, replacing(Order::ReplaceAndRemoveAbandoned, record(&claim).basis()), None, None).await?, Outcome::Completed);
-    let owners = servers.objects().into_iter().filter(|found| found.identity == adopted.identity).map(|found| found.owning_request().filter(|owner| !owner.is_nil())).collect::<Vec<_>>();
-    assert_eq!((owners, record(&claim).abandoned.len()), (vec![None], 0), "the adopted server stands without a mark");
-    Ok(())
-}
-
-#[rstest]
-#[case::after_rejection(true)]
-#[case::unrecorded(false)]
-#[tokio::test]
-async fn takeover_prevents_the_former_worker_from_restarting_the_server(#[case] recorded: bool) -> Result<(), TestError> {
-    let servers = Servers::new(Idempotency::Name).with_update(|server, update| match update {
-        Update::Resize(_) => Err(Refusal::State("no capacity")),
-        _ => Ok(server.updated(update)),
-    });
-    let held = owned_server(&servers);
-    let environment = over(Memory::default());
-    let claim = environment.claim::<_, Record<TestResources<String, Order>>>(Scope::everything(), &holder("ann")).await?;
-    let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(&claim), .. };
-    let resize = Change { recorded, ..plan(Order::Resize) };
-    let address = resize.address.clone();
-    let result = Graph::new([resize], [])?
-        .execute(&run, async |step| {
-            step.change(&servers, &held, Update::Stop, None).await?;
-            if recorded {
-                let resized = step.change(&servers, &held, Update::Resize(2), None).await;
-                assert_matches!(resized, Err(Failure::Effect(error)) if error.is_rejected());
-            }
-            environment.take_over(&Scope::everything()).await?;
-            step.change(&servers, &held, Update::Start, None).await?;
-            Ok::<_, TestError>(Outputs::default())
-        })
-        .await;
-    assert_matches!(
-        result.unfinished.get(&address),
-        Some(Unfinished::Failed(TestError::Supplier(Failure::Change(errors::ChangeError { fault: errors::Fault::Unrecorded(source), .. }))))
-            if matches!(source.get_ref().and_then(|cause| cause.downcast_ref()), Some(StateFailure::Ended { .. })),
-        "{result:?}"
-    );
-    assert_eq!(servers.objects().into_iter().map(|found| found.observed).collect::<Vec<_>>(), [Server::new(1).updated(Update::Stop)]);
-    Ok(())
-}
-
-#[rstest]
-#[case::changed(Server::new(9), Outcome::Stale, 0)]
-#[case::already_stopped(Server::new(9).updated(Update::Stop), Outcome::Stale, 0)]
-#[case::already_resized(Server::new(2).updated(Update::Stop), Outcome::Completed, 0)]
-#[case::unchanged(Server::new(1), Outcome::Completed, 2)]
-#[tokio::test(start_paused = true)]
-async fn only_the_reviewed_server_can_be_resized(#[case] live: Server, #[case] expected: Outcome, #[case] sent: usize) -> Result<(), TestError> {
-    let (claim, servers) = (claim_state().await?, Servers::new(Idempotency::Name));
-    let held = owned_server(&servers);
-    servers.alter(&held.identity.id, |found| found.observed = live);
-    let change = Change { observed: Some(Server::new(1)), ..plan(Order::Resize) };
-    assert_eq!((execute(&claim, &servers, change, Some(&held), None).await?, servers.sent().len()), (expected, sent), "found {live:?}");
-    Ok(())
-}
-
-#[rstest]
-#[case::graceful_stop_has_no_effect(|server: Server, update: Update| Ok(if matches!(update, Update::Stop) { server } else { server.updated(update) }), 60..120)]
-#[case::graceful_stop_refused(|server: Server, update: Update| if matches!(update, Update::Stop) { Err(Refusal::State("no agent answers")) } else { Ok(server.updated(update)) },
-    0..1)]
-#[tokio::test(start_paused = true)]
-async fn forced_stop_runs_once_after_refusal_or_half_the_deadline(#[case] changed: fn(Server, Update) -> Result<Server, Refusal>, #[case] seconds: Range<u64>) -> Result<(), TestError> {
-    let (claim, servers, began) = (claim_state().await?, Servers::new(Idempotency::Name).with_update(changed), Instant::now());
-    let held = owned_server(&servers);
-    let change = Change { within: Some(Duration::from_mins(2)), ..plan(Order::Resize) };
-    assert_eq!(execute(&claim, &servers, change, Some(&held), None).await?, Outcome::Completed);
-    let sent = servers.sent().into_iter().map(|at| at.duration_since(began).as_secs()).collect::<Vec<_>>();
-    assert_matches!(sent.as_slice(), [0, forced, _] if seconds.contains(forced), "{seconds:?}");
-    assert_eq!(servers.objects().iter().map(|found| found.observed).collect::<Vec<_>>(), [Server { size: 2, running: false }]);
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn creation_fails_after_the_server_disappears_during_polling() -> Result<(), TestError> {
-    for reads in 2.. {
-        let (claim, servers, began) = (claim_state().await?, Servers::new(Idempotency::Name), Instant::now());
-        servers.set_outcome(Progress::Finished, true);
-        servers.vanish_after(reads);
-        let change = Change { within: Some(Duration::from_hours(1)), ..plan(Order::Create(1)) };
-        let outcome = execute(&claim, &servers.delayed(Duration::ZERO, Duration::from_mins(1)), change, None, None).await?;
-        let (elapsed, sent, current) = (began.elapsed(), servers.sent().len(), record(&claim));
-        assert!((Duration::from_mins(2)..Duration::from_mins(7)).contains(&elapsed) || sent == 1 && current.current.is_some(), "missing after {reads} reads, reported after {elapsed:?}");
-        if outcome == Outcome::Completed {
-            assert!(reads > 3, "the object was ready after {reads} reads");
-            break;
-        }
-        assert_eq!((outcome, sent, current.open().is_none()), (Outcome::Rejected, 1, true), "gone after {reads} reads");
-    }
-    Ok(())
-}
-
-#[rstest]
-#[case::nothing_was_ordered(Servers::new(Idempotency::Name), None, vec![(Some(Finding::Unknown), Outcome::Withheld)], 0)]
-#[case::the_server_is_there(Servers::new(Idempotency::Name), Some(Fault::CrashAfter), vec![(Some(Finding::Unknown), Outcome::Completed)], 1)]
-#[case::the_server_is_under_way(Servers::new(Idempotency::Name).delayed(Duration::ZERO, Duration::from_mins(1)), Some(Fault::CrashAfter), vec![(Some(Finding::Unknown), Outcome::Underway)], 1)]
-#[case::the_order_was_lost(Servers::new(Idempotency::Name), Some(Fault::CrashBefore), vec![(Some(Finding::Unknown), Outcome::Unfinished)], 1)]
-#[case::the_supplier_had_the_time_to_show_it(Servers::new(Idempotency::None), Some(Fault::CrashBefore),
-    vec![(Some(nothing()), Outcome::Underway), (None, Outcome::Unresolved), (Some(nothing()), Outcome::Rejected), (None, Outcome::Completed)], 2)]
-#[case::it_names_the_server_without_a_mark(Servers::new(Idempotency::None).unmarked(), Some(Fault::CrashAfter),
-    vec![(None, Outcome::Unresolved), (Some(Finding::Object("object-1".to_owned())), Outcome::Completed)], 1)]
-#[case::it_only_looks_for_the_server_without_a_mark(Servers::new(Idempotency::None).unmarked(), Some(Fault::CrashAfter),
-    vec![(None, Outcome::Unresolved), (Some(Finding::Unknown), Outcome::Unresolved)], 1)]
-#[tokio::test(start_paused = true)]
-async fn settlement_orders_nothing_and_ends_an_order_once(
-    #[case] servers: Servers,
-    #[case] fault: Option<Fault>,
-    #[case] words: Vec<(Option<Finding>, Outcome)>,
-    #[case] sent: usize,
-) -> Result<(), TestError> {
-    let (claim, create) = (claim_state().await?, plan(Order::Create(1)));
-    if let Some(fault) = fault {
-        cut(fault, &claim, &servers, create.clone()).await?;
-    }
-    for (finding, expected) in words {
-        let before = servers.sent().len();
-        assert_eq!(execute(&claim, &servers, create.clone(), None, finding.clone()).await?, expected, "{finding:?}");
-        assert!(finding.is_none() || servers.sent().len() == before, "{finding:?} sent an order");
-    }
-    assert_eq!(servers.sent().len(), sent);
-    Ok(())
-}
-
-#[rstest]
-#[case::nothing_shows_it(false, Outcome::Rejected)]
-#[case::its_server_is_there(true, Outcome::Awaiting)]
-#[tokio::test(start_paused = true)]
-async fn an_order_that_awaits_a_payment_ends_only_without_a_server(#[case] is_there: bool, #[case] expected: Outcome) -> Result<(), TestError> {
-    let (claim, servers, create) = (claim_state().await?, Servers::new(Idempotency::None), plan(Order::Create(1)));
-    servers.set_outcome(Progress::Awaiting("a payment".to_owned()), is_there);
-    assert_eq!(execute(&claim, &servers, create.clone(), None, None).await?, Outcome::Awaiting);
-    let settled = execute(&claim, &servers, create, None, Some(Finding::Nothing("nobody paid".to_owned()))).await?;
-    assert_eq!((settled, record(&claim).open().is_some()), (expected, is_there));
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_request_whose_change_was_lost_ends_and_keeps_the_server_it_created() -> Result<(), TestError> {
-    let (claim, servers) = (claim_state().await?, Servers::new(Idempotency::None));
-    let attempt = async |supplier: &Servers, settles: Option<Finding>| {
-        let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(&claim), settles, .. };
-        let execution = Graph::new([plan(Order::Create(1))], [])?.execute(&run, async |step| {
-            let (created, _) = step.create(&servers, 1).await?;
-            step.change(supplier, &created, Update::Stop, None).await?;
-            Ok::<_, TestError>(Outputs::default())
+) -> Result<(), Box<dyn Error>> {
+    let site = Site::new(Guarantees { .. });
+    let (environment, ann, producer) = (site.environment(), holder("ann"), "disk".to_owned());
+    let claim = environment.claim::<String, Record<Machines>>(Scope::everything(), &ann).await?;
+    let record = || claim.state().get(&address()).cloned().unwrap_or_default();
+    let release = async |disk: &str, gigabytes: u32, edit: fn(Change<Machines>, Option<Uuid>) -> Change<Machines>| {
+        let (state, run) = (claim.state(), run(Some(&claim)));
+        let producing = Change::over(state.get(&producer), producer.clone(), Action::Update, [Call::Create(gigabytes)].into());
+        let consuming = Change { inputs: [producer.clone()].into(), ..Change::over(None, address(), Action::Create, [ENTER, CREATE].into()) };
+        let network = Change::over(None, "network".to_owned(), Action::Keep, [CREATE].into());
+        let graph = Graph::new([network, producing, edit(consuming, record().basis())], state.iter())?;
+        let executing = graph.execute(&run, async |step| match &step.change.work {
+            Work::Calls(calls) if step.change.address == address() => site.follow(step, calls).await,
+            Work::Calls(_) | Work::Replacement(_) => Ok(Outputs::new(ObjectReference::new::<Server>(Identity { id: disk.to_owned(), immutable: gigabytes.to_string() }, None))),
         });
-        Ok::<_, TestError>(execution.await)
+        let unfinished = executing.await.unfinished.remove(&address());
+        Ok::<_, Box<dyn Error>>(unfinished.map_or(Outcome::Completed, |unfinished| unfinished.try_as_failed().map_or(Outcome::Pending(Pending::Stopped), Outcome::from)))
     };
-    let point = Fault::CrashBefore.at(1);
-    assert_matches!(point.run(attempt(&servers.behind(&point), None)).await, None);
-    let request = record(&claim).open().ok_or(TestError::Fixture)?.id;
-    let settled = attempt(&servers, Some(Finding::Nothing("nothing stopped the server".to_owned()))).await?;
-    assert_matches!(
-        settled.unfinished.get("server"),
-        Some(Unfinished::Failed(TestError::Supplier(Failure::Change(errors::ChangeError { fault: errors::Fault::Rejected { reason, .. }, .. })))) if reason == "nothing stopped the server"
-    );
-    let ended = record(&claim);
-    let kept = ended.abandoned.first().and_then(|left| Some((left.id, left.object()?.identity.clone())));
-    assert_eq!((ended.open(), ended.basis(), kept), (None, None, servers.objects().pop().map(|found| (request, found.identity))));
+    site.servers.answer([answer]);
+    release("disk-7", 1, |change, _| change).await?;
+    let begun = record().last().map(|request| request.id);
+    sleep(MINUTE).await;
+    assert_eq!(release(disk, 2, edit).await?, expected);
+    let ended = record();
+    assert_eq!(ended.last().map(|request| request.id) != begun, (answer, &expected) == (Answer::Done, &Outcome::Completed), "only a finished request makes room for a new one");
+    let inputs = ended.last().and_then(|request| request.inputs.get(&producer)).cloned();
+    assert_eq!(inputs.as_deref(), Some(if expected == Outcome::Completed { disk } else { "disk-7" }));
+    Ok(claim.release().await?)
+}
+
+#[rstest]
+#[case::another_server(Server { size: 9, .. }, [Call::Resize(2)].into(), Outcome::Stale, 0)]
+#[case::another_server_at_a_later_stage(Server { size: 9, .. }, [ENTER, Call::Resize(2)].into(), Outcome::Stale, 0)]
+#[case::the_reviewed_server(Server { size: 1, .. }, [Call::Resize(2)].into(), Outcome::Completed, 3)]
+#[case::the_reviewed_server_at_a_later_stage(Server { size: 1, .. }, [ENTER, Call::Resize(2)].into(), Outcome::Completed, 3)]
+#[case::another_server_that_needs_no_order(Server { size: 9, running: false, .. }, [Call::Stop].into(), Outcome::Completed, 0)]
+#[tokio::test(start_paused = true)]
+async fn the_first_order_of_a_change_needs_the_reviewed_server(#[case] live: Server, #[case] work: Work, #[case] expected: Outcome, #[case] sent: usize) -> Result<(), StateFailure> {
+    let site = Site::with(Guarantees { .. }, [[CREATE].into()]).await?;
+    let before = site.servers.sent().len();
+    site.servers.alter(|server| server.observed = live);
+    let change = Change { observed: Some(Server { size: 1, .. }), ..site.change(work).await? };
+    assert_eq!((site.perform(&change).await?, site.servers.sent().len() - before), (expected, sent));
     Ok(())
 }
 
+// --- [HISTORIES]
+
+#[rstest]
+#[case::a_creation(vec![apply([CREATE], Outcome::Completed), apply([CREATE], Outcome::Completed)], &[Hold::Managed], 1)]
+#[case::a_creation_that_fails(vec![Event::Answer(Answer::Failed), apply([CREATE], rejected(NO_CAPACITY))], &[Hold::Left], 1)]
+#[case::a_creation_beyond_the_limit(vec![Event::Limit(0), apply([CREATE], rejected(NO_CAPACITY))], &[Hold::Left], 1)]
+#[case::a_refused_creation(vec![Event::Answer(Answer::Refused), apply([CREATE], NO_ROOM)], &[], 1)]
+#[case::a_creation_nobody_shows(vec![Event::Answer(Answer::Ignored), apply([CREATE], Outcome::Unresolved)], &[], 1)]
+#[case::a_creation_nobody_remembers(vec![Event::Answer(Answer::Expired), apply([CREATE], Outcome::Unresolved)], &[], 1)]
+#[case::a_creation_that_waits_for_a_person(vec![Event::Answer(Answer::Awaiting(HOUR)), apply([CREATE], awaiting(SIGNATURE))], &[], 1)]
+#[case::a_creation_that_vanishes(vec![Event::Answer(Answer::Vanishing(MINUTE)), apply([CREATE], rejected("the supplier no longer reports the object"))], &[], 1)]
+#[case::a_created_server_that_is_let_go(vec![apply([CREATE], Outcome::Completed), apply([existing("object-1")], Outcome::Completed)], &[Hold::Unmarked], 2)]
+#[case::a_failed_server_that_is_adopted(
+    vec![Event::Answer(Answer::Failed), apply([CREATE], rejected(NO_CAPACITY)), apply([adopt("object-1")], Outcome::Completed)], &[Hold::Managed], 2)]
+#[case::a_failed_server_that_is_let_go(
+    vec![Event::Answer(Answer::Failed), apply([CREATE], rejected(NO_CAPACITY)), apply([existing("object-1")], Outcome::Completed)], &[Hold::Unmarked], 2)]
+#[case::a_failed_server_that_no_declaration_names(
+    vec![Event::Answer(Answer::Failed), apply([CREATE], rejected(NO_CAPACITY)), Event::Insert(None), apply([CREATE], abandoned(Some(NO_CAPACITY))),
+        apply([existing("object-2")], abandoned(Some(NO_CAPACITY))), apply([adopt("object-2")], abandoned(Some(NO_CAPACITY)))], &[Hold::Left, Hold::Nothing], 1)]
+#[case::a_failed_server_that_another_owner_took(
+    vec![Event::Answer(Answer::Failed), apply([CREATE], rejected(NO_CAPACITY)), Event::Alter(|server| server.owner = Some(Owner::Request(Uuid::from_u128(7)))),
+        apply([CREATE], Outcome::Completed)], &[Hold::Nothing, Hold::Managed], 2)]
+#[case::a_server_whose_change_is_refused(vec![Event::Limit(1), apply([CREATE, Call::Resize(2)], NO_ROOM)], &[Hold::Left], 4)]
+#[case::a_server_whose_change_is_refused_twice(
+    vec![Event::Limit(1), apply([CREATE, Call::Resize(2)], NO_ROOM), apply([CREATE, Call::Resize(2)], NO_ROOM), apply([CREATE], Outcome::Completed), apply([CREATE], Outcome::Completed)],
+    &[Hold::Managed], 7)]
+#[case::a_refused_server_beside_one_that_left(
+    vec![Event::Limit(1), apply([CREATE], Outcome::Completed), apply([Call::Create(1), Call::Resize(2)], NO_ROOM), apply([Call::Remove], Outcome::Completed),
+        apply([CREATE], Outcome::Completed), apply([CREATE], Outcome::Completed)], &[Hold::Managed], 6)]
+#[case::a_free_server_that_is_adopted(vec![Event::Insert(None), apply([adopt("object-1")], Outcome::Completed)], &[Hold::Managed], 1)]
+#[case::a_free_server_that_is_read(vec![Event::Insert(None), apply([existing("object-1")], Outcome::Completed)], &[Hold::Unmarked], 0)]
+#[case::a_server_of_somebody_else(
+    vec![Event::Insert(Some(Owner::Request(Uuid::from_u128(7)))), apply([adopt("object-1")], Outcome::Refused(Some(Refusal::Foreign)))], &[Hold::Nothing], 0)]
+#[case::a_creation_as_there_was_nothing_to_adopt(vec![apply([Call::AdoptOrCreate("object-9".to_owned())], Outcome::Completed)], &[Hold::Managed], 1)]
+#[case::a_server_nobody_finds(vec![apply([existing("object-1")], Outcome::Refused(Some(Refusal::Absent)))], &[], 0)]
+#[case::an_adopted_server_whose_change_is_refused(
+    vec![Event::Limit(1), Event::Insert(None), apply([adopt("object-1"), Call::Resize(2)], NO_ROOM), apply([CREATE], abandoned(None)), apply([adopt("object-1")], Outcome::Completed)],
+    &[Hold::Managed], 5)]
+#[case::an_adopted_server_that_is_cleared_away(
+    vec![Event::Limit(1), Event::Insert(None), apply([adopt("object-1"), Call::Resize(2)], NO_ROOM), apply([Call::Clear], Outcome::Completed)], &[Hold::Nothing], 5)]
+#[case::an_adopted_server_that_is_cleared_away_beside_a_current_one(
+    vec![apply([CREATE], Outcome::Completed), Event::Limit(1), Event::Insert(None), apply([adopt("object-2"), Call::Resize(2)], NO_ROOM), apply([Call::Clear], Outcome::Completed)],
+    &[Hold::Managed, Hold::Nothing], 6)]
+#[case::a_current_server_that_was_replaced(
+    vec![apply([CREATE], Outcome::Completed), Event::Alter(|server| server.identity.immutable.push('2')), apply([Call::Resize(2)], Outcome::Refused(Some(Refusal::Replaced)))],
+    &[Hold::Nothing], 1)]
+#[case::a_current_server_with_another_owner(
+    vec![apply([CREATE], Outcome::Completed), Event::Alter(|server| server.owner = Some(Owner::Request(Uuid::from_u128(7)))),
+        apply([Call::Resize(2)], Outcome::Refused(Some(Refusal::Foreign)))], &[Hold::Unmarked], 1)]
+#[case::an_unmarked_server_that_is_adopted_in_vain(
+    vec![Event::Limit(1), apply([CREATE], Outcome::Completed), apply([Call::AdoptOrCreate("object-1".to_owned()), Call::Resize(2)], NO_ROOM), apply([adopt("object-1")], Outcome::Completed),
+        apply([CREATE], Outcome::Completed)], &[Hold::Managed], 4, Guarantees { ownership: Ownership::Unrecorded, .. })]
+#[case::a_server_replaced_while_it_changed(
+    vec![apply([CREATE], Outcome::Completed), cut([Call::Resize(2)], Fault::CrashAfter, 1), Event::Alter(|server| server.identity.immutable.push('2')),
+        apply([Call::Resize(2)], Outcome::Refused(Some(Refusal::Replaced)))], &[Hold::Nothing], 2)]
+#[case::an_operator_who_looks_before_the_order(vec![settle([CREATE], Finding::Unknown, Outcome::Pending(Pending::Stopped))], &[], 0)]
+#[case::an_operator_who_looks_after_a_cut(vec![cut([CREATE], Fault::CrashAfter, 1), settle([CREATE], Finding::Unknown, Outcome::Completed)], &[Hold::Managed], 1)]
+#[case::an_operator_who_looks_too_early(
+    vec![Event::Answer(Answer::After(HOUR)), cut([CREATE], Fault::CrashAfter, 1), settle([CREATE], Finding::Unknown, Outcome::Underway)], &[Hold::Ordered], 1)]
+#[case::an_operator_who_looks_for_a_lost_order(
+    vec![cut([CREATE], Fault::CrashBefore, 1), settle([CREATE], Finding::Unknown, Outcome::Pending(Pending::Unobserved))], &[], 1, Guarantees { idempotency: Idempotency::Name, .. })]
+#[case::an_operator_who_looks_between_two_orders(
+    vec![cut([ENTER, CREATE, Call::Resize(2)], Fault::CrashAfter, 1), settle([ENTER, CREATE, Call::Resize(2)], Finding::Unknown, Outcome::Pending(Pending::Unobserved)),
+        apply([ENTER, CREATE, Call::Resize(2)], Outcome::Completed)], &[Hold::Managed], 4)]
+#[case::an_operator_who_finds_nothing(
+    vec![cut([CREATE], Fault::CrashBefore, 1), settle([CREATE], nothing("no server"), Outcome::Underway), apply([CREATE], Outcome::Unresolved),
+        settle([CREATE], nothing("no server"), rejected("no server")), apply([CREATE], Outcome::Completed)], &[Hold::Managed], 2)]
+#[case::an_operator_who_finds_a_server_without_a_mark(
+    vec![cut([CREATE], Fault::CrashAfter, 0), apply([CREATE], Outcome::Unresolved), settle([CREATE], Finding::Unknown, Outcome::Unresolved),
+        settle([CREATE], Finding::Object("object-1".to_owned()), Outcome::Completed)], &[Hold::Managed], 1, Guarantees { ownership: Ownership::Unrecorded, .. })]
+#[case::an_operator_who_does_not_pay(
+    vec![Event::Answer(Answer::Awaiting(HOUR)), apply([CREATE], awaiting(SIGNATURE)), settle([CREATE], nothing("nobody paid"), rejected("nobody paid"))], &[], 1)]
+#[case::an_operator_whose_server_came_before_its_payment(
+    vec![Event::Answer(Answer::Awaiting(HOUR)), apply([CREATE], awaiting(SIGNATURE)), Event::Wait(HOUR / 2), settle([CREATE], nothing("nobody paid"), awaiting(SIGNATURE)),
+        Event::Wait(HOUR / 2), apply([CREATE], Outcome::Completed)], &[Hold::Managed], 1)]
+#[case::an_operator_who_ends_a_lost_change(
+    vec![cut([CREATE, Call::Stop], Fault::CrashBefore, 4), settle([CREATE, Call::Stop], nothing("nothing stopped it"), rejected("nothing stopped it"))], &[Hold::Left], 2)]
 #[tokio::test(start_paused = true)]
-async fn a_secret_kept_before_an_order_outlives_a_cut() -> Result<(), TestError> {
-    let (claim, servers, issued) = (claim_state().await?, Servers::new(Idempotency::None), Cell::new(0_u32));
-    let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(&claim), .. };
-    let attempt = async |supplier: &Servers| {
-        let execution = Graph::new([plan(Order::Create(1))], [])?.execute(&run, async |step| {
-            let key = match step.secrets().cloned().flatten() {
+async fn a_record_knows_what_became_of_each_server(
+    #[case] events: Vec<Event>,
+    #[case] holds: &[Hold],
+    #[case] sent: usize,
+    #[case(default(Guarantees { .. }))] guarantees: Guarantees,
+) -> Result<(), StateFailure> {
+    let (site, mut last) = (Site::new(guarantees), Outcome::Completed);
+    for event in events {
+        match event {
+            Event::Answer(answer) => site.servers.answer([answer]),
+            Event::Limit(size) => site.servers.limit(size),
+            Event::Insert(owner) => drop(site.servers.insert(owner)),
+            Event::Alter(change) => site.servers.alter(change),
+            Event::Wait(time) => sleep(time).await,
+            Event::Cut(work, fault, call) => {
+                let (point, change) = (fault.at(call), site.change(work).await?);
+                let ended = point.run(Site { servers: site.servers.behind(&point), ..site.clone() }.perform(&change)).await;
+                assert!(ended.is_none(), "the program ended with {ended:?} before {point}");
+            }
+            Event::Apply(work, finding, outcome) => {
+                let before = site.servers.sent().len();
+                last = site.settle(&site.change(work.clone()).await?, finding.clone()).await?;
+                assert_eq!(last, outcome, "{work:?}, {finding:?}");
+                assert!(finding.is_none() || site.servers.sent().len() == before, "{finding:?} sent an order");
+            }
+        }
+    }
+    let record = site.record().await?;
+    let known = site.servers.objects().iter().map(|found| hold(&record, found)).collect::<Vec<_>>();
+    assert_eq!((known.as_slice(), site.servers.sent().len()), (holds, sent), "{record:?}");
+    let requires_action = record.open().map(|open| open.waiting().as_ref().is_some_and(Waiting::requires_action));
+    let is_open = matches!(last, Outcome::Unresolved | Outcome::Underway | Outcome::Pending(Pending::Awaiting(_) | Pending::Unobserved));
+    assert_eq!(requires_action, is_open.then_some(last == awaiting(SIGNATURE)), "{record:?}");
+    Ok(())
+}
+
+// --- [TIME]
+
+#[rstest]
+#[case::a_refused_stop_is_forced_at_once(|servers: &Servers| servers.answer([Answer::Refused]), Call::Resize(2), &[0..1, 0..1, 0..1, 0..1])]
+#[case::a_stop_without_effect_is_repeated_and_forced_after_half_the_time(|servers: &Servers| servers.alter(|server| server.observed.has_agent = false), Call::Resize(2),
+    &[0..1, 300..331, 480..482, 480..482, 480..482])]
+#[case::a_creation_nobody_remembers_is_repeated_ever_later(|servers: &Servers| servers.answer([Answer::Expired; 3]), Call::Create(2), &[0..1, 1..3, 3..7, 7..15])]
+#[tokio::test(start_paused = true)]
+async fn an_order_without_effect_goes_out_again(#[case] prepared: fn(&Servers), #[case] call: Call, #[case] expected: &[Range<u64>]) -> Result<(), StateFailure> {
+    let site = Site::with(Guarantees { idempotency: Idempotency::Name, .. }, [[CREATE].into()]).await?;
+    prepared(&site.servers);
+    let (before, began) = (site.servers.sent().len(), Instant::now());
+    assert_eq!(site.apply([call]).await?, Outcome::Completed);
+    let sent = site.servers.sent().into_iter().skip(before).map(|at| at.duration_since(began).as_secs()).collect::<Vec<_>>();
+    assert!(sent.len() == expected.len() && iter::zip(expected, &sent).all(|(range, at)| range.contains(at)), "orders after {sent:?} s");
+    Ok(())
+}
+
+// --- [SECRETS]
+
+#[tokio::test(start_paused = true)]
+async fn a_secret_kept_before_an_order_outlives_a_cut() -> Result<(), StateFailure> {
+    let (site, issued) = (Site::new(Guarantees { .. }), Cell::new(0_u32));
+    let change = site.change([CREATE]).await?;
+    let ordering = async |servers: &Servers| {
+        let program = site.run(&change, async |step| {
+            let key = match step.request.secrets().cloned().flatten() {
                 Some(key) => key,
                 None => {
                     issued.update(|count| count + 1);
-                    let key = Secret::from(SecretString::from(format!("key {}", issued.get())));
+                    let key = secret(&format!("key {}", issued.get()));
                     step.keep_secrets(key.clone()).await?;
                     key
                 }
             };
-            step.create(supplier, 1).await?;
-            Ok::<_, TestError>(Outputs::default().with_secrets(key))
+            let (server, _) = step.create(servers, 1).await?;
+            Ok(Outputs::new(server).with_secrets(key))
         });
-        Ok::<_, TestError>(execution.await)
+        program.await
     };
     let point = Fault::CrashAfter.at(1);
-    assert_matches!(point.run(attempt(&servers.behind(&point))).await, None);
-    let resumed = attempt(&servers).await?;
-    let key = resumed.completed.get("server").and_then(|outputs| outputs.secrets.clone());
-    assert_eq!((key, issued.get(), servers.objects().len()), (Some(Secret::from(SecretString::from("key 1"))), 1, 1), "{resumed:?}");
+    assert!(point.run(ordering(&site.servers.behind(&point))).await.is_none());
+    assert_eq!((ordering(&site.servers).await?, issued.get(), site.servers.objects().len()), (Outcome::Completed, 1, 1));
+    assert_eq!(site.record().await?.outputs().and_then(|outputs| outputs.secrets.clone()), Some(secret("key 1")));
     Ok(())
 }
 
 #[rstest]
-#[case::to_a_changed_declaration(2, None, Outcome::Completed)]
-#[case::to_the_word_of_an_operator_alone(1, Some(nothing()), Outcome::Rejected)]
-#[tokio::test]
-async fn a_request_that_only_kept_a_secret_gives_way(#[case] size: u32, #[case] finding: Option<Finding>, #[case] expected: Outcome) -> Result<(), TestError> {
-    let (claim, servers) = (claim_state().await?, Servers::new(Idempotency::None));
-    let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(&claim), .. };
-    let keeping = Graph::new([plan(Order::Create(1))], [])?.execute(&run, async |step| {
-        step.keep_secrets(Secret::from(SecretString::from("key"))).await?;
-        Err(TestError::Fixture)
-    });
-    assert_matches!(keeping.await.unfinished.get("server"), Some(Unfinished::Failed(TestError::Fixture)));
-    assert!(record(&claim).open().is_some_and(|open| open.secrets.is_some()));
-    servers.refuse_reads(finding.as_ref().map(|_| Refusal::State("closed")));
-    let ended = execute(&claim, &servers, plan(Order::Create(size)), None, finding).await?;
-    assert_eq!((ended, record(&claim).is_vacant()), (expected, expected == Outcome::Rejected));
-    Ok(())
-}
-
-#[rstest]
-#[case::expired_creation(Order::Create(1), Progress::Expired, 10)]
-#[case::ineffective_resize(Order::Resize, Progress::Finished, 2)]
+#[case::to_a_changed_declaration([Call::Create(2)].into(), None, Outcome::Completed)]
+#[case::to_the_word_of_an_operator_alone([CREATE].into(), Some(nothing("nobody ordered it")), rejected("nobody ordered it"))]
 #[tokio::test(start_paused = true)]
-async fn retries_respect_backoff_and_deadline(#[case] order: Order, #[case] progress: Progress, #[case] limit: usize) -> Result<(), TestError> {
-    let (claim, servers, began) = (claim_state().await?, Servers::new(Idempotency::Name), Instant::now());
-    let held = owned_server(&servers);
-    servers.set_outcome(progress, false);
-    let slow = servers.delayed(Duration::from_millis(100), Duration::ZERO);
-    let change = Change { within: Some(Duration::from_mins(1)), ..plan(order) };
-    assert_eq!(execute(&claim, &slow, change, Some(&held), None).await?, Outcome::Unfinished);
-    let sent = servers.sent().into_iter().map(|at| at.duration_since(began)).collect::<Vec<_>>();
-    assert!(sent.len() <= limit && sent.iter().all(|at| *at < Duration::from_mins(1)), "{sent:?}");
+async fn a_request_that_only_kept_a_secret_gives_way(#[case] work: Work, #[case] finding: Option<Finding>, #[case] expected: Outcome) -> Result<(), StateFailure> {
+    let site = Site::new(Guarantees { .. });
+    let keeping = site.change([CREATE]).await?;
+    let kept = site.run(&keeping, async |step| {
+        step.keep_secrets(secret("key")).await?;
+        Err(Failure::Effect(lost()))
+    });
+    assert_eq!(kept.await?, Outcome::Refused(lost().refusal()));
+    assert!(site.record().await?.open().is_some_and(|open| open.secrets().is_some_and(Option::is_some)));
+    let point = finding.as_ref().map_or_else(Failpoint::off, |_| Fault::Unreachable.at(0));
+    let reached = Site { servers: site.servers.behind(&point), ..site.clone() };
+    assert_eq!((reached.settle(&site.change(work).await?, finding).await?, site.record().await?.is_vacant()), (expected.clone(), expected != Outcome::Completed));
     Ok(())
 }

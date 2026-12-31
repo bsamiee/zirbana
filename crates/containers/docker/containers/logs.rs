@@ -1,177 +1,95 @@
-use core::{future::ready, iter, mem, ops::ControlFlow};
-use std::collections::BTreeMap;
+use core::{future::ready, num::NonZero, time::Duration};
 
 use bollard::{container::LogOutput, errors::Error, query_parameters::LogsOptions};
-use futures::{StreamExt, TryStreamExt, future::OptionFuture, stream, stream::BoxStream};
-use itertools::Itertools;
+use bstr::ByteSlice;
+use futures::{StreamExt, TryStreamExt, stream, stream::BoxStream};
 use jiff::Timestamp;
+use zirbana_terminal::console::OutputStream;
+use zirbana_terminal::logs::{Log, Opening};
 
-use super::{Container, exec::Limits};
-use crate::client::subscription::{Interruption, Subscription, subscribe};
 use crate::client::{Docker, within};
 use crate::errors::DockerError;
-use crate::output::{LineBuffer, Stream, capture_trimmed};
+use crate::output::{LineBuffer, capture};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Line {
-    pub at: Timestamp,
-    pub stream: Stream,
-    pub bytes: Vec<u8>,
+struct ContainerLog {
+    docker: Docker,
+    container: String,
+    is_reached: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Selection {
-    pub since: Option<Timestamp> = None,
-    pub until: Option<Timestamp> = None,
-    pub tail: Option<usize> = None,
-    pub follow: bool = false,
-}
+impl Log for ContainerLog {
+    type Error = DockerError;
 
-impl Selection {
-    fn options(self, latest: Option<Timestamp>) -> LogsOptions {
+    async fn open(&mut self, opening: Opening, Selection { since, until, tail, follow }: Selection) -> Result<Option<BoxStream<'static, Result<Line, DockerError>>>, DockerError> {
+        let current = self.docker.container(&self.container).await?;
+        self.is_reached = true;
+        if opening == Opening::Ended && !(follow && current.is_some_and(|current| current.is_active())) {
+            return Ok(None);
+        }
         let seconds = |at: Timestamp| i32::try_from(at.as_second().max(0)).unwrap_or(i32::MAX);
-        LogsOptions {
+        let options = LogsOptions {
             stdout: true,
             stderr: true,
             timestamps: true,
-            follow: self.follow,
-            since: latest.or(self.since).map_or_default(seconds),
-            until: self.until.map_or_default(|until| seconds(until).saturating_add(1)),
-            tail: self.tail.filter(|_| latest.is_none()).map_or_else(|| LogsOptions::default().tail, |lines| lines.to_string()),
-        }
-    }
-}
-
-struct Record {
-    at: Timestamp,
-    stream: Stream,
-    bytes: Vec<u8>,
-}
-
-impl Record {
-    fn read(container: &str, stream: Stream, record: &[u8]) -> Result<Self, DockerError> {
-        let (stamp, bytes) = record.split_at(record.iter().position(|&byte| byte == b' ').map_or(record.len(), |space| space + 1));
-        let text = String::from_utf8_lossy(stamp);
-        let at = text.trim_end().parse().map_err(|source| DockerError::malformed(format!("time `{text}` in the log of container {container}"), source))?;
-        Ok(Self { at, stream, bytes: bytes.to_vec() })
+            follow,
+            since: since.map_or_default(seconds),
+            until: until.map_or_default(|until| seconds(until).saturating_add(1)),
+            tail: tail.map_or_else(|| LogsOptions::default().tail, |lines| lines.to_string()),
+        };
+        Ok(Some(records(self.docker.api().logs(&self.container, Some(options)), self.container.clone())))
     }
 
-    fn of_terminal(container: &str, line: &[u8]) -> Result<Self, DockerError> {
-        let record = Self::read(container, Stream::Stdout, line)?;
-        let (stamp, _) = line.split_at(line.len() - record.bytes.len());
-        let pieces = line.windows(stamp.len()).positions(|part| part == stamp).map(|start| start + stamp.len()).collect::<Vec<_>>();
-        let ends = pieces.iter().skip(1).map(|next| next - stamp.len()).chain([line.len()]);
-        let bytes = iter::zip(&pieces, ends).filter_map(|(&start, end)| line.get(start..end)).flatten().copied().collect();
-        Ok(Self { bytes, ..record })
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Position {
-    first: Timestamp,
-    latest: Timestamp,
-    received: usize,
-}
-
-struct Logs {
-    container: String,
-    selection: Selection,
-    position: Option<Position>,
-    repeated: Option<usize>,
-    partial: BTreeMap<Stream, Line>,
-}
-
-impl Logs {
-    fn is_repeated(&mut self, at: Timestamp) -> bool {
-        let first = self.position.map(|position| position.first).or(self.selection.since);
-        let begun = self.repeated.or_else(|| first.is_none_or(|first| at >= first).then(|| self.position.map_or_default(|position| position.received)));
-        let Some(left) = begun else { return true };
-        let is_repeated = left > 0 && self.position.is_some_and(|position| at <= position.latest);
-        self.repeated = is_repeated.then(|| left - 1).or(Some(0));
-        is_repeated
-    }
-
-    fn advance(&mut self, at: Timestamp) {
-        self.position = Some(match self.position {
-            None => Position { first: at, latest: at, received: 1 },
-            Some(Position { first, latest, .. }) if at.as_second() > latest.as_second() => Position { first, latest: at, received: 1 },
-            Some(Position { first, latest, received }) => Position { first, latest: latest.max(at), received: received + 1 },
-        });
-    }
-
-    fn rest(&mut self) -> Vec<Line> { mem::take(&mut self.partial).into_values().collect() }
-}
-
-impl Subscription for Logs {
-    type Item = Line;
-    type Record = Record;
-
-    fn open(&mut self, docker: &Docker) -> BoxStream<'static, Result<Record, DockerError>> {
-        self.repeated = None;
-        let options = self.selection.options(self.position.map(|position| position.latest));
-        records(docker.api().logs(&self.container, Some(options)), self.container.clone())
-    }
-
-    fn admit(&mut self, Record { at, stream, bytes }: Record) -> Result<ControlFlow<Vec<Line>, Vec<Line>>, DockerError> {
-        if self.selection.until.is_some_and(|until| at > until) {
-            return Ok(ControlFlow::Break(self.rest()));
-        }
-        if self.is_repeated(at) {
-            return Ok(ControlFlow::Continue(Vec::new()));
-        }
-        self.advance(at);
-        let mut line = self.partial.remove(&stream).unwrap_or(Line { at, stream, bytes: Vec::new() });
-        line.bytes.extend(bytes);
-        let (complete, partial) = iter::once(line).partition::<Vec<_>, _>(|line| line.bytes.ends_with(b"\n"));
-        self.partial.extend(partial.into_iter().map(|line| (stream, line)));
-        Ok(ControlFlow::Continue(complete))
-    }
-
-    async fn resume(&mut self, docker: &Docker, interruption: Interruption) -> Result<ControlFlow<Vec<Line>, Vec<Line>>, DockerError> {
-        let Selection { until, follow, .. } = self.selection;
-        match interruption {
-            Interruption::Lost => Ok(ControlFlow::Continue(Vec::new())),
-            Interruption::Closed => {
-                let goes_on = follow && until.is_none_or(|until| Timestamp::now() < until);
-                let running = OptionFuture::from(goes_on.then(|| docker.container(&self.container))).await.transpose()?.flatten().filter(Container::is_active);
-                let rest = self.rest();
-                Ok(match running {
-                    Some(_) => ControlFlow::Continue(rest),
-                    None => ControlFlow::Break(rest),
-                })
-            }
-        }
-    }
+    fn is_lost(&self, failure: &DockerError) -> bool { self.is_reached && failure.is_disconnected() }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Docker {
     pub fn logs(&self, container: &str, selection: Selection) -> impl futures::Stream<Item = Result<Line, DockerError>> + Send + use<> {
-        subscribe(self, Logs { container: container.to_owned(), selection, position: None, repeated: None, partial: BTreeMap::new() })
+        selection.read(ContainerLog { docker: self.clone(), container: container.to_owned(), is_reached: false })
     }
 
-    pub async fn tail_logs(&self, container: &str, lines: usize, limits: Limits) -> Result<String, DockerError> {
+    pub async fn tail_logs(&self, container: &str, lines: usize, limit: Duration) -> Result<String, DockerError> {
+        const HALF_A_LINE: usize = 1 << 9;
         let options = LogsOptions { stderr: true, stdout: true, tail: lines.to_string(), ..LogsOptions::default() };
-        within(limits.within, container, capture_trimmed(self.api().logs(container, Some(options)), limits.bytes)).await
+        let each_end = NonZero::<usize>::MIN.saturating_add(lines.saturating_mul(HALF_A_LINE));
+        let printed = within(limit, container, capture(self.api().logs(container, Some(options)), each_end)).await?;
+        Ok(printed.trim_end().to_owned())
     }
 }
 
-fn records(frames: impl futures::Stream<Item = Result<LogOutput, Error>> + Send + 'static, container: String) -> BoxStream<'static, Result<Record, DockerError>> {
+fn records(frames: impl futures::Stream<Item = Result<LogOutput, Error>> + Send + 'static, container: String) -> BoxStream<'static, Result<Line, DockerError>> {
     let mut terminal = LineBuffer::default();
     let subject = container.clone();
     let frames = frames.map_err(move |source| DockerError::operation("read the output of container", &subject)(source)).map_ok(Some).chain(stream::once(ready(Ok(None))));
     let read = frames.map_ok(move |frame| {
         let records = match frame {
-            Some(LogOutput::StdOut { message }) => vec![Record::read(&container, Stream::Stdout, &message)],
-            Some(LogOutput::StdErr { message }) => vec![Record::read(&container, Stream::Stderr, &message)],
-            Some(LogOutput::Console { message }) => terminal.push(&message).iter().map(|line| Record::of_terminal(&container, line)).collect(),
+            Some(LogOutput::StdOut { message }) => vec![record(&container, OutputStream::Stdout, &message)],
+            Some(LogOutput::StdErr { message }) => vec![record(&container, OutputStream::Stderr, &message)],
+            Some(LogOutput::Console { message }) => terminal.push(&message).iter().map(|line| terminal_line(&container, line)).collect(),
             Some(LogOutput::StdIn { .. }) => Vec::new(),
-            None => terminal.finish().iter().map(|line| Record::of_terminal(&container, line)).collect(),
+            None => terminal.finish().iter().map(|line| terminal_line(&container, line)).collect(),
         };
         stream::iter(records)
     });
     read.try_flatten().boxed()
 }
+
+fn record(container: &str, stream: OutputStream, record: &[u8]) -> Result<Line, DockerError> {
+    let (stamp, bytes) = record.split_at(record.find_byte(b' ').map_or(record.len(), |space| space + 1));
+    let stamp = stamp.to_str_lossy();
+    let at = stamp.trim_end().parse().map_err(|source| DockerError::malformed(format!("time `{stamp}` in the log of container {container}"), source))?;
+    Ok(Line { at, stream, bytes: bytes.to_vec() })
+}
+
+fn terminal_line(container: &str, line: &[u8]) -> Result<Line, DockerError> {
+    let first = record(container, OutputStream::Stdout, line)?;
+    let (stamp, _) = line.split_at(line.len() - first.bytes.len());
+    Ok(Line { bytes: line.replace(stamp, ""), ..first })
+}
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use zirbana_terminal::logs::{Line, Selection};

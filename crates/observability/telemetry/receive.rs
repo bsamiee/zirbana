@@ -22,7 +22,8 @@ use tonic::{service::Routes, transport::Server};
 
 use self::repair::decode_batch;
 use self::replies::reply;
-use crate::{Acceptance, Batch, Payload, Protocol, Provenance, Signal};
+use crate::protocol::{encoding::read_json, exchange::PROVENANCE};
+use crate::{Acceptance, Batch, Payload, Protocol, Signal};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -33,14 +34,8 @@ mod replies;
 
 // --- [SINKS]
 
-#[derive(Debug)]
-pub struct Arrival {
-    pub batch: Batch,
-    pub payload: Payload,
-}
-
 pub trait Sink: Send + Sync + 'static {
-    fn accept(&self, arrival: Arrival) -> impl Future<Output = Result<Acceptance, Refusal>> + Send;
+    fn accept(&self, batch: Batch, payload: Payload) -> impl Future<Output = Result<Acceptance, Refusal>> + Send;
 }
 
 // --- [RECEIVERS]
@@ -71,20 +66,12 @@ struct Meters {
     refused: Family<[(&'static str, &'static str); 2], Counter>,
     waiting: Family<[(&'static str, &'static str); 1], Histogram, fn() -> Histogram>,
     duration: Family<[(&'static str, &'static str); 1], Histogram, fn() -> Histogram>,
-    registry: Registry,
 }
 
 impl Default for Meters {
     fn default() -> Self {
         let [waiting, duration] = [(); 2].map(|()| Family::<_, _, fn() -> _>::new_with_constructor(|| Histogram::new(exponential_buckets(0.001, 2.0, 16))));
-        let ([accepted, rejected], refused) = ([(); 2].map(|()| Family::default()), Family::default());
-        let mut registry = Registry::with_prefix("otlp_receiver");
-        registry.register("accepted_records", "Metric points, log records or spans the sink accepted", accepted.clone());
-        registry.register("rejected_records", "Metric points, log records or spans that could not be read in an accepted batch", rejected.clone());
-        registry.register("refused_batches", "Batches refused before storage, by reason", refused.clone());
-        registry.register_with_unit("wait", "Time a batch waited for its turn", Unit::Seconds, waiting.clone());
-        registry.register_with_unit("ingest_duration", "Time to receive, decode and retain an accepted batch", Unit::Seconds, duration.clone());
-        Self { accepted, rejected, refused, waiting, duration, registry }
+        Self { accepted: Family::default(), rejected: Family::default(), refused: Family::default(), waiting, duration }
     }
 }
 
@@ -105,7 +92,18 @@ impl<S: Sink> OtlpReceiver<S> {
 
     pub fn metrics(&self) -> String {
         let mut text = String::new();
-        prometheus_text::encode(&mut text, &self.meters.registry).map_or_default(|()| text)
+        prometheus_text::encode(&mut text, &self.registry()).map_or_default(|()| text)
+    }
+
+    pub(crate) fn registry(&self) -> Registry {
+        let Meters { accepted, rejected, refused, waiting, duration } = &*self.meters;
+        let mut registry = Registry::with_prefix("otlp_receiver");
+        registry.register("accepted_records", "Metric points, log records or spans the sink accepted", accepted.clone());
+        registry.register("rejected_records", "Metric points, log records or spans that could not be read in an accepted batch", rejected.clone());
+        registry.register("refused_batches", "Batches refused before storage, by reason", refused.clone());
+        registry.register_with_unit("wait", "Time a batch waited for its turn", Unit::Seconds, waiting.clone());
+        registry.register_with_unit("ingest_duration", "Time to receive, decode and retain an accepted batch", Unit::Seconds, duration.clone());
+        registry
     }
 
     async fn receive(self, signal: Signal, served: Protocol, request: Request) -> Response {
@@ -120,7 +118,7 @@ impl<S: Sink> OtlpReceiver<S> {
         };
         let ingesting = async {
             let (protocol, is_compressed) = stated.zip(is_compressed).ok_or(Refusal::Format)?;
-            let provenance = Provenance::read(&headers).map_err(Refusal::malformed)?;
+            let provenance = headers.get(PROVENANCE).map(|stated| read_json(stated.as_bytes())).transpose().map_err(|error| Refusal::malformed(format!("{PROVENANCE}: {error}")))?;
             let slot = timeout_at(deadline, Arc::clone(&self.slots).acquire_owned()).await.ok().and_then(Result::ok).ok_or(Refusal::Capacity)?;
             self.meters.waiting.get_or_create(&[label]).observe(started.elapsed().as_secs_f64());
             let whole = usize::try_from(limit).unwrap_or(usize::MAX).saturating_add(Protocol::PREFIX_BYTES);
@@ -129,13 +127,13 @@ impl<S: Sink> OtlpReceiver<S> {
             let decoding = move || {
                 let plain = protocol.unpack(message, is_compressed, limit).map_err(Refusal::malformed)?.ok_or(Refusal::Size { limit })?;
                 let (batch, protobuf, decoded) = decode_batch(signal, protocol, plain).map_err(Refusal::malformed)?;
-                Ok::<_, Refusal>((Arrival { batch, payload: Payload { signal, protobuf, provenance } }, decoded))
+                Ok::<_, Refusal>((batch, Payload { signal, protobuf, provenance }, decoded))
             };
             let receiver = self.clone();
             let storing = spawn(async move {
-                let (arrival, decoded) = spawn_blocking(decoding).await??;
-                let records = arrival.batch.record_count() as u64;
-                let Acceptance { store, rejected, message } = timeout_at(deadline, receiver.sink.accept(arrival)).await.map_err(|_| Refusal::Time)??;
+                let (batch, payload, decoded) = spawn_blocking(decoding).await??;
+                let records = batch.record_count() as u64;
+                let Acceptance { store, rejected, message } = timeout_at(deadline, receiver.sink.accept(batch, payload)).await.map_err(|_| Refusal::Time)??;
                 let acceptance = Acceptance { store, rejected: decoded.rejected + rejected, message: decoded.message.or(message) };
                 receiver.meters.accepted.get_or_create(&[label]).inc_by(records.saturating_sub(rejected));
                 receiver.meters.rejected.get_or_create(&[label]).inc_by(acceptance.rejected);

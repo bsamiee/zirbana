@@ -1,5 +1,6 @@
+use core::fmt::Display;
 use core::time::Duration;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use futures::future::OptionFuture;
 use sha2::digest::typenum::U16;
@@ -25,15 +26,12 @@ use crate::accounts::AssetDetails;
 use crate::changes::comparison::{Field, Reading};
 use crate::changes::observation::ResourceObservation;
 use crate::errors::refused;
+use crate::host::paths::{EngineHome, Location};
 use crate::operator::Context;
 use crate::state::Snapshot;
 use crate::state::work::Infrastructure;
 use crate::state::work::steps::StepKind;
 use crate::state::work::storage::{self, AttachedServer, Attachment, Filesystem, MountedDisk};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const ROOT: &str = "/var/lib/zirbana/disks";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -76,20 +74,20 @@ impl GuestDisk {
         Ok(Some(Self { address: address.clone(), disk: found.identity.clone(), machine: machine.identity.clone(), device, bytes: disk.bytes }))
     }
 
-    fn refuse(&self, reason: impl Into<String>) -> DeploymentError { refused(&self.address.child(Segment::Filesystem), reason) }
+    fn refuse(&self, reason: impl Display) -> DeploymentError { refused(&self.address.child(Segment::Filesystem), reason) }
 
     async fn device(&self, machine: &Machine) -> Result<Option<BlockDevice>, DeploymentError> {
         BlockDevice::find(machine, &self.device.links, &self.device.serials).await.map_err(|error| DeploymentError::from(error).at(self.address.child(Segment::Filesystem)))
     }
 
-    fn ordered(&self, state: &Snapshot, format: Format) -> Option<mounts::DiskFilesystem> {
-        let disk = state.outputs::<storage::Disk>(&self.address).filter(|disk| disk.object.identity == self.disk)?;
-        disk.details.initialization.filter(|filesystem| filesystem.format == format)
-    }
-
-    fn require_same(&self, recorded: Option<&MountedDisk>, format: Format) -> Result<(), &'static str> {
+    fn expected(&self, state: &Snapshot, format: Format) -> Result<Expected, &'static str> {
+        let recorded = recorded(state, &self.address);
         let is_same = recorded.is_none_or(|mounted| mounted.disk == self.disk && mounted.filesystem().is_some_and(|filesystem| filesystem.format == format));
-        is_same.ok_or("the recorded disk or filesystem type changed. Restore the declaration or use a new address")
+        is_same.ok_or("the recorded disk or filesystem type changed. Restore the declaration or use a new address")?;
+        let disk = state.outputs::<storage::Disk>(&self.address).filter(|disk| disk.object.identity == self.disk);
+        let ordered = disk.and_then(|disk| disk.details.initialization).filter(|filesystem| filesystem.format == format);
+        let recorded = recorded.and_then(MountedDisk::filesystem).map(Expected::Recorded);
+        Ok(recorded.or(ordered.map(Expected::Ordered)).unwrap_or(Expected::Any(format)))
     }
 
     // --- [PREPARATION]
@@ -101,9 +99,8 @@ impl GuestDisk {
         state: &Snapshot,
         step: &mut Step<'_, Infrastructure, DeploymentError>,
     ) -> Result<Outputs<Infrastructure>, DeploymentError> {
-        let &Filesystem { format, size, .. } = step.change.work_of::<Filesystem>().ok_or_else(|| self.refuse("has no recorded filesystem to mount"))?;
-        let recorded = recorded(state, &self.address);
-        self.require_same(recorded, format).map_err(|reason| self.refuse(reason))?;
+        let &Filesystem { format, size, .. } = step.work::<Filesystem>()?;
+        let expected = self.expected(state, format).map_err(|reason| self.refuse(reason))?;
         let bytes = self.bytes.max(size.map(|size| size.0.get()));
         let device = loop {
             let awaited = match step.bounded(self.device(machine)).await?? {
@@ -116,8 +113,6 @@ impl GuestDisk {
             };
             step.pause(Duration::from_secs(1), awaited).await?;
         };
-        let recorded = recorded.and_then(MountedDisk::filesystem).map(Expected::Recorded);
-        let expected = recorded.or_else(|| self.ordered(state, format).map(Expected::Ordered)).unwrap_or(Expected::Any(format));
         let (path, within) = (mounted_path(context, &self.disk), step.remaining()?);
         let (mount, usage) = step.bounded(Mount::disk(machine, &device, &path, expected, within)).await??;
         let (disk, machine) = (self.disk.clone(), self.machine.clone());
@@ -127,24 +122,25 @@ impl GuestDisk {
     // --- [OBSERVATION]
 
     pub(crate) async fn require_mounted(&self, machine: &Machine, state: &Snapshot) -> Result<(), DeploymentError> {
-        let (_, mounted) = current(state, &self.address, None)?;
+        let (_, mounted) = state.mounted_disk(&self.address, None)?;
         let (path, changed) = (&mounted.mount.path, || self.refuse("the mounted filesystem is not on the recorded provider disk"));
         ((&self.disk, &self.machine) == (&mounted.disk, &mounted.machine)).ok_or_else(changed)?;
         let filesystem = mounted.filesystem().ok_or_else(changed)?;
-        let device = self.device(machine).await?.filter(|device| device.mounts.contains(path) && mounts::DiskFilesystem::read(device, filesystem.format) == Some(filesystem));
-        mounts::is_available(machine, &device.ok_or_else(changed)?, path).await?.ok_or_else(changed)
+        let device = self.device(machine).await?.filter(|device| device.mounts.contains(path)).ok_or_else(changed)?;
+        Mount::review(machine, &device, path, Expected::Recorded(filesystem)).await?.map(|_| ()).map_err(|refusal| self.refuse(refusal))
     }
 
     pub(crate) async fn observe(&self, context: &Context<'_>, machine: &Machine, filesystem: DiskFilesystem, state: &Snapshot) -> Result<ResourceObservation, DeploymentError> {
         let (format, path) = (format(filesystem), mounted_path(context, &self.disk));
-        let (recorded, ordered) = (recorded(state, &self.address), self.ordered(state, format));
+        let (recorded, expected) = (recorded(state, &self.address), self.expected(state, format));
         let device = &self.device(machine).await?;
-        let is_available = OptionFuture::from(device.as_ref().map(|device| mounts::is_available(machine, device, &path))).await.transpose()?;
+        let reviewing = device.as_ref().zip(expected.ok()).map(|(device, expected)| Mount::review(machine, device, &path, expected));
+        let reviewed = OptionFuture::from(reviewing).await.transpose()?;
         let is_mounted = |path: &PathBuf| device.as_ref().is_some_and(|device| device.mounts.contains(path));
         let seen = OptionFuture::from(recorded.filter(|mounted| is_mounted(&mounted.mount.path)).map(|mounted| mounted.mount.observe(machine))).await.transpose()?;
         let usage = seen.as_ref().map(|seen| seen.filesystem.as_ref());
-        let refusal = (is_available == Some(false)).then_some("the device must be a writable whole disk with no other root mounts");
-        let refusal = refusal.or_else(|| self.require_same(recorded, format).err()).or_else(|| conflict(device.as_ref()?, format, ordered, recorded)).map(str::to_owned);
+        let refusal = expected.err().map(str::to_owned).or_else(|| Some(reviewed?.err()?.to_string()));
+        let ordered = expected.ok().and_then(Expected::try_as_ordered);
 
         let filesystem = recorded.and_then(MountedDisk::filesystem);
         let capacities = recorded.zip(usage.and_then(Result::ok)).map(|(mounted, usage)| (mounted.capacity_bytes, usage.capacity_bytes));
@@ -204,30 +200,17 @@ pub(super) const fn format(filesystem: DiskFilesystem) -> Format {
 
 // --- [MOUNTS]
 
-fn conflict(device: &BlockDevice, format: Format, ordered: Option<mounts::DiskFilesystem>, recorded: Option<&MountedDisk>) -> Option<&'static str> {
-    match (recorded, mounts::DiskFilesystem::read(device, format), ordered) {
-        (Some(mounted), present, _) => (mounted.filesystem() != present).then_some("the UUID or type of the recorded filesystem changed"),
-        (None, Some(present), _) => ordered.is_some_and(|ordered| ordered != present).then_some("the filesystem UUID differs from the disk order"),
-        (None, None, Some(_)) if device.filesystem.is_none() => None,
-        (None, None, _) => Some("the disk needs an existing filesystem of the declared type"),
-    }
-}
-
 impl Snapshot {
-    pub(crate) fn disk_mount(&self, disk: &Address, on: &Name) -> Result<(ObjectReference, Mount), DeploymentError> {
-        current(self, disk, Some(on)).map(|(object, mounted)| (object.clone(), mounted.mount.clone()))
+    pub(crate) fn mounted_disk(&self, disk: &Address, on: Option<&Name>) -> Result<(&ObjectReference, &MountedDisk), DeploymentError> {
+        let attached = self.outputs::<Attachment>(&disk.child(Segment::Attachment));
+        let attached = attached.filter(|attached| on.is_none_or(|name| attached.machine.name() == name) && self.object(&(&attached.machine).into()) == Some(&attached.object));
+        attached.and_then(|attached| attached.mounted(self, disk)).ok_or_else(|| refused(disk, "the disk has no recorded filesystem mounted on its current machine"))
     }
-}
-
-fn current<'state>(state: &'state Snapshot, disk: &Address, on: Option<&Name>) -> Result<(&'state ObjectReference, &'state MountedDisk), DeploymentError> {
-    let attached = state.outputs::<Attachment>(&disk.child(Segment::Attachment));
-    let attached = attached.filter(|attached| on.is_none_or(|name| attached.machine.name() == name) && state.object(&(&attached.machine).into()) == Some(&attached.object));
-    attached.and_then(|attached| attached.mounted(state, disk)).ok_or_else(|| refused(disk, "the disk has no recorded filesystem mounted on its current machine"))
 }
 
 fn recorded<'state>(state: &'state Snapshot, disk: &Address) -> Option<&'state MountedDisk> { state.outputs::<Filesystem>(&disk.child(Segment::Filesystem)) }
 
 fn mounted_path(context: &Context<'_>, disk: &Identity) -> PathBuf {
     let digest = Sha256::digest(format!("{}\0{}\0{}\0{}", context.document.backend, context.name(), disk.id, disk.immutable));
-    Path::new(ROOT).join(hex::encode(digest.split::<U16>().0))
+    EngineHome::System.path(Location::Disks).join(hex::encode(digest.split::<U16>().0))
 }

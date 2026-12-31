@@ -6,6 +6,7 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+use std::os::unix::process::parent_id;
 use std::path::{Path, PathBuf};
 use std::{process, thread};
 
@@ -13,17 +14,24 @@ use rstest::rstest;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 use tokio::process::{Child, Command};
-use tokio::time::timeout;
-use zirbana_filesystem::Download;
-use zirbana_lima::{Allocation, Change, Disk, Driver, Instance, Lima, LimaError, Login, Mount, PortForward, Provision, Status, Template};
-use zirbana_terminal::process::CommandError;
-
-use crate::{LIMIT, RUNNING};
+use tokio::time::{Instant, timeout};
+use zirbana_filesystem::{Download, replace};
+use zirbana_lima::{Allocation, Change, Disk, Driver, Instance, Lima, LimaError, Login, Mount, PortForward, Provision, Requirement, RequirementState, Status, Template};
+use zirbana_terminal::process::{CommandError, ExitStatus};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
+const LIMIT: Duration = Duration::from_secs(10);
+
+const RUNNING: &str = r#"{"status":{"running":true}}"#;
+
+const RECORDING: &str = r#"
+    start|restart|stop|delete) all="$*" && echo "${all%% --log-level*}" >>"$LIMA_HOME/calls" ;;
+    watch) ;;"#;
+
 struct Home {
     directory: TempDir,
+    program: PathBuf,
     lima: Lima,
 }
 
@@ -31,9 +39,9 @@ impl Home {
     async fn new() -> Result<Self, Box<dyn Error>> {
         let release = Path::new(env!("CARGO_TARGET_TMPDIR")).join("lima");
         Lima::install(&release).await?;
-        let directory = TempDir::new_in("/tmp")?;
-        let lima = Lima::new(&release.join(Lima::PROGRAM))?.with_home(directory.path())?;
-        Ok(Self { directory, lima })
+        let (directory, program) = (TempDir::new_in("/tmp")?, release.join(Lima::PROGRAM));
+        let lima = Lima::new(&program)?.with_home(directory.path())?;
+        Ok(Self { directory, program, lima })
     }
 
     async fn with_instance() -> Result<Self, Box<dyn Error>> {
@@ -48,18 +56,13 @@ impl Home {
 
     async fn instance(&self) -> Result<Instance, Box<dyn Error>> { Ok(self.lima.instance("linux", LIMIT).await?.ok_or("the instance is absent")?) }
 
-    async fn status(&self) -> Result<Option<Status>, Box<dyn Error>> {
-        match self.lima.instances().await?.pop().ok_or("the instance is absent")? {
-            Err(LimaError::Busy { .. }) => Ok(None),
-            instance => Ok(Some(instance?.status)),
-        }
-    }
-
     async fn apply_without_an_image(&self, template: &Template) -> Result<(), Box<dyn Error>> {
         let applied = self.lima.plan("linux", LIMIT, template).await?.apply(|_| {}).await;
         assert_matches!(applied, Err(LimaError::Command(CommandError { diagnostic, .. })) if diagnostic.starts_with("failed to download `/absent.img`"), "no image to start from");
         Ok(())
     }
+
+    // --- [PROCESSES]
 
     async fn leave_processes(&self, agent: u32, machine: u32, event: &str) -> Result<UnixListener, Box<dyn Error>> {
         let Instance { driver, .. } = self.instance().await?;
@@ -67,6 +70,16 @@ impl Home {
         fs_err::write(self.file(&format!("{driver}.pid")), machine.to_string())?;
         fs_err::write(self.file("ha.stdout.log"), format!("{}{event}", "{}\n".repeat(1 << 15)))?;
         Ok(UnixListener::bind(self.file("ha.sock"))?)
+    }
+
+    async fn run(&self, event: &str) -> Result<(), Box<dyn Error>> { self.leave_processes(process::id(), process::id(), event).await.map(serve) }
+
+    // --- [COMMANDS]
+
+    fn answering(&self, commands: &str) -> Result<Lima, Box<dyn Error>> {
+        let program = self.directory.path().join("limactl");
+        replace(&program, Some(0o755), format!("#!/bin/sh\ncase \"$1\" in\n{commands}\n*) exec '{}' \"$@\" ;;\nesac\n", self.program.display()).as_bytes())?;
+        Ok(Lima::new(&program)?.with_home(self.directory.path())?)
     }
 }
 
@@ -137,43 +150,37 @@ async fn a_template_reaches_the_configuration_lima_keeps_and_then_leaves_nothing
 }
 
 #[tokio::test]
-async fn a_base_supplies_what_the_template_leaves_out_until_the_template_drops_it() -> Result<(), Box<dyn Error>> {
+async fn bases_of_the_person_and_the_template_supply_what_the_template_leaves_out_until_it_drops_its_own() -> Result<(), Box<dyn Error>> {
     let home = Home::new().await?;
-    let base = home.directory.path().join("base.yaml");
+    let [configuration, base] = ["_config", "base.yaml"].map(|name| home.directory.path().join(name));
+    fs_err::create_dir(&configuration)?;
+    fs_err::write(configuration.join("base.yaml"), "mounts:\n- location: /srv/shared\nprovision:\n- script: |\n    #!/bin/sh\n    true\n")?;
     fs_err::write(&base, "cpus: 1\ncontainerd: { system: false, user: false }\n")?;
-    let based = Template { base: vec![base.display().to_string()], ..without_an_image() };
+    let own = Template { provision: vec![Provision::System { script: "#!/bin/sh\n".to_owned() }], ..without_an_image() };
+    let based = Template { base: vec![base.display().to_string()], ..own.clone() };
     home.apply_without_an_image(&based).await?;
-    assert_eq!((home.instance().await?.allocation.cpus.get(), home.plan(&based).await?), (1, Change::Start(Map::new())));
+    let Instance { settings, allocation, .. } = home.instance().await?;
+    let provisions = settings.get("provision").and_then(Value::as_array).map(Vec::len);
+    assert_eq!((provisions, settings.get("mounts"), allocation.cpus.get()), (Some(2), Some(&json!([{ "location": "/srv/shared" }])), 1));
+    assert_eq!(home.plan(&based).await?, Change::Start(Map::new()));
     let dropped = ["containerd", "cpus"].map(|name| (name.to_owned(), Value::Null));
-    assert_eq!(home.plan(&without_an_image()).await?, Change::Start(Map::from_iter(dropped)));
+    assert_eq!(home.plan(&own).await?, Change::Start(Map::from_iter(dropped)));
 
-    let absent = Template { base: vec!["template:absent".to_owned()], ..without_an_image() };
     home.lima.remove(&home.instance().await?).await?;
+    let absent = Template { base: vec!["template:absent".to_owned()], ..own };
     assert_matches!(home.plan(&absent).await, Err(LimaError::Command(_)), "a base that Lima cannot read, before the creation");
     Ok(())
 }
 
 #[tokio::test]
-async fn what_the_person_adds_to_each_instance_stays_beside_the_template() -> Result<(), Box<dyn Error>> {
-    let home = Home::new().await?;
-    let configuration = home.directory.path().join("_config");
-    fs_err::create_dir(&configuration)?;
-    fs_err::write(configuration.join("base.yaml"), "mounts:\n- location: /srv/shared\nprovision:\n- script: |\n    #!/bin/sh\n    true\n")?;
-    let template = Template { provision: vec![Provision::System { script: "#!/bin/sh\n".to_owned() }], ..without_an_image() };
-    home.apply_without_an_image(&template).await?;
-    let settings = home.instance().await?.settings;
-    assert_eq!((settings.get("provision").and_then(Value::as_array).map(Vec::len), settings.get("mounts")), (Some(2), Some(&json!([{ "location": "/srv/shared" }]))));
-    assert_eq!(home.plan(&template).await?, Change::Start(Map::new()));
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_empty_directory_of_an_interrupted_creation_is_no_instance_and_creation_replaces_it() -> Result<(), Box<dyn Error>> {
+async fn an_instance_is_absent_beside_the_empty_directory_of_an_interrupted_creation_and_never_for_want_of_lima() -> Result<(), Box<dyn Error>> {
     let home = Home::new().await?;
     fs_err::create_dir(home.directory.path().join("linux"))?;
     assert_eq!(home.lima.instance("linux", LIMIT).await?, None);
     home.apply_without_an_image(&without_an_image()).await?;
     assert_eq!(home.instance().await?.status, Status::Stopped);
+    let program = home.directory.path().join("limactl");
+    assert_matches!(Lima::new(&program)?.instance("linux", LIMIT).await, Err(LimaError::NotInstalled { program: absent }) if absent == program);
     Ok(())
 }
 
@@ -238,12 +245,48 @@ async fn an_instance_edited_or_removed_in_between_stops_a_plan_a_removal_and_a_s
 
 // --- [STATES]
 
+#[rstest]
+#[case::stopped(None, process::id, serve, Status::Stopped, &["start --tty=false linux", "start --tty=false linux --set", "start --tty=false linux", "delete linux"])]
+#[case::running(Some(RUNNING), process::id, serve, Status::Running, &["restart --tty=false linux --set", "restart --tty=false linux", "stop linux", "delete --force linux"])]
+#[case::degraded(
+    Some(r#"{"status":{"running":true,"degraded":true,"errors":["no guest agent"]}}"#), process::id, serve, Status::Degraded { errors: vec!["no guest agent".to_owned()] },
+    &["restart --tty=false linux", "restart --tty=false linux --set", "restart --tty=false linux", "stop linux", "delete --force linux"]
+)]
+#[case::orphaned(
+    Some(RUNNING), parent_id, drop, Status::Orphaned,
+    &["start --tty=false linux", "start --tty=false linux --set", "start --tty=false linux", "stop --force linux", "delete --force linux"]
+)]
+#[tokio::test]
+async fn an_instance_gets_the_commands_that_its_state_needs(
+    #[case] event: Option<&str>,
+    #[case] machine: fn() -> u32,
+    #[case] attend: fn(UnixListener),
+    #[case] status: Status,
+    #[case] want: &[&str],
+) -> Result<(), Box<dyn Error>> {
+    let home = Home::with_instance().await?;
+    if let Some(event) = event {
+        attend(home.leave_processes(process::id(), machine(), event).await?);
+    }
+    assert_eq!(home.instance().await?.status, status);
+    let lima = home.answering(RECORDING)?;
+    for cpus in [None, NonZero::new(3)] {
+        lima.plan("linux", LIMIT, &Template { cpus, ..without_an_image() }).await?.apply(|_| {}).await?;
+    }
+    lima.resume("linux", LIMIT).await?.ok_or("the instance is absent")?.with_restart().apply(|_| {}).await?;
+    lima.stop("linux").await?;
+    lima.remove(&home.instance().await?).await?;
+    let calls = fs_err::read_to_string(home.directory.path().join("calls"))?;
+    let calls = calls.lines().map(|call| call.split_once(" --set").map_or_else(|| call.to_owned(), |(command, _)| format!("{command} --set")));
+    assert_eq!(calls.collect::<Vec<_>>(), want, "for the same template, another one, a restart its caller asks for, a stop and a removal");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_running_instance_offers_a_login_and_restarts_once_its_configuration_is_newer() -> Result<(), Box<dyn Error>> {
     let home = Home::with_instance().await?;
     assert_matches!(home.lima.login("linux").await, Err(LimaError::NotRunning { instance }) if instance == "linux");
-    serve(home.leave_processes(process::id(), process::id(), RUNNING).await?);
-    assert_eq!(home.status().await?, Some(Status::Running));
+    home.run(RUNNING).await?;
     let Login { address, port, identity, known_hosts, .. } = home.lima.login("linux").await?;
     let directory = home.instance().await?.directory;
     assert_eq!((address.as_str(), port.get(), known_hosts), ("127.0.0.1", 2222, directory.join("ssh.known_hosts")));
@@ -251,19 +294,23 @@ async fn a_running_instance_offers_a_login_and_restarts_once_its_configuration_i
 
     let started = fs_err::metadata(home.file("ha.pid"))?.modified()?;
     fs_err::File::open(home.file("lima.yaml"))?.file().set_modified(started + Duration::from_secs(1))?;
-    assert_eq!((home.status().await?, home.plan(&without_an_image()).await?), (Some(Status::Outdated), Change::Restart(Map::new())));
+    assert_eq!((home.instance().await?.status, home.plan(&without_an_image()).await?), (Status::Outdated, Change::Restart(Map::new())));
     Ok(())
 }
 
 #[rstest]
-#[case::agent_accepts_and_does_not_answer(RUNNING, true)]
-#[case::agent_starts_beside_an_old_socket("", false)]
+#[case::does_not_answer(RUNNING, Some)]
+#[case::starts_beside_an_old_socket("", |_: UnixListener| None)]
+#[case::runs_its_boot_scripts(r#"{"status":{"sshLocalPort":2222}}"#, |listener: UnixListener| { serve(listener); None })]
+#[case::is_writing_its_last_event(r#"{"status":{"runn"#, |listener: UnixListener| { serve(listener); None })]
 #[tokio::test]
-async fn an_instance_whose_agent_may_be_alive_is_busy(#[case] event: &str, #[case] is_listening: bool) -> Result<(), Box<dyn Error>> {
+async fn an_instance_is_busy_until_the_limit_while_its_agent(#[case] event: &str, #[case] attend: fn(UnixListener) -> Option<UnixListener>) -> Result<(), Box<dyn Error>> {
+    const PATIENCE: Duration = Duration::from_secs(1);
     let home = Home::with_instance().await?;
-    let listener = home.leave_processes(process::id(), process::id(), event).await?;
-    let _listening = is_listening.then_some(listener);
-    assert_eq!(home.status().await?, None);
+    let _listening = attend(home.leave_processes(process::id(), process::id(), event).await?);
+    let asked = Instant::now();
+    assert_matches!(home.lima.instance("linux", PATIENCE).await, Err(LimaError::Busy { instance, .. }) if instance == "linux");
+    assert!(asked.elapsed() >= PATIENCE, "the first answer decides");
     Ok(())
 }
 
@@ -274,10 +321,7 @@ async fn an_instance_whose_agent_may_be_alive_is_busy(#[case] event: &str, #[cas
 async fn an_instance_without_its_agent_stops_and_leaves_while_the_process_with_the_pid_of_the_agent_lives(
     #[case] outlived: bool,
     #[case] status: Status,
-    #[values(async |lima: &Lima, _: &Instance| lima.stop("linux").await, async |lima: &Lima, instance: &Instance| lima.remove(instance).await)] end: impl AsyncFn(
-        &Lima,
-        &Instance,
-    ) -> Result<(), LimaError>,
+    #[values(false, true)] is_removed: bool,
 ) -> Result<(), Box<dyn Error>> {
     let home = Home::with_instance().await?;
     let [mut other, mut machine] = [sleeping()?, sleeping()?];
@@ -285,11 +329,49 @@ async fn an_instance_without_its_agent_stops_and_leaves_while_the_process_with_t
     drop(home.leave_processes(agent, if outlived { survivor } else { agent }, RUNNING).await?);
     let instance = home.instance().await?;
     assert_eq!(instance.status, status);
-    end(&home.lima, &instance).await?;
+    if is_removed { home.lima.remove(&instance).await } else { home.lima.stop("linux").await }?;
     let left = home.lima.instance("linux", LIMIT).await?.map(|instance| instance.status);
-    assert_matches!(left, None | Some(Status::Stopped));
+    assert_eq!(left, (!is_removed).then_some(Status::Stopped));
     let has_ended = timeout(Duration::from_millis(500), machine.wait()).await.is_ok();
     assert_eq!((other.try_wait()?, has_ended), (None, outlived), "the process with the PID of the agent, and the machine");
+    Ok(())
+}
+
+#[rstest]
+#[case::it_ended_by_itself(r#"stop) rm "$LIMA_HOME"/linux/*.pid && exit 3 ;;"#, None)]
+#[case::it_runs_on("stop) exit 3 ;;", Some(ExitStatus::Exited(3)))]
+#[tokio::test]
+async fn a_refused_stop_fails_while_the_instance_runs(#[case] program: &str, #[case] want: Option<ExitStatus>) -> Result<(), Box<dyn Error>> {
+    let home = Home::with_instance().await?;
+    home.run(RUNNING).await?;
+    let refused = match home.answering(program)?.stop("linux").await {
+        Err(LimaError::Command(CommandError { status, .. })) => Some(status),
+        stopped => stopped.map(|()| None)?,
+    };
+    assert_eq!(refused, want);
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_progress_reaches_the_caller_while_the_instance_starts() -> Result<(), Box<dyn Error>> {
+    const STARTING: &str = r#"
+        watch)
+            echo '{"instance":"linux","event":{"status":{}}}'
+            echo '{"instance":"linux","event":{"status":{"requirementProgress":{"step":1,"total":2,"description":"SSH"}}}}'
+            echo '{"instance":"linux","event":{"status":{"requirementProgress":{"step":1,"total":2,"description":"SSH","done":true}}}}'
+            echo '{"instance":"linux","event":{"status":{"requirementProgress":{"step":2,"total":2,"description":"Boot scripts","failed":true}}}}'
+            exec sleep 60 ;;
+        start) while test ! -e "$LIMA_HOME/received"; do sleep 0.01; done ;;"#;
+    let home = Home::with_instance().await?;
+    let mut requirements = Vec::new();
+    let progress = |Requirement { step, state, .. }| {
+        requirements.push((step, state));
+        drop((step == 2).then(|| fs_err::write(home.directory.path().join("received"), [])));
+    };
+    let lima = home.answering(STARTING)?;
+    let plan = lima.resume("linux", LIMIT).await?.ok_or("the instance is absent")?;
+    timeout(LIMIT, plan.apply(progress)).await??;
+    assert_eq!(requirements, [(1, RequirementState::Pending), (1, RequirementState::Done), (2, RequirementState::Failed)]);
     Ok(())
 }
 

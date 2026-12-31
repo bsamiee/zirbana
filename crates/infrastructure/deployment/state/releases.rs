@@ -27,14 +27,14 @@ use crate::definition::disclosure::Disclose;
 pub struct DeploymentIdentity {
     pub revision: Revision,
     pub fingerprint: Fingerprint,
-    #[schemars(with = "Option<String>")]
     pub source: Option<Commit>,
     pub restores: Option<Uuid>,
     pub reviewed: Option<ReviewedRelease> = None,
-    pub publication: Option<Uuid> = None,
 }
 
 impl DeploymentIdentity {
+    pub(crate) fn delivery(&self) -> Option<Commit> { self.source.filter(|_| self.restores.is_none()) }
+
     pub(super) fn approval(&self, address: &Address) -> Option<Fingerprint> { self.reviewed.as_ref().filter(|reviewed| reviewed.scope.writes(address)).map(|reviewed| reviewed.fingerprint) }
 }
 
@@ -170,20 +170,25 @@ impl Releases {
 
     pub(crate) fn newest(&self) -> Option<&Completion> { self.latest().max_by_key(|completion| completion.at) }
 
-    pub(crate) fn whole(&self) -> Option<&DeploymentIdentity> { self.0.get(&environment_address())?.completed.last().map(|completion| &completion.release) }
+    pub(crate) fn whole(&self) -> Option<&DeploymentIdentity> { self.last_whole().map(|completion| &completion.release) }
+
+    pub(crate) fn last_whole(&self) -> Option<&Completion> { self.0.get(&environment_address())?.completed.last() }
+
+    pub(crate) fn since(&self, at: Timestamp) -> impl Iterator<Item = (&Address, &Completion)> {
+        self.0.iter().filter_map(|(address, deployments)| Some((address, deployments.completed.last()?))).filter(move |(_, completion)| completion.at > at)
+    }
 
     pub fn has_tested(&self, source: Commit, release: Option<Uuid>) -> bool {
-        let whole = self.0.get(&environment_address()).and_then(|deployments| deployments.completed.last());
         let is_asked = |tested: &&Completion| tested.returned.is_empty() && tested.release.source == Some(source) && release.is_none_or(|release| tested.release.revision.id == release);
-        whole.filter(is_asked).is_some_and(|tested| {
+        self.last_whole().filter(is_asked).is_some_and(|tested| {
             let later = self.latest().filter(|completion| completion.key() > tested.key()).map(|completion| &completion.release);
             !later.chain(self.unfinished().map(|(_, release)| release)).any(|release| release.restores.is_some())
         })
     }
 
-    pub(crate) fn published(&self, source: Commit, publication: Uuid) -> bool {
+    pub(crate) fn has_completed(&self, release: Uuid) -> bool {
         let mut completed = self.0.get(&environment_address()).into_iter().flat_map(|deployments| deployments.completed.iter());
-        completed.any(|Completion { release, returned, .. }| returned.is_empty() && release.source == Some(source) && release.publication == Some(publication))
+        completed.any(|completion| completion.returned.is_empty() && completion.release.revision.id == release)
     }
 
     pub fn history(&self) -> impl DoubleEndedIterator<Item = Committed> + use<> {
@@ -345,7 +350,7 @@ impl Snapshot {
     pub(crate) fn returned(&self, release: Uuid) -> BTreeMap<Id<{ Kind::App }>, String> {
         let own = self.apps().filter_map(|(app, record)| {
             let request = record.latest.as_ref().filter(|request| request.release == Some(release))?;
-            Some((app, request.outcome.as_ref()?.result.as_ref().err()?.clone()))
+            Some((app, request.rejection()?.to_owned()))
         });
         self.releases.returned(release).chain(own).collect()
     }

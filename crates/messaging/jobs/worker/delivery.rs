@@ -1,34 +1,26 @@
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use core::{any::Any, future::ready, marker::PhantomData, mem::ManuallyDrop, panic::AssertUnwindSafe, time::Duration};
-use std::{error::Report, sync::Arc};
+use core::{any::Any, marker::PhantomData, panic::AssertUnwindSafe, time::Duration};
+use std::error::Report;
+use std::sync::{Arc, OnceLock};
 
-use futures::future::{self, Either, FutureExt, OptionFuture, TryFutureExt};
+use futures::future::{self, BoxFuture, FutureExt, OptionFuture, Shared, TryFutureExt};
 use md5::{Digest, Md5};
 use serde::{Serialize, de::DeserializeOwned, de::IgnoredAny};
 use serde_json::value::to_raw_value;
 use tokio::sync::{oneshot, watch};
-use tokio::time::{Instant, sleep_until};
-use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use uuid::Uuid;
 
 use super::{Call, Link, Revocation};
-use crate::errors::{Failure, JobsError, Pause, StepError};
+use crate::errors::{JobsError, StepError};
 use crate::job::{CancellationReason, Envelope, IntoOutcome, Outcome};
-use crate::operation::{Action, Answer, Operation, Reservation, SignalResult};
+use crate::operation::{Action, Answer, Failure, Operation, Reservation, SignalResult};
 use crate::schedule::PositiveDuration;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [DELIVERIES]
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Settlement {
-    Recorded,
-    Suspended,
-    Revoked(CancellationReason),
-}
 
 #[derive(Debug)]
 #[must_use = "a delivery dropped without an outcome ends its attempt"]
@@ -46,15 +38,15 @@ impl DerefMut for Delivery<'_> {
 
 impl Delivery<'_> {
     pub(super) fn new(envelope: Envelope, revocation: watch::Receiver<Option<Revocation>>, link: Arc<Link>) -> Self {
-        let guard = LeaseGuard { envelope, link, revocation, is_observed: AtomicBool::new(false), is_completed: AtomicBool::new(false), requests: AtomicU32::new(1) };
+        let guard = LeaseGuard { envelope, link, completion: OnceLock::new(), revocation, is_observed: AtomicBool::new(false), requests: AtomicU32::new(1) };
         Self(Steps { guard: Arc::new(guard), within: None, .. }, PhantomData)
     }
 
     // --- [HANDLER]
 
-    pub async fn handle<R: IntoOutcome>(self, process: impl AsyncFnOnce(Delivery<'_>) -> R) -> Result<Settlement, JobsError> { self.run(process).await.await }
+    pub async fn handle<R: IntoOutcome>(self, process: impl AsyncFnOnce(Delivery<'_>) -> R) -> Result<(), JobsError> { self.run(process).await.await }
 
-    pub(super) async fn run<R: IntoOutcome>(self, process: impl AsyncFnOnce(Delivery<'_>) -> R) -> impl Future<Output = Result<Settlement, JobsError>> + Send {
+    pub(super) async fn run<R: IntoOutcome>(self, process: impl AsyncFnOnce(Delivery<'_>) -> R) -> impl Future<Output = Result<(), JobsError>> + Send {
         let guard = Arc::clone(&self.0.guard);
         let lease = guard.envelope.lease;
         let span = tracing::info_span!(
@@ -68,51 +60,35 @@ impl Delivery<'_> {
         );
         guard.envelope.continue_trace(&span).unwrap_or_else(|error| tracing::trace!(error = %Report::new(&error), "Could not attach the sender's trace to the handler span"));
         let handling = AssertUnwindSafe(async { process(self).await.into_outcome() }).catch_unwind().instrument(span);
-        let handled = tokio::select! {
+        let outcome = tokio::select! {
             biased;
-            handled = handling => Ok(handled),
-            revocation = guard.over() => Err(revocation),
-        };
-        let ended = match handled {
-            Ok(Ok(outcome)) => Either::Left(outcome),
-            Ok(Err(payload)) => {
+            handled = handling => handled.unwrap_or_else(|payload| {
                 let reason = panic_message(&*payload);
                 tracing::error!(job = %lease.id, delivery = %lease.delivery, attempt = lease.attempt.get(), reason, "Worker handler panicked");
-                Either::Left(Outcome::Retry { delay: None, reason: Some(reason) })
+                Outcome::Retry { delay: None, reason: Some(reason) }
+            }),
+            reason = guard.over() => {
+                if matches!(reason, CancellationReason::Timeout | CancellationReason::Expired) {
+                    tracing::error!(job = %lease.id, delivery = %lease.delivery, attempt = lease.attempt.get(), %reason, "Worker handler ran past its limit");
+                }
+                Outcome::Retry { delay: None, reason: None }
             }
-            Err(Revocation { reason: reason @ (CancellationReason::Timeout | CancellationReason::Expired), until }) => {
-                tracing::error!(job = %lease.id, delivery = %lease.delivery, attempt = lease.attempt.get(), %reason, "Worker handler ran past its limit");
-                if until > Instant::now() { Either::Left(Outcome::Retry { delay: None, reason: None }) } else { Either::Right(Ok(Settlement::Revoked(reason))) }
-            }
-            Err(Revocation { reason: CancellationReason::Shutdown, .. }) => Either::Right(Ok(Settlement::Revoked(CancellationReason::Shutdown))),
-            Err(Revocation { reason: CancellationReason::Suspended, .. }) => Either::Right(Ok(Settlement::Suspended)),
-            Err(Revocation { reason: CancellationReason::Lost, .. }) => Either::Right(Err(lease.lost())),
         };
-        match ended {
-            Either::Left(outcome) => Either::Left(guard.complete(outcome)),
-            Either::Right(Ok(_)) if guard.is_completed.load(Ordering::Relaxed) => Either::Right(ready(Ok(Settlement::Recorded))),
-            Either::Right(settlement) => Either::Right(ready(settlement)),
-        }
+        guard.complete(outcome)
     }
 
-    pub fn complete(self, outcome: Outcome) -> impl Future<Output = Result<(), JobsError>> + Send { self.0.guard.complete(outcome).map_ok(drop) }
+    pub fn complete(self, outcome: Outcome) -> impl Future<Output = Result<(), JobsError>> + Send { self.0.guard.complete(outcome) }
 
     // --- [SUSPENSION]
 
-    pub async fn sleep(self, duration: Duration) -> Result<Self, Pause> { self.suspend(Operation::Sleep { duration }).await.map(|(resumed, IgnoredAny)| resumed) }
+    pub async fn sleep(self, duration: Duration) -> Result<Self, JobsError> { self.suspend(Operation::Sleep { duration }).await.map(|(resumed, IgnoredAny)| resumed) }
 
-    pub async fn wait(self, name: &str, timeout: PositiveDuration) -> Result<(Self, SignalResult), Pause> { self.suspend(Operation::Wait { name: name.to_owned(), timeout: timeout.get() }).await }
+    pub async fn wait(self, name: &str, timeout: PositiveDuration) -> Result<(Self, SignalResult), JobsError> { self.suspend(Operation::Wait { name: name.to_owned(), timeout: timeout.get() }).await }
 
-    async fn suspend<R: DeserializeOwned>(mut self, operation: Operation) -> Result<(Self, R), Pause> {
+    async fn suspend<R: DeserializeOwned>(mut self, operation: Operation) -> Result<(Self, R), JobsError> {
         let call = self.0.call();
-        let guard = call.guard();
-        let answer = guard.ask(call.request, Action::Open { within: None, branch: String::new(), operation }).await;
-        let read = match answer {
-            Ok(answer) => guard.read(answer),
-            Err(Pause::Failed(error)) => Err(error),
-            Err(Pause::Suspended) => return Err(Pause::Suspended),
-        };
-        let result = call.end(read)?;
+        let read = call.ask(Action::Open { within: None, branch: String::new(), operation }).await.and_then(|answer| call.read(answer));
+        let result = call.end(read.map_err(StepError::<JobsError>::Worker))?;
         Ok((self, result))
     }
 }
@@ -122,7 +98,6 @@ impl Delivery<'_> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EffectOutcome<R> {
     Applied { result: R, receipt: Option<String> },
-    Absent,
     Unknown { receipt: Option<String> },
 }
 
@@ -138,11 +113,11 @@ impl Steps {
     pub fn envelope(&self) -> &Envelope { &self.guard.envelope }
 
     pub fn idempotency_key(&self, name: &str) -> Uuid {
-        let id = self.guard.envelope.lease.id.hyphenated();
-        Uuid::from_bytes(Md5::new().chain_update(id.encode_lower(&mut Uuid::encode_buffer()).as_bytes()).chain_update(b"/key:").chain_update(name).finalize().into())
+        let id = self.guard.envelope.lease.id;
+        Uuid::from_bytes(Md5::digest(format!("{id}/key:{name}")).into())
     }
 
-    pub fn cancellation(&self) -> Cancellation { Cancellation { revocation: self.guard.observe(), stopping: self.guard.link.stopping.clone() } }
+    pub fn cancellation(&self) -> Cancellation { Cancellation(self.guard.observe()) }
 
     pub async fn step<R: Serialize + DeserializeOwned, E>(&mut self, name: &str, effect: impl AsyncFnOnce(&mut Self) -> Result<R, E>) -> Result<R, StepError<E>> {
         let recorded = self.perform(Operation::Step { name: name.to_owned() }, async |call, _| {
@@ -155,23 +130,21 @@ impl Steps {
     pub async fn step_external<R: Serialize + DeserializeOwned, E>(
         &mut self,
         name: &str,
-        lookup: impl for<'receipt> AsyncFnOnce(Uuid, Option<&'receipt str>) -> Result<EffectOutcome<R>, E>,
+        lookup: impl for<'receipt> AsyncFnOnce(Uuid, Option<&'receipt str>) -> Result<Option<EffectOutcome<R>>, E>,
         dispatch: impl AsyncFnOnce(Uuid) -> Result<EffectOutcome<R>, E>,
     ) -> Result<R, StepError<E>> {
         let recorded = self.perform(Operation::Effect { name: name.to_owned() }, async |call, Reservation { key, unknown, receipt: saved }| {
-            let supplier = |source| StepError::Supplier { key, receipt: saved.clone(), source };
-            let earlier = if unknown { lookup(key, saved.as_deref()).await.map_err(supplier)? } else { EffectOutcome::Absent };
+            let earlier = if unknown { lookup(key, saved.as_deref()).await.map_err(StepError::Handler)? } else { None };
             let outcome = match earlier {
-                EffectOutcome::Absent => {
+                Some(earlier) => earlier,
+                None => {
                     call.ask(Action::Prepare).await?;
-                    dispatch(key).await.map_err(supplier)?
+                    dispatch(key).await.map_err(StepError::Handler)?
                 }
-                EffectOutcome::Applied { .. } | EffectOutcome::Unknown { .. } => earlier,
             };
             let (result, received) = match outcome {
                 EffectOutcome::Applied { result, receipt } => (Some(to_raw_value(&result)), receipt),
                 EffectOutcome::Unknown { receipt } => (None, receipt),
-                EffectOutcome::Absent => return Err(JobsError::ExternalAbsent { key }.into()),
             };
             let (result, unencodable) = result.transpose().map_or_else(|error| (None, Some(JobsError::from(error))), |result| (result, None));
             let (receipt, source) = match call.ask(Action::Record { result, receipt: received.clone() }).await {
@@ -195,7 +168,7 @@ impl Steps {
                 Answer::Opened(reservation) => effect(&call, reservation).await?,
                 recorded @ Answer::Recorded(_) => recorded,
             };
-            Ok(call.guard().read(answer)?)
+            Ok(call.read(answer)?)
         };
         let performed = performing.await;
         call.end(performed)
@@ -203,7 +176,7 @@ impl Steps {
 
     pub(crate) fn call(&mut self) -> OpenCall<'_> {
         let request = self.guard.requests.fetch_add(1, Ordering::Relaxed);
-        OpenCall { steps: self, request }
+        OpenCall { steps: self, request, failure: Some(Failure::default()) }
     }
 
     // --- [BRANCHES]
@@ -230,25 +203,15 @@ impl Steps {
 // --- [CANCELLATION]
 
 #[derive(Debug, Clone)]
-pub struct Cancellation {
-    revocation: watch::Receiver<Option<Revocation>>,
-    stopping: CancellationToken,
-}
+pub struct Cancellation(watch::Receiver<Option<Revocation>>);
 
 impl Cancellation {
     pub fn reason(&self) -> Option<CancellationReason> {
-        let revoked = (*self.revocation.borrow()).map(|revocation| revocation.reason);
-        let ended = || self.revocation.is_closed().then_some(CancellationReason::Lost);
-        revoked.or_else(ended).or_else(|| self.stopping.is_cancelled().then_some(CancellationReason::Shutdown))
+        let told = (*self.0.borrow()).map(|revocation| revocation.reason);
+        told.or_else(|| self.0.is_closed().then_some(CancellationReason::Lost))
     }
 
-    pub async fn cancelled(&self) -> CancellationReason {
-        tokio::select! {
-            biased;
-            revocation = Revocation::first(self.revocation.clone()) => revocation.reason,
-            () = self.stopping.cancelled() => CancellationReason::Shutdown,
-        }
-    }
+    pub async fn cancelled(&self) -> CancellationReason { Revocation::reached(self.0.clone(), |_| true).await }
 }
 
 // --- [LEASES]
@@ -257,9 +220,9 @@ impl Cancellation {
 pub(crate) struct LeaseGuard {
     pub(crate) envelope: Envelope,
     pub(crate) link: Arc<Link>,
+    completion: OnceLock<Shared<BoxFuture<'static, Result<(), JobsError>>>>,
     revocation: watch::Receiver<Option<Revocation>>,
     is_observed: AtomicBool,
-    is_completed: AtomicBool,
     requests: AtomicU32,
 }
 
@@ -269,38 +232,23 @@ impl LeaseGuard {
         self.revocation.clone()
     }
 
-    async fn over(&self) -> Revocation {
-        let first = Revocation::first(self.revocation.clone()).await;
-        if self.is_observed.load(Ordering::Relaxed) {
-            let mut revocation = self.revocation.clone();
-            let is_over = |latest: &Option<Revocation>| latest.is_some_and(|revocation| revocation.until <= Instant::now());
-            tokio::select! {
-                Ok(_) = revocation.wait_for(is_over) => {}
-                () = sleep_until(first.until) => {}
-            }
-        }
-        (*self.revocation.borrow()).unwrap_or(first)
+    async fn over(&self) -> CancellationReason {
+        let ends = |told: Revocation| told.is_final || told.reason != CancellationReason::Shutdown && !self.is_observed.load(Ordering::Relaxed);
+        Revocation::reached(self.revocation.clone(), ends).await
     }
 
-    fn complete(&self, outcome: Outcome) -> impl Future<Output = Result<Settlement, JobsError>> + Send + use<> {
-        let completing = (!self.is_completed.swap(true, Ordering::Relaxed)).then(|| {
+    fn complete(&self, outcome: Outcome) -> impl Future<Output = Result<(), JobsError>> + Send + use<> {
+        let completing = self.completion.get_or_init(|| {
             let (reply, answer) = oneshot::channel();
-            self.tell(Call::Complete { outcome, reply });
-            self.answer(answer)
+            self.tell(Call::Complete(outcome, reply));
+            self.answer(answer).map_ok(drop).boxed().shared()
         });
-        OptionFuture::from(completing).map(|settled| match settled {
-            None | Some(Ok(())) => Ok(Settlement::Recorded),
-            Some(Err(Pause::Suspended)) => Ok(Settlement::Suspended),
-            Some(Err(Pause::Failed(error))) => Err(error),
-        })
+        completing.clone()
     }
-
-    #[cfg(feature = "postgres")]
-    pub(crate) fn mark_completed(&self) { self.is_completed.store(true, Ordering::Relaxed); }
 
     // --- [CALLS]
 
-    pub(crate) fn ask(&self, request: u32, action: Action) -> impl Future<Output = Result<Answer, Pause>> + Send + use<> {
+    pub(crate) fn ask(&self, request: u32, action: Action) -> impl Future<Output = Result<Answer, JobsError>> + Send + use<> {
         let (reply, answer) = oneshot::channel();
         self.tell(Call::Ask { request, action, reply });
         self.answer(answer)
@@ -310,58 +258,57 @@ impl LeaseGuard {
 
     fn tell(&self, call: Call) { self.link.tell(self.envelope.lease.delivery, call); }
 
-    fn answer<T: Send>(&self, answer: oneshot::Receiver<Result<T, Pause>>) -> impl Future<Output = Result<T, Pause>> + Send + use<T> {
+    fn answer(&self, answer: oneshot::Receiver<Result<Answer, JobsError>>) -> impl Future<Output = Result<Answer, JobsError>> + Send + use<> {
         let (link, lease, revocation) = (Arc::clone(&self.link), self.envelope.lease, self.revocation.clone());
         async move {
             match answer.await {
                 Ok(answered) => answered,
-                Err(_dropped) if revocation.borrow().is_some_and(|latest| latest.reason == CancellationReason::Suspended) => Err(Pause::Suspended),
-                Err(_dropped) if link.inputs.is_closed() => Err(link.stopped.clone().await.err().unwrap_or_else(|| lease.lost()).into()),
-                Err(_dropped) => Err(lease.lost().into()),
+                Err(_dropped) => {
+                    let told = (*revocation.borrow()).map(|revocation| revocation.reason);
+                    let stopped = OptionFuture::from((told.is_none() && link.inputs.is_closed()).then(|| link.stopped.clone())).await;
+                    Err(stopped.and_then(Result::err).unwrap_or_else(|| lease.revoked(told.unwrap_or(CancellationReason::Lost))))
+                }
             }
-        }
-    }
-
-    fn read<R: DeserializeOwned>(&self, answer: Answer) -> Result<R, JobsError> {
-        match answer {
-            Answer::Recorded(result) => Ok(serde_path_to_error::deserialize(result.as_ref())?),
-            Answer::Opened(_) => Err(self.envelope.lease.lost()),
         }
     }
 }
 
 impl Drop for LeaseGuard {
-    fn drop(&mut self) { self.tell(Call::Abandon); }
+    fn drop(&mut self) { self.tell(Call::Leave); }
 }
 
 #[derive(Debug)]
 pub(crate) struct OpenCall<'steps> {
     steps: &'steps mut Steps,
     request: u32,
+    failure: Option<Failure>,
 }
 
 impl OpenCall<'_> {
     pub(crate) fn guard(&self) -> &LeaseGuard { &self.steps.guard }
 
-    pub(crate) async fn ask(&self, action: Action) -> Result<Answer, JobsError> {
-        self.guard().ask(self.request, action).await.map_err(|pause| match pause {
-            Pause::Failed(error) => error,
-            Pause::Suspended => self.guard().envelope.lease.lost(),
-        })
-    }
+    pub(crate) fn ask(&self, action: Action) -> impl Future<Output = Result<Answer, JobsError>> + Send + use<> { self.guard().ask(self.request, action) }
 
     pub(crate) fn steps(&self) -> Steps { Steps { guard: Arc::clone(&self.steps.guard), within: Some(self.request), .. } }
 
-    pub(crate) fn end<T, E>(self, result: Result<T, E>) -> Result<T, E>
-    where Failure: for<'error> From<&'error E> {
-        let call = ManuallyDrop::new(self);
-        call.guard().end(call.request, result.as_ref().err().map(Failure::from));
+    fn read<R: DeserializeOwned>(&self, answer: Answer) -> Result<R, JobsError> {
+        match answer {
+            Answer::Recorded(result) => Ok(serde_path_to_error::deserialize(result.as_ref())?),
+            Answer::Opened(_) => Err(JobsError::InvalidStep { request: self.request }),
+        }
+    }
+
+    pub(crate) fn end<T, E>(mut self, result: Result<T, StepError<E>>) -> Result<T, StepError<E>> {
+        self.failure = result.as_ref().err().map(Failure::from);
         result
     }
 }
 
 impl Drop for OpenCall<'_> {
-    fn drop(&mut self) { self.guard().end(self.request, Some(Failure::default())); }
+    fn drop(&mut self) {
+        let failure = self.failure.take();
+        self.guard().end(self.request, failure);
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

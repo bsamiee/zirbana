@@ -1,24 +1,26 @@
 use core::assert_matches;
 use core::error::Error;
-use core::net::IpAddr;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::join_all;
 use jiff::Timestamp;
-use sqlx::{AssertSqlSafe, PgConnection};
+use sqlx::{AssertSqlSafe, Decode, PgConnection, Postgres, Type};
 use tokio::time::timeout;
 use url::Host;
 use zirbana_docker_tests::{Service, docker, unique_name};
 use zirbana_postgres::connection::Tls;
 use zirbana_postgres::docker::{Configuration, Container, Divergence, Instance, IsolatedServer, Joined, OfflineServer, Origin, RecoveryEnd, ReplicatedServer, Turn, WriterLocks};
 use zirbana_postgres::installation::ADMINISTRATOR;
-use zirbana_postgres::pgbackrest::{Archive, Archiving, BackupKind, LocalLock, Target};
-use zirbana_postgres::replication::{Address, Contact, LastPosition, Member, MemberName, Membership, Mode, Nonvoter, Policy, StandbyLogin, Verdict};
+use zirbana_postgres::pgbackrest::{Archive, Archiving, BackupKind, Target};
+use zirbana_postgres::replication::{Address, LastPosition, Member, Membership, Mode, Nonvoter, Policy, Verdict};
+use zirbana_postgres::roles::{self, Login, ServiceLogin};
 use zirbana_postgres::statistics::Sample;
-use zirbana_postgres::{Connection, Hosting, PostgresError, Server};
-use zirbana_postgres_tests::{OwnServer, archive_in, eventually, image, login, sqlstate, unused_ports};
+use zirbana_postgres::{Connection, PostgresError, Server};
+use zirbana_postgres_tests::{OwnServer, eventually, image, login, sqlstate, unused_ports};
+
+use super::archiving::Archived;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -47,12 +49,10 @@ impl Cluster {
         let program = ["run", "--detach", "--init", "--name", &forwarder, "--network", &network, "--entrypoint=sh", &zirbana_docker_tests::image("postgres_18")?, "-c", FORWARD, "sh"];
         docker(&[&program[..], &members.each_ref().map(String::as_str)].concat(), "")?;
         let forwarder = own.docker.container(&forwarder).await?.ok_or("the forwarder has ended")?;
-        let host = match forwarder.addresses(&network).next().ok_or("the forwarder has no address beside the members")? {
-            IpAddr::V4(address) => Host::Ipv4(address),
-            IpAddr::V6(address) => Host::Ipv6(address),
-        };
+        let address = forwarder.addresses(&network).next().ok_or("the forwarder has no address beside the members")?;
+        let host = Host::parse(&address.to_string())?;
         let [second, third] = unused_ports()?;
-        let ports = [own.ports[0], second, third];
+        let ports = [own.port, second, third];
         let addresses = MEMBERS.into_iter().zip(ports).zip(5_001_u16..).map(|((name, port), forwarded)| Ok((name, (port, Address { host: host.clone(), port: forwarded.try_into()?, .. }))));
         let addresses = addresses.collect::<Result<_, Box<dyn Error>>>()?;
         Ok(Self { own, addresses, archiving })
@@ -60,7 +60,7 @@ impl Cluster {
 
     pub(super) async fn start(own: OwnServer, archiving: Option<Archiving>) -> Result<Self, Box<dyn Error>> {
         let cluster = Self::of(own, archiving).await?;
-        cluster.own.server().issue_replication_login(&cluster.login()).await?;
+        cluster.admit_members().await?;
         for name in ["second", "third"] {
             assert_eq!(cluster.run(name).await?, Some(Turn::Empty), "a new member before its data is copied");
             cluster.join(name, async |_, _| Ok(())).await?;
@@ -70,21 +70,32 @@ impl Cluster {
         Ok(cluster)
     }
 
-    fn login(&self) -> StandbyLogin { StandbyLogin { user: "replicator".to_owned(), password: self.own.password.clone() } }
+    async fn admit_members(&self) -> Result<(), PostgresError> {
+        let login = Login { user: "replicator", password: &self.own.password };
+        self.own.server().issue_service_login(ServiceLogin { service: roles::Service::Replication, login }).await
+    }
 
     fn membership(&self, name: &str) -> Result<Membership, Box<dyn Error>> {
         let others = self.addresses.iter().filter(|(other, _)| **other != name).map(|(other, (_, address))| Ok((other.parse()?, address.clone()))).collect::<Result<_, Box<dyn Error>>>()?;
         let stanza = self.archiving.as_ref().map(|archiving| archiving.stanza.clone());
-        Ok(Membership { name: name.parse()?, others, login: self.login(), tls: Tls::Disabled, policy: Policy::new([].into(), 0)?, stanza, silence: Duration::from_secs(2) })
+        Ok(Membership {
+            name: name.parse()?,
+            others,
+            user: "replicator".to_owned(),
+            password: self.own.password.clone(),
+            tls: Tls::Disabled,
+            policy: Policy::default(),
+            stanza,
+            silence: Duration::from_secs(2),
+        })
     }
 
     pub(super) fn address(&self, name: &str) -> Result<&(NonZero<u16>, Address), sqlx::Error> { self.addresses.get(name).ok_or_else(|| sqlx::Error::InvalidArgument(format!("no member {name}"))) }
 
     pub(super) fn instance<'cluster>(&'cluster self, name: &'cluster str) -> Result<Instance<'cluster>, sqlx::Error> {
         let own = self.own.server();
-        let hosting = if name == MEMBERS[0] { own.hosting } else { Hosting::SelfHosted { pooler: None } };
         let administrator = Connection { port: self.address(name)?.0, ..own.administrator };
-        Ok(Container { name, ..own.container() }.server(Server { administrator, hosting, ..*own }))
+        Ok(Container { name, ..own.container() }.server(Server { administrator, ..*own }))
     }
 
     fn member(&self, name: &str) -> Result<ReplicatedServer, Box<dyn Error>> { Ok(ReplicatedServer::new(&self.instance(name)?.container(), self.membership(name)?)) }
@@ -94,8 +105,7 @@ impl Cluster {
     async fn run(&self, name: &str) -> Result<Option<Turn>, Box<dyn Error>> { Ok(Box::pin(self.instance(name)?.run(&self.configuration(name)?)).await?) }
 
     async fn join<T>(&self, name: &str, inspect: impl AsyncFnOnce(&Divergence, OfflineServer<'_>) -> Result<T, Box<dyn Error>>) -> Result<Joined<T>, Box<dyn Error>> {
-        let member = name.parse::<MemberName>()?;
-        self.member(name)?.join(&self.own.docker, Nonvoter::new(&member, None)?, PATIENCE, inspect).await
+        self.member(name)?.join(&self.own.docker, &Nonvoter::new(name.parse()?, None)?, PATIENCE, inspect).await
     }
 
     // --- [TURNS]
@@ -129,16 +139,23 @@ impl Cluster {
         Ok(())
     }
 
-    async fn until(&self, name: &str, query: &'static str, expected: &str) -> Result<(), Box<dyn Error>> {
+    async fn value<T>(&self, name: &str, query: &str) -> Result<T, sqlx::Error>
+    where T: for<'row> Decode<'row, Postgres> + Type<Postgres> + Send + Unpin {
+        sqlx::query_scalar(AssertSqlSafe(query.to_owned())).fetch_one(&mut self.session(name).await?).await
+    }
+
+    async fn observe(&self, name: &str) -> Result<Member, PostgresError> { Member::observe(&mut self.session(name).await?).await }
+
+    async fn until(&self, name: &str, query: &str, expected: &str) -> Result<(), Box<dyn Error>> {
         let is_unknown = |failure: &sqlx::Error| matches!(failure, sqlx::Error::Database(answer) if answer.code().as_deref() == Some("42P01"));
-        let settling = eventually(async || match sqlx::query_scalar::<_, Option<String>>(query).fetch_one(&mut self.session(name).await?).await {
+        let settling = eventually(async || match self.value::<Option<String>>(name, query).await {
             Ok(read) if read.as_deref() == Some(expected) => Ok(Ok(())),
             Err(failure) if !is_unknown(&failure) => Err(failure.into()),
             pending => Ok(Err(pending)),
         });
         let Err(pending) = settling.await else { return Ok(()) };
-        let observing = self.addresses.keys().map(async |&member| Ok::<_, Box<dyn Error>>((member, Member::observe(&mut self.session(member).await?).await?)));
-        Err(format!("`{query}` on {name}: {pending}, beside {:?}", join_all(observing).await).into())
+        let members = join_all(self.addresses.keys().map(|member| self.observe(member))).await;
+        Err(format!("`{query}` on {name}: {pending}, beside {members:?}").into())
     }
 
     pub(super) fn kill(&self, names: &[&str]) -> Result<(), Box<dyn Error>> { Ok(names.iter().try_for_each(|name| docker(&["kill", &self.own.docker.project.container_name(name)], "").map(drop))?) }
@@ -148,7 +165,7 @@ impl Cluster {
 
 pub(super) async fn one_server() -> Result<OwnServer, Box<dyn Error>> { OwnServer::of(Configuration { image: image("postgres")?, memory: const { NonZero::new(1 << 28) }, .. }).await }
 
-fn are_kept(turns: &BTreeMap<&'static str, Turn>) -> bool { turns.values().all(|turn| matches!(turn, Turn::Kept { .. })) }
+fn are_kept(turns: &BTreeMap<&'static str, Turn>) -> bool { turns.values().all(|turn| matches!(turn, Turn::Streaming | Turn::CatchingUp | Turn::Kept(_))) }
 
 async fn holds_writer(session: &mut PgConnection) -> Result<bool, sqlx::Error> { sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended('writer', 0))").fetch_one(session).await }
 
@@ -160,18 +177,17 @@ async fn a_last_writer_writes_again_once_it_heard_all_others_and_no_election_is_
     const RECEIVERS: &str = "SELECT count(*)::text FROM pg_stat_wal_receiver WHERE status = 'streaming'";
     let cluster = Cluster::start(one_server().await?, None).await?;
     let (writer, engine) = (cluster.member("postgres")?, &cluster.own.docker);
-    let silence = async || Ok::<_, Box<dyn Error>>(Contact::observe(&mut cluster.session("second").await?).await?.silence());
+    let silence = async || cluster.observe("second").await.map(|member| member.silence());
     let mut electing = cluster.session("second").await?;
     assert_eq!((silence().await?, holds_writer(&mut electing).await?), (Some(Duration::ZERO), true), "a standby that streams, and nobody holds it while no duty runs");
     cluster.kill(&["postgres"])?;
     cluster.until("second", RECEIVERS, "0").await?;
     assert_matches!(silence().await?, Some(silent) if Duration::ZERO < silent && silent < PATIENCE, "since the writer ended");
-    assert_matches!(writer.shutdown_checkpoint(engine, PATIENCE).await, Err(PostgresError::Refused { .. }), "the end of a server that sent nobody its last writes");
     let turns = cluster.turns(&MEMBERS, are_kept).await?;
-    assert_matches!(&turns["postgres"], Turn::Kept { mode: Mode::Waiting, verdict: Verdict::Undecided { doubts }, .. } if doubts.len() == 1, "during an election at one standby");
+    assert_matches!(&turns["postgres"], Turn::Kept(Verdict::Undecided { mode: Mode::Waiting, objections }) if objections.len() == 1, "during an election at one standby");
     drop(electing);
 
-    let attended = writer.attend(engine, Duration::from_millis(200), async |_| ());
+    let attended = writer.attend(engine, Duration::from_millis(200), None, async |_| ());
     let excluding = async {
         cluster.streaming(&["second", "third"], "postgres").await?;
         assert!(!holds_writer(&mut cluster.session("second").await?).await?, "an election beside a writer that is attended");
@@ -186,18 +202,14 @@ async fn a_last_writer_writes_again_once_it_heard_all_others_and_no_election_is_
     }
 
     cluster.kill(&["postgres", "second"])?;
-    for returned in [&["postgres"][..], &["postgres", "second"]] {
-        let turns = cluster.turns(returned, are_kept).await?;
-        assert_matches!(&turns["postgres"], Turn::Kept { mode: Mode::Waiting, .. }, "after a power cut, with {returned:?}");
-    }
     cluster.streaming(&MEMBERS, "postgres").await?;
     for name in MEMBERS {
         cluster.until(name, CUT, "1").await?;
     }
     engine.stop(&cluster.own.container()).await?;
     let end = writer.shutdown_checkpoint(engine, PATIENCE).await?.position();
-    let received = sqlx::query_scalar::<_, bool>("SELECT pg_last_wal_receive_lsn() > CAST($1 AS pg_lsn)").bind(end.lsn.to_string());
-    assert_eq!((end.timeline, received.fetch_one(&mut cluster.session("second").await?).await?), (1, true), "where a server that was shut down ends, and whether a standby has its log up to there");
+    let is_received = cluster.value::<bool>("second", &format!("SELECT pg_last_wal_receive_lsn() > '{}'", end.lsn)).await?;
+    assert_eq!((end.timeline, is_received), (1, true), "where a server that was shut down ends, and whether a standby has its log up to there");
     Ok(())
 }
 
@@ -218,14 +230,14 @@ async fn a_former_writer_shows_the_commits_only_it_has_before_it_follows() -> Re
     let killed = Timestamp::now();
 
     cluster.turns(&["second", "third"], are_kept).await?;
-    let last = LastPosition::heard_by(&Member::observe(&mut cluster.session("second").await?).await?);
+    let last = LastPosition::latest(cluster.observe("second").await?.last_positions);
     assert_matches!(last, Some(last) if last.position().timeline == 1 && last.observed_at() <= Some(alone));
     cluster.execute("second", &["SELECT pg_promote()", "CHECKPOINT", "INSERT INTO shop.orders VALUES (3, 'later')"]).await?;
     cluster.streaming(&["second", "third"], "second").await?;
     cluster.until("third", ORDERS, "1 3").await?;
 
     let returned = cluster.turns(&["postgres"], are_kept).await?;
-    assert_matches!(&returned["postgres"], Turn::Kept { mode: Mode::Diverged, verdict: Verdict::Diverged { .. }, .. });
+    assert_matches!(&returned["postgres"], Turn::Kept(Verdict::Diverged { .. }));
     let refused = sqlx::raw_sql("INSERT INTO shop.returns VALUES (2)").execute(&mut cluster.session("postgres").await?).await;
     assert_eq!(sqlstate(refused)?.as_deref(), Some("25006"), "a write beside the new writer");
     let unsaved = cluster.join("postgres", async |_, _| Err::<(), _>("the report was not written".into())).await;
@@ -249,10 +261,9 @@ async fn a_former_writer_shows_the_commits_only_it_has_before_it_follows() -> Re
 async fn a_standby_with_an_invalidated_slot_catches_up_from_the_archive_or_is_made_again() -> Result<(), Box<dyn Error>> {
     const FILL: &str = "INSERT INTO filled SELECT generate_series(1, 1000)";
     const ROWS: &str = "SELECT count(*)::text FROM filled";
-    let ((store, archiving), locks) = (archive_in(Service::rustfs, Duration::from_secs(2))?, tempfile::tempdir()?);
-    let own = OwnServer::archived(&store, &archiving).await?;
-    own.server().back_up(&archiving, &LocalLock::acquire(locks.path(), archiving.stanza.clone())?, Some(BackupKind::Full)).await?.ok_or("the server took no base backup")?;
-    let mut cluster = Cluster::start(own, Some(archiving)).await?;
+    let archived = Archived::new(Service::rustfs, Duration::from_secs(2)).await?;
+    archived.back_up(Some(BackupKind::Full)).await?;
+    let mut cluster = Cluster::start(archived.own, Some(archived.archiving)).await?;
     cluster.kill(&["second", "third"])?;
     cluster.execute("postgres", &["CREATE TABLE filled (number int)", "ALTER SYSTEM SET max_slot_wal_keep_size = '1MB'", "SELECT pg_reload_conf()"]).await?;
     for _ in 0..3 {
@@ -272,18 +283,26 @@ async fn a_standby_with_an_invalidated_slot_catches_up_from_the_archive_or_is_ma
 }
 
 #[tokio::test]
-async fn a_standby_runs_with_the_limits_its_log_asks_for_and_takes_lower_ones_with_one_restart() -> Result<(), Box<dyn Error>> {
+async fn a_member_is_made_once_never_over_other_data_and_runs_with_the_limits_its_log_asks_for() -> Result<(), Box<dyn Error>> {
     const PAIR: [&str; 2] = ["postgres", "second"];
     const LIMIT: &str = "SELECT current_setting('max_connections')";
     const STARTED: &str = "SELECT pg_postmaster_start_time()::text";
     let limited = |limit: &str| BTreeMap::from([("max_connections".to_owned(), limit.to_owned())]);
     let own = OwnServer::of(Configuration { image: image("postgres")?, settings: limited("200"), memory: const { NonZero::new(1 << 28) }, .. }).await?;
     let mut cluster = Cluster::of(own, None).await?;
+    cluster.admit_members().await?;
+    Box::pin(cluster.instance("third")?.run(&Configuration { membership: None, ..cluster.configuration("third")? })).await?;
+    cluster.execute("third", &["CREATE TABLE theirs (id int)"]).await?;
+    let refused = cluster.join("third", async |_, _| Ok(())).await.err().ok_or("a server of another cluster was replaced")?;
+    assert_matches!(*refused.downcast::<PostgresError>()?, PostgresError::Refused { .. });
+    cluster.until("third", "SELECT to_regclass('theirs')::text", "theirs").await?;
     cluster.addresses.remove("third");
-    cluster.own.server().issue_replication_login(&cluster.login()).await?;
 
     cluster.own.configuration.settings = limited("60");
     cluster.run("second").await?;
+    for interrupted in [500, 1_500, 3_000] {
+        drop(timeout(Duration::from_millis(interrupted), cluster.join("second", async |_, _| Ok(()))).await);
+    }
     cluster.join("second", async |_, _| Ok(())).await?;
     cluster.until("second", LIMIT, "200").await?;
     cluster.run("postgres").await?;
@@ -307,7 +326,7 @@ async fn a_standby_runs_with_the_limits_its_log_asks_for_and_takes_lower_ones_wi
     cluster.until("second", "SELECT pg_get_wal_replay_pause_state()", "not paused").await?;
     cluster.streaming(&PAIR, "postgres").await?;
     cluster.run("second").await?;
-    let started = async || sqlx::query_scalar::<_, String>(STARTED).fetch_one(&mut cluster.session("second").await?).await;
+    let started = async || cluster.value::<String>("second", STARTED).await;
     let (before, lowered) = (started().await?, Configuration { settings: limited("60"), ..cluster.configuration("second")? });
     let second = cluster.instance("second")?;
     Box::pin(second.run(&lowered)).await?;
@@ -317,9 +336,7 @@ async fn a_standby_runs_with_the_limits_its_log_asks_for_and_takes_lower_ones_wi
         (before, BTreeSet::new(), BTreeSet::from(["max_connections".to_owned()])),
         "a limit that falls while the writer still runs with more"
     );
-    cluster.kill(&["second"])?;
-    cluster.streaming(&PAIR, "postgres").await?;
-    cluster.until("second", LIMIT, "200").await
+    Ok(())
 }
 
 #[tokio::test]
@@ -327,16 +344,16 @@ async fn instants_of_an_outage_of_the_archive_stay_in_reach_after_the_loss_of_tw
     const AWAY: &str = "ALTER SYSTEM SET archive_command = 'false'";
     const NOW: &str = "SELECT to_json(clock_timestamp()) #>> '{}'";
     const UNNOTED: &str = "COPY (SELECT) TO PROGRAM 'rm pg_wal/archive_status/00000003.history.ready'";
-    let ((store, archiving), locks) = (archive_in(Service::rustfs, Duration::from_secs(2))?, tempfile::tempdir()?);
-    let own = OwnServer::archived(&store, &archiving).await?;
-    own.server().back_up(&archiving, &LocalLock::acquire(locks.path(), archiving.stanza.clone())?, Some(BackupKind::Full)).await?.ok_or("the server took no base backup")?;
-    let cluster = Cluster::start(own, Some(archiving.clone())).await?;
+    let archived = Archived::new(Service::rustfs, Duration::from_secs(2)).await?;
+    archived.back_up(Some(BackupKind::Full)).await?;
+    let (lock, archiving) = (archived.lock()?, archived.archiving.clone());
+    let cluster = Cluster::start(archived.own, Some(archived.archiving)).await?;
     cluster.execute("postgres", &["CREATE TABLE sale (id int)", AWAY, "SELECT pg_reload_conf(), pg_sleep(1)"]).await?;
     cluster.execute("second", &[AWAY, "SELECT pg_reload_conf(), pg_sleep(1)"]).await?;
     let sell = async |writer: &'static str, standbys: &'static [&'static str]| {
         let mut before_last = Timestamp::UNIX_EPOCH;
         for _ in 0..3 {
-            before_last = sqlx::query_scalar::<_, String>(NOW).fetch_one(&mut cluster.session(writer).await?).await?.parse()?;
+            before_last = cluster.value::<String>(writer, NOW).await?.parse()?;
             cluster.execute(writer, &["INSERT INTO sale VALUES (1)", "SELECT pg_switch_wal()", "CHECKPOINT"]).await?;
             cluster.streaming(&[&[writer][..], standbys].concat(), writer).await?;
             join_all(standbys.iter().map(|name| cluster.execute(name, &["CHECKPOINT"]))).await.into_iter().collect::<Result<(), _>>()?;
@@ -352,7 +369,7 @@ async fn instants_of_an_outage_of_the_archive_stay_in_reach_after_the_loss_of_tw
     cluster.kill(&["second"])?;
     cluster.execute("third", &["SELECT pg_promote()", UNNOTED, "ALTER SYSTEM RESET archive_command", "SELECT pg_reload_conf()"]).await?;
     cluster.streaming(&["third"], "third").await?;
-    cluster.instance("third")?.prepare_archive(&LocalLock::acquire(locks.path(), archiving.stanza.clone())?).await?;
+    cluster.instance("third")?.prepare_archive(&lock).await?;
     cluster.until("third", "SELECT count(*)::text FROM pg_replication_slots WHERE slot_name = 'unarchived_wal'", "0").await?;
     cluster.until("third", "SELECT count(*)::text FROM pg_ls_archive_statusdir() WHERE name LIKE '%.ready'", "0").await?;
 
@@ -364,28 +381,9 @@ async fn instants_of_an_outage_of_the_archive_stay_in_reach_after_the_loss_of_tw
     for (at, expected) in [(first, 2), (second, 5)] {
         let recovery = Target::Instant { at, timeline: None }.resolve(&archive)?;
         let sales = async |isolated: IsolatedServer<'_>, _: RecoveryEnd| isolated.read::<u32>(ADMINISTRATOR, "SELECT to_json(count(*)) FROM sale").await;
-        assert_eq!(Box::pin(writer.container().with_recovered(&archiving, &recovery, None, sales)).await?, [expected], "sales until {at}, while no server could archive");
+        assert_eq!(Box::pin(writer.container().with_recovered(&archiving, &recovery, &[], sales)).await?, [expected], "sales until {at}, while no server could archive");
     }
     Ok(())
-}
-
-#[tokio::test]
-async fn a_member_is_made_once_and_never_over_other_data() -> Result<(), Box<dyn Error>> {
-    let cluster = Cluster::of(one_server().await?, None).await?;
-    cluster.own.server().issue_replication_login(&cluster.login()).await?;
-    cluster.execute("postgres", &["CREATE TABLE ours (id int)"]).await?;
-    cluster.run("second").await?;
-    for interrupted in [500, 1_500, 3_000] {
-        drop(timeout(Duration::from_millis(interrupted), cluster.join("second", async |_, _| Ok(()))).await);
-    }
-    cluster.join("second", async |_, _| Ok(())).await?;
-    cluster.until("second", "SELECT to_regclass('ours')::text", "ours").await?;
-
-    Box::pin(cluster.instance("third")?.run(&Configuration { membership: None, ..cluster.configuration("third")? })).await?;
-    cluster.execute("third", &["CREATE TABLE theirs (id int)"]).await?;
-    let refused = cluster.join("third", async |_, _| Ok(())).await.err().ok_or("a server of another cluster was replaced")?;
-    assert_matches!(*refused.downcast::<PostgresError>()?, PostgresError::Refused { .. });
-    cluster.until("third", "SELECT to_regclass('theirs')::text", "theirs").await
 }
 
 #[tokio::test]

@@ -9,4 +9,4 @@ mod tools;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use server::{Server, TransportError};
+pub use server::Server;

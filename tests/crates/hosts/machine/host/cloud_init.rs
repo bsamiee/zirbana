@@ -5,7 +5,7 @@ use std::path::Path;
 
 use rstest::rstest;
 use serde_json::json;
-use zirbana_compute::machines::{BootDisk, Request, Size};
+use zirbana_compute::LoginKey;
 use zirbana_machine::cloud_init::{self, CloudInit};
 use zirbana_machine::commands::shell;
 use zirbana_machine::files::Content;
@@ -17,26 +17,33 @@ use super::start;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-async fn ordered(order: Order<'_>) -> Result<(Container, Client), Box<dyn Error>> {
-    let size = Size::Named("small".to_owned());
-    let (user, port) = (order.user, Some(order.port).filter(|port| port.get() != 22));
-    Container::order(order, |public_key| Request { name: "web", size: &size, boot: BootDisk::default(), network: None, user, public_key, port, launch: &() }.user_data()).await
-}
+const FAILING: &str = "#cloud-config\nruncmd: ['false']\n";
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::with_the_oldest_cloud_init("debian_12", "deploy", 2222)]
-#[case::on_ubuntu("ubuntu_22_04", "deploy", 2222)]
-#[case::where_systemd_holds_the_socket_of_ssh("ubuntu_24_04", "deploy", 2222)]
-#[case::on_enterprise_linux("almalinux_9", "deploy", 2222)]
-#[case::named_like_a_group_of_the_image("ubuntu_24_04", "staff", 22)]
-#[case::as_root("debian_12", "root", 22)]
+#[case::with_the_oldest_cloud_init("debian_12", "deploy", 2222, "", Ok(CloudInit::Complete))]
+#[case::on_ubuntu("ubuntu_22_04", "deploy", 2222, "", Ok(CloudInit::Complete))]
+#[case::where_systemd_holds_the_socket_of_ssh("ubuntu_24_04", "deploy", 2222, "", Ok(CloudInit::Complete))]
+#[case::on_enterprise_linux("almalinux_9", "deploy", 2222, "", Ok(CloudInit::Complete))]
+#[case::on_enterprise_linux_with_a_command_that_fails("almalinux_9", "deploy", 22, FAILING, Err(true))]
+#[case::named_like_a_group_of_the_image_with_a_command_that_fails("ubuntu_24_04", "staff", 22, FAILING, Err(true))]
+#[case::as_root_with_a_command_that_fails("debian_12", "root", 22, FAILING, Err(true))]
 #[tokio::test]
-async fn an_ordered_server_admits_its_declared_login_alone_and_keeps_its_host_key(#[case] system: &str, #[case] user: &str, #[case] port: u16) -> Result<(), Box<dyn Error>> {
-    let (mut container, client) = ordered(Order { system, user, port: port.try_into()?, .. }).await?;
+async fn an_ordered_server_admits_its_declared_login_alone_and_keeps_its_host_key(
+    #[case] system: &str,
+    #[case] user: &str,
+    #[case] port: u16,
+    #[case] vendor_data: &str,
+    #[case] want: Result<CloudInit, bool>,
+) -> Result<(), Box<dyn Error>> {
+    let order = Order { system, user, port: port.try_into()?, vendor_data };
+    let own_port = Some(order.port).filter(|port| port.get() != 22);
+    let (mut container, client) = Container::order(order, |public_key| LoginKey { user, public: public_key }.user_data(own_port)).await?;
     let machine = Machine::from(client);
-    assert_eq!(cloud_init::wait(&machine, Duration::from_mins(1)).await?, CloudInit::Complete);
+    let booted = cloud_init::wait(&machine, Duration::from_mins(1)).await;
+    let is_named = |failure| matches!(failure, MachineError::Command { source, .. } if source.diagnostic.contains("1 failures (runcmd)"));
+    assert_eq!(booted.map_err(is_named), want, "what a first boot could not do is an error in the words of cloud-init");
 
     let login = machine.exec(["id", "--user", "--name"]).await?;
     let account = machine.root().exec(shell(r#"id --user --name; getent shadow "$1" | cut -d : -f 2 | cut -c 1"#).args([user])).await?;
@@ -46,15 +53,6 @@ async fn an_ordered_server_admits_its_declared_login_alone_and_keeps_its_host_ke
 
     let restarted = container.reboot().await?;
     assert_eq!(*restarted.host_key(), container.host_key);
-    Ok(())
-}
-
-#[rstest]
-#[tokio::test]
-async fn what_a_first_boot_could_not_do_is_an_error_in_the_words_of_cloud_init(#[values("debian_12", "ubuntu_24_04", "almalinux_9")] system: &str) -> Result<(), Box<dyn Error>> {
-    let (_container, client) = ordered(Order { system, user: "deploy", vendor_data: "#cloud-config\nruncmd: ['false']\n", .. }).await?;
-    let ended = cloud_init::wait(&Machine::from(client), Duration::from_mins(1)).await;
-    assert_matches!(&ended, Err(MachineError::Command { source, .. }) if source.diagnostic.contains("1 failures (runcmd)"), "{ended:?}");
     Ok(())
 }
 

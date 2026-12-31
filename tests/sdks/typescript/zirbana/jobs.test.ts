@@ -9,7 +9,7 @@ import type { MessageSchema, Payload } from 'zirbana/connections';
 import { Engine } from 'zirbana/engine';
 import { CommitUnknownError, type EffectOutcome, EffectUnknownError, type Handler, type Job, type Outcome, type Schedule, send, subscribe, type SuspendingOperation, work } from 'zirbana/jobs';
 import { fixture } from 'zirbana/testing';
-import { protocol } from '../../../../sdks/typescript/zirbana/protocol.ts';
+import { PROTOCOL } from '../../../../sdks/typescript/zirbana/protocol.ts';
 import contract from '../../jobs.json' with { type: 'json' };
 import messages from '../../messages.json' with { type: 'json' };
 import { answered, delivery, type Exchange, opened, options, queue, runWorker, scriptEngine, SHUTDOWN, workflow } from './exchange.ts';
@@ -181,7 +181,7 @@ await Promise.all(SCENARIOS.map(({ name, group, schedules, reasons = [], effects
     const failure = await working.then(() => null, (error: unknown) => error);
 
     const sent = exchange.turns.map(({ worker }) => worker).filter((worker) => worker.length > 0);
-    const expected = { protocol, ...opening, source: { ...opening.source, ...group && { group } }, worker: { ...opening.worker, ...schedules && { schedules } } };
+    const expected = { protocol: PROTOCOL, ...opening, source: { ...opening.source, ...group && { group } }, worker: { ...opening.worker, ...schedules && { schedules } } };
     assert.deepEqual(stated(await answers()), [[expected], ...sent]);
     assert.deepEqual({ ...observed, fails: failure !== null }, { reasons, effects, results, caught, fails }, inspect(failure));
     assert.equal(report.mock.callCount(), JSON.stringify(sent).split('"outcome":{"retry":{"reason"').length - 1, 'failures the program is told');

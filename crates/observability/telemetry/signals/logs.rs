@@ -1,8 +1,6 @@
 use core::iter;
 
 use jiff::Timestamp;
-#[cfg(feature = "storage")]
-use opentelemetry_proto::tonic::common::v1::any_value;
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, SeverityNumber};
 use opentelemetry_proto::transform::common::tonic::Attributes;
 use opentelemetry_semantic_conventions::attribute::{EXCEPTION_MESSAGE, EXCEPTION_STACKTRACE, EXCEPTION_TYPE, LOG_IOSTREAM};
@@ -12,8 +10,6 @@ use strum::VariantArray;
 
 use super::attributes::key_value;
 use super::unix_nanos;
-#[cfg(feature = "storage")]
-use super::{attributes::text, stack_traces::goes_on};
 use crate::protocol::encoding::read_json;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -122,27 +118,6 @@ pub fn output_record(at: Timestamp, stream: OutputStream, line: &str) -> LogReco
     let is_read = |key: &str| [LEVELS, MESSAGES, TRACES, SPANS].into_iter().flatten().any(|name| name.strip_prefix('/') == Some(key));
     let attributes = conventional.0.into_iter().chain(members.into_iter().filter(|(key, _)| !is_read(key)).map(key_value)).collect();
     LogRecord { attributes, trace_id, span_id, ..log_record(at, severity, "", body, []) }
-}
-
-#[cfg(feature = "storage")]
-pub(crate) fn with_severity(record: LogRecord) -> LogRecord {
-    let stream = text(&record.attributes, LOG_IOSTREAM).and_then(|name| name.parse::<OutputStream>().ok());
-    match (record.severity_number(), stream) {
-        (SeverityNumber::Unspecified, Some(stream)) => LogRecord { severity_number: Severity::from(stream) as i32, ..record },
-        _ => record,
-    }
-}
-
-#[cfg(feature = "storage")]
-pub(crate) fn append(record: &mut LogRecord, next: &LogRecord) -> bool {
-    let body = record.body.as_mut().and_then(|body| body.value.as_mut());
-    let (Some(any_value::Value::StringValue(text)), Some(any_value::Value::StringValue(line))) = (body, next.body.as_ref().and_then(|body| body.value.as_ref())) else { return false };
-    let is_joined = goes_on(record.severity_number, text, line);
-    if is_joined && !line.trim().is_empty() {
-        text.push('\n');
-        text.push_str(line);
-    }
-    is_joined
 }
 
 fn uncolored(line: &str) -> String {

@@ -8,20 +8,18 @@ use std::sync::nonpoison::Mutex;
 use itertools::Itertools;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep};
-use zirbana_postgres::databases::Subject;
-use zirbana_postgres::docker::{Endpoint, EndpointSpec};
+use zirbana_postgres::databases::{Acquisition, Contents, Subject, UndeclaredSettings};
 use zirbana_postgres::hazards::HazardKind;
-use zirbana_postgres::installation::QualifiedName;
+use zirbana_postgres::installation::{QualifiedName, RoleNames};
 use zirbana_postgres::partitions::Partitioning;
 use zirbana_postgres::schema::backfill::{Backfill, Batch, Obstruction};
 use zirbana_postgres::schema::catalog::{Compatibility, Kind, Work};
 use zirbana_postgres::schema::changes::{Blocks, Disposition, Effect, Fill, Mode, Step};
 use zirbana_postgres::schema::execution::{Event, Limits, Progress, Proposal, Review};
-use zirbana_postgres::{Connection, DatabaseSpec, PostgresError};
-use zirbana_postgres_tests::{Database, PASSWORD, SharedServer, both, sqlstate, until};
+use zirbana_postgres::{Connection, DatabaseSpec, PostgresError, Server, ServerSpec};
+use zirbana_postgres_tests::{PASSWORD, SharedServer, both, sqlstate, until};
 
-use super::{App, Folder, planned, unapproved};
-use crate::fixtures::{hazards, id, renames, same};
+use super::{App, Folder, hazards, id, planned, renames, same, unapproved};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -37,24 +35,24 @@ impl Folder {
 }
 
 impl App {
+    async fn behind_one_login() -> Result<Self, Box<dyn Error>> {
+        let database = SharedServer::of_this_run()?.database("endpoint").await?;
+        let owner = format!("{}_owner", database.name);
+        database.execute(format!("CREATE ROLE {owner} LOGIN PASSWORD '{PASSWORD}'; ALTER DATABASE {} OWNER TO {owner}", database.name)).await?;
+        let roles = RoleNames::single(&owner);
+        Ok(Self { database, owner: "tests", administrator: Some(owner), roles, extensions: BTreeMap::new(), settings: BTreeMap::new() })
+    }
+
+    const fn visited<'spec>(&'spec self, folder: &'spec Folder) -> DatabaseSpec<'spec> {
+        self.acquiring(Acquisition::Contents(Contents { undeclared_settings: UndeclaredSettings::Keep, ..self.declared(folder) }))
+    }
+
     async fn refused_with(&self, free_bytes: u64, database: DatabaseSpec<'_>) -> Result<Vec<Subject>, PostgresError> {
         let (server, spec) = (self.server(), self.server_spec(database));
         let mut observed = server.observe(&spec).await?;
         observed.capacity.free_bytes = Some(free_bytes);
-        Ok(server.plan(&spec, observed).await.refused.into_keys().collect())
+        Ok(server.propose(&spec, observed).await.refused.into_keys().collect())
     }
-}
-
-async fn owned() -> Result<(Database, String), Box<dyn Error>> {
-    let database = SharedServer::of_this_run()?.database("endpoint").await?;
-    let owner = format!("{}_owner", database.name);
-    database.execute(format!("CREATE ROLE {owner} LOGIN PASSWORD '{PASSWORD}'; ALTER DATABASE {} OWNER TO {owner}", database.name)).await?;
-    Ok((database, owner))
-}
-
-const fn endpoint<'run>(database: &'run Database, user: &'run str) -> Endpoint<'run> {
-    let Database { name, server, .. } = database;
-    Endpoint { login: Connection { port: server.port, user, password: server.password, database: name.as_str(), .. }, evaluation: server.evaluation(), .. }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -199,8 +197,10 @@ async fn a_table_partitioned_by_declaration_takes_rows_at_once_and_counts_all_of
 async fn a_file_that_leaves_its_transaction_open_declares_what_it_holds() -> Result<(), Box<dyn Error>> {
     let [closed, open] = ["", "BEGIN; "].map(|start| Folder::new(&format!("{start}CREATE TABLE note (n bigint);\nCREATE VIEW notes AS SELECT n FROM note;")));
     let app = App::declaring(&closed).await?;
-    let proposal = app.proposed(app.with(&open)).await?.ok_or("other files have nothing to compare")?;
-    assert_eq!((proposal.steps.as_slice(), proposal.has_changes()), (&[][..], true), "steps to the same objects in files that nobody recorded, and whether those are to be recorded");
+    let spec = app.server_spec(app.with(&open));
+    let plan = planned(&app.server(), &spec).await?;
+    let approved = plan.databases.values().find_map(|database| database.schema.as_ref()).ok_or("other files have nothing to compare")?;
+    assert_eq!((approved.steps.as_slice(), approved.has_changes()), (&[][..], true), "steps to the same objects in files that nobody recorded, and whether those are to be recorded");
     Ok(())
 }
 
@@ -298,82 +298,93 @@ async fn a_database_changes_through_one_login_and_keeps_what_its_first_folder_di
     const ORDERS: &str = "CREATE TABLE orders (id bigint PRIMARY KEY, note text, title text NOT NULL DEFAULT 'none');";
     const STATE: &str = "SELECT concat_ws(' ', (SELECT string_agg(attname, ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'orders'::regclass AND attnum > 0 AND NOT attisdropped),
         to_regclass('audit'), (SELECT string_agg(concat_ws('/', note, legacy), ',') FROM orders), current_setting('statement_timeout'), current_setting('work_mem'))";
-    let (database, owner) = owned().await?;
-    let guest = format!("{}_guest", database.name);
-    database.execute(format!("CREATE ROLE {guest} LOGIN PASSWORD '{PASSWORD}'; ALTER DATABASE {} SET statement_timeout TO '7s'", database.name)).await?;
-    sqlx::raw_sql(HELD).execute(&mut database.login(&owner).await?).await?;
-    let state = async || sqlx::query_scalar::<_, String>(STATE).fetch_one(&mut database.login(&owner).await?).await;
+    let app = App { settings: BTreeMap::from([("work_mem".to_owned(), "9MB".to_owned())]), ..App::behind_one_login().await? };
+    let (name, owner, guest) = (&app.name, &app.roles.owner, format!("{}_guest", app.name));
+    app.execute(format!("CREATE ROLE {guest} LOGIN PASSWORD '{PASSWORD}'; ALTER DATABASE {name} SET statement_timeout TO '7s'")).await?;
+    sqlx::raw_sql(HELD).execute(&mut app.login(owner).await?).await?;
+    let state = async || sqlx::query_scalar::<_, String>(STATE).fetch_one(&mut app.login(owner).await?).await;
     let before = state().await?;
-    let (own, settings) = (endpoint(&database, &owner), BTreeMap::from([("work_mem".to_owned(), "9MB".to_owned())]));
     let [orders, audited] = [ORDERS, &format!("{ORDERS} CREATE TABLE audit (n bigint, team text);")].map(Folder::new);
-    let [ordering, auditing] = [&orders, &audited].map(|folder| EndpointSpec { settings: &settings, schema: Some(folder.declaration()), .. });
 
-    let refused = endpoint(&database, &guest).plan(&ordering).await;
-    assert!(matches!(&refused, Err(PostgresError::Refused { subject, reason }) if subject.contains(&guest) && reason.contains(&owner)), "{refused:?} for a login that owns nothing there");
-    let plan = own.plan(&ordering).await?;
-    let disposed = plan.schema.as_ref().and_then(|proposal| proposal.dispositions.get(&id(Kind::Column, "public.orders.legacy")));
+    let (server, roles) = (app.server(), RoleNames::single(&guest));
+    let visiting = ServerSpec { credentials: BTreeMap::from([(guest.as_str(), app.server.password)]), ..app.server_spec(DatabaseSpec { roles: &roles, ..app.visited(&orders) }) };
+    let refused = planned(&Server { administrator: Connection { user: &guest, ..server.administrator }, ..server }, &visiting).await;
+    assert!(matches!(&refused, Err(PostgresError::Refused { subject, reason }) if subject.contains(&guest) && reason.contains(owner)), "{refused:?} for a login that owns nothing there");
+    let ordering = app.server_spec(app.visited(&orders));
+    let plan = planned(&server, &ordering).await?;
+    let disposed = plan.databases.values().find_map(|planned| planned.schema.as_ref()?.dispositions.get(&id(Kind::Column, "public.orders.legacy")));
     assert_eq!((disposed, state().await?), (Some(&Disposition::Excluded), before.clone()), "a column the folder lacks, and the database after its plans");
-    database.execute("ALTER TABLE orders ADD COLUMN by_hand int").await?;
-    let changed = own.apply(&plan, &|_| ()).await;
+    let prepared = plan.databases.values().flat_map(|planned| &planned.preparation).collect::<Vec<_>>();
+    assert_eq!((prepared, plan.roles.len()), (vec![&format!("ALTER DATABASE {name} SET work_mem TO '9MB'")], 0), "what runs before the schema changes, and roles that change");
+    app.execute("ALTER TABLE orders ADD COLUMN by_hand int").await?;
+    let changed = app.apply(&plan, |_| ()).await;
     assert!(matches!(&changed, Err(PostgresError::Refused { .. })), "{changed:?} for a table somebody changed since the plan");
-    database.execute("ALTER TABLE orders DROP COLUMN by_hand; ALTER TABLE audit ADD COLUMN team text").await?;
+    app.execute("ALTER TABLE orders DROP COLUMN by_hand; ALTER TABLE audit ADD COLUMN team text").await?;
     assert_eq!(state().await?, before, "columns and settings after the refusal");
     for run in ["first", "repeated"] {
-        own.apply(&plan, &|_| ()).await.map_err(|failure| format!("{failure} in the {run} run"))?;
+        app.apply(&plan, |_| ()).await.map_err(|failure| format!("{failure} in the {run} run"))?;
     }
     assert_eq!(state().await?, "id,note,legacy,title audit kept/kept too 7s 9MB", "columns, tables, rows, the setting of its owner and the declared one");
-    assert!(own.plan(&ordering).await?.is_empty(), "a second plan");
-    own.apply(&own.plan(&auditing).await?, &|_| ()).await?;
-    assert_eq!(unapproved(own.plan(&ordering).await)?, hazards(&[(HazardKind::DropTable, "public.audit")]), "a table that a folder declared since");
+    let marked = app.value::<Option<String>>("SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = current_database()").await?;
+    assert_eq!((app.left(app.visited(&orders)).await?, marked), (None, None), "a second plan, and a comment that would claim the database");
+    app.reconcile(app.visited(&audited)).await?;
+    assert_eq!(unapproved(app.left(app.visited(&orders)).await)?, hazards(&[(HazardKind::DropTable, "public.audit")]), "a table that a folder declared since");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_first_folder_behind_one_login_is_read_in_the_time_zone_that_comes_with_it() -> Result<(), Box<dyn Error>> {
+    let app = App { settings: BTreeMap::from([("timezone".to_owned(), "Asia/Tehran".to_owned())]), ..App::behind_one_login().await? };
+    let visits = Folder::new("CREATE TABLE visit (id bigint PRIMARY KEY, at timestamptz DEFAULT '2026-01-02')");
+    app.reconcile(app.visited(&visits)).await?;
+    app.execute("INSERT INTO visit VALUES (1)").await?;
+    assert_eq!(app.value::<String>("SELECT to_char(at AT TIME ZONE 'UTC', 'MM-DD HH24:MI') FROM visit").await?, "01-01 20:30", "the default of a column");
+    assert_eq!(app.left(app.visited(&visits)).await?, None, "a second plan");
     Ok(())
 }
 
 #[tokio::test]
 async fn a_table_behind_one_login_gets_its_next_partitions_without_a_change_of_its_folder() -> Result<(), Box<dyn Error>> {
-    let (database, owner) = owned().await?;
+    let app = App::behind_one_login().await?;
     let reading = Folder { partitions: partitioned("reading"), ..Folder::new("CREATE TABLE reading (n bigint NOT NULL) PARTITION BY RANGE (n);") };
-    let (own, spec) = (endpoint(&database, &owner), EndpointSpec { schema: Some(reading.declaration()), .. });
-    own.apply(&own.plan(&spec).await?, &|_| ()).await?;
-    database.execute("INSERT INTO reading SELECT generate_series(0, 2999)").await?;
-    let plan = own.plan(&spec).await?;
-    let due = plan.schema.as_ref().map(|proposal| (proposal.steps.len(), proposal.partitions.is_empty()));
+    app.reconcile(app.visited(&reading)).await?;
+    app.execute("INSERT INTO reading SELECT generate_series(0, 2999)").await?;
+    let due = app.proposed(app.visited(&reading)).await?.map(|proposal| (proposal.steps.len(), proposal.partitions.is_empty()));
     assert_eq!(due, Some((0, false)), "steps, and whether no partition is due once rows have used up those ahead");
-    own.apply(&plan, &|_| ()).await?;
-    assert!(own.plan(&spec).await?.is_empty(), "a second plan");
-    Ok(database.execute("INSERT INTO reading VALUES (6500)").await?)
+    app.reconcile(app.visited(&reading)).await?;
+    assert_eq!(app.left(app.visited(&reading)).await?, None, "a second plan");
+    Ok(app.execute("INSERT INTO reading VALUES (6500)").await?)
 }
 
 #[tokio::test]
 async fn one_login_fills_no_table_that_hides_rows_from_it_and_learns_which_triggers_a_fill_fires() -> Result<(), Box<dyn Error>> {
     const ORDERS: &str = "CREATE TABLE orders (id bigint PRIMARY KEY, note text); ALTER TABLE orders ENABLE ROW LEVEL SECURITY; CREATE POLICY own ON orders USING (true);
         CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; CREATE TRIGGER touched BEFORE UPDATE ON orders FOR EACH ROW EXECUTE FUNCTION touch();";
-    let (database, owner) = owned().await?;
-    let (own, first, next) = (endpoint(&database, &owner), Folder::new(ORDERS), ORDERS.replace("note text", "remark text"));
+    let app = App::behind_one_login().await?;
+    let (first, next) = (Folder::new(ORDERS), ORDERS.replace("note text", "remark text"));
     let renamed = Folder { renames: renames(&[("public.orders.note", same("remark"))])?, needed: first.version(), ..Folder::new(&next) };
     let moved = Folder {
         renames: renames(&[("public.orders.note", same("remark")), ("public.log", same("journal"))])?,
         needed: first.version(),
         ..Folder::new(&format!("{next} CREATE TABLE journal (n bigint);"))
     };
-    let plan = async |folder: &Folder| own.plan(&EndpointSpec { schema: Some(folder.declaration()), .. }).await;
-    let refusal = async |folder: &Folder| match plan(folder).await {
+    let refusal = async |folder: &Folder| match app.proposed(app.visited(folder)).await {
         Err(PostgresError::Refused { reason, .. }) => Ok(reason),
         answer => Err(format!("{answer:?} in place of a refusal")),
     };
-    own.apply(&plan(&first).await?, &|_| ()).await?;
-    database.execute("INSERT INTO orders VALUES (1, 'kept'); ALTER TABLE orders FORCE ROW LEVEL SECURITY").await?;
+    app.reconcile(app.visited(&first)).await?;
+    app.execute("INSERT INTO orders VALUES (1, 'kept'); ALTER TABLE orders FORCE ROW LEVEL SECURITY").await?;
     let hidden = refusal(&renamed).await?;
     assert!(hidden.contains("public.orders"), "`{hidden}` for a table that hides its rows from its own owner");
     let hiding = [Fill { column: "note".to_owned(), expression: "'filled'".to_owned() }];
-    let batch = Backfill::new("public.orders", &hiding, LOCK_TIMEOUT).advance(&mut database.login(&owner).await?).await;
+    let batch = Backfill::new("public.orders", &hiding, LOCK_TIMEOUT).advance(&mut app.login(&app.roles.owner).await?).await;
     assert_eq!(batch.map_err(|failure| failure.code().map(str::to_owned)), Err(Some("42501".to_owned())), "a batch that meets such a table all the same");
-    database.execute("ALTER TABLE orders NO FORCE ROW LEVEL SECURITY").await?;
-    let filling = plan(&renamed).await?;
-    let fired = filling.schema.iter().flat_map(|proposal| &proposal.fired_triggers).collect::<Vec<_>>();
-    assert_eq!(fired, [&id(Kind::Trigger, "public.orders.touched")], "triggers of the app that fire for each row");
-    own.apply(&filling, &|_| ()).await?;
-    assert_eq!(database.value::<i64>("SELECT count(*) FROM orders WHERE note = remark").await?, 1, "rows with one value under both names");
-    database.execute("CREATE TABLE log (n bigint)").await?;
+    app.execute("ALTER TABLE orders NO FORCE ROW LEVEL SECURITY").await?;
+    let fired = app.proposed(app.visited(&renamed)).await?.map(|proposal| proposal.fired_triggers);
+    assert_eq!(fired, Some([id(Kind::Trigger, "public.orders.touched")].into()), "triggers of the app that fire for each row");
+    app.reconcile(app.visited(&renamed)).await?;
+    assert_eq!(app.value::<i64>("SELECT count(*) FROM orders WHERE note = remark").await?, 1, "rows with one value under both names");
+    app.execute("CREATE TABLE log (n bigint)").await?;
     let foreign = refusal(&moved).await?;
     assert!(foreign.contains("public.log"), "`{foreign}` for the rename of a table that belongs to somebody else");
     Ok(())

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use http::Method;
 use serde_json::{Value, json};
 use zirbana_accounts_tests::{Answers, Bytes, Objects, Request, Shelf, Suppliers};
@@ -9,17 +11,23 @@ pub(crate) const VIRTUAL_MACHINE: &str = "/subscriptions/prod/resourceGroups/sho
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-pub(crate) fn suppliers(stock: impl Fn(&mut Objects) + Send + Sync + 'static) -> Suppliers<7> {
-    let zone = |objects: &mut Objects| objects.stock("zones", "zones/shop", &json!({ "id": "shop", "name": "example.com" }));
-    let team = move |objects: &mut Objects| {
+pub(crate) fn suppliers(stock: impl Fn(&mut Objects) + Send + Sync + 'static) -> Suppliers<7> { beside(&team(stock)) }
+
+pub(crate) fn team(stock: impl Fn(&mut Objects) + Send + Sync + 'static) -> Arc<Shelf> {
+    let stocked = move |objects: &mut Objects| {
         digitalocean(objects);
         stock(objects);
     };
+    Arc::new(Shelf::digitalocean(stocked))
+}
+
+pub(crate) fn beside(team: &Arc<Shelf>) -> Suppliers<7> {
+    let zone = |objects: &mut Objects| objects.stock("zones/shop", &json!({ "name": "example.com" }));
     Suppliers([
         ("amazonaws.com", Box::new(Answers(amazon))),
         ("azure.com", Box::new(Shelf::azure(azure))),
         ("cloudflare.com", Box::new(Shelf::cloudflare(zone))),
-        ("digitalocean.com", Box::new(Shelf::digitalocean(team))),
+        ("digitalocean.com", Box::new(Arc::clone(team))),
         ("googleapis.com", Box::new(Shelf::google(google))),
         ("hostinger.com", Box::new(Shelf::hostinger(|objects| objects.publish("catalog", &json!({ "metadata": { "cpus": "16", "memory": "65536", "disk_space": "1048576" } }))))),
         ("neon.tech", Box::new(Shelf::neon(|_| ()))),
@@ -41,7 +49,7 @@ fn digitalocean(objects: &mut Objects) {
     let limits = [("volume_count", "2", "count"), ("volume_global_capacity_bytes", "17592186044416", "bytes")];
     let limits = limits.map(|(resource, limit, unit)| json!({ "product": "volume", "resource": resource, "limit": limit, "unit": unit }));
     objects.publish("resource_limits", &json!({ "resource_limits": limits }));
-    objects.stock("volumes", "volumes/logs", &json!({ "id": "logs", "name": "logs", "region": { "slug": "nyc3" } }));
+    objects.stock("volumes/logs", &json!({ "name": "logs", "region": { "slug": "nyc3" } }));
 }
 
 fn amazon(request: &Request<Bytes>) -> Option<Value> {
@@ -56,8 +64,6 @@ fn amazon(request: &Request<Bytes>) -> Option<Value> {
     let result = match action {
         "GetCallerIdentity" => "<Account>123456789012</Account>",
         "DescribeOrderableDBInstanceOptions" => "<OrderableDBInstanceOptions><OrderableDBInstanceOption><EngineVersion>18.1</EngineVersion></OrderableDBInstanceOption></OrderableDBInstanceOptions>",
-        "DescribeDBEngineVersions" =>
-            "<DBEngineVersions><DBEngineVersion><EngineVersion>18.1</EngineVersion><DBParameterGroupFamily>postgres18</DBParameterGroupFamily></DBEngineVersion></DBEngineVersions>",
         "DescribeEngineDefaultParameters" =>
             "<EngineDefaults><Parameters><Parameter><ParameterName>rds.extensions</ParameterName><ParameterValue>hstore,vector</ParameterValue></Parameter></Parameters></EngineDefaults>",
         "DescribeVpcs" =>
@@ -75,10 +81,9 @@ fn amazon(request: &Request<Bytes>) -> Option<Value> {
 fn azure(objects: &mut Objects) {
     let capabilities = [("vCPUs", "2"), ("MemoryGB", "8"), ("MaxResourceVolumeMB", "16384")].map(|(name, value)| json!({ "name": name, "value": value }));
     let size = json!({ "name": "Standard_D2s_v3", "resourceType": "virtualMachines", "capabilities": capabilities });
-    objects.stock("skus", "subscriptions/prod/providers/microsoft.compute/skus/standard_d2s_v3", &size);
+    objects.stock("subscriptions/prod/providers/microsoft.compute/skus/standard_d2s_v3", &size);
     let properties = json!({ "vmId": "web", "hardwareProfile": { "vmSize": "Standard_D2s_v3" } });
-    let server = json!({ "id": VIRTUAL_MACHINE, "name": "web", "location": "westus", "properties": properties });
-    objects.stock("virtualMachines", &VIRTUAL_MACHINE.trim_start_matches('/').to_ascii_lowercase(), &server);
+    objects.stock(VIRTUAL_MACHINE, &json!({ "location": "westus", "properties": properties }));
 }
 
 fn google(objects: &mut Objects) {
@@ -94,13 +99,13 @@ fn google(objects: &mut Objects) {
     }
     objects.publish_sku("D97E-AB26-5D95", "europe-west3", "Filestore Capacity Regional and Enterprise Frankfurt", "GiBy.mo", &[(0, 450_000_000)]);
     objects.publish_quota("shop", "file.googleapis.com", "EnterpriseStorageGibPerRegion", &[("europe-west3", "4096")]);
-    objects.stock("zones", ZONE, &json!({ "status": "UP" }));
-    objects.stock("images", "compute/v1/projects/debian-cloud/global/images/family/debian-13", &json!({ "name": "debian-13" }));
-    objects.stock("disks", &format!("{ZONE}/disks/data"), &json!({ "name": "data", "id": "7", "type": "zones/us-east1-b/diskTypes/pd-standard", "sizeGb": "10" }));
+    objects.stock(ZONE, &json!({ "status": "UP" }));
+    objects.stock("compute/v1/projects/debian-cloud/global/images/family/debian-13", &json!({ "name": "debian-13", "status": "READY", "diskSizeGb": "10" }));
+    objects.stock(&format!("{ZONE}/disks/data"), &json!({ "name": "data", "id": "7", "type": "zones/us-east1-b/diskTypes/pd-standard", "sizeGb": "10" }));
     for (status, storage) in [("RUNNING", "PERSISTENT"), ("RUNNING", "SCRATCH"), ("TERMINATED", "SCRATCH")] {
         let name = format!("{status}-{storage}").to_ascii_lowercase();
         let disks = [("PERSISTENT", true), (storage, false)].map(|(kind, boot)| json!({ "type": kind, "boot": boot }));
         let server = json!({ "name": name, "id": "7", "status": status, "machineType": "zones/us-east1-b/machineTypes/n2-standard-2", "disks": disks });
-        objects.stock("instances", &format!("{ZONE}/instances/{name}"), &server);
+        objects.stock(&format!("{ZONE}/instances/{name}"), &server);
     }
 }

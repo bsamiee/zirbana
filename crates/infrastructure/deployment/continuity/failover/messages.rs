@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
 
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
@@ -13,11 +12,9 @@ use zirbana_jobs::postgres::schema::Schema;
 use zirbana_postgres::docker::{Divergence, OfflineServer};
 
 use crate::DeploymentError;
-use crate::continuity::recovery::server::{partners, relays_in};
-use crate::definition::target::placement;
+use crate::continuity::recovery::queues::{partners, recorded, relays_in};
 use crate::operator::Operator;
-use crate::services::RecordSource;
-use crate::services::postgres::queues::{exchange::homes, session};
+use crate::services::postgres::queues::exchange::homes;
 use crate::state::Snapshot;
 use crate::state::work::continuity::Database;
 
@@ -50,8 +47,9 @@ struct Former {
 
 impl Operator<'_> {
     pub(super) async fn compare_messages(&self, state: &Snapshot, instance: &Name, divergence: &Divergence, server: OfflineServer<'_>) -> Result<Vec<Messages>, DeploymentError> {
-        let placement = placement(self.document, self.environment, &state.native())?;
-        let (own, others) = partners(&placement, state, |database| *database.instance == *instance);
+        let placement = state.intent(self)?;
+        let is_own = |database: &Database| *database.instance == *instance;
+        let (own, others) = (recorded(state).filter(is_own).collect(), partners(&placement, state, is_own));
         let transactions = divergence.commits.iter().map(|commit| commit.transaction).collect::<Vec<_>>();
         let formers = if transactions.is_empty() { BTreeMap::new() } else { formers(server, instance, own, &transactions).await? };
         if formers.is_empty() {
@@ -61,7 +59,7 @@ impl Operator<'_> {
         for database in formers.keys().chain(&others) {
             match self.relay_progress(state, database).await {
                 Ok(progress) => serving.extend(progress.map(|progress| (database.clone(), progress))),
-                Err(silent) => unread.push(Messages::Unread { database: Some(database.clone()), reason: Report::new(silent).to_string() }),
+                Err(silent) => unread.push(Messages::Unread { database: Some(database.clone()), reason: silent.to_string() }),
             }
         }
 
@@ -96,10 +94,8 @@ impl Operator<'_> {
     }
 
     async fn known_messages(&self, state: &Snapshot, database: &Database, origin: Uuid, messages: &[Uuid]) -> Result<BTreeSet<Uuid>, DeploymentError> {
-        let reading = self.administer(RecordSource::Plan(state), &database.instance, async |server| {
-            session(&server, &database.name, async |connection| Schema::default().known_messages(connection, None, origin, messages).await).await
-        });
-        Ok(reading.await?.unwrap_or_default())
+        let known = self.with_queues(state.into(), database, async |connection, schema| schema.known_messages(connection, None, origin, messages).await).await?;
+        Ok(known.unwrap_or_default())
     }
 }
 

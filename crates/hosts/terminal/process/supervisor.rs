@@ -8,13 +8,13 @@ use std::{process, thread};
 
 use nix::sys::select::{FdSet, pselect};
 use nix::sys::signal::{SIGCHLD, SigSet, SigmaskHow};
-use nix::unistd::{getpgid, getpgrp};
 use rustix::fs::{Mode, OFlags, open};
 use rustix::io::{Errno, fcntl_dupfd_cloexec, retry_on_intr};
 use rustix::net::{RecvFlags, SendFlags, recv, send};
 use rustix::path::DecInt;
-use rustix::process::{Pid, Signal, WaitOptions, WaitStatus, chdir, getpid, kill_process, wait, waitpid};
+use rustix::process::{Pid, Signal, WaitOptions, WaitStatus, chdir, getpgrp, getpid, getppid, getsid, kill_process, wait, waitpid};
 use rustix::stdio::{dup2_stderr, dup2_stdin, dup2_stdout, stdin};
+use rustix::termios::tcgetpgrp;
 use tokio::process::{Child, Command};
 use tokio::signal::unix::SignalKind;
 
@@ -26,11 +26,11 @@ use crate::signals::disposition;
 cfg_select! {
     target_os = "linux" => {
         mod linux;
-        use self::linux::{close_from, count, join, parent};
+        use self::linux::{close_from, count, join, observe};
     }
     _ => {
         mod macos;
-        use self::macos::{close_from, count, join, parent};
+        use self::macos::{close_from, count, join, observe};
     }
 }
 
@@ -39,8 +39,6 @@ cfg_select! {
 const STOP: u8 = 0;
 
 const KILL: u8 = Signal::KILL.as_raw().to_le_bytes()[0];
-
-const TYPED: u8 = 1 << 7;
 
 const FLAGS: SendFlags = cfg_select! {
     target_os = "linux" => SendFlags::DONTWAIT.union(SendFlags::NOSIGNAL),
@@ -93,7 +91,7 @@ impl Supervisor {
         Ok(status.into())
     }
 
-    pub(super) fn forward(&self, signal: Signal, is_typed: bool) { self.request(signal.as_raw().to_le_bytes()[0] | (u8::from(is_typed) * TYPED)); }
+    pub(super) fn forward(&self, signal: Signal) { self.request(signal.as_raw().to_le_bytes()[0]); }
 
     pub(super) fn stop(&self) { self.request(STOP); }
 
@@ -112,6 +110,12 @@ impl Drop for Supervisor {
 struct Supervision {
     requests: OwnedFd,
     reach: Reach,
+}
+
+struct Observed {
+    parent: Option<Pid>,
+    group: Option<Pid>,
+    is_ended: bool,
 }
 
 impl Supervision {
@@ -134,6 +138,7 @@ impl Supervision {
         _ = dup2_stdin(&self.requests);
         _ = null_device().and_then(|null| dup2_stdout(&null).and_then(|()| dup2_stderr(&null)));
         _ = close_from(libc::STDERR_FILENO + 1);
+        let controlling = open("/dev/tty", OFlags::RDONLY | OFlags::NOCTTY, Mode::empty()).ok();
         let mut waking = SigSet::all();
         waking.remove(SIGCHLD);
         let request = loop {
@@ -144,7 +149,11 @@ impl Supervision {
             }
             match receive() {
                 Some(request @ (STOP | KILL)) => break request,
-                Some(request) => forward(request, program),
+                Some(request) => {
+                    let has_reached = |signal: &Signal| self.observe(program).is_some_and(|observed| observed.group == Some(getpgrp())) && is_typed(*signal, controlling.as_ref());
+                    let signal = Signal::from_named_raw(request.into()).filter(|signal| !has_reached(signal));
+                    signal.into_iter().for_each(|signal| _ = deliver(program, signal));
+                }
                 None => {
                     let mut requests = FdSet::new();
                     requests.insert(stdin());
@@ -168,11 +177,13 @@ impl Supervision {
 
     fn signal(&self, signals: &[Signal]) -> usize { count(|process| self.reaches(process) && signals.iter().all(|&signal| deliver(process, signal))) }
 
+    fn observe(&self, process: Pid) -> Option<Observed> { observe(process, self.requests.as_raw_fd()) }
+
     fn reaches(&self, process: Pid) -> bool {
-        let (supervisor, parent) = (getpid(), |process: &Pid| parent(*process, self.requests.as_raw_fd()));
+        let Some(Observed { parent, group, is_ended: false }) = self.observe(process) else { return false };
         match self.reach {
-            Reach::Group => process != supervisor && is_in_group(process) && parent(&process).is_some(),
-            Reach::Descendants { .. } => iter::successors(parent(&process), parent).any(|ancestor| ancestor == supervisor),
+            Reach::Group => process != getpid() && group == Some(getpgrp()),
+            Reach::Descendants { .. } => iter::successors(parent, |&ancestor| self.observe(ancestor)?.parent).any(|ancestor| ancestor == getpid()),
         }
     }
 }
@@ -189,13 +200,15 @@ fn receive() -> Option<u8> {
     }
 }
 
-fn forward(request: u8, program: Pid) {
-    let has_reached = request >= TYPED && is_in_group(program);
-    let signal = Signal::from_named_raw((request % TYPED).into()).filter(|_| !has_reached);
-    signal.into_iter().for_each(|signal| _ = deliver(program, signal));
-}
-
 // --- [SIGNALS]
+
+fn is_typed(signal: Signal, controlling: Option<&OwnedFd>) -> bool {
+    match controlling.map(tcgetpgrp) {
+        Some(Ok(foreground)) => foreground == getpgrp() && [Signal::INT, Signal::QUIT].contains(&signal),
+        Some(Err(Errno::IO)) => signal == Signal::HUP && getsid(None).ok() != getppid(),
+        Some(Err(_)) | None => false,
+    }
+}
 
 const extern "C" fn wake(_: c_int) {}
 
@@ -229,8 +242,6 @@ fn kill_elevated(process: Pid, signal: Signal) -> ! {
 fn null_device() -> rustix::io::Result<OwnedFd> { open("/dev/null", OFlags::RDWR, Mode::empty()) }
 
 fn reap(program: Pid) -> Option<WaitStatus> { iter::from_fn(|| wait(WaitOptions::NOHANG).ok().flatten()).find_map(|(process, status)| (process == program).then_some(status)) }
-
-fn is_in_group(process: Pid) -> bool { getpgid(Some(nix::unistd::Pid::from_raw(process.as_raw_pid()))) == Ok(getpgrp()) }
 
 fn fork() -> io::Result<Option<Pid>> {
     #[expect(unsafe_code, reason = "The caller has one thread, as it is the child of a fork itself")]

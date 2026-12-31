@@ -16,7 +16,7 @@ bench   = false
 
 [dependencies]
 bytesize.workspace = true
-derive_more = { workspace = true, features = ["deref", "deref_mut"] }
+derive_more = { workspace = true, features = ["deref", "deref_mut", "eq"] }
 itertools.workspace = true
 microlp.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }

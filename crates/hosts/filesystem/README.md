@@ -61,7 +61,7 @@ After a failed rename, hidden `.<random>.<number>` entries keep the files and fo
 - `Occupied::Exchange` puts what was at the path where the new folder was, for you to delete
 - Filesystems that cannot exchange folders return an error and change nothing
 
-`Owner::give` sets the owner of a file or folder that exists. `Ownership::read` says whose one is, by name and number, and `Ownership::is` compares that with an `Owner`. `entries` lists a folder with the metadata of each entry, and leaves out what is deleted meanwhile. A missing folder has none.
+`Owner::give` sets the owner of a file or folder that exists. `Ownership::read` says whose one is, by name and number, and whether it belongs to the user you name. `Ownership::is` compares that with an `Owner`, and without one asks for that user. `entries` lists a folder with the metadata of each entry, and leaves out what is deleted meanwhile. A missing folder has none.
 
 ## [03]-[LOCKS]
 
@@ -99,7 +99,7 @@ async fn enter(attempt: &std::path::Path) -> std::io::Result<Option<Lock>> { exi
 
 `fetch` reads a file whose digest nobody knows yet, such as a list of checksums, with the same time limits and retries.
 
-`DownloadError::kind` says in the words of `std::io::ErrorKind` what a failure asks of you. `TimedOut` and `ResourceBusy` can succeed later, and `InvalidData` means that the URL has another file than its digest says.
+`DownloadError::kind` says in the words of `std::io::ErrorKind` what a failure asks of you. `HostUnreachable`, `ResourceBusy` and `TimedOut` can succeed later, and `install`, `read` and `fetch` repeat them before they fail. `InvalidData` means that the URL has another file than its digest says.
 
 `install` skips a current installation and verifies a new download before replacing the destination. After an interruption, call it again. It can publish a staged archive when its receipt matches the requested digest and it contains the executable.
 

@@ -1,40 +1,57 @@
-use core::net::IpAddr;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret, SecretString};
 use uuid::Uuid;
 use zirbana::app::App;
-use zirbana::app::process::Process;
 use zirbana::app::source::Source;
 use zirbana::errors::Site;
-use zirbana::names::{Hostname, Key, Name, VariableName};
-use zirbana::reference::{Address, ComputeTarget, Id, Kind, RecordedAddress};
+use zirbana::names::{Key, VariableName};
+use zirbana::reference::{Address, ComputeTarget, Id, Kind};
 use zirbana::resource::connection::Property;
-use zirbana_docker::SharedNetwork;
 use zirbana_placement::connection::{Binding, Bindings, Servers};
-use zirbana_placement::services::{Hosting, Instance};
+use zirbana_placement::resources::Run;
+use zirbana_placement::services::Hosting;
 use zirbana_reachability::networks::Reach;
 use zirbana_reachability::paths::{Namespace, Path};
 
+use super::Version;
+use super::image::Runnable;
 use crate::DeploymentError;
-use crate::definition::values::{Inputs, LocalValues, Suppliers, Unstarted, Values};
+use crate::definition::values::{Inputs, Issuer, Suppliers, Unstarted, Values};
 use crate::grants::Grants;
 use crate::grants::imports::Imports;
 use crate::host::ownership::telemetry_endpoint;
 use crate::network::connectivity::private_routes::PrivateRoutes;
-use crate::network::connectivity::{Connectivity, Position, Probe};
+use crate::network::connectivity::{Connectivity, Probe};
 use crate::observation::session_exporter;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [CONFIGURATIONS]
+// --- [VERSIONS]
 
-pub(crate) struct Configuration {
-    pub(super) inputs: Inputs,
-    pub(super) site: Option<Vec<u8>>,
-    pub(super) exporter: Vec<(String, String)>,
-    pub(super) origin: Origin,
+impl Version {
+    pub(crate) fn new(values: Values<'_>, app: &App, run: Run<()>, image: Runnable, origin: Origin, suppliers: &impl Suppliers, on: Option<&Id<{ Kind::Machine }>>) -> Result<Self, DeploymentError> {
+        let (process, connections) = (&run.process.process, suppliers.connections(app)?.into_iter().map(|(name, value)| (name.to_string(), value)));
+        let (inputs, site, exporter) = match app.source {
+            Source::Files(_) => {
+                let read = values.reader(app).resolve(suppliers)?.variables.into_iter().chain(connections);
+                let site = serde_json::to_vec(&read.map(|(name, value)| (name, value.expose_secret().to_owned())).collect::<BTreeMap<_, _>>())?;
+                (values.environment(app, process).resolve(suppliers)?, Some(site), Vec::new())
+            }
+            Source::Base(_) | Source::Dockerfile(_) | Source::Image(_) => {
+                let inputs = values.process(app, process).resolve(suppliers)?;
+                let inputs = Inputs { variables: connections.chain(inputs.variables).collect(), ..inputs };
+                let declared = values.destinations(on)?.variables().collect();
+                let exporter = match origin {
+                    Origin::Release(_) => declared,
+                    Origin::Checkout | Origin::Session { .. } => session_exporter(declared, telemetry_endpoint(), inputs.variables.keys().map(String::as_str)),
+                };
+                (inputs, None, exporter)
+            }
+        };
+        Ok(Self { app: app.clone(), run, image, is_routed: false, origin, inputs, site, exporter })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -53,7 +70,7 @@ pub(crate) struct Surroundings<'run> {
     pub addresses: BTreeMap<Id<{ Kind::Machine }>, String>,
 }
 
-impl<'run> Surroundings<'run> {
+impl Surroundings<'_> {
     pub(crate) async fn connect<'request, T>(
         &self,
         on: &ComputeTarget,
@@ -65,36 +82,29 @@ impl<'run> Surroundings<'run> {
     ) -> Result<(T, BTreeMap<Address, Path<Address>>), DeploymentError> {
         let connectivity = self.connectivity;
         let from = match probe {
-            Probe::Host(_) => NEVec::new(Position { host: on.into(), namespace: Namespace::Host }),
-            Probe::Container(_) | Probe::Pod => connectivity.position(on),
+            Probe::Host(_) => NEVec::new(connectivity.caller(on.into(), Namespace::Host)),
+            Probe::Container(_) | Probe::Pod => connectivity.callers_on(on),
         };
         let bindings = Bindings::new(&connectivity.placement.resources.instances);
-        let selected = connectivity.select(&from, probe, self.instances(requests)?).await?;
-        let servers = connectivity.servers(from.first(), &selected, trust);
-        let imports = self.grants.supply(&owner.root().clone().into(), on, probe, &servers.authorities).await?;
-        let private = connectivity.private_routes(owner, on, &servers.authorities)?;
-        let paths = selected.into_iter().filter(|(_, path)| path.route.reach() != Reach::Machine).map(|(server, path)| (connectivity.state.services.address(&server), path));
-        let supplied = read(&Connected { surroundings: self, on, bindings: &bindings, servers: &servers, imports: &imports, private: &private })?;
-        Ok((supplied, paths.chain(private.paths).collect()))
-    }
-
-    fn instances<'request>(&self, requests: impl IntoIterator<Item = (&'request App, &'request Key)>) -> Result<Vec<&'run Instance<Hosting>>, DeploymentError> {
-        let placement = self.connectivity.placement;
-        let (view, bindings) = (self.values.view(), Bindings::new(&placement.resources.instances));
-        let requested = requests.into_iter().filter_map(|(app, key)| match bindings.get(view, app, key) {
-            Ok(Some(Binding::Service(bound))) => Some(Ok(bound.instance.name())),
-            Ok(Some(Binding::Process(_) | Binding::Endpoint(_) | Binding::Granted(_))) => None,
+        let requested = requests.into_iter().filter_map(|(app, key)| match bindings.get(self.values.view, app, key) {
+            Ok(Some(Binding::Service(bound))) if matches!(bound.instance.hosting, Hosting::Machines { .. }) => Some(Ok((bound.instance.name(), bound.instance))),
+            Ok(Some(Binding::Service(_) | Binding::Process(_) | Binding::Endpoint(_) | Binding::Granted(_))) => None,
             Ok(None) => Some(Err(Site::from(&app.id).refuse(format!("has no resource `{key}`")).into())),
             Err(error) => Some(Err(error.into())),
         });
-        let requested = requested.collect::<Result<BTreeSet<_>, DeploymentError>>()?;
-        Ok(placement.resources.instances.iter().filter(|instance| matches!(instance.hosting, Hosting::Machines { .. }) && requested.contains(instance.name())).collect())
+        let requested = requested.collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
+        let selected = connectivity.select(&from, probe, requested.into_values()).await?;
+        let servers = connectivity.servers(from.first(), &selected, trust);
+        let imports = self.grants.supply(&owner.owner(), on, probe, &servers.authorities).await?;
+        let private = connectivity.private_routes(owner, on, &servers.authorities)?;
+        let paths = selected.into_iter().filter(|(_, path)| path.route.reach() != Reach::Machine).map(|(server, path)| (connectivity.state.services.address(&server), path));
+        let supplied = read(&Connected { surroundings: self, bindings: &bindings, servers: &servers, imports: &imports, private: &private })?;
+        Ok((supplied, paths.chain(private.paths).collect()))
     }
 }
 
 pub(crate) struct Connected<'connected> {
     surroundings: &'connected Surroundings<'connected>,
-    on: &'connected ComputeTarget,
     bindings: &'connected Bindings<'connected, Hosting>,
     servers: &'connected Servers<'connected>,
     imports: &'connected Imports,
@@ -102,59 +112,26 @@ pub(crate) struct Connected<'connected> {
 }
 
 impl Suppliers for Connected<'_> {
-    fn connection(&self, app: &App, key: &Key, property: Property) -> Result<Option<SecretString>, DeploymentError> {
-        Ok(self.bindings.field(self.surroundings.values.view(), app, (key, property), self.servers)?)
+    fn connections(&self, app: &App) -> Result<Vec<(VariableName, SecretString)>, DeploymentError> {
+        let view = self.surroundings.values.view;
+        Ok(self.bindings.connect(view, app, self.servers)?.into_iter().chain(self.imports.variables(view, app)).collect())
     }
 
-    fn granted(&self, contract: &RecordedAddress, property: Property) -> Result<Option<SecretString>, DeploymentError> { self.imports.field(contract, property) }
-
-    fn machine(&self, machine: &Id<{ Kind::Machine }>) -> Result<String, DeploymentError> { self.surroundings.addresses.get(machine).cloned().map_or_else(|| Unstarted.machine(machine), Ok) }
-
-    fn workload(&self, workload: &Address, property: Property) -> Result<Option<String>, DeploymentError> { Ok(self.servers.workload(workload, property)?) }
+    fn value(&self, issuer: &Issuer<'_>, property: Property) -> Result<Option<SecretString>, DeploymentError> {
+        match issuer {
+            Issuer::Connection(app, key) => Ok(self.bindings.field(self.surroundings.values.view, app, (key, property), self.servers)?),
+            Issuer::Granted(contract) => self.imports.field(contract, property),
+            Issuer::Machine(machine) => self.surroundings.addresses.get(machine).map_or_else(|| Unstarted.value(issuer, property), |address| Ok(Some(address.as_str().into()))),
+            Issuer::Workload(workload) => Ok(self.servers.workload(workload, property)?.map(SecretString::from)),
+        }
+    }
 
     fn authorities(&self) -> &str { &self.servers.authorities }
 
-    fn networks(&self) -> BTreeSet<SharedNetwork> { self.imports.networks.clone() }
-
     fn certificates(&self) -> BTreeMap<String, String> { self.servers.certificates().into_iter().chain(self.imports.certificates.clone()).chain(self.private.certificates.clone()).collect() }
 
-    fn variables(&self) -> BTreeMap<String, String> { self.private.variables.clone() }
-
-    fn hosts(&self) -> BTreeSet<(Hostname, IpAddr)> { self.private.hosts.clone() }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn released(values: Values<'_>, app: &App, process: (&Name, &Process), release: Uuid, connected: &Connected<'_>) -> Result<Configuration, DeploymentError> {
-    let direct = connected.bindings.connect(values.view(), app, connected.servers)?;
-    let provided = direct.into_iter().chain(connected.imports.variables(values.view(), app)).collect();
-    deployed(values, app, process, Origin::Release(release), provided, (connected, connected.on.try_as_machine_ref()))
-}
-
-fn deployed(
-    values: Values<'_>,
-    app: &App,
-    process: (&Name, &Process),
-    origin: Origin,
-    provided: Vec<(VariableName, SecretString)>,
-    (suppliers, on): (&impl Suppliers, Option<&Id<{ Kind::Machine }>>),
-) -> Result<Configuration, DeploymentError> {
-    let provided = provided.into_iter().map(|(name, value)| (name.to_string(), value));
-    Ok(match app.source {
-        Source::Files(_) => {
-            let site = values.reader(app).resolve(suppliers)?.variables.into_iter().chain(provided).map(|(name, value)| (name, value.expose_secret().to_owned())).collect::<BTreeMap<_, _>>();
-            Configuration { inputs: values.environment(app, process).resolve(suppliers)?, site: Some(serde_json::to_vec(&site)?), exporter: Vec::new(), origin }
-        }
-        Source::Base(_) | Source::Dockerfile(_) | Source::Image(_) => {
-            let exporter = values.destinations(on)?.variables().collect();
-            let inputs = values.process(app, process).resolve(suppliers)?;
-            Configuration { inputs: Inputs { variables: provided.chain(inputs.variables).collect(), ..inputs }, site: None, exporter, origin }
-        }
-    })
-}
-
-pub(crate) fn local(local: &LocalValues<'_>, app: &App, process: (&Name, &Process), origin: Origin) -> Result<Configuration, DeploymentError> {
-    let configuration = deployed(local.values, app, process, origin, local.app(app)?, (local, None))?;
-    let exporter = session_exporter(configuration.exporter, telemetry_endpoint(), configuration.inputs.variables.keys().map(String::as_str));
-    Ok(Configuration { exporter, ..configuration })
+    fn shared_inputs(&self) -> Inputs {
+        let variables = self.private.variables.iter().map(|(name, value)| (name.clone(), value.as_str().into()));
+        Inputs { variables: variables.collect(), networks: self.imports.networks.clone(), hosts: self.private.hosts.clone(), ..Inputs::default() }
+    }
 }

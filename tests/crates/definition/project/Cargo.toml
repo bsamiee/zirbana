@@ -20,7 +20,6 @@ fs-err.workspace = true
 hex.workspace = true
 itertools.workspace = true
 nonempty-collections.workspace = true
-regex.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 zirbana.workspace = true
@@ -29,6 +28,7 @@ zirbana-filesystem = { workspace = true, features = ["digests"] }
 
 [dev-dependencies]
 proptest = { workspace = true, features = ["attr-macro"] }
+regex.workspace = true
 rstest.workspace = true
 toml.workspace = true
 

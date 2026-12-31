@@ -8,14 +8,13 @@ use google_cloud_compute_v1::model::networks::{self, AddPeeringRequest, RemovePe
 use google_cloud_compute_v1::model::subnetwork::{Ipv6AccessType, StackType};
 use google_cloud_compute_v1::model::{self, Instance, NetworkPeering, NetworksAddPeeringRequest, NetworksRemovePeeringRequest, Subnetwork, subnetworks};
 use ipnet::IpNet;
-use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_accounts::google::compute_engine::{Location, Native, Path, described, last, region_of, resource_path};
-use zirbana_accounts::google::{Mutation, Project};
-use zirbana_accounts::{Condition, Discovery, Guarantees, Idempotency, Kind, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Submission, Supplier, gone};
+use zirbana_accounts::google::compute_engine::{Location, Native, Path, last, resource_path};
+use zirbana_accounts::google::{Mutation, PROVIDER, Project};
+use zirbana_accounts::{Condition, Discovery, Guarantees, Idempotency, Kind, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Scope, Status, Submission, Supplier, gone};
 
 use super::{NAME, Networks, named};
-use crate::resources::{Integrity, Ipv6Access, Ipv6Ranges, NatGateway, Network, NetworkCapabilities, NetworkRanges, Occupant, Peering, PeeringRequest, Reach, Subnet, SubnetRequest};
+use crate::resources::{Egress, Integrity, Ipv6Access, Ipv6Ranges, NatGateway, Network, NetworkCapabilities, NetworkRanges, Occupant, Peering, PeeringRequest, Reach, Subnet, SubnetRequest};
 use crate::topology::NetworkSpec;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -26,8 +25,6 @@ mod policies;
 mod routes;
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-const PROVIDER: Provider = Provider::Google;
 
 const INTERNAL_IPV6: IpNet = IpNet::new_assert(IpAddr::V6(Ipv6Addr::new(0xFD20, 0, 0, 0, 0, 0, 0, 0)), 20);
 
@@ -46,23 +43,23 @@ impl Networks for Project {
 
 fn linked(link: Option<&str>) -> String { link.map_or_default(resource_path).to_owned() }
 
-fn mark(description: Option<&str>) -> Option<Uuid> { described(description)?.request() }
+fn mark(description: Option<&str>) -> Option<Uuid> { description?.parse().ok() }
 
 fn regional_resource_path<N: Native>(project: &Project, region: &str, owner: Uuid) -> String { format!("projects/{}/regions/{region}/{}/{}", project.id, N::COLLECTION, named(owner)) }
 
 async fn list_in_network<N: Native>(project: &Project, network: &str) -> Result<Vec<N>, ProviderError> { N::list(project, Some(format!("network eq \".*/{network}\""))).try_collect().await }
 
-fn discover_by_network<N: Native, T: zirbana_accounts::Resource>(project: &Project, network: fn(&N) -> Option<&str>, observe: fn(&str, &[N]) -> Vec<Observation<T>>) -> Discovery<'_, T> {
-    let grouped = stream::once(N::list(project, None).try_collect::<Vec<_>>()).map_ok(move |natives| {
-        let networks = natives.into_iter().into_group_map_by(|native| linked(network(native)));
-        stream::iter(networks.into_iter().flat_map(|(id, held)| observe(&id, &held)).map(Ok).collect_vec())
-    });
-    grouped.try_flatten().boxed()
+fn discover_by_network<N: Native, T: zirbana_accounts::Resource>(project: &Project, observe: fn(&str, Vec<N>) -> Vec<Observation<T>>) -> Discovery<'_, T> {
+    let read = move |network: model::Network| {
+        let network = linked(network.self_link.as_deref());
+        async move { list_in_network(project, &network).await.map(|natives| stream::iter(observe(&network, natives)).map(Ok)) }
+    };
+    model::Network::list(project, None).map_ok(read).try_buffered(project.limits().concurrency.get()).try_flatten().boxed()
 }
 
 async fn insert<N: Native>(project: &Project, name: &str, body: N) -> Result<Operation, ProviderError> {
     match body.insert(project, Path { place: Location::Global, name }).await {
-        Err(error) if error.status().is_some_and(|status| status.as_u16() == 409) => Ok(Operation::default()),
+        Err(error) if error.status() == Status::Conflict => Ok(Operation::default()),
         made => made,
     }
 }
@@ -71,14 +68,13 @@ async fn remove<N: Native>(project: &Project, name: &str) -> Result<Operation, P
 
 // --- [NETWORKS]
 
-#[async_trait]
 impl Kind<Project> for Network {
     type Native = model::Network;
 
-    const ENDPOINT: &'static str = NAME;
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name };
-
-    fn capabilities() -> NetworkCapabilities { NetworkCapabilities { ranges: NetworkRanges::OfSubnets, ipv6: Some(Ipv6Ranges::Internal { within: INTERNAL_IPV6 }), admits: Reach::Nothing, .. } }
+    fn capabilities() -> NetworkCapabilities {
+        let (ipv6, egress) = (Some(Ipv6Ranges::Internal { within: INTERNAL_IPV6 }), Egress { reaches_subnets: false, .. });
+        NetworkCapabilities { ranges: NetworkRanges::OfSubnets, ipv6, admits: Reach::Nothing, egress, .. }
+    }
 
     fn check(_: &Project, spec: &&NetworkSpec) -> Result<(), ProviderError> {
         let mut routes = spec.subnets.values().flat_map(|subnet| &subnet.routes).filter(|(_, via)| via.is_some());
@@ -91,31 +87,27 @@ impl Kind<Project> for Network {
         native.observation(Condition::Ready, Self { prefixes, ..Self::default() })
     }
 
-    async fn create(project: &Project, spec: &NetworkSpec, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(project: &Project, spec: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let body = model::Network::new().set_description(owner).set_auto_create_subnetworks(false).set_enable_ula_internal_ipv_6(spec.ipv6);
         project.insert::<Self, _>(&spec, owner, body).await
     }
 
-    async fn apply(project: &Project, found: &Observation<Self>, _: &&NetworkSpec, _: Uuid) -> Result<Operation, ProviderError> {
+    async fn apply(project: &Project, found: &Observation<Self>, _: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
         networks::PatchRequest::new().set_network(model::Network::at(project, found)?.name).set_body(model::Network::new().set_enable_ula_internal_ipv_6(true)).submit(project).await
     }
 }
 
-#[async_trait]
 impl Kind<Project> for Subnet {
     type Native = Subnetwork;
-
-    const ENDPOINT: &'static str = NAME;
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name };
 
     fn check(project: &Project, wanted: &SubnetRequest<'_>) -> Result<(), ProviderError> {
         let is_supported = wanted.prefix.addr().is_ipv4() && (4..=29).contains(&wanted.prefix.prefix_len());
         is_supported.ok_or_else(|| PROVIDER.refuse(wanted.prefix, Refusal::Unsupported("a new subnetwork needs an IPv4 range between /4 and /29")))?;
-        wanted.location.map_or_else(|| region_of(project, &project.location), Ok).map(drop)
+        wanted.location.map_or_else(|| project.region(), Ok).map(drop)
     }
 
     fn id(project: &Project, wanted: &SubnetRequest<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> {
-        let region = wanted.location.map_or_else(|| region_of(project, &project.location), Ok)?;
+        let region = wanted.location.map_or_else(|| project.region(), Ok)?;
         Ok(Some(regional_resource_path::<Subnetwork>(project, region, owner)))
     }
 
@@ -132,12 +124,12 @@ impl Kind<Project> for Subnet {
         native.observation(is_ready.into(), Self { network: linked(native.network.as_deref()), prefixes, ipv6, location: last(native.region.as_deref()), default: false })
     }
 
-    async fn create(project: &Project, wanted: SubnetRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(project: &Project, wanted: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let body = Subnetwork::new().set_description(owner).set_network(wanted.network).set_ip_cidr_range(wanted.prefix.to_string());
         project.insert::<Self, _>(&wanted, owner, numbered(body, wanted.ipv6)).await
     }
 
-    async fn apply(project: &Project, found: &Observation<Self>, wanted: &SubnetRequest<'_>, _: Uuid) -> Result<Operation, ProviderError> {
+    async fn apply(project: &Project, found: &Observation<Self>, wanted: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
         let path = Subnetwork::at(project, found)?;
         let patch = async |native: Subnetwork| {
             let body = numbered(Subnetwork::new().set_or_clear_fingerprint(native.fingerprint), wanted.ipv6);

@@ -1,4 +1,5 @@
 use core::{iter, num::NonZero};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -8,15 +9,16 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
-use zirbana_accounts::azure::{Resource, Subscription};
-use zirbana_accounts::quotas::{Quota, QuotaScope};
-use zirbana_accounts::{ProviderError, Scope};
-use zirbana_costs::Gap;
-use zirbana_costs::prices::{Estimate, PriceList, Product, Query};
+use zirbana_accounts::azure::{PROVIDER, Resource, Subscription};
+use zirbana_accounts::quotas::{Quota, QuotaScope, ServiceLimit, ServiceLimits};
+use zirbana_accounts::{Observation, ProviderError, Scope};
+use zirbana_costs::prices::{Price, PriceList, Product, Quantity, Query};
+use zirbana_costs::{Gap, Partial, quotes::Quote};
 
-use super::{Offers, Order, holder, resulting, sized};
-use crate::filesystems::azure::{FILE_SHARES, FileShare, MEDIA, PROVIDER};
-use crate::filesystems::{Files, Redundancy, Request, Throughput};
+use super::{Offers, Order, holder};
+use crate::filesystems::azure::{FILE_SHARES, FileShare, MEDIA};
+use crate::filesystems::{Files, Redundancy, Request, SharedFilesystem};
+use crate::throughput::Throughput;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -24,25 +26,7 @@ use crate::filesystems::{Files, Redundancy, Request, Throughput};
 
 #[derive(Deserialize)]
 struct Offered {
-    limits: Limits,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Limits {
-    max_file_shares: u64,
-    max_file_share_snapshots: u64,
-    max_file_share_private_endpoint_connections: u64,
-    #[serde(rename = "maxProvisionedStorageGiB")]
-    max_storage: u64,
-    #[serde(rename = "minProvisionedIOPerSec")]
-    min_iops: u32,
-    #[serde(rename = "maxProvisionedIOPerSec")]
-    max_iops: u64,
-    #[serde(rename = "minProvisionedThroughputMiBPerSec")]
-    min_throughput: u32,
-    #[serde(rename = "maxProvisionedThroughputMiBPerSec")]
-    max_throughput: u64,
+    limits: BTreeMap<String, u64>,
 }
 
 #[derive(Deserialize)]
@@ -65,8 +49,8 @@ struct Meters {
 }
 
 impl Meters {
-    async fn read(subscription: &Subscription, redundancy: Redundancy, at: Timestamp) -> Result<Self, ProviderError> {
-        let redundancy = match redundancy {
+    async fn read(subscription: &Subscription, redundancy: Option<Redundancy>, at: Timestamp) -> Result<Self, ProviderError> {
+        let redundancy = match redundancy.ok_or_else(|| ProviderError::incomplete(PROVIDER, "the redundancy of a share"))? {
             Redundancy::Regional => "ZRS",
             Redundancy::Zonal => "LRS",
         };
@@ -76,15 +60,15 @@ impl Meters {
 
     fn sold(&self, meter: &str) -> impl Iterator<Item = &Product> { self.products.iter().filter(move |product| product.has("meterName", meter)) }
 
-    fn estimate(&self, meter: &str) -> Estimate {
+    fn estimate(&self, meter: &str, quantity: Quantity) -> Partial<Price> {
         let meter = format!("{} {meter}", self.sku);
-        Estimate::of(&meter, self.sold(&meter))
+        Partial::of(&meter, self.sold(&meter), quantity)
     }
 
-    fn above_free(&self, meter: &str, least: u32, units: Option<NonZero<u32>>) -> Option<Estimate> {
+    fn above_free(&self, meter: &str, least: u64, units: Option<NonZero<u32>>) -> Option<Partial<Price>> {
         let Some(units) = units else { return Some(Gap::Omitted(format!("Azure names no amount for {} {meter}, which it charges for", self.sku)).into()) };
         let free = self.sold(&format!("{} {meter} Free", self.sku)).next().map_or(0, |_| least);
-        NonZero::new(units.get().saturating_sub(free)).map(|charged| self.estimate(meter).times(charged.get().into()))
+        NonZero::new(NonZero::<u64>::from(units).get().saturating_sub(free)).map(|charged| self.estimate(meter, Quantity::Pieces(charged.get().into())))
     }
 }
 
@@ -92,89 +76,83 @@ impl Meters {
 
 #[async_trait]
 impl Offers for Subscription {
-    async fn estimate(&self, order: Order<'_>, at: Timestamp) -> Result<Estimate, ProviderError> {
-        match order {
-            Order::Filesystem { request, current } => share(self, resulting(request, current), at).await,
-            Order::MountTarget { .. } => private_endpoint(self, at).await,
-            Order::Snapshot(filesystem) => {
-                let redundancy = filesystem.observed.redundancy.ok_or_else(|| ProviderError::incomplete(PROVIDER, &filesystem.identity.id))?;
-                Ok(Meters::read(self, redundancy, at).await?.estimate("Overflow Snapshot Usage"))
-            }
-        }
-    }
-
-    async fn quotas(&self, order: Order<'_>, at: Timestamp) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError> {
-        let scope = QuotaScope { provider: PROVIDER, account: self.id.clone(), region: Some(self.region()?.to_owned()) };
-        let quota = |name: &str, used: u64, limit: u64, required: u64| scope.quota(name, Some(used), Some(limit), Some(required), at);
+    async fn quote<'order>(&'order self, order: Order<'order>, at: Timestamp) -> Result<Quote<'order>, ProviderError> {
         Ok(match order {
             Order::Filesystem { request, current } => {
-                let count =
-                    async { Ok::<_, ProviderError>(if current.is_none() { Some(ask::<Usage>(self, "getUsageData", &FileShare::default()).await?.live_shares.file_share_count) } else { None }) };
-                let (limits, count) = join(limits(self), count).await;
-                let (limits, count) = (limits?, count?);
-                let share = FileShare::provisioned(&request)?;
-                let own = [
-                    ("maxProvisionedStorageGiB", limits.max_storage, share.storage),
-                    ("maxProvisionedIOPerSec", limits.max_iops, share.iops.map(NonZero::get)),
-                    ("maxProvisionedThroughputMiBPerSec", limits.max_throughput, share.throughput.map(NonZero::get)),
-                ];
-                let own = own.into_iter().filter_map(|(name, limit, required)| Some(quota(&iter::once(name.to_owned()).chain(current.map(holder)).join(" "), 0, limit, required?.into())));
-                count.map(|count| quota("maxFileShares", count, limits.max_file_shares, 1)).into_iter().chain(own.filter_ok(Quota::is_exceeded)).collect::<Vec<_>>()
+                let ordered = request.filesystem(current.map(|filesystem| &filesystem.observed));
+                Quote::new(share(self, ordered, at), share_limits(self, request, current, at))
             }
-            Order::MountTarget { filesystem: Some(filesystem), .. } => {
-                let most = limits(self).await?.max_file_share_private_endpoint_connections;
+            Order::MountTarget { filesystem, .. } => Quote::new(private_endpoint(self, at), async move {
+                let Some(filesystem) = filesystem else { return Ok(None) };
                 let used = filesystem.observed.mount_targets as u64;
-                vec![quota(&format!("maxFileSharePrivateEndpointConnections {}", holder(filesystem)), used, most, 1)]
-            }
+                limits(self, at).await?.count("maxFileSharePrivateEndpointConnections", Some(&holder(filesystem)), Some(used), Some(1)).map(Some)
+            }),
             Order::Snapshot(filesystem) => {
-                let (limits, snapshots) = join(limits(self), self.snapshots(filesystem)).await;
-                vec![quota(&format!("maxFileShareSnapshots {}", holder(filesystem)), snapshots?.len() as u64, limits?.max_file_share_snapshots, 1)]
+                let overflow = async move { Ok::<_, ProviderError>(Meters::read(self, filesystem.observed.redundancy, at).await?.estimate("Overflow Snapshot Usage", Quantity::Metered)) };
+                Quote::new(overflow, async move {
+                    let (limits, snapshots) = join(limits(self, at), self.snapshots(filesystem)).await;
+                    limits?.count("maxFileShareSnapshots", Some(&holder(filesystem)), Some(snapshots?.len() as u64), Some(1))
+                })
             }
-            Order::MountTarget { filesystem: None, .. } => Vec::new(),
         })
     }
 }
 
 // --- [PRICES]
 
-async fn share(subscription: &Subscription, request: Request<'_>, at: Timestamp) -> Result<Estimate, ProviderError> {
-    let (meters, performance, limits) = join3(Meters::read(subscription, request.redundancy, at), advised(subscription, request), limits(subscription)).await;
+async fn share(subscription: &Subscription, SharedFilesystem { redundancy, capacity, iops, throughput, .. }: SharedFilesystem, at: Timestamp) -> Result<Partial<Price>, ProviderError> {
+    let throughput = throughput.and_then(Throughput::provisioned);
+    let recommended = recommendation(subscription, capacity.filter(|_| iops.is_none() || throughput.is_none()));
+    let (meters, recommended, limits) = join3(Meters::read(subscription, redundancy, at), recommended, limits(subscription, at)).await;
     let meters = meters?;
-    let performance = performance.and_then(|performance| {
+    let performance = recommended.and_then(|recommended| {
         let limits = limits?;
-        let iops = meters.above_free("Provisioned IOPS", limits.min_iops, performance.iops);
-        Ok([iops, meters.above_free("Provisioned Throughput MiBPS", limits.min_throughput, performance.throughput.and_then(Throughput::provisioned))])
+        let least = |name: &str| limits.limits.get(name).and_then(|limit| limit.value).ok_or_else(|| ProviderError::incomplete(PROVIDER, name));
+        let iops = meters.above_free("Provisioned IOPS", least("minProvisionedIOPerSec")?, iops.or(recommended.iops));
+        Ok([iops, meters.above_free("Provisioned Throughput MiBPS", least("minProvisionedThroughputMiBPerSec")?, throughput.or(recommended.throughput))])
     });
-    let performance = performance.unwrap_or_else(|error| [Some(Estimate::unknown(&error)), None]);
-    Ok(iter::once(sized(request.capacity, meters.estimate("Provisioned Storage"))).chain(performance.into_iter().flatten()).sum())
+    let performance = performance.unwrap_or_else(|error| [Some(Gap::from(error).into()), None]);
+    Ok(iter::once(meters.estimate("Provisioned Storage", capacity.map_or(Quantity::Metered, Quantity::capacity))).chain(performance.into_iter().flatten()).collect())
 }
 
-async fn advised<'input>(subscription: &Subscription, request: Request<'input>) -> Result<Request<'input>, ProviderError> {
-    if request.capacity.is_none() || request.iops.is_some() && request.throughput.is_some() {
-        return Ok(request);
+async fn recommendation(subscription: &Subscription, capacity: Option<NonZero<u64>>) -> Result<FileShare, ProviderError> {
+    match capacity {
+        Some(_) => ask(subscription, "getProvisioningRecommendation", &FileShare::sized(capacity)?.of_nfs()).await,
+        None => Ok(FileShare::default()),
     }
-    let size = FileShare::provisioned(&Request { iops: None, throughput: None, ..request })?.of_nfs();
-    let FileShare { iops, throughput, .. } = ask(subscription, "getProvisioningRecommendation", &size).await?;
-    Ok(Request { iops: request.iops.or(iops), throughput: request.throughput.or(throughput.map(Throughput::Provisioned)), ..request })
 }
 
-async fn private_endpoint(subscription: &Subscription, at: Timestamp) -> Result<Estimate, ProviderError> {
+async fn private_endpoint(subscription: &Subscription, at: Timestamp) -> Result<Partial<Price>, ProviderError> {
     let query = Query { service: "Virtual Network", region: Some("Global"), terms: &[("productName", "Virtual Network Private Link")] };
     let products = subscription.client.products(query, at).await?;
-    let meters = ["Standard Private Endpoint", "Standard Data Processed - Ingress", "Standard Data Processed - Egress"];
-    Ok(meters.map(|meter| Estimate::of(meter, products.iter().filter(|product| product.has("meterName", meter)))).into_iter().sum())
+    let meters = [("Standard Private Endpoint", Quantity::ONE), ("Standard Data Processed - Ingress", Quantity::Metered), ("Standard Data Processed - Egress", Quantity::Metered)];
+    Ok(meters.map(|(meter, quantity)| Partial::of(meter, products.iter().filter(|product| product.has("meterName", meter)), quantity)).into_iter().collect())
 }
 
 // --- [LIMITS]
 
-async fn limits(subscription: &Subscription) -> Result<Arc<Limits>, ProviderError> {
-    let read = async || ask::<Offered>(subscription, "getLimits", &FileShare::default().of_nfs()).await.map(|offered| Arc::new(offered.limits));
-    subscription.client.cache.get(&format!("{}/{}", subscription.id, subscription.region()?), read).await
+async fn share_limits(subscription: &Subscription, request: Request<'_>, current: Option<&Observation<SharedFilesystem>>, at: Timestamp) -> Result<Partial<Quota>, ProviderError> {
+    let count = async { Ok::<_, ProviderError>(if current.is_none() { Some(ask::<Usage>(subscription, "getUsageData", &FileShare::default()).await?.live_shares.file_share_count) } else { None }) };
+    let (limits, count) = join(limits(subscription, at), count).await;
+    let (limits, count) = (limits?, count?);
+    let share = FileShare::provisioned(&request)?;
+    let own = [("maxProvisionedStorageGiB", share.storage), ("maxProvisionedIOPerSec", share.iops.map(NonZero::get)), ("maxProvisionedThroughputMiBPerSec", share.throughput.map(NonZero::get))];
+    let own = own.into_iter().filter_map(|(name, required)| Some(limits.count(name, current.map(holder).as_deref(), Some(0), Some(required?.into()))));
+    Ok(count.map(|count| limits.count("maxFileShares", None, Some(count), Some(1))).into_iter().chain(own.filter_ok(Quota::is_exceeded)).collect())
+}
+
+async fn limits(subscription: &Subscription, observed: Timestamp) -> Result<ServiceLimits, ProviderError> {
+    let region = subscription.region()?;
+    let read = async || {
+        let Offered { limits } = ask(subscription, "getLimits", &FileShare::default().of_nfs()).await?;
+        Ok::<_, ProviderError>(Arc::new(limits.into_iter().map(|(name, value)| (name, ServiceLimit { value: Some(value), .. })).collect()))
+    };
+    let limits = subscription.client.cache.get(&format!("{}/{region}", subscription.id), read).await?;
+    Ok(ServiceLimits { scope: QuotaScope { provider: PROVIDER, account: subscription.id.clone(), region: Some(region.to_owned()) }, limits, observed })
 }
 
 async fn ask<T: DeserializeOwned>(subscription: &Subscription, action: &str, share: &FileShare) -> Result<T, ProviderError> {
     let region = subscription.region()?;
-    let url = subscription.resource_url(["providers", FILE_SHARES.namespace, "locations", region, action], FILE_SHARES.version)?;
-    let answer = subscription.client.query(url.as_str(), &json!({ "properties": share })).await?.decode::<Resource<T>>()?;
-    Ok(answer.into_parts()?.1)
+    let url = subscription.provider_url(FILE_SHARES, ["locations", region, action])?;
+    Ok(subscription.client.query(url.as_str(), &json!({ "properties": share })).await?.decode::<Resource<T>>()?.properties)
 }

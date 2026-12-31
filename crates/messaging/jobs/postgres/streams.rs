@@ -73,8 +73,7 @@ impl Changes {
 
 impl<M> Stream<'_, M> {
     pub async fn cursor(self, executor: impl PgExecutor<'_>, from: InitialPosition) -> Result<Cursor, JobsError> {
-        let (from_start, position) = from.parameters();
-        Ok(ask!(self.schema, executor, "jobs.stream_cursor($1, $2, $3)", self.name, from_start, position))
+        Ok(ask!(self.schema, executor, "jobs.stream_cursor($1, $2)", self.name, from.to_string()))
     }
 
     pub async fn records(self, executor: impl PgExecutor<'_>, after: &Cursor, limit: NonZero<u16>) -> Result<StreamPage, JobsError> {

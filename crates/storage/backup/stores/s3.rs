@@ -11,7 +11,7 @@ use zirbana_accounts::{Provider, ProviderError, Refusal, Scope, Supplier};
 use zirbana_object_storage::transfers::{self, Condition, Properties, Uploaded};
 use zirbana_object_storage::{ObjectStorage, buckets::Bucket};
 
-use super::{Backend, Hold, Object, ObjectVersion, Store, Upload, Versions, occupied};
+use super::{Backend, Hold, Object, ObjectVersion, RECORD, Store, Upload, Versions, occupied};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -19,6 +19,12 @@ use super::{Backend, Hold, Object, ObjectVersion, Store, Upload, Versions, occup
 struct S3 {
     storage: ObjectStorage,
     bucket: String,
+}
+
+impl S3 {
+    fn object<'archive>(&'archive self, key: &'archive str, version: Option<&'archive str>) -> zirbana_object_storage::Object<'archive> {
+        zirbana_object_storage::Object { version, ..self.storage.object(&self.bucket, key) }
+    }
 }
 
 impl Store {
@@ -47,8 +53,8 @@ impl Backend for S3 {
     }
 
     async fn find(&self, key: &str, version: Option<&str>) -> Result<Option<Object>, ProviderError> {
-        self.storage
-            .head_object(&self.bucket, key, version)
+        self.object(key, version)
+            .head()
             .await?
             .map(|HeadObjectOutput { version_id, content_length, metadata, object_lock_legal_hold_status, object_lock_event_hold, object_lock_retain_until_date, .. }| {
                 let bytes = content_length.and_then(|length| u64::try_from(length).ok()).ok_or_else(|| ProviderError::incomplete(self.provider(), key))?;
@@ -56,43 +62,36 @@ impl Backend for S3 {
                     (Some(ObjectLockLegalHoldStatus::On), _) | (_, Some(ObjectLockEventHold::On)) => Some(Hold::Indefinite),
                     _ => object_lock_retain_until_date.map(|until| until.to_jiff().map_or(Hold::Indefinite, Hold::Until)),
                 };
-                Ok(Object { version: version_id, bytes, metadata: metadata.unwrap_or_default(), hold })
+                Ok(Object { version: version_id, bytes, record: metadata.and_then(|mut metadata| metadata.remove(RECORD)), hold })
             })
             .transpose()
     }
 
-    async fn create(&self, key: &str, Upload { file, content_type, metadata, retain_until, .. }: Upload<'_>) -> Result<Option<String>, ProviderError> {
+    async fn create(&self, key: &str, Upload { file, content_type, record, retain_until, .. }: Upload<'_>) -> Result<Option<String>, ProviderError> {
         let lock = retain_until.map(|until| (ObjectLockRetentionMode::Compliance, until));
-        let properties = Properties { content_type: Some(content_type.to_owned()), metadata: metadata.into_iter().collect(), ..Properties::default() };
-        let uploaded = self.storage.upload(&self.bucket, key, file, transfers::Upload { properties, condition: Condition::Absent, lock, ..transfers::Upload::default() }).await?;
+        let properties = Properties { content_type: Some(content_type.to_owned()), metadata: record.map(|record| (RECORD.to_owned(), record)).into_iter().collect(), ..Properties::default() };
+        let uploaded = self.object(key, None).upload(file, transfers::Upload { properties, condition: Condition::Absent, lock, ..transfers::Upload::default() }).await?;
         match uploaded {
             Uploaded::Stored { version } => Ok(version),
             Uploaded::PreconditionFailed => Err(occupied(self.provider())),
         }
     }
 
-    async fn download(&self, key: &str, version: Option<&str>, file: File) -> Result<bool, ProviderError> {
-        self.storage.download(&self.bucket, key, version, file).await.map(|written| written.is_some())
-    }
+    async fn download(&self, key: &str, version: Option<&str>, file: File) -> Result<bool, ProviderError> { self.object(key, version).download(file).await.map(|written| written.is_some()) }
 
-    async fn remove(&self, key: &str, version: Option<&str>) -> Result<(), ProviderError> { self.storage.delete_object(&self.bucket, key, version).await }
+    async fn remove(&self, key: &str, version: Option<&str>) -> Result<(), ProviderError> { self.object(key, version).delete().await }
 
     async fn has_object_lock(&self) -> Result<bool, ProviderError> { self.storage.has_object_lock(&self.bucket).await }
 
     async fn retain_until(&self, key: &str, version: Option<&str>, until: Timestamp) -> Result<(), ProviderError> {
         let version = version.filter(|value| !matches!(*value, "" | "null")).ok_or_else(|| self.provider().refuse(key, Refusal::Unsupported("its bucket keeps no versions to lock")))?;
-        self.storage.retain_until(&self.bucket, key, version, until, &ObjectLockRetentionMode::Compliance).await
+        self.object(key, Some(version)).retain_until(until, ObjectLockRetentionMode::Compliance).await
     }
 
     async fn finished(&self) { drop(self.storage.finished().await); }
 
-    async fn discard(&self, prefix: &str, select: &(dyn for<'key> Fn(&'key str, Timestamp) -> bool + Sync), concurrency: NonZero<usize>) -> Result<Vec<(String, ProviderError)>, ProviderError> {
-        let failures = self.storage.abort_uploads(&self.bucket, prefix, select, concurrency).await?;
-        let failures = failures.into_iter().map(|(upload, failure)| match upload.key {
-            Some(key) => Ok((key, failure)),
-            None => Err(failure),
-        });
-        failures.collect()
+    async fn discard(&self, prefix: &str, select: &(dyn for<'key> Fn(&'key str, Timestamp) -> bool + Sync), concurrency: NonZero<usize>) -> Result<Vec<ProviderError>, ProviderError> {
+        Ok(self.storage.abort_uploads(&self.bucket, prefix, select, concurrency).await?.into_iter().map(|(_, failure)| failure).collect())
     }
 }
 

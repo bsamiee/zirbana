@@ -1,13 +1,12 @@
-use core::future::{pending, ready};
+use core::future::ready;
 use core::num::NonZero;
 use core::ops::ControlFlow;
-use core::pin::{Pin, pin};
-use core::{iter, mem, time::Duration};
+use core::{iter, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::io::{self, ErrorKind};
 
-use futures::future::{Either, OptionFuture};
+use futures::future::OptionFuture;
 use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use futures::{AsyncBufRead, AsyncBufReadExt, FutureExt, SinkExt, Stream, TryFutureExt};
 use jiff::Timestamp;
@@ -16,18 +15,18 @@ use kube::ResourceExt;
 use kube::api::{AttachParams, AttachedProcess, ListParams, LogParams, TerminalSize};
 use kube::core::Selector;
 use kube::runtime::{WatchStreamExt, watcher};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, SimplexStream, WriteHalf, join, split};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, join, split};
 use tokio::time::{sleep, timeout};
 use tokio_util::bytes::Bytes;
-use tokio_util::io::{ReaderStream, StreamReader};
-use tokio_util::sync::CancellationToken;
+use tokio_util::io::{ReaderStream, StreamReader, simplex};
 use zirbana_terminal::capture::Capture;
-use zirbana_terminal::console::Console;
-use zirbana_terminal::process::{CommandOutput, ExitStatus};
+use zirbana_terminal::console::{Console, OutputStream};
+use zirbana_terminal::logs::{Log, Opening};
+use zirbana_terminal::process::{CommandOutput, ExitStatus, Process, line};
 use zirbana_terminal::raw_mode::Terminal;
 
 use crate::client::Namespace;
-use crate::errors::KubernetesError;
+use crate::errors::{KubernetesError, ObjectName};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -38,23 +37,10 @@ const BUFFER: usize = 1 << 16;
 // --- [LOGS]
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Line {
+pub struct PodLine {
     pub pod: String,
     pub container: String,
-    pub at: Timestamp,
-    pub bytes: Vec<u8>,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Selection {
-    pub since: Option<Timestamp> = None,
-    pub until: Option<Timestamp> = None,
-    pub tail: Option<usize> = None,
-    pub follow: bool = false,
-}
-
-impl Selection {
-    fn left(&self) -> Option<Duration> { self.until.map(|until| Duration::try_from(until.duration_since(Timestamp::now())).unwrap_or_default()) }
+    pub line: Line,
 }
 
 struct Instance {
@@ -62,81 +48,37 @@ struct Instance {
     is_previous: bool,
 }
 
-struct Log {
-    instance: String,
-    after: Option<Timestamp>,
-    output: Pin<Box<dyn AsyncBufRead + Send>>,
-}
-
-struct Reader {
+struct ContainerLog {
     namespace: Namespace,
     uid: String,
     pod: String,
     container: String,
-    selection: Selection,
-    latest: Option<Timestamp>,
-    read: Option<String>,
+    follow: bool,
+    instance: Option<String>,
 }
 
-impl Reader {
-    const PAUSE: Duration = Duration::from_secs(1);
-
-    async fn next((mut reader, mut log): (Self, Option<Log>)) -> Result<Option<(Line, (Self, Option<Log>))>, KubernetesError> {
-        loop {
-            let Some(Log { instance, after, output }) = &mut log else {
-                let Some(instance) = reader.unread().await? else { return Ok(None) };
-                log = reader.open(instance).await?;
-                continue;
-            };
-            let mut record = Vec::new();
-            match output.read_until(b'\n', &mut record).await {
-                Ok(0) => {
-                    reader.read = Some(mem::take(instance));
-                    log = None;
-                }
-                Ok(_) => {
-                    let (at, bytes) = stamped(&record, reader.latest);
-                    let is_repeated = after.is_some_and(|after| at <= after) || reader.selection.since.is_some_and(|since| at < since);
-                    reader.latest = reader.latest.max(Some(at));
-                    if reader.selection.until.is_some_and(|until| at > until) {
-                        return Ok(None);
-                    }
-                    if !is_repeated {
-                        return Ok(Some((Line { pod: reader.pod.clone(), container: reader.container.clone(), at, bytes: bytes.to_vec() }, (reader, log))));
-                    }
-                }
-                Err(failure) => {
-                    reader.interrupted(kube::Error::ReadEvents(failure).into()).await?;
-                    log = None;
-                }
-            }
-        }
-    }
-
-    async fn unread(&self) -> Result<Option<Instance>, KubernetesError> {
-        let next = |pod: Option<Pod>| self.instance(pod.filter(|pod| pod.metadata.uid.as_ref() == Some(&self.uid)).as_ref());
-        if self.selection.follow {
+impl ContainerLog {
+    async fn next(&self, opening: Opening, unread: Selection) -> Result<Option<Instance>, KubernetesError> {
+        let next = |pod: Option<Pod>| self.instance(pod.filter(|pod| pod.metadata.uid.as_ref() == Some(&self.uid)).as_ref(), opening, unread);
+        if unread.follow {
             self.namespace.settle(&self.pod, None, |pod| next(pod).map_break(Ok).map_continue(|()| "its container has not started".to_owned())).await
         } else {
             Ok(next(self.namespace.objects().get_opt(&self.pod).await?).break_value().flatten())
         }
     }
 
-    fn instance(&self, pod: Option<&Pod>) -> ControlFlow<Option<Instance>> {
+    fn instance(&self, pod: Option<&Pod>, opening: Opening, unread: Selection) -> ControlFlow<Option<Instance>> {
         let Some(status) = pod.and_then(|pod| pod.status.as_ref()) else { return ControlFlow::Break(None) };
         let mut containers = iter::chain(&status.init_container_statuses, &status.container_statuses).flatten();
         let observed = containers.find(|observed| observed.name == self.container);
         let state = observed.and_then(|observed| observed.state.as_ref());
-        let goes_on = self.selection.follow && state.is_some_and(|state| state.running.is_some());
+        let goes_on = unread.follow && state.is_some_and(|state| state.running.is_some());
         let previous = observed.and_then(|observed| observed.last_state.as_ref()?.terminated.as_ref()?.container_id.clone());
         let current = observed.filter(|_| state.is_some_and(|state| state.waiting.is_none())).and_then(|observed| observed.container_id.clone());
         let instances = iter::chain(previous.map(|id| Instance { id, is_previous: true }), current.map(|id| Instance { id, is_previous: false })).collect::<Vec<_>>();
-        let unread = match (&self.read, self.selection.tail) {
-            (Some(read), _) => instances.iter().position(|instance| instance.id == *read).map_or(0, |last| last + 1),
-            (None, Some(_)) => instances.len().saturating_sub(1),
-            (None, None) => 0,
-        };
-        let next = unread.min(instances.len().saturating_sub(usize::from(goes_on)));
+        let first = unread.tail.map_or(0, |_| instances.len().saturating_sub(1));
+        let opened = self.instance.as_ref().map(|opened| instances.iter().position(|instance| instance.id == *opened).map_or(0, |index| index + usize::from(opening == Opening::Ended)));
+        let next = opened.unwrap_or(first).min(instances.len().saturating_sub(usize::from(goes_on)));
         match (instances.into_iter().nth(next), status.phase.as_deref()) {
             (Some(instance), _) => ControlFlow::Break(Some(instance)),
             (None, Some("Succeeded" | "Failed")) => ControlFlow::Break(None),
@@ -144,43 +86,112 @@ impl Reader {
         }
     }
 
-    async fn open(&mut self, Instance { id, is_previous }: Instance) -> Result<Option<Log>, KubernetesError> {
-        OptionFuture::from((self.read.as_ref() == Some(&id)).then(|| sleep(Self::PAUSE))).await;
-        let since = self.latest.or(self.selection.since);
+    fn failed(&self) -> impl Fn(kube::Error) -> KubernetesError + Send + use<> {
+        let (pod, container) = (self.pod.clone(), self.container.clone());
+        move |failure| KubernetesError::Log { pod: pod.clone(), container: container.clone(), source: Box::new(failure.into()) }
+    }
+}
+
+impl Log for ContainerLog {
+    type Error = KubernetesError;
+
+    async fn open(&mut self, opening: Opening, unread: Selection) -> Result<Option<BoxStream<'static, Result<Line, KubernetesError>>>, KubernetesError> {
+        self.follow = unread.follow;
+        let Some(Instance { id, is_previous }) = self.next(opening, unread).await? else { return Ok(None) };
+        self.instance = Some(id);
+        let Selection { since, tail, follow, .. } = unread;
         let params = LogParams {
             container: Some(self.container.clone()),
-            follow: self.selection.follow && !is_previous,
+            follow: follow && !is_previous,
             previous: is_previous,
             since_time: since.and_then(|since| k8s_openapi::jiff::Timestamp::new(since.as_second(), since.subsec_nanosecond()).ok()),
-            tail_lines: self.selection.tail.filter(|_| self.latest.is_none()).map(|lines| i64::try_from(lines).unwrap_or(i64::MAX)),
+            tail_lines: tail.map(|lines| i64::try_from(lines).unwrap_or(i64::MAX)),
             timestamps: true,
             ..LogParams::default()
         };
-        match self.namespace.objects::<Pod>().log_stream(&self.pod, &params).await.map_err(KubernetesError::from) {
-            Ok(output) => return Ok(Some(Log { instance: id, after: self.latest, output: Box::pin(output) })),
-            Err(failure) if matches!(failure.kind(), ErrorKind::NotFound | ErrorKind::InvalidInput) => self.read = Some(id),
-            Err(failure) => self.interrupted(failure).await?,
+        match self.namespace.objects::<Pod>().log_stream(&self.pod, &params).await.map_err(self.failed()) {
+            Err(absent) if matches!(absent.kind(), ErrorKind::NotFound | ErrorKind::InvalidInput) => Ok(Some(stream::empty().boxed())),
+            output => Ok(Some(lines(output?, since).map_err(self.failed()).boxed())),
         }
-        Ok(None)
     }
 
-    async fn interrupted(&self, failure: KubernetesError) -> Result<(), KubernetesError> {
-        let Self { pod, container, selection, .. } = self;
-        if !selection.follow || !failure.is_transient() {
-            return Err(KubernetesError::Log { pod: pod.clone(), container: container.clone(), source: Box::new(failure) });
-        }
-        tracing::debug!(error = %Report::new(failure), pod, container, "lost the output of a container, reading on");
-        sleep(Self::PAUSE).await;
-        Ok(())
-    }
+    fn is_lost(&self, failure: &KubernetesError) -> bool { self.follow && matches!(failure, KubernetesError::Log { .. }) && failure.is_transient() }
 }
 
 // --- [COMMANDS]
 
 #[derive(Debug, Clone, Copy)]
-pub struct Limits {
-    pub within: Duration = Duration::from_mins(2),
-    pub bytes: usize = 16 * 1024 * 1024,
+pub struct Commands<'client> {
+    namespace: &'client Namespace,
+    pod: &'client str,
+    container: Option<&'client str>,
+    input: &'client [u8],
+    limit: Duration,
+}
+
+impl<'client> Commands<'client> {
+    // --- [SETTINGS]
+
+    pub const fn container(self, name: &'client str) -> Self { Self { container: Some(name), ..self } }
+
+    pub const fn with_input(self, input: &'client [u8]) -> Self { Self { input, ..self } }
+
+    pub const fn within(self, limit: Duration) -> Self { Self { limit, ..self } }
+
+    // --- [EXECUTION]
+
+    pub async fn open(self, words: impl IntoIterator<Item: AsRef<str>>) -> Result<Process<KubernetesError>, KubernetesError> { self.start(words, Capture::default()).await }
+
+    pub async fn run(self, words: impl IntoIterator<Item: AsRef<str>>) -> Result<CommandOutput, KubernetesError> {
+        self.bounded(async { self.start(words, Capture::new(NonZero::<usize>::MAX)).await?.output(self.input).await }).await
+    }
+
+    pub async fn exec(self, words: impl IntoIterator<Item: AsRef<str>>) -> Result<Vec<u8>, KubernetesError> { self.bounded(async { self.open(words).await?.success(self.input).await }).await }
+
+    async fn bounded<T>(self, work: impl Future<Output = Result<T, KubernetesError>>) -> Result<T, KubernetesError> {
+        timeout(self.limit, work).await.map_err(|source| KubernetesError::TimedOut { subject: format!("a command in pod `{}`", self.pod), source })?
+    }
+
+    async fn start(self, words: impl IntoIterator<Item: AsRef<str>>, mut diagnostics: Capture) -> Result<Process<KubernetesError>, KubernetesError> {
+        let (words, [pod, subject]) = (owned(words), [self.pod; 2].map(str::to_owned));
+        let mut attached = self.attach(&words, AttachParams::default().stdin(true)).await?;
+        let (input, output, (sink, stdout)) = (self.input_of(&mut attached)?, frames(&mut attached), simplex::new(BUFFER));
+        let ended = async move {
+            _ = Console::new(sink, &mut diagnostics).relay(output).await?;
+            Ok((exit_status(&pod, attached).await?, diagnostics))
+        };
+        Ok(Process::new(line(&words), input, stdout, ended, move |source| KubernetesError::Failed { pod: subject.clone(), source }))
+    }
+
+    async fn attach(self, words: &[String], params: AttachParams) -> Result<AttachedProcess, KubernetesError> {
+        let size = Some(BUFFER);
+        let params = AttachParams { container: self.container.map(str::to_owned), max_stdin_buf_size: size, max_stdout_buf_size: size, max_stderr_buf_size: size, ..params };
+        Ok(self.namespace.objects::<Pod>().exec(self.pod, words, &params).await?)
+    }
+
+    fn input_of(self, attached: &mut AttachedProcess) -> Result<impl AsyncWrite + Send + use<>, KubernetesError> {
+        attached.stdin().ok_or_else(|| KubernetesError::Disconnected { pod: self.pod.to_owned(), source: None })
+    }
+
+    // --- [INTERACTION]
+
+    pub async fn interact(self, words: impl IntoIterator<Item: AsRef<str>>, console: Console<'_>) -> Result<Option<ExitStatus>, KubernetesError> {
+        let size = console.terminal.as_ref().map(Terminal::size).transpose()?;
+        let is_terminal = size.is_some();
+        let mut attached = self.attach(&owned(words), AttachParams::default().stdin(true).tty(is_terminal).stderr(!is_terminal)).await?;
+        let (input, output, mut sizes) = (self.input_of(&mut attached)?, frames(&mut attached), attached.terminal_size());
+        let mut resize = async |width: u16, height: u16| {
+            let resized = OptionFuture::from(sizes.as_mut().map(|sizes| sizes.send(TerminalSize { width, height }))).await.unwrap_or(Ok(()));
+            resized.unwrap_or_else(|error| tracing::debug!(error = %Report::new(error), "could not resize the terminal of a command"));
+        };
+        if let Some(window) = size {
+            resize(window.ws_col, window.ws_row).await;
+        }
+        match console.interact(input, async |console| console.relay(output).await, async |window| resize(window.ws_col, window.ws_row).await).await? {
+            ControlFlow::Continue(()) => exit_status(self.pod, attached).await.map(Some),
+            ControlFlow::Break(()) => Ok(None),
+        }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -188,42 +199,35 @@ pub struct Limits {
 // --- [LOGS]
 
 impl Namespace {
-    pub fn logs(&self, labels: &BTreeMap<String, String>, selection: Selection) -> impl Stream<Item = Result<Line, KubernetesError>> + Send + use<> {
-        let selection = Selection { follow: selection.follow && selection.left() != Some(Duration::ZERO), ..selection };
+    pub fn logs(&self, labels: &BTreeMap<String, String>, selection: Selection) -> impl Stream<Item = Result<PodLine, KubernetesError>> + Send + use<> {
+        let left = selection.left();
+        let selection = Selection { follow: selection.follow && !left.is_zero(), ..selection };
         let selector = self.owner.labels().into_iter().chain(labels.clone()).collect::<Selector>();
-        let pods = if selection.follow { self.changes(&selector).boxed() } else { self.listed(&selector).boxed() };
+        let pods = if selection.follow { self.changes(&selector).take_until(async move { sleep(left).await }).boxed() } else { self.listed(&selector).boxed() };
         self.lines(pods, selection)
     }
 
-    pub fn pod_logs(&self, pod: &str, selection: Selection) -> impl Stream<Item = Result<Line, KubernetesError>> + Send + use<> {
+    pub fn pod_logs(&self, pod: &str, selection: Selection) -> impl Stream<Item = Result<PodLine, KubernetesError>> + Send + use<> {
         let (api, name) = (self.objects::<Pod>(), pod.to_owned());
         let reading = async move { Ok::<_, KubernetesError>(stream::iter(api.get_opt(&name).await?).map(Ok::<_, KubernetesError>)) };
         self.lines(reading.try_flatten_stream().boxed(), selection)
     }
 
-    fn lines(&self, pods: BoxStream<'static, Result<Pod, KubernetesError>>, selection: Selection) -> impl Stream<Item = Result<Line, KubernetesError>> + Send + use<> {
-        let left = selection.left();
-        let selection = Selection { follow: selection.follow && left != Some(Duration::ZERO), ..selection };
-        let expiring = async move {
-            match left.filter(|_| selection.follow) {
-                Some(left) => sleep(left).await,
-                None => pending().await,
-            }
-        };
-        let namespace = self.clone();
-        let mut known = BTreeSet::new();
-        let readers = pods.map_ok(move |pod| {
-            let uid = pod.uid().unwrap_or_default();
+    fn lines(&self, pods: BoxStream<'static, Result<Pod, KubernetesError>>, selection: Selection) -> impl Stream<Item = Result<PodLine, KubernetesError>> + Send + use<> {
+        let (namespace, mut known) = (self.clone(), BTreeSet::new());
+        let logs = pods.map_ok(move |pod| {
+            let (uid, name) = (pod.uid().unwrap_or_default(), pod.name_any());
             let containers = pod.spec.iter().flat_map(|spec| iter::chain(spec.init_containers.iter().flatten(), &spec.containers)).filter(|_| !known.contains(&uid));
-            let readers = containers.map(|container| {
-                let reader = Reader { namespace: namespace.clone(), uid: uid.clone(), pod: pod.name_any(), container: container.name.clone(), selection, latest: None, read: None };
-                Ok::<_, KubernetesError>(stream::try_unfold((reader, None), Reader::next).boxed())
+            let logs = containers.map(|container| {
+                let (pod, container) = (name.clone(), container.name.clone());
+                let log = ContainerLog { namespace: namespace.clone(), uid: uid.clone(), pod: pod.clone(), container: container.clone(), follow: false, instance: None };
+                Ok::<_, KubernetesError>(selection.read(log).map_ok(move |line| PodLine { pod: pod.clone(), container: container.clone(), line }).boxed())
             });
-            let readers = stream::iter(readers.collect::<Vec<_>>());
+            let logs = stream::iter(logs.collect::<Vec<_>>());
             known.insert(uid);
-            readers
+            logs
         });
-        readers.try_flatten().try_flatten_unordered(None).take_until(expiring)
+        logs.try_flatten().try_flatten_unordered(None)
     }
 
     fn listed(&self, selector: &Selector) -> impl Stream<Item = Result<Pod, KubernetesError>> + Send + use<> {
@@ -246,150 +250,28 @@ impl Namespace {
     }
 }
 
-fn stamped(record: &[u8], latest: Option<Timestamp>) -> (Timestamp, &[u8]) {
-    let (stamp, bytes) = record.split_at(record.iter().position(|&byte| byte == b' ').map_or(0, |space| space + 1));
-    let at = str::from_utf8(stamp).ok().and_then(|stamp| stamp.trim_end().parse().ok());
-    at.map_or_else(|| (latest.unwrap_or_else(Timestamp::now), record), |at| (at, bytes))
+fn lines(output: impl AsyncBufRead + Send + 'static, since: Option<Timestamp>) -> impl Stream<Item = Result<Line, kube::Error>> + Send {
+    stream::try_unfold((Box::pin(output), since), async |(mut output, since)| {
+        let mut record = Vec::new();
+        let read = output.read_until(b'\n', &mut record).await.map_err(kube::Error::ReadEvents)?;
+        let (stamp, bytes) = record.split_at(record.iter().position(|&byte| byte == b' ').map_or(0, |space| space + 1));
+        let at = str::from_utf8(stamp).ok().and_then(|stamp| stamp.trim_end().parse().ok());
+        let (at, bytes) = at.map_or_else(|| (since.unwrap_or(Timestamp::UNIX_EPOCH), record.as_slice()), |at| (at, bytes));
+        Ok::<_, kube::Error>((read > 0).then(|| (Line { at, stream: OutputStream::Stdout, bytes: bytes.to_vec() }, (output, since))))
+    })
 }
 
 // --- [COMMANDS]
 
 impl Namespace {
-    pub async fn capture(&self, pod: &str, container: Option<&str>, command: &[String], stdin: Option<&[u8]>, limits: Limits) -> Result<CommandOutput, KubernetesError> {
-        let capturing = async {
-            let mut attached = self.exec(pod, container, command, AttachParams::default().stdin(stdin.is_some())).await?;
-            let input = attached.stdin().zip(stdin);
-            let writing = async {
-                if let Some((mut input, bytes)) = input {
-                    let written = input.write_all(bytes).await.and(input.shutdown().await);
-                    written.unwrap_or_else(|error| tracing::debug!(error = %Report::new(error), pod, "a command did not take all of its input"));
-                }
-                pending().await
-            };
-            let (mut stdout, mut stderr) = (Vec::new(), Capture::default());
-            let reading = frames(&mut attached).try_for_each(|frame| {
-                ready(match frame {
-                    Either::Left(bytes) if bytes.len() > limits.bytes - stdout.len() => Err(KubernetesError::OutputLimit { pod: pod.to_owned(), limit: limits.bytes }),
-                    Either::Left(bytes) => {
-                        stdout.extend_from_slice(&bytes);
-                        Ok(())
-                    }
-                    Either::Right(bytes) => {
-                        stderr.push(&bytes);
-                        Ok(())
-                    }
-                })
-            });
-            tokio::select! {
-                biased;
-                read = reading => read,
-                unread = writing => unread,
-            }?;
-            Ok(CommandOutput { status: exit_status(pod, attached).await?, stdout, stderr: stderr.finish().into() })
-        };
-        timeout(limits.within, Box::pin(capturing)).await.map_err(|source| KubernetesError::TimedOut { subject: format!("a command in pod `{pod}`"), source })?
-    }
-
-    pub async fn interact(&self, pod: &str, container: Option<&str>, command: &[String], console: Console<'_>) -> Result<Option<ExitStatus>, KubernetesError> {
-        let size = console.terminal.as_ref().map(Terminal::size).transpose()?;
-        let is_terminal = size.is_some();
-        let mut attached = self.exec(pod, container, command, AttachParams::default().stdin(true).tty(is_terminal).stderr(!is_terminal)).await?;
-        let (input, output, mut sizes) = (attached.stdin(), frames(&mut attached), attached.terminal_size());
-        let mut resize = async |width: u16, height: u16| {
-            let resized = OptionFuture::from(sizes.as_mut().map(|sizes| sizes.send(TerminalSize { width, height }))).await.unwrap_or(Ok(()));
-            resized.unwrap_or_else(|error| tracing::debug!(error = %Report::new(error), "could not resize the terminal of a command"));
-        };
-        if let Some(window) = size {
-            resize(window.ws_col, window.ws_row).await;
-        }
-        let input = input.ok_or_else(|| KubernetesError::Disconnected { pod: pod.to_owned(), source: None })?;
-        let relaying = console.interact(
-            input,
-            async |console| console.relay(output).await,
-            async |window| {
-                resize(window.ws_col, window.ws_row).await;
-                Ok(())
-            },
-            KubernetesError::from,
-        );
-        match relaying.await? {
-            ControlFlow::Continue(()) => exit_status(pod, attached).await.map(Some),
-            ControlFlow::Break(()) => Ok(None),
-        }
-    }
-
-    pub(crate) async fn stream_output(&self, pod: &str, command: &[String]) -> Result<impl Stream<Item = Result<Bytes, KubernetesError>> + Send + use<>, KubernetesError> {
-        let mut attached = self.exec(pod, None, command, AttachParams::default()).await?;
-        let frames = frames(&mut attached).boxed();
-        Ok(stream::try_unfold((pod.to_owned(), attached, frames, Capture::default()), async |(pod, attached, mut frames, mut stderr)| {
-            loop {
-                match frames.try_next().await? {
-                    Some(Either::Left(bytes)) => break Ok(Some((bytes, (pod, attached, frames, stderr)))),
-                    Some(Either::Right(bytes)) => stderr.push(&bytes),
-                    None => break completed(&pod, attached, stderr).await.map(|_| None),
-                }
-            }
-        }))
-    }
-
-    pub(crate) async fn feed(&self, pod: &str, command: &[String], input: impl AsyncRead + Send) -> Result<String, KubernetesError> {
-        let disconnected = || KubernetesError::Disconnected { pod: pod.to_owned(), source: None };
-        let mut attached = self.exec(pod, None, command, AttachParams::default().stdin(true).stdout(false)).await?;
-        let stdin = attached.stdin().ok_or_else(disconnected)?;
-        let (mut stderr, ended) = (Capture::default(), CancellationToken::new());
-        let mut delivering = pin!(deliver(input, stdin, &ended));
-        let is_delivered = {
-            let mut reading = pin!(frames(&mut attached).try_for_each(|frame| {
-                stderr.push(&frame.into_inner());
-                ready(Ok(()))
-            }));
-            tokio::select! {
-                biased;
-                read = reading.as_mut() => read.map(|()| false)?,
-                sent = delivering.as_mut() => {
-                    sent?;
-                    reading.await.map(|()| true)?
-                }
-            }
-        };
-        let stderr = completed(pod, attached, stderr).await?;
-        if !is_delivered {
-            ended.cancel();
-            delivering.await?;
-        }
-        Ok(stderr)
-    }
-
-    async fn exec(&self, pod: &str, container: Option<&str>, command: &[String], params: AttachParams) -> Result<AttachedProcess, KubernetesError> {
-        let size = Some(BUFFER);
-        let params = AttachParams { container: container.map(str::to_owned), max_stdin_buf_size: size, max_stdout_buf_size: size, max_stderr_buf_size: size, ..params };
-        Ok(self.objects::<Pod>().exec(pod, command, &params).await?)
-    }
+    pub const fn commands<'client>(&'client self, pod: &'client str) -> Commands<'client> { Commands { namespace: self, pod, container: None, input: &[], limit: Duration::from_mins(2) } }
 }
 
-async fn deliver(input: impl AsyncRead, mut stdin: WriteHalf<SimplexStream>, ended: &CancellationToken) -> Result<(), KubernetesError> {
-    let (mut input, mut chunk, mut is_open) = (pin!(input), Vec::<u8>::with_capacity(BUFFER), true);
-    while input.read_buf(&mut chunk).await.map_err(KubernetesError::Archive)? > 0 {
-        is_open = is_open && matches!(ended.run_until_cancelled(stdin.write_all(&chunk)).await, Some(Ok(())));
-        chunk.clear();
-    }
-    if is_open {
-        drop(ended.run_until_cancelled(stdin.shutdown()).await);
-    }
-    Ok(())
-}
+fn owned(words: impl IntoIterator<Item: AsRef<str>>) -> Vec<String> { words.into_iter().map(|word| word.as_ref().to_owned()).collect() }
 
-async fn completed(pod: &str, attached: AttachedProcess, stderr: Capture) -> Result<String, KubernetesError> {
-    let stderr = String::from_utf8_lossy_owned(stderr.finish().into()).trim_end().to_owned();
-    match exit_status(pod, attached).await? {
-        ExitStatus::Exited(0) => Ok(stderr),
-        status => Err(KubernetesError::Failed { pod: pod.to_owned(), status, output: stderr }),
-    }
-}
-
-fn frames(attached: &mut AttachedProcess) -> impl Stream<Item = Result<Either<Bytes, Bytes>, KubernetesError>> + Send + use<> {
-    let output = stream::iter(attached.stdout()).flat_map(ReaderStream::new).map_ok(Either::Left);
-    let errors = stream::iter(attached.stderr()).flat_map(ReaderStream::new).map_ok(Either::Right);
+fn frames(attached: &mut AttachedProcess) -> impl Stream<Item = Result<(OutputStream, Bytes), KubernetesError>> + Send + use<> {
+    let output = stream::iter(attached.stdout()).flat_map(ReaderStream::new).map_ok(|bytes| (OutputStream::Stdout, bytes));
+    let errors = stream::iter(attached.stderr()).flat_map(ReaderStream::new).map_ok(|bytes| (OutputStream::Stderr, bytes));
     stream::select(output, errors).map_err(|failure| kube::Error::ReadEvents(failure).into())
 }
 
@@ -402,7 +284,7 @@ async fn exit_status(pod: &str, mut attached: AttachedProcess) -> Result<ExitSta
     match (ended.status.as_deref(), code) {
         (Some("Success"), _) => Ok(ExitStatus::Exited(0)),
         (_, Some(code)) => Ok(ExitStatus::Exited(code)),
-        (_, None) => Err(KubernetesError::Command { pod: pod.to_owned(), reason: ended.message.or(ended.reason).unwrap_or_default() }),
+        (_, None) => Err(KubernetesError::Refused { object: ObjectName::of::<Pod>(pod), reason: ended.message.or(ended.reason).unwrap_or_default() }),
     }
 }
 
@@ -418,3 +300,7 @@ impl Namespace {
         Ok(join(reader.chain(StreamReader::new(Box::pin(refused))), writer))
     }
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use zirbana_terminal::logs::{Line, Selection};

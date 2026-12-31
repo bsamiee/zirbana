@@ -33,8 +33,8 @@ fn azure(agent: &'static str, availability: Option<[&'static str; 2]>) -> Shelf 
 }
 
 fn google(objects: &mut Objects, stated: &Value) {
-    objects.publish("instances", &json!({ "name": "web", "id": "7000", "status": "RUNNING", "labels": { "owning-request": OWNER } }));
-    objects.stock("instances", &format!("{ZONE}/instances/web"), stated);
+    objects.publish("instances", &json!({ "id": "7000", "status": "RUNNING", "labels": { "owning-request": OWNER } }));
+    objects.stock(&format!("{ZONE}/instances/web"), stated);
 }
 
 fn maintained(scheduling: Value) -> Shelf {
@@ -58,17 +58,25 @@ fn checked() -> Shelf {
             { "instanceEventId": "event-2", "code": "instance-retirement", "description": "The host fails", "notBefore": "2027-01-04T06:00:00.000Z" }
         ]);
         let status = json!({
-            "instanceId": "7000", "systemStatus": { "status": "impaired", "details": { "item": [reachability] } }, "instanceStatus": { "status": "initializing" },
+            "systemStatus": { "status": "impaired", "details": { "item": [reachability] } }, "instanceStatus": { "status": "initializing" },
             "attachedEbsStatus": { "status": "ok" }, "performanceStatus": performance, "eventsSet": { "item": events }
         });
-        objects.stock("InstanceStatus", "InstanceStatus/7000", &status);
+        objects.stock("InstanceStatus/7000", &status);
     })
 }
 
+fn retirement(id: Option<&str>, description: &str) -> Event { Event { kind: EventKind::Retirement, id: id.map(str::to_owned), description: Some(description.to_owned()), starts: Some(STARTS), .. } }
+
 fn retiring() -> Report {
-    let retirement = Event { kind: EventKind::Retirement, id: Some("event-2".to_owned()), description: Some("The host fails".to_owned()), starts: Some(STARTS), .. };
     let degradation = Event { kind: EventKind::Degradation, description: Some("AWS recommends: stop-start".to_owned()), starts: Some(SINCE), .. };
-    Report { host: impaired(Some(SINCE), None), guest: Health::Undetermined, disks: Health::Healthy, events: Some(vec![retirement, degradation]) }
+    Report { host: impaired(Some(SINCE), None), guest: Health::Undetermined, disks: Health::Healthy, events: Some(vec![retirement(Some("event-2"), "The host fails"), degradation]) }
+}
+
+fn reclaiming() -> impl Cloud + 'static {
+    Shelf::digitalocean(|_| ()).answering(usize::MAX, |request| {
+        let reclaims = json!({ "pending_reclaim": [{ "droplet_id": 627_465_820, "estimated_reclaim_at": "2027-01-04T06:00:00Z" }], "links": {}, "meta": { "total": 1 } });
+        request.uri().path().ends_with("/reports/droplet_pending_reclaim").then(|| reply(StatusCode::OK, reclaims.to_string()))
+    })
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -112,27 +120,13 @@ fn retiring() -> Report {
     "web",
     Report { host: impaired(None, Some(SUMMARY)), events: Some(Vec::new()), .. }
 )]
+#[case::spot_droplet_that_is_taken_back(Provider::Digitalocean, reclaiming(), "627465820", Report { events: Some(vec![retirement(None, "DigitalOcean takes the spot Droplet back")]), .. })]
+#[case::droplet_about_which_digitalocean_says_nothing(Provider::Digitalocean, reclaiming(), "8000", Report { .. })]
 #[case::incus_member_that_does_not_answer(Provider::Incus, silent(), "web", Report { host: impaired(None, Some("No heartbeat for 3m0s")), guest: Health::Undetermined, .. })]
 fn a_report_tells_a_failed_host_from_its_guest_and_names_what_is_ahead(#[case] provider: Provider, #[case] cloud: impl Cloud + 'static, #[case] id: &str, #[case] want: Report) -> Outcome {
     online(cloud, async |internet| {
         let web = Observation::new(id, "7000", Some(Owner::Request(OWNER)), Condition::Ready, powered(PowerState::Running));
         assert_eq!(account(provider, internet).await?.health(&web).await?, want);
-        Ok(())
-    })
-}
-
-#[rstest]
-#[case::spot_droplet_that_is_taken_back("627465820", Some(vec![(EventKind::Retirement, "2026-12-08T04:43:57Z".parse().ok())]))]
-#[case::droplet_about_which_digitalocean_says_nothing("8000", None)]
-fn a_droplet_announces_its_end_alone(#[case] id: &str, #[case] want: Option<Vec<(EventKind, Option<Timestamp>)>>) -> Outcome {
-    let shelf = Shelf::digitalocean(|_| ()).answering(usize::MAX, |request| {
-        let reclaims = json!({ "pending_reclaim": [{ "droplet_id": 627_465_820, "estimated_reclaim_at": "2026-12-08T04:43:57Z" }], "links": {}, "meta": { "total": 1 } });
-        request.uri().path().ends_with("/reports/droplet_pending_reclaim").then(|| reply(StatusCode::OK, reclaims.to_string()))
-    });
-    online(shelf, async |internet| {
-        let droplet = Observation::new(id, id, None, Condition::Ready, powered(PowerState::Running));
-        let events = account(Provider::Digitalocean, internet).await?.health(&droplet).await?.events;
-        assert_eq!(events.map(|events| events.into_iter().map(|event| (event.kind, event.starts)).collect::<Vec<_>>()), want);
         Ok(())
     })
 }

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Plan and apply containers, networks, volumes and images on the Docker Engine of any machine"
+description = "Install the Docker Engine on any machine, and plan and apply its containers, networks, volumes and images"
 keywords = ["docker", "containers", "orchestration", "ssh"]
 categories = ["api-bindings", "asynchronous"]
 
@@ -17,7 +17,7 @@ bench = false
 [[test]]
 name = "docker"
 path = "../../../tests/crates/containers/docker/main.rs"
-required-features = ["opentelemetry"]
+required-features = ["opentelemetry", "relay"]
 
 [features]
 default = ["relay"]
@@ -27,10 +27,12 @@ relay = ["dep:russh", "dep:zirbana-ssh", "zirbana-machine/ssh"]
 [dependencies]
 backon.workspace = true
 bollard.workspace = true
+bstr.workspace = true
 bytesize.workspace = true
 derive_more = { workspace = true, features = ["debug", "deref", "deref_mut", "from", "from_str"] }
 fs-err = { workspace = true, features = ["tokio"] }
 futures.workspace = true
+hex-literal.workspace = true
 http.workspace = true
 hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
 ipnet.workspace = true
@@ -48,6 +50,7 @@ russh = { workspace = true, optional = true }
 rustix = { workspace = true, features = ["process"] }
 schemars.workspace = true
 secrecy = { workspace = true, features = ["serde"] }
+semver = { workspace = true, features = ["std"] }
 serde.workspace = true
 serde_jcs.workspace = true
 serde_json.workspace = true
@@ -62,17 +65,17 @@ toml.workspace = true
 tower.workspace = true
 tracing.workspace = true
 url.workspace = true
-uuid = { workspace = true, features = ["v4"] }
-zirbana-filesystem = { workspace = true, features = ["tokio"] }
+uuid = { workspace = true, features = ["serde", "v4"] }
+zirbana-filesystem = { workspace = true, features = ["downloads", "tokio"] }
 zirbana-machine.workspace = true
 zirbana-registry = { workspace = true, features = ["layout", "server"] }
-zirbana-service-manager = { workspace = true, features = ["checks"] }
+zirbana-service-manager = { workspace = true, features = ["checks", "schema"] }
 zirbana-ssh = { workspace = true, optional = true }
 zirbana-telemetry = { workspace = true, features = ["signals"], optional = true }
-zirbana-terminal.workspace = true
+zirbana-terminal = { workspace = true, features = ["logs", "schema"] }
 
 [dev-dependencies]
-axum = { workspace = true, features = ["http1", "json", "tokio"] }
+axum = { workspace = true, features = ["http1", "json", "query", "tokio"] }
 proptest.workspace = true
 rstest.workspace = true
 rustix = { workspace = true, features = ["fs", "pty", "termios"] }
@@ -80,6 +83,7 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 zirbana-docker-tests.workspace = true
 zirbana-faults.workspace = true
+zirbana-ssh-tests.workspace = true
 
 [lints]
 workspace = true

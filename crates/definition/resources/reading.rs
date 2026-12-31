@@ -1,12 +1,16 @@
+use core::net::{IpAddr, SocketAddr};
 use core::{error::Error, fmt, marker::PhantomData, num::NonZero, ops::Deref, str::FromStr};
-use std::{env, ffi::OsString};
+use std::{env, ffi::OsString, path::PathBuf};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [VALUES]
 
 pub trait Value: Sized {
-    fn read(variables: &mut Variables<'_>) -> Result<Self, Rejection>;
+    fn read(
+        source: &mut dyn FnMut(&str) -> Option<OsString>,
+        name: &str,
+    ) -> Result<Self, Vec<Fault>>;
 }
 
 pub trait Scalar: Sized {
@@ -16,11 +20,38 @@ pub trait Scalar: Sized {
 }
 
 impl<T: Scalar> Value for T {
-    fn read(variables: &mut Variables<'_>) -> Result<Self, Rejection> {
-        match variables.text() {
-            Some(text) => variables.parse(text),
-            None => Err(variables.reject(Reason::Missing)),
-        }
+    fn read(
+        source: &mut dyn FnMut(&str) -> Option<OsString>,
+        name: &str,
+    ) -> Result<Self, Vec<Fault>> {
+        let missing = || {
+            vec![Fault {
+                variable: name.to_owned(),
+                reason: Reason::Missing,
+            }]
+        };
+        Option::<T>::read(source, name)?.ok_or_else(missing)
+    }
+}
+
+impl<T: Scalar> Value for Option<T> {
+    fn read(
+        source: &mut dyn FnMut(&str) -> Option<OsString>,
+        name: &str,
+    ) -> Result<Self, Vec<Fault>> {
+        let value = source(name).map(|text| {
+            let value = text.into_string().map_err(|_| Reason::NotUnicode)?;
+            T::parse(&value).ok_or(Reason::Malformed {
+                value,
+                expected: T::EXPECTED,
+            })
+        });
+        value.transpose().map_err(|reason| {
+            vec![Fault {
+                variable: name.to_owned(),
+                reason,
+            }]
+        })
     }
 }
 
@@ -37,53 +68,20 @@ macro_rules! record {
 
         impl $crate::Value for $name {
             fn read(
-                variables: &mut $crate::Variables<'_>,
-            ) -> ::core::result::Result<Self, $crate::Rejection> {
-                $(let $field = variables.property($suffix);)*
-                ::core::result::Result::Ok(Self { $($field: $field?,)* })
+                source: &mut dyn FnMut(&str) -> ::core::option::Option<::std::ffi::OsString>,
+                name: &str,
+            ) -> ::core::result::Result<Self, ::std::vec::Vec<$crate::Fault>> {
+                let mut faults = ::std::vec::Vec::new();
+                $(let $field = <$ty as $crate::Value>::read(
+                    source,
+                    &::std::format!("{name}_{}", $suffix),
+                )
+                .map_err(|found| faults.extend(found));)*
+                let read = || ::core::result::Result::Ok(Self { $($field: $field?,)* });
+                read().map_err(|()| faults)
             }
         }
     )*};
-}
-
-pub struct Variables<'read> {
-    source: &'read mut dyn FnMut(&str) -> Option<OsString>,
-    name: String,
-    faults: Vec<Fault>,
-}
-
-impl Variables<'_> {
-    pub fn property<T: Value>(&mut self, suffix: &str) -> Result<T, Rejection> {
-        let prefix = self.name.len();
-        self.name.extend(["_", suffix]);
-        let value = T::read(self);
-        self.name.truncate(prefix);
-        value
-    }
-
-    fn text(&mut self) -> Option<OsString> {
-        (self.source)(&self.name)
-    }
-
-    fn parse<T: Scalar>(&mut self, text: OsString) -> Result<T, Rejection> {
-        let value = text
-            .into_string()
-            .map_err(|_| self.reject(Reason::NotUnicode))?;
-        let expected = T::EXPECTED;
-        T::parse(&value).ok_or_else(|| self.reject(Reason::Malformed { value, expected }))
-    }
-
-    fn reject(&mut self, reason: Reason) -> Rejection {
-        let variable = self.name.clone();
-        self.faults.push(Fault { variable, reason });
-        Rejection(())
-    }
-}
-
-impl fmt::Debug for Variables<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "Variables({})", self.name)
-    }
 }
 
 // --- [RESOURCES]
@@ -128,23 +126,19 @@ impl<T: Value, R> Resource<T, R> {
         &self,
         mut source: impl FnMut(&str) -> Option<S>,
     ) -> Result<T, Unset> {
-        let mut variables = Variables {
-            source: &mut |name| source(name).map(Into::into),
-            name: self.variable.to_owned(),
-            faults: Vec::new(),
-        };
-        T::read(&mut variables).map_err(|Rejection(())| Unset {
+        T::read(
+            &mut |name: &str| source(name).map(Into::into),
+            self.variable,
+        )
+        .map_err(|faults| Unset {
             app: self.app,
-            faults: variables.faults,
+            faults,
             is_environment: false,
         })
     }
 }
 
 // --- [FAILURES]
-
-#[derive(Debug)]
-pub struct Rejection(());
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -242,18 +236,17 @@ pub struct DatabaseUrl(Secret);
 
 impl<T: Into<String>> From<T> for DatabaseUrl {
     fn from(url: T) -> Self {
-        const PUBLIC_ROOTS: &str = "sslrootcert=system";
         let url = url.into();
-        let verified = url.split_once('?').and_then(|(address, query)| {
-            let is_kept = |name: &&str| *name != PUBLIC_ROOTS && !name.starts_with("sslmode=");
-            let kept = query
-                .split('&')
-                .filter(is_kept)
-                .chain(["sslmode=verify-full"]);
-            query
-                .split('&')
-                .any(|name| name == PUBLIC_ROOTS)
-                .then(|| format!("{address}?{}", kept.collect::<Vec<_>>().join("&")))
+        let (address, query) = url.split_once('?').unwrap_or_default();
+        let (roots, options) = query
+            .split('&')
+            .partition::<Vec<_>, _>(|option| *option == "sslrootcert=system");
+        let verified = roots.first().map(|_| {
+            let kept = options
+                .iter()
+                .filter(|option| !option.starts_with("sslmode="));
+            let options = kept.copied().chain(["sslmode=verify-full"]);
+            format!("{address}?{}", options.collect::<Vec<_>>().join("&"))
         });
         Self(verified.unwrap_or(url).into())
     }
@@ -269,17 +262,8 @@ impl Deref for DatabaseUrl {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl<T: Scalar> Value for Option<T> {
-    fn read(variables: &mut Variables<'_>) -> Result<Self, Rejection> {
-        variables
-            .text()
-            .map(|text| variables.parse(text))
-            .transpose()
-    }
-}
-
 macro_rules! scalars {
-    ($($ty:ty: $expected:literal = |$text:ident| $value:expr;)+) => {$(
+    ($($ty:ty: $expected:expr, |$text:ident| $value:expr;)+) => {$(
         impl Scalar for $ty {
             const EXPECTED: &'static str = $expected;
 
@@ -291,15 +275,33 @@ macro_rules! scalars {
 }
 
 scalars! {
-    String: "text" = |text| Some(text.to_owned());
-    Secret: "text" = |text| Some(text.into());
-    DatabaseUrl: "a URL" = |text| Some(text.into());
-    bool: "true or false" = |text| text.parse().ok();
-    i64: "a whole number" = |text| parse_integer(text);
-    NonZero<u16>: "a port from 1 to 65535" = |text| parse_integer(text);
+    String: "text", |text| Some(text.to_owned());
+    Secret: "text", |text| Some(text.into());
+    DatabaseUrl: "a URL", |text| Some(text.into());
+    PathBuf: "a path", |text| Some(text.into());
+    IpAddr: "an IP address", |text| text.parse().ok();
+    SocketAddr: "an IP address with a port", |text| text.parse().ok();
+    bool: "true or false", |text| text.parse().ok();
+    i64: "a whole number", |text| parse_integer(text);
+    NonZero<u16>: "a port from 1 to 65535", |text| parse_integer(text);
 }
 
-pub(crate) fn parse_integer<T: FromStr>(text: &str) -> Option<T> {
+macro_rules! integers {
+    ($($integer:ty,)+) => {
+        scalars! {$(
+            $integer: concat!("a whole number in the range of `", stringify!($integer), "`"),
+                |text| parse_integer(text);
+        )+}
+    };
+}
+
+integers! {
+    i8, i16, i32, i128, isize, u8, u16, u32, u64, u128, usize,
+    NonZero<i8>, NonZero<i16>, NonZero<i32>, NonZero<i64>, NonZero<i128>, NonZero<isize>,
+    NonZero<u8>, NonZero<u32>, NonZero<u64>, NonZero<u128>, NonZero<usize>,
+}
+
+fn parse_integer<T: FromStr>(text: &str) -> Option<T> {
     match text.as_bytes() {
         [b'0'] | [b'1'..=b'9', ..] | [b'-', b'1'..=b'9', ..] => text.parse().ok(),
         _ => None,

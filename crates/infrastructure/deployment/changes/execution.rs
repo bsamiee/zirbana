@@ -16,19 +16,20 @@ use zirbana::declaration::Lookup;
 use zirbana::machine::Machine;
 use zirbana::reference::{Address, Id, Kind};
 use zirbana_docker::Docker;
-use zirbana_provisioning::errors::{ChangeError, Fault, Pending};
+use zirbana_provisioning::errors::{ChangeError, Fault, Pending, StepError};
 use zirbana_provisioning::execution::{self, Event, Execution, Finding, Ledger, Step, Unfinished};
 use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_provisioning::outputs::Outputs;
 use zirbana_service_manager::supervision::Stop;
+use zirbana_state::StateFailure;
 
-use crate::DeploymentError;
-use crate::host::boxed;
 use crate::host::progress::{Phase, Progress};
+use crate::host::{Run, boxed};
 use crate::operator::{Claimed, Context};
 use crate::state::availability::{Availability, guards_itself};
 use crate::state::work::{Infrastructure, Work};
 use crate::state::{Claim, Snapshot};
+use crate::{DeploymentError, Failure};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -62,13 +63,13 @@ impl Executor<'_> {
         let (superseded, stop) = (drain.unwrap_or_default(), CancellationToken::new());
         let drain = superseded.child_token();
         let events = |address: &Address, event: Event<'_, Address, DeploymentError>| {
-            matches!(event, Event::Ended(Err(Unfinished::Failed(failure))) if failure.is_superseded()).then(|| stop.cancel());
+            matches!(event, Event::Ended(Err(Unfinished::Failed(failure))) if failure.causes().any(|cause| matches!(cause.find(), Some(StateFailure::Ended { .. })))).then(|| stop.cancel());
             let nothing = Unfinished::Withheld(BTreeMap::new());
             let event = match event {
                 Event::Ended(Err(Unfinished::Withheld(_))) if superseded.is_cancelled() => Event::Ended(Err(&nothing)),
                 event => event,
             };
-            reports.then(|| run.progressed(Progress::Change { address: address.clone(), phase: event.into() }));
+            reports.then(|| run.progressed(Progress::Change { address: address.clone(), phase: Phase::of(run, address, event) }));
         };
         let scheduling =
             execution::Run { limit: run.parallel, stop: stop.clone(), drain: Some(drain.clone()), limits, records: Some(claim), release: claim.begun(), events: Some(&events), settles, patience };
@@ -153,11 +154,7 @@ impl Executed {
 
     pub(crate) fn completed(self) -> Result<BTreeMap<Address, Outputs<Infrastructure>>, DeploymentError> {
         let Execution { completed, unfinished } = self.uninterrupted()?;
-        let errors = unfinished.into_iter().filter_map(|(address, unfinished)| match unfinished {
-            Unfinished::Pending(error) | Unfinished::Failed(error) => Some(error.at(address)),
-            Unfinished::Withheld(_) => None,
-        });
-        DeploymentError::all(errors).map(|()| completed)
+        DeploymentError::all(unfinished.into_iter().filter_map(|(address, unfinished)| Some(unfinished.try_as_failed()?.at(address)))).map(|()| completed)
     }
 }
 
@@ -181,14 +178,14 @@ impl<'run> Machines<'run> {
         self.declared.find(name?)
     }
 
-    fn availability(&self, machine: &Machine, state: &Snapshot) -> Availability { if self.admitted == Some(&machine.id) { Availability::Active } else { state.availability(machine) } }
+    fn availability(&self, machine: &Machine, state: &Snapshot) -> Availability { if self.admitted == Some(&machine.id) { Availability::Active } else { state.target(machine).availability } }
 
     fn require(&self, change: &Change<Infrastructure>) -> Result<(), DeploymentError> {
         let Some(machine) = self.of(change) else { return Ok(()) };
         let (state, (_, subject)) = (self.state.borrow(), change.address.on_machine());
         let is_fenced = |writer: &&Address| !guards_itself(writer) && !writer.on_machine().1.is_empty() && subject.starts_with(writer.on_machine().1);
-        let condition = state.condition(machine.id.name()).filter(|_| change.action != Action::Remove);
-        if let Some(writer) = condition.and_then(|condition| condition.fences.keys().find(is_fenced)) {
+        let mut fences = state.condition(machine.id.name()).fences.keys().filter(|_| change.action != Action::Remove);
+        if let Some(writer) = fences.find(is_fenced) {
             return Err(awaiting(change, format!("{writer} is fenced on {}, as it went on elsewhere", machine.id)));
         }
         let availability = self.availability(machine, &state);
@@ -220,20 +217,18 @@ impl<'run> Machines<'run> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn awaiting(change: &Change<Infrastructure>, reason: String) -> DeploymentError {
-    ChangeError { address: change.address.clone(), request: None, fault: Fault::Unfinished(Pending::Awaiting(reason)) }.into()
-}
+fn awaiting(change: &Change<Infrastructure>, reason: String) -> DeploymentError { change.refused(None, Fault::Unfinished(Pending::Awaiting(reason))).into() }
 
-impl From<Event<'_, Address, DeploymentError>> for Phase {
-    fn from(event: Event<'_, Address, DeploymentError>) -> Self {
+impl Phase {
+    fn of(run: &Run, address: &Address, event: Event<'_, Address, DeploymentError>) -> Self {
         match event {
             Event::Started { request, resumed } => Self::Started { request, resumed },
             Event::Waiting { needs, reason, retry_in } =>
                 Self::Waiting { needs: needs.into_iter().map(|(address, wait)| (address.clone().into(), wait)).collect(), reason: reason.map(str::to_owned), retry_in },
             Event::Submitted { object } => Self::Submitted { object: object.map(str::to_owned) },
             Event::Ended(Ok(())) => Self::Completed,
-            Event::Ended(Err(Unfinished::Pending(failure))) => Self::Pending { reason: Report::new(failure).to_string() },
-            Event::Ended(Err(Unfinished::Failed(failure))) => Self::Failed { failure: failure.into() },
+            Event::Ended(Err(Unfinished::Failed(failure))) if failure.awaited().is_some() => Self::Pending { reason: failure.reason_at(address).to_string() },
+            Event::Ended(Err(Unfinished::Failed(failure))) => Self::Failed { failure: Failure { message: failure.reason_at(address).to_string(), ..run.failure::<()>(failure, None) } },
             Event::Ended(Err(Unfinished::Withheld(needs))) => Self::Withheld { needs: needs.iter().map(|(address, wait)| (address.clone().into(), wait.clone())).collect() },
         }
     }

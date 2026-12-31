@@ -1,5 +1,4 @@
 use core::convert::identity;
-use core::iter;
 use core::sync::atomic::AtomicBool;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::ffi::OsStrExt;
@@ -27,23 +26,21 @@ use crate::source::worktree::Worktree;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub(super) struct Status {
-    pub(super) worktree: Worktree,
     pub(super) contents: BTreeMap<PathBuf, Content>,
     pub(super) files: BTreeMap<PathBuf, WorktreeFile>,
     pub(super) folders: BTreeSet<PathBuf>,
+    pub(super) repositories: BTreeSet<PathBuf>,
     pub(super) excludes: Stack,
-    pub(super) nested: BTreeMap<PathBuf, Result<Self, Refusal>>,
 }
 
 impl Status {
-    pub(super) fn read(worktree: Worktree) -> Result<Self, SourceError> {
-        let repository = worktree.repository.to_thread_local();
-        let Worktree { index, folder, prefix, .. } = &worktree;
+    pub(super) fn read(Worktree { repository, index, folder, prefix, .. }: &Worktree) -> Result<Self, SourceError> {
+        let repository = repository.to_thread_local();
         let pattern = |magic: &str, path: &Path| BString::from([b":(top,literal".as_slice(), magic.as_bytes(), b")", path.as_os_str().as_bytes()].concat());
         let within = (!prefix.as_os_str().is_empty()).then(|| pattern("", prefix));
         let interrupt = AtomicBool::new(false);
         let root = folder.ancestors().nth(prefix.components().count()).unwrap_or(folder);
-        let (mut files, mut folders, closed, repositories, excludes) = {
+        let (mut files, folders, closed, mut repositories, excludes) = {
             let mut walk = Walk { index, root, prefix, spellings: repository.filesystem_options()?.ignore_case.then(|| index.prepare_icase_backing()), .. };
             let excludes = repository.dirwalk(index, within.clone(), &interrupt, repository.dirwalk_options()?, &mut walk)?.excludes.detach();
             let Walk { files, folders, closed, repositories, .. } = walk;
@@ -68,22 +65,11 @@ impl Status {
         let (mut contents, edited): (BTreeMap<_, _>, Vec<_>) = changes.partition_map(identity);
         files.extend(edited);
 
-        let links = index.entries().iter().filter(|entry| entry.mode.is_submodule()).filter_map(|entry| path_from_bytes(entry.path(index)).strip_prefix(prefix).ok());
-        let links = repositories.iter().map(PathBuf::as_path).chain(links).filter(|path| !closed.iter().any(|closed| path.starts_with(closed)));
-        let nested = links.collect::<BTreeSet<_>>().into_iter().map(|path| (path.to_owned(), Self::nested(&worktree, path))).collect::<BTreeMap<_, _>>();
-        folders.extend(nested.iter().filter(|(_, status)| status.is_err()).map(|(path, _)| folder.join(path)));
+        let submodules = index.entries().iter().filter(|entry| entry.mode.is_submodule());
+        repositories.extend(submodules.filter_map(|entry| path_from_bytes(entry.path(index)).strip_prefix(prefix).map(Path::to_owned).ok()));
+        repositories.retain(|path| !closed.iter().any(|closed| path.starts_with(closed)));
         contents.extend(closed.into_iter().map(|path| (path, Content::Refused(Refusal::UnreadableFolder))));
-        Ok(Self { worktree, contents, files, folders, excludes, nested })
-    }
-
-    fn nested(outer: &Worktree, path: &Path) -> Result<Self, Refusal> {
-        let status = outer.nested(path).and_then(|worktree| worktree.map(Self::read).transpose());
-        status.map_err(Refusal::UnreadableFolder.logged(path))?.ok_or(Refusal::Uninitialized)
-    }
-
-    pub(super) fn databases(&self) -> Vec<PathBuf> {
-        let nested = self.nested.values().flatten().flat_map(Self::databases);
-        iter::once(self.worktree.repository.objects_dir().to_owned()).chain(nested).collect()
+        Ok(Self { contents, files, folders, repositories, excludes })
     }
 }
 

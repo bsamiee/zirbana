@@ -13,18 +13,18 @@ use crate::record::Waiting;
 
 // --- [CAUSES]
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, thiserror::Error)]
 pub enum Pending {
     #[error("the run stopped")]
     Stopped,
     #[error("its time limit passed")]
     Expired,
+    #[error("{0}")]
+    Awaiting(String),
     #[error("nothing shows its result yet")]
     Unobserved,
     #[error("it may still be under way{}", until.map_or_else(String::new, |until| format!(", as its supplier has until {until} to show it")))]
     Underway { until: Option<Timestamp> },
-    #[error("{0}")]
-    Awaiting(String),
 }
 
 #[derive(Debug, derive_more::Deref, derive_more::From, thiserror::Error)]
@@ -45,6 +45,8 @@ pub trait StepError<Address>: Error + From<ChangeError<Address>> {
     fn find_source<Cause: Error + 'static>(&self) -> Option<&Cause> { search_sources(self) }
 
     fn pending(&self) -> Option<&Pending> { self.find_source() }
+
+    fn awaited(&self) -> Option<&str> { if let Some(Pending::Awaiting(reason)) = self.pending() { Some(reason) } else { None } }
 
     fn is_unrecorded(&self) -> bool { self.find_source::<LedgerError>().is_some() }
 
@@ -116,6 +118,13 @@ impl<Address: Debug + Display + 'static, E: Error + 'static> StepError<Address> 
             Self::Change(change) => search_sources(change),
             Self::Effect(effect) => search_sources(effect),
             Self::Unrestored { failure, cleanup } => failure.find_source().or_else(|| cleanup.find_source()),
+        }
+    }
+
+    fn pending(&self) -> Option<&Pending> {
+        match self {
+            Self::Change(_) | Self::Effect(_) => self.find_source(),
+            Self::Unrestored { failure, cleanup } => failure.pending().max(cleanup.pending()),
         }
     }
 

@@ -1,33 +1,30 @@
-use core::net::IpAddr;
-use core::{iter, slice};
+use core::{iter, net::IpAddr};
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use futures::future::join;
-use ipnet::IpNet;
 use itertools::Itertools;
 use jsonc_parser::ParseOptions;
-use jsonc_parser::cst::{CstInputValue, CstNode, CstObject, CstObjectProp, CstRootNode};
+use jsonc_parser::cst::{CstInputValue, CstNode, CstObjectProp, CstRootNode};
+use reqwest::Method;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, ETAG, HeaderValue, IF_MATCH};
-use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::http::Response;
-use zirbana_accounts::{Identity, Owner, ProviderError, Scope, uncontended};
+use zirbana_accounts::{Mutations, Operation, Owner, ProviderError};
+use zirbana_reachability::rules;
 
 use super::{Device, PROVIDER, Tailnet};
-use crate::access::{Caller, Connection, ExternalPolicy, Protocol, Rules};
-use crate::control_plane::{Opening, exceed, listed, members};
-use crate::mesh::Policies;
+use crate::access::{ExternalPolicy, Ports, Protocol, Rules};
+use crate::control_plane::{Access, Difference, Policies, Rule};
+use crate::mesh::Revision;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const HUJSON: HeaderValue = HeaderValue::from_static("application/hujson");
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [POLICY_FILES]
 
 #[derive(Deserialize)]
 struct Sections {
@@ -60,6 +57,8 @@ impl Sections {
             Some(("autogroup", "internet" | "shared")) => false,
             Some(("autogroup", _)) => !is_tagged,
             Some(("host", name)) => self.hosts.get(name).is_some_and(|range| holds(range)),
+            Some(("ipset", _)) if let Some((id, _)) = own_set(selector) =>
+                id == device.node_id && self.ipsets.get(selector).is_some_and(|set| set.iter().cloned().collect::<BTreeSet<_>>() == texts(&device.addresses)),
             Some(("ipset", _)) => {
                 let operations = self.ipsets.get(selector).into_iter().flatten().rev().map(|operation| match operation.split_once(' ') {
                     Some((action, target)) => (action != "remove", target),
@@ -71,8 +70,23 @@ impl Sections {
         }
     }
 
-    fn selected<'member>(&self, selectors: &[impl AsRef<str>], members: &BTreeMap<&'member Identity, &Device>) -> Vec<&'member Identity> {
-        members.iter().filter(|(_, device)| selectors.iter().any(|selector| self.selects(selector.as_ref(), device))).map(|(member, _)| *member).collect()
+    fn rules(&self, devices: &[Device]) -> Vec<Rule> {
+        let acls = self.acls.iter().flat_map(|Acl { src, dst, proto }| {
+            let targets = dst.iter().filter_map(|target| target.rsplit_once(':'));
+            targets.map(move |(target, ports)| Grant { src: src.clone(), dst: vec![target.to_owned()], ip: vec![iter::chain(proto.as_deref(), [ports]).join(":")] })
+        });
+        let selected = |selectors: &Vec<String>| {
+            let selected = devices.iter().filter(|device| selectors.iter().any(|selector| self.selects(selector, device)));
+            selected.map(|device| device.node_id.clone()).collect::<BTreeSet<_>>()
+        };
+        let rules = acls.chain(self.grants.iter().cloned()).map(|grant| {
+            let opened = grant.ip.iter().map(|entry| entry.rsplit_once(':').unwrap_or(("*", entry)));
+            let protocols = opened.flat_map(|(name, ports)| Protocol::read(name, [ports]).unwrap_or_else(|| vec![Protocol::Any])).collect();
+            let [src, dst, ip] = [&grant.src, &grant.dst, &grant.ip].map(|parts| parts.join(", "));
+            let name = format!("{src} to {dst} on {ip}");
+            Rule { owner: grant.owner(), openings: vec![([&grant.src, &grant.dst].map(selected), protocols)], id: name.clone(), name }
+        });
+        rules.collect()
     }
 }
 
@@ -85,7 +99,7 @@ struct Acl {
     proto: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Grant {
     #[serde(default)]
     src: Vec<String>,
@@ -96,10 +110,10 @@ struct Grant {
 }
 
 impl Grant {
-    fn owner(&self) -> Option<Uuid> { self.src.iter().chain(&self.dst).map(|selector| owner(selector)).all_equal_value().ok().flatten() }
+    fn owner(&self) -> Option<Uuid> { self.src.iter().chain(&self.dst).map(|selector| Some(own_set(selector)?.1)).all_equal_value().ok().flatten() }
 }
 
-pub(super) struct PolicyFile {
+pub(crate) struct PolicyFile {
     version: Option<HeaderValue>,
     text: String,
     sections: Sections,
@@ -108,69 +122,23 @@ pub(super) struct PolicyFile {
 impl PolicyFile {
     pub(super) fn owned_tags(self) -> BTreeSet<String> { self.sections.tag_owners.into_keys().collect() }
 
-    fn wider(&self, connections: &BTreeSet<Connection>, members: &BTreeMap<&Identity, &Device>) -> BTreeSet<String> {
-        let Sections { acls, grants, .. } = &self.sections;
-        let acls = acls.iter().flat_map(|Acl { src, dst, proto }| {
-            let targets = dst.iter().filter_map(|target| target.rsplit_once(':'));
-            targets.map(move |(target, ports)| (src, target, openings(proto.as_deref(), ports), format!("{} to {target}:{ports}", src.iter().format(", "))))
-        });
-        let grants = grants.iter().filter(|grant| grant.owner().is_none()).flat_map(|Grant { src, dst, ip }| {
-            let opened = ip.iter().flat_map(|entry| entry.rsplit_once(':').map_or_else(|| openings(None, entry), |(protocol, ports)| openings(Some(protocol), ports))).collect::<Vec<_>>();
-            dst.iter().map(move |target| (src, target.as_str(), opened.clone(), format!("{} to {target} on {}", src.iter().format(", "), ip.iter().format(", "))))
-        });
-        let selected = |sources: &[String], target: &str| (self.sections.selected(sources, members), self.sections.selected(slice::from_ref(&target), members));
-        let wider = acls.chain(grants).filter(|(sources, target, opened, _)| {
-            let (sources, targets) = selected(sources, target);
-            exceed(connections, &sources, &targets, opened)
-        });
-        wider.map(|(.., rule)| rule).collect()
-    }
-}
-
-// --- [OWN_RULES]
-
-struct OwnRules {
-    owner: Uuid,
-    sets: BTreeMap<String, BTreeSet<String>>,
-    grants: BTreeMap<Grant, Connection>,
-}
-
-impl OwnRules {
-    fn new(owner: Uuid, connections: &BTreeSet<Connection>, members: &BTreeMap<&Identity, &Device>) -> Self {
-        let set = |member: &Identity| Owner::name(&format!("ipset:{}", member.id), owner);
-        let sets = members.iter().map(|(member, device)| (set(member), device.addresses.iter().map(IpAddr::to_string).collect()));
-        let grants = connections.iter().map(|connection| {
-            let Connection { from, to, .. } = connection;
-            (Grant { src: vec![set(from)], dst: vec![set(to)], ip: vec![connection.opening()] }, connection.clone())
-        });
-        Self { owner, sets: sets.collect(), grants: grants.collect() }
-    }
-
-    fn missing(&self, file: &PolicyFile) -> BTreeSet<Connection> {
-        let is_stated = |set: &String| file.sections.ipsets.get(set).map(|addresses| addresses.iter().cloned().collect::<BTreeSet<_>>()).as_ref() == self.sets.get(set);
-        let missing = self.grants.iter().filter(|(grant, _)| !(file.sections.grants.contains(grant) && grant.src.iter().chain(&grant.dst).all(is_stated)));
-        missing.map(|(_, connection)| connection.clone()).collect()
-    }
-
-    fn obsolete(&self, file: &PolicyFile) -> BTreeSet<String> {
-        let sets = file.sections.ipsets.keys().filter(|set| owner(set) == Some(self.owner) && !self.sets.contains_key(*set)).cloned();
-        let grants = file.sections.grants.iter().filter(|grant| grant.owner() == Some(self.owner) && !self.grants.contains_key(grant));
-        sets.chain(grants.map(|grant| format!("{} to {}", grant.src.iter().format(", "), grant.dst.iter().format(", ")))).collect()
-    }
-
-    fn applied(&self, text: &str) -> Result<String, ProviderError> {
-        let root = parse(text)?;
+    fn with(&self, holder: Uuid, sets: BTreeMap<String, BTreeSet<String>>, grants: Vec<Grant>) -> Result<String, ProviderError> {
+        let root = parse(&self.text)?;
         let file = root.object_value_or_set();
-        let sets = section(&file, "ipsets", jsonc_parser::json!({})).object_value_or_set();
-        sets.properties().into_iter().filter(|set| set.decoded_name().and_then(|name| owner(&name)) == Some(self.owner)).for_each(CstObjectProp::remove);
-        for (name, addresses) in &self.sets {
-            sets.append(name, Vec::from_iter(addresses).into());
+        let section = |name: &str, empty: CstInputValue| {
+            let stated = file.properties().into_iter().find(|property| property.decoded_name().is_some_and(|stated| stated.eq_ignore_ascii_case(name)));
+            stated.unwrap_or_else(|| file.append(name, empty))
+        };
+        let ipsets = section("ipsets", jsonc_parser::json!({})).object_value_or_set();
+        ipsets.properties().into_iter().filter(|set| set.decoded_name().and_then(|name| Some(own_set(&name)?.1)) == Some(holder)).for_each(CstObjectProp::remove);
+        for (name, addresses) in sets {
+            ipsets.append(&name, Vec::from_iter(addresses).into());
         }
-        let grants = section(&file, "grants", jsonc_parser::json!([])).array_value_or_set();
-        let granted = |element: &CstNode| Grant::deserialize(element.to_serde_value()?).ok()?.owner();
-        grants.elements().into_iter().filter(|element| granted(element) == Some(self.owner)).for_each(CstNode::remove);
-        for Grant { src, dst, ip } in self.grants.keys() {
-            grants.append(jsonc_parser::json!({ "src": src.clone(), "dst": dst.clone(), "ip": ip.clone() }));
+        let granted = section("grants", jsonc_parser::json!([])).array_value_or_set();
+        let holds = |element: &CstNode| Grant::deserialize(element.to_serde_value()?).ok()?.owner();
+        granted.elements().into_iter().filter(|element| holds(element) == Some(holder)).for_each(CstNode::remove);
+        for Grant { src, dst, ip } in grants {
+            granted.append(jsonc_parser::json!({ "src": src, "dst": dst, "ip": ip }));
         }
         Ok(root.to_string())
     }
@@ -182,29 +150,42 @@ impl OwnRules {
 
 #[async_trait]
 impl Policies for Tailnet {
-    async fn rules(&self, owner: Uuid, connections: &BTreeSet<Connection<Caller>>, is_applied: bool) -> Result<Rules, ProviderError> {
-        let revise = async || -> Result<Rules, ProviderError> {
-            let (devices, file) = join(self.devices(), self.policy()).await;
-            let (devices, file) = (devices?, file?);
-            let (connections, unlisted) = listed(connections, &devices, |device| &device.node_id, |device, address| device.addresses.contains(&address));
-            let members = members(&connections, |member| devices.iter().find(|device| device.node_id == member.id));
-            let own = OwnRules::new(owner, &connections, &members);
-            let (missing, obsolete) = (own.missing(&file), own.obsolete(&file));
-            let is_current = missing.is_empty() && obsolete.is_empty();
-            let rules = Rules { missing: &missing | &unlisted, obsolete, wider: file.wider(&connections, &members), external: self.external(&own).await? };
-            if rules.external.is_some() || is_current {
-                return Ok(rules);
-            }
-            let text = own.applied(&file.text)?;
-            self.validate(&text).await?;
-            if !is_applied {
-                return Ok(rules);
-            }
-            let version = file.version.ok_or_else(|| PROVIDER.refuse("the policy file", "Tailscale stated no version of it to compare a change with"))?;
-            self.api.send(self.api.request(Method::POST, ["tailnet", &self.name, "acl"])?.header(CONTENT_TYPE, HUJSON).header(IF_MATCH, version).body(text)).await?;
-            Ok(Rules { missing: unlisted, wider: rules.wider, ..Rules::default() })
-        };
-        uncontended(self.limits(), |error| error.status() == Some(StatusCode::PRECONDITION_FAILED), revise).await
+    type Document = PolicyFile;
+
+    async fn access(&self) -> Result<Access<PolicyFile>, ProviderError> {
+        let (devices, file) = join(self.devices(), self.policy()).await;
+        let (devices, file) = (devices?, file?);
+        let rules = file.sections.rules(&devices);
+        Ok(Access { peers: devices.into_iter().map(|device| (device.node_id, device.addresses)).collect(), rules, document: file })
+    }
+
+    async fn write(&self, Access { peers, document: file, .. }: &Access<PolicyFile>, Difference { owner: holder, declared, .. }: Difference<'_>, rules: Rules) -> Result<Revision<'_>, ProviderError> {
+        #[derive(Deserialize)]
+        struct Settings {
+            #[serde(rename = "aclsExternallyManagedOn")]
+            is_external: Option<bool>,
+            #[serde(rename = "aclsExternalLink")]
+            link: Option<String>,
+        }
+        let set = |peer: &str| Owner::name(&format!("ipset:{peer}"), holder);
+        let sets = declared.iter().flat_map(|way| [way.from, way.to]).filter_map(|peer| Some((set(peer), texts(peers.get(peer)?)))).collect::<BTreeMap<_, _>>();
+        let grants = declared.iter().map(|way| {
+            let (protocol, ports) = way.protocol.wire();
+            let ports = ports.filter(|ports| *ports != Ports::ALL).map_or_else(|| "*".to_owned(), |ports| ports.to_string());
+            Grant { src: vec![set(way.from)], dst: vec![set(way.to)], ip: vec![iter::chain(protocol, [ports.as_str()]).join(":")] }
+        });
+        let grants = grants.collect::<Vec<_>>();
+        let Settings { is_external, link } = self.api.get(["tailnet", &self.name, "settings"], &[]).await?;
+        if is_external == Some(true) {
+            let additions = format!("{:#}", json!({ "ipsets": sets, "grants": grants }));
+            let external = ExternalPolicy { link: link.filter(|link| !link.is_empty()), additions };
+            return Ok(Revision { rules: Rules { external: Some(external), ..rules }, write: None });
+        }
+        let text = file.with(holder, sets, grants)?;
+        self.validate(&text).await?;
+        let version = file.version.clone().ok_or_else(|| PROVIDER.refuse("the policy file", "Tailscale stated no version of it to compare a change with"))?;
+        let request = self.api.request(Method::POST, ["tailnet", &self.name, "acl"])?.header(CONTENT_TYPE, HUJSON).header(IF_MATCH, version).body(text);
+        Ok(Revision { rules, write: Some(Mutations::new().then([async move { self.api.send(request).await.map(|_| Operation::default()) }])) })
     }
 }
 
@@ -247,50 +228,24 @@ impl Tailnet {
         let failed = |message| ProviderError::sdk(PROVIDER, "accept the policy file with these rules")(iter::once(message).chain(data.into_iter().flat_map(|finding| finding.errors)).join(". "));
         failure.map_or(Ok(()), |message| Err(failed(message)))
     }
-
-    async fn external(&self, own: &OwnRules) -> Result<Option<ExternalPolicy>, ProviderError> {
-        #[derive(Deserialize)]
-        struct Settings {
-            #[serde(rename = "aclsExternallyManagedOn")]
-            is_external: Option<bool>,
-            #[serde(rename = "aclsExternalLink")]
-            link: Option<String>,
-        }
-        let Settings { is_external, link } = self.api.get(["tailnet", &self.name, "settings"], &[]).await?;
-        let additions = json!({ "ipsets": own.sets, "grants": own.grants.keys().collect::<Vec<_>>() });
-        Ok((is_external == Some(true)).then(|| ExternalPolicy { link: link.filter(|link| !link.is_empty()), additions: format!("{additions:#}") }))
-    }
 }
 
 // --- [SELECTORS]
 
-fn owner(selector: &str) -> Option<Uuid> { selector.strip_prefix("ipset:")?.rsplit_once('-')?.1.parse().ok() }
+fn own_set(selector: &str) -> Option<(&str, Uuid)> {
+    let (device, owner) = selector.strip_prefix("ipset:")?.rsplit_once('-')?;
+    Some((device, owner.parse().ok()?))
+}
+
+fn texts(addresses: &BTreeSet<IpAddr>) -> BTreeSet<String> { addresses.iter().map(IpAddr::to_string).collect() }
 
 fn contains(range: &str, address: IpAddr) -> bool {
     match range.split_once('-') {
         Some((first, last)) => first.parse().is_ok_and(|first: IpAddr| first <= address) && last.parse().is_ok_and(|last: IpAddr| address <= last),
-        None => range.parse::<IpNet>().map_or_else(|_| range.parse() == Ok(address), |network| network.contains(&address)),
+        None => rules::range(range).is_some_and(|network| network.contains(&address)),
     }
 }
 
-fn openings(protocol: Option<&str>, ports: &str) -> Vec<Opening> {
-    let protocol = match protocol {
-        Some("icmp" | "1" | "ipv6-icmp" | "58") => return Vec::new(),
-        Some("tcp" | "6") => Some(Protocol::Tcp),
-        Some("udp" | "17") => Some(Protocol::Udp),
-        None | Some(_) => None,
-    };
-    let ranges = ports.split(',').map(|ports| ports.split_once('-').unwrap_or((ports, ports)));
-    ranges.map(|(first, last)| Opening { protocol, ports: first.parse().unwrap_or(0)..=last.parse().unwrap_or(u16::MAX) }).collect()
-}
-
-// --- [EDITING]
-
 fn parse(text: &str) -> Result<CstRootNode, ProviderError> {
     CstRootNode::parse(text, &ParseOptions::default()).map_err(|error| ProviderError::sdk(PROVIDER, "read the policy file")(error.to_string()))
-}
-
-fn section(file: &CstObject, name: &str, empty: CstInputValue) -> CstObjectProp {
-    let stated = file.properties().into_iter().find(|property| property.decoded_name().is_some_and(|stated| stated.eq_ignore_ascii_case(name)));
-    stated.unwrap_or_else(|| file.append(name, empty))
 }

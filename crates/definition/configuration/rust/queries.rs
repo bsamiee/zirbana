@@ -10,7 +10,8 @@ use zirbana_postgres::statements::{BuiltIn, Digits, Type};
 
 use super::file;
 use crate::access::Access;
-use crate::queries::{Column, Database, Driver, Enumeration, Function, Items, Parameter, Query, QueryError, Scalar, Value, resolve};
+use crate::errors::RenderError;
+use crate::queries::{Database, Driver, Enumeration, Form, Function, Items, Place, Query, Scalar, Value, resolve};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -25,8 +26,7 @@ struct Sqlx<'app> {
 }
 
 impl Driver for Sqlx<'_> {
-    type Text = String;
-    type Reading = &'static str;
+    type Codec = Codec;
 
     fn name(&self, file: &str) -> String { pascal(file) }
 
@@ -35,49 +35,24 @@ impl Driver for Sqlx<'_> {
         functions.iter().map(|name| format!("{name}Row")).chain(words).collect()
     }
 
-    fn parameter(&self, number: usize, value: Value<'_>) -> Result<Parameter<String>, Vec<&'static str>> {
-        let codec = self.codec(&value.scalar).or_else(|features| match value.scalar {
-            Scalar::BuiltIn(BuiltIn::Numeric(_)) => self.enabled(NUMERIC).map(Codec::from),
-            Scalar::BuiltIn(_) | Scalar::Enumeration(_) | Scalar::Range { .. } | Scalar::Extension(_) | Scalar::Unmapped => Err(features),
-        });
-        let (Codec { owned, borrowed, send }, name) = (codec?, format!("p{number}"));
-        let convert = send.map(|send| match value.items {
-            None => send.to_owned(),
-            Some(Items { is_nullable: true, .. }) => format!("|items: &'q [Option<{owned}>]| items.iter().map(|item| item.as_deref().map({send})).collect::<Vec<_>>()"),
-            Some(Items { is_nullable: false, .. }) => format!("|items: &'q [{owned}]| items.iter().map(|item| {send}(item)).collect::<Vec<_>>()"),
-        });
-        let argument = match convert {
-            None => name.clone(),
-            Some(convert) if value.is_nullable => format!("{name}.map({convert})"),
-            Some(convert) => format!("({convert})({name})"),
-        };
-        let annotation = annotation(&value, if value.items.is_some() { owned } else { borrowed }, |item| format!("&'q [{item}]"));
-        Ok(Parameter { annotation: format!("{name}: {annotation}"), argument: format!(".bind({argument})") })
-    }
-
-    fn column(&self, _: usize, value: Value<'_>) -> Result<Column<String, &'static str>, Vec<&'static str>> {
-        let Codec { owned, .. } = self.codec(&value.scalar)?;
-        let is_registered = matches!(value.scalar, Scalar::BuiltIn(_) | Scalar::Enumeration(_) | Scalar::Range { .. }) && value.items.is_none_or(|items| !items.is_domain);
-        Ok(Column { annotation: annotation(&value, owned, |item| format!("Vec<{item}>")), reading: if is_registered { "try_get" } else { "try_get_unchecked" } })
-    }
-}
-
-impl Sqlx<'_> {
-    fn codec(&self, scalar: &Scalar<'_>) -> Result<Codec, Vec<&'static str>> {
-        match scalar {
-            Scalar::BuiltIn(built_in) => self.enabled(candidates(*built_in)).map(Codec::from),
-            Scalar::Enumeration(Enumeration { name, .. }) => Ok(Codec { owned: name.clone(), borrowed: name.clone(), send: None }),
-            Scalar::Range { subtype, .. } => {
+    fn codec(&self, place: &Place, scalar: &Scalar<'_>) -> Result<Codec, Vec<&'static str>> {
+        match (scalar, place) {
+            (Scalar::BuiltIn(numeric @ BuiltIn::Numeric(_)), Place::Parameter(_)) => self.enabled(candidates(*numeric)).or_else(|_| self.enabled(NUMERIC)).map(Codec::from),
+            (Scalar::BuiltIn(built_in), _) => self.enabled(candidates(*built_in)).map(Codec::from),
+            (Scalar::Enumeration(Enumeration { name, .. }), _) => Ok(Codec { owned: name.clone(), borrowed: name.clone(), send: None }),
+            (Scalar::Range { subtype, .. }, _) => {
                 let subtype = self.enabled(candidates(*subtype).iter().filter(|(feature, _)| feature.starts_with("sqlx/")))?;
                 let owned = format!("sqlx::postgres::types::PgRange<{}>", Codec::from(subtype).owned);
                 let borrowed = format!("&'q {owned}");
                 Ok(Codec { owned, borrowed, send: None })
             }
-            Scalar::Extension(QualifiedName { name, .. }) => extension(name).map(Codec::from).ok_or_else(Vec::new),
-            Scalar::Unmapped => Err(Vec::new()),
+            (Scalar::Extension(QualifiedName { name, .. }), _) => extension(name).map(Codec::from).ok_or_else(Vec::new),
+            (Scalar::Unmapped, _) => Err(Vec::new()),
         }
     }
+}
 
+impl Sqlx<'_> {
     fn enabled(&self, candidates: impl IntoIterator<Item = &'static (&'static str, Native)>) -> Result<Native, Vec<&'static str>> {
         let candidates = candidates.into_iter().collect_vec();
         let native = candidates.iter().find(|(feature, _)| self.features.contains(*feature)).map(|(_, native)| *native);
@@ -113,14 +88,14 @@ impl From<Native> for Codec {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn render(access: &Access<'_>) -> Result<String, NEVec<QueryError>> {
-    let resolved = resolve(&Sqlx { features: access.features }, access.queries);
+pub(super) fn render(access: &Access<'_>, queries: &[Query<'_>]) -> Result<String, NEVec<RenderError>> {
+    let resolved = resolve(&Sqlx { features: access.features }, queries).ok();
     if !access.features.contains(DRIVER) {
-        let repeated = resolved.err().into_iter().flatten().filter(|refusal| !matches!(refusal, QueryError::UnsupportedType { .. }));
-        return Err(NEVec::from((QueryError::MissingDriver, repeated.collect())));
+        let repeated = resolved.err().into_iter().flatten().filter(|refusal| !matches!(refusal, RenderError::UnsupportedType { .. }));
+        return Err(NEVec::from((RenderError::MissingDriver, repeated.collect())));
     }
     let databases = resolved?;
-    Ok(file(access, "Queries", &format!("{}\n{}", include_str!("queries/runtime.rs"), databases.iter().map(database).join("\n"))))
+    Ok(file(access, "Queries", &format!("{}\n{}", include_str!("queries/runtime.rs"), databases.iter().map(database).format("\n"))))
 }
 
 fn database(Database { resource, enumerations, functions }: &Database<'_, Sqlx<'_>>) -> String {
@@ -133,44 +108,63 @@ fn database(Database { resource, enumerations, functions }: &Database<'_, Sqlx<'
         let variants = iter::zip(unique_names(["Self"], labels.iter().map(|label| pascal(label))), *labels).map(|(variant, label)| format!("{variant} = {label:?}, "));
         format!("    enumeration!({name} = {:?} {{ {}}});\n", quoted_name(type_name), variants.format(""))
     });
-    format!("/// Named SQL queries of `{resource}`.\npub mod {} {{\n{}}}\n", identifier(resource), citext.into_iter().chain(enumerations).chain(functions.iter().map(function)).join("\n"))
+    format!("/// Named SQL queries of `{resource}`.\npub mod {} {{\n{}}}\n", identifier(resource), citext.into_iter().chain(enumerations).chain(functions.iter().map(function)).format("\n"))
 }
 
 fn function(Function { query, name, parameters, columns }: &Function<'_, Sqlx<'_>>) -> String {
-    let Query { description, .. } = query;
-    let (file, row) = (&description.name, &format!("{name}Row"));
-    let members = unique_names([], description.columns.iter().map(|column| identifier(&column.name)));
-    let (declaration, output, call) = if columns.is_empty() {
+    let (file, row) = (&query.description.name, &format!("{name}Row"));
+    let members = unique_names([], query.description.columns.iter().map(|column| identifier(&column.name)));
+    let columns = iter::zip(members, columns).enumerate().map(|(index, (member, Value { scalar, form, codec }))| {
+        let is_registered = matches!(scalar, Scalar::BuiltIn(_) | Scalar::Enumeration(_) | Scalar::Range { .. }) && form.items.is_none_or(|items| !items.is_domain);
+        let reading = if is_registered { "try_get" } else { "try_get_unchecked" };
+        let field = format!("        pub {member}: {},\n", annotation(*form, &codec.owned, |item| format!("Vec<{item}>")));
+        (field, format!("{member}: sqlx::Row::{reading}(row, {index}_usize)?"))
+    });
+    let (fields, reads): (Vec<_>, Vec<_>) = columns.unzip();
+    let (declaration, output, call) = if fields.is_empty() {
         (String::new(), "Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>".to_owned(), "query::<sqlx::Postgres>".to_owned())
     } else {
-        (row_type(file, row, &members, columns), format!("QueryAs<'q, sqlx::Postgres, {row}, sqlx::postgres::PgArguments>"), format!("query_as::<sqlx::Postgres, {row}>"))
+        let declaration = format!(
+            "    /// Row of `{file}.sql`.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct {row} {{
+{}    }}
+
+    impl sqlx::FromRow<'_, sqlx::postgres::PgRow> for {row} {{
+        fn from_row(row: &sqlx::postgres::PgRow) -> Result<Self, sqlx::Error> {{ Ok(Self {{ {} }}) }}
+    }}
+
+",
+            fields.iter().format(""),
+            reads.iter().format(", ")
+        );
+        (declaration, format!("QueryAs<'q, sqlx::Postgres, {row}, sqlx::postgres::PgArguments>"), format!("query_as::<sqlx::Postgres, {row}>"))
     };
+    let (parameters, arguments): (Vec<_>, Vec<_>) = iter::zip(1.., parameters).map(|(number, value)| parameter(&format!("p{number}"), value)).unzip();
     format!(
         "{declaration}    /// SQL of `{file}.sql`, for any executor of `sqlx`.
     pub fn {}<'q>({}) -> sqlx::query::{output} {{ sqlx::{call}({:?}){} }}
 ",
         identifier(file),
-        parameters.iter().map(|parameter| &parameter.annotation).join(", "),
-        description.sql,
-        parameters.iter().map(|parameter| &parameter.argument).join("")
+        parameters.iter().format(", "),
+        query.description.sql,
+        arguments.iter().format("")
     )
 }
 
-fn row_type(file: &str, row: &str, members: &[String], columns: &[Column<String, &'static str>]) -> String {
-    let fields = iter::zip(members, columns).map(|(member, column)| format!("        pub {member}: {},\n", column.annotation)).join("");
-    let reads = iter::zip(members, columns).enumerate().map(|(index, (member, column))| format!("{member}: sqlx::Row::{}(row, {index}_usize)?", column.reading)).join(", ");
-    format!(
-        "    /// Row of `{file}.sql`.
-    #[derive(Debug, Clone, PartialEq)]
-    pub struct {row} {{
-{fields}    }}
-
-    impl sqlx::FromRow<'_, sqlx::postgres::PgRow> for {row} {{
-        fn from_row(row: &sqlx::postgres::PgRow) -> Result<Self, sqlx::Error> {{ Ok(Self {{ {reads} }}) }}
-    }}
-
-"
-    )
+fn parameter(name: &str, Value { form, codec: Codec { owned, borrowed, send }, .. }: &Value<'_, Codec>) -> (String, String) {
+    let convert = send.map(|send| match form.items {
+        None => send.to_owned(),
+        Some(Items { is_nullable: true, .. }) => format!("|items: &'q [Option<{owned}>]| items.iter().map(|item| item.as_deref().map({send})).collect::<Vec<_>>()"),
+        Some(Items { is_nullable: false, .. }) => format!("|items: &'q [{owned}]| items.iter().map(|item| {send}(item)).collect::<Vec<_>>()"),
+    });
+    let argument = match convert {
+        None => name.to_owned(),
+        Some(convert) if form.is_nullable => format!("{name}.map({convert})"),
+        Some(convert) => format!("({convert})({name})"),
+    };
+    let accepted = annotation(*form, if form.items.is_some() { owned } else { borrowed }, |item| format!("&'q [{item}]"));
+    (format!("{name}: {accepted}"), format!(".bind({argument})"))
 }
 
 const fn candidates(built_in: BuiltIn) -> &'static [(&'static str, Native)] {
@@ -236,4 +230,4 @@ fn extension(name: &str) -> Option<Native> {
 
 fn quoted_name(QualifiedName { schema, name }: &QualifiedName) -> String { [schema, name].map(|part| format!("\"{}\"", part.replace('"', "\"\""))).join(".") }
 
-fn annotation(value: &Value<'_>, scalar: String, list: impl Fn(String) -> String) -> String { value.annotation(scalar, |item| format!("Option<{item}>"), list) }
+fn annotation(form: Form, scalar: &str, list: impl Fn(String) -> String) -> String { form.annotation(scalar.to_owned(), |item| format!("Option<{item}>"), list) }

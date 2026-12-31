@@ -2,15 +2,13 @@ use core::fmt::{self, Display, Formatter};
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use itertools::Itertools;
+use itertools::{Itertools, chain};
 use nonempty_collections::NEVec;
-use petgraph::algo::{tarjan_scc, toposort};
-use petgraph::graphmap::DiGraphMap;
 use serde::{Deserialize, Serialize};
 
 use self::comparison::Comparison;
 use self::names::with_declared_names;
-use super::catalog::{Catalog, Compatibility, Id, Interface, Kind, Object, Obstacle, Work};
+use super::catalog::{Catalog, Column, Compatibility, Detail, Id, Interface, Kind, Object, Obstacle, Origin, Sequence, Work, lineage};
 use crate::hazards::Hazard;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -18,7 +16,7 @@ use crate::hazards::Hazard;
 mod comparison;
 mod exposures;
 pub(super) mod names;
-mod objects;
+mod retention;
 mod steps;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -119,14 +117,9 @@ pub enum Disposition {
 }
 
 impl Disposition {
-    pub(super) const fn hazard(&self) -> Option<&Hazard> { if let Self::Deferred { hazard, .. } = self { hazard.as_ref() } else { None } }
+    const fn is_kept(&self) -> bool { !matches!(self, Self::Relaxed | Self::Dropped) }
 
-    const fn stays(&self) -> bool {
-        match self {
-            Self::Excluded | Self::Compatibility | Self::Deferred { .. } => true,
-            Self::Relaxed | Self::Dropped => false,
-        }
-    }
+    pub(super) const fn hazard(&self) -> Option<&Hazard> { if let Self::Deferred { hazard, .. } = self { hazard.as_ref() } else { None } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -147,7 +140,61 @@ pub enum Conflict {
 
 type Objects = BTreeMap<Id, Object>;
 
+// --- [LIVE_SCHEMA]
+
+struct Live<'schema> {
+    objects: &'schema Objects,
+    dependents: HashMap<&'schema Id, Vec<&'schema Id>>,
+    copies: HashMap<&'schema Id, Vec<&'schema Id>>,
+}
+
+impl<'schema> Live<'schema> {
+    fn new(objects: &'schema Objects) -> Self {
+        let copied = objects.iter().flat_map(|(id, held)| held.givers().map(move |giver| (giver, id)));
+        Self { objects, dependents: dependents(objects.iter()), copies: copied.into_group_map() }
+    }
+
+    fn dependents(&self, id: &Id) -> impl Iterator<Item = &'schema Id> { self.dependents.get(id).into_iter().flatten().copied() }
+
+    fn loss(&self, id: &Id, desired: Option<&Object>, is_leaving: impl Fn(&Id) -> bool) -> Option<Hazard> {
+        let held = self.objects.get(id)?;
+        let is_computed = |object: &Object| object.column().is_some_and(Column::is_computed);
+        let owner = if let Detail::Sequence(Sequence { owner, .. }) = &held.detail { owner.as_ref() } else { None };
+        let is_within = || chain!(&held.parent, owner).any(|holder| lineage(|id| self.objects.get(id), holder).any(&is_leaving));
+        let loss = held.loss.filter(|_| !(is_within() || is_computed(held) && desired.is_some_and(is_computed)));
+        loss.map(|kind| Hazard { kind, path: id.path.clone() })
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [OBJECTS]
+
+impl Kind {
+    const fn follows_columns(self) -> bool {
+        matches!(self, Self::Identity | Self::Constraint | Self::Index | Self::Statistics | Self::SequenceOwner | Self::Property | Self::Comment | Self::SecurityLabel)
+    }
+}
+
+impl Object {
+    fn inherited(&self) -> impl Iterator<Item = (&Id, &Id)> {
+        let sources = if let Origin::Inherited(sources) = &self.origin { Some(sources) } else { None };
+        sources.into_iter().flatten()
+    }
+
+    fn givers(&self) -> impl Iterator<Item = &Id> {
+        let table = self.parent.as_ref().filter(|_| matches!(self.origin, Origin::Inherited(_)));
+        self.inherited().map(|(_, source)| source).chain(table)
+    }
+
+    fn is_declared(&self, is_link: impl Fn(&Id) -> bool) -> bool {
+        match &self.origin {
+            Origin::Declared => true,
+            Origin::Inherited(sources) => !sources.is_empty() && !sources.keys().any(is_link),
+            Origin::Managed => false,
+        }
+    }
+}
 
 // --- [DIFFERENCE]
 
@@ -155,9 +202,17 @@ impl Catalog {
     pub fn changes(&self, declared: &Self, retention: &Retention<'_>) -> Result<Changes, Conflict> {
         NEVec::try_from_vec(declared.reserved.clone()).map_or(Ok(()), |schemas| Err(Conflict::Reserved(schemas)))?;
         NEVec::try_from_vec(declared.unsupported.clone()).map_or(Ok(()), |objects| Err(Conflict::Unsupported(objects)))?;
-        let (live, renames) = with_declared_names(&self.objects, &declared.objects);
-        let compared = Comparison::new(&live, &declared.objects, &renames, retention)?;
-        let compatibility = compared.compatibility(retention)?;
+        let live = with_declared_names(&self.objects, &declared.objects);
+        let live = Live::new(&live);
+        let dispositions = live.dispositions(&declared.objects, retention)?;
+        let kept = dispositions.iter().filter(|(_, disposition)| disposition.is_kept()).filter_map(|(&id, _)| live.objects.get_key_value(id));
+        let desired = declared.objects.iter().chain(kept).collect::<BTreeMap<_, _>>();
+        let left = Interface::new(desired.iter().map(|(&id, &object)| (id, object)));
+        if let Compatibility::Incompatible(obstacles) = declared.interface().compatibility(&left, retention.renamed) {
+            return Err(Conflict::Obstructed(obstacles));
+        }
+        let compatibility = retention.versions.iter().map(|(version, interface)| (version.clone(), interface.compatibility(&left, retention.renamed))).collect();
+        let compared = Comparison::new(&live, &desired, dispositions)?;
         Ok(Changes {
             steps: compared.steps()?,
             hazards: compared.hazards(),
@@ -168,7 +223,7 @@ impl Catalog {
     }
 
     pub(crate) fn prerequisites<'schema>(&'schema self, roots: impl IntoIterator<Item = &'schema Id>, is_present: impl Fn(&Id) -> bool) -> Result<Vec<String>, Conflict> {
-        let parts = parts(&self.objects);
+        let parts = self.objects.iter().filter_map(|(id, object)| Some((object.parent.as_ref()?, id))).into_group_map();
         let own = |id: &'schema Id| parts.get(id).into_iter().flatten().copied();
         let roots = roots.into_iter().collect::<BTreeSet<_>>();
         let is_absent = |id: &&'schema Id| self.objects.contains_key(*id) && !roots.contains(*id) && !is_present(id);
@@ -178,49 +233,24 @@ impl Catalog {
         };
         let starts = roots.iter().copied().flat_map(|id| iter::once(id).chain(own(id).filter(|part| part.kind == Kind::Default)));
         let starts = starts.filter_map(|id| self.objects.get(id)).flat_map(|object| &object.needs).filter(is_absent);
-        let needed = reach(starts, next);
-        let objects = &self.objects;
-        let created = ordered(|id| &objects[id], const { &BTreeMap::new() }, &needed, |id| !objects[id].is_inline)?;
-        Ok(created.into_iter().map(|id| objects[id].create.clone()).collect())
+        let needed = reach(starts, next).into_iter().filter_map(|id| Some((id.clone(), self.objects.get(id)?.clone())));
+        Self { objects: needed.collect(), ..Self::default() }.creation()
     }
+
+    pub(crate) fn creation(&self) -> Result<Vec<String>, Conflict> { Ok(Self::default().changes(self, &Retention { .. })?.statements().cloned().collect()) }
 }
 
-fn parts(objects: &Objects) -> HashMap<&Id, Vec<&Id>> { objects.iter().filter_map(|(id, object)| Some((object.parent.as_ref()?, id))).into_group_map() }
+fn dependents<'schema>(objects: impl Iterator<Item = (&'schema Id, &'schema Object)>) -> HashMap<&'schema Id, Vec<&'schema Id>> {
+    objects.flat_map(|(id, object)| object.requirements().map(move |need| (need, id))).into_group_map()
+}
 
-// --- [GRAPH]
-
-fn reach<'schema, Next: IntoIterator<Item = &'schema Id>>(starts: impl IntoIterator<Item = &'schema Id>, next: impl Fn(&'schema Id) -> Next) -> BTreeSet<&'schema Id> {
+pub(super) fn reach<Node: Copy + Ord, Next: IntoIterator<Item = Node>>(starts: impl IntoIterator<Item = Node>, next: impl Fn(Node) -> Next) -> BTreeSet<Node> {
     let mut reached = BTreeSet::new();
     let mut pending = starts.into_iter().collect::<Vec<_>>();
-    while let Some(id) = pending.pop() {
-        if reached.insert(id) {
-            pending.extend(next(id));
+    while let Some(node) = pending.pop() {
+        if reached.insert(node) {
+            pending.extend(next(node));
         }
     }
     reached
-}
-
-fn ordered<'schema>(
-    objects: impl Fn(&'schema Id) -> &'schema Object,
-    recomputed: &BTreeMap<&'schema Id, BTreeSet<&'schema Id>>,
-    selected: &BTreeSet<&'schema Id>,
-    is_stated: impl Fn(&Id) -> bool,
-) -> Result<Vec<&'schema Id>, Conflict> {
-    let stating = |id: &'schema Id| {
-        let lineage = iter::successors(Some(id), |held| selected.contains(*held).then(|| objects(held).parent.as_ref()).flatten());
-        lineage.into_iter().find(|held| selected.contains(*held) && is_stated(held)).unwrap_or(id)
-    };
-    let mut graph = DiGraphMap::<_, ()>::new();
-    for id in selected.iter().copied().sorted_by_key(|id| (objects(id).ordinal, *id)).rev() {
-        graph.add_node(stating(id));
-    }
-    for &id in selected {
-        let needs = objects(id).requirements().chain(recomputed.get(id).into_iter().flatten().copied());
-        let needs = needs.filter(|need| selected.contains(*need)).map(|need| (stating(need), stating(id)));
-        graph.extend(needs.filter(|(need, statement)| need != statement));
-    }
-    toposort(&graph, None).or_else(|_| {
-        let cycles = tarjan_scc(&graph).into_iter().filter(|members| members.len() > 1).flatten().cloned().sorted_unstable().collect();
-        NEVec::try_from_vec(cycles).map_or_else(|| Ok(Vec::new()), |cycles| Err(Conflict::Cycle(cycles)))
-    })
 }

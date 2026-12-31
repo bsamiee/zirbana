@@ -36,7 +36,7 @@ Provide each target with the entry its host or language loads. Keep implementati
 
 ## [04]-[MODULES]
 
-Keep a concept whole. Group a record with its cases, constructors, trait implementations and private dependencies, and with the operations that act on it, also when another module is their only caller.
+Keep a concept whole. Group a record with its cases, constructors, trait implementations, private dependencies and the questions other modules ask about it. Put an operation over it into the module of the operation, where the language allows that. Rust [says how](../architecture/Rust.md#03-modules).
 
 - Put a private step beside its caller. Give a distinct algorithm, codec or resource lifetime its own module when it has an independent contract
 - Keep a shared type with the concept it describes. Give it a module when callers use its operations independently

@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use itertools::{Itertools, chain};
 use serde::{Deserialize, Deserializer, Serialize};
 use strum::VariantArray;
+use zirbana::app::App;
 use zirbana::quantities::{Days, Duration, Size};
 use zirbana::reference::{Address, Id, Kind, Origin};
-use zirbana::resource::postgres::{Extension, Limits, Structure};
+use zirbana::resource::postgres::{Extension, Limits, Postgres, Structure};
 use zirbana::resource::{Identity, bucket::WebOrigin};
 use zirbana::values::SettingValue;
 use zirbana_postgres::installation::{Installation, InvalidSettings};
@@ -35,6 +36,10 @@ impl Share {
 
     pub fn object(&self) -> &str { self.origin.id().unwrap_or(&self.native_name) }
 
+    pub fn structure(&self) -> Option<&Structure> { self.kind.try_as_database_ref()?.structure.as_ref() }
+
+    pub fn policy(&self) -> Option<&BucketPolicy> { self.kind.try_as_bucket_ref().filter(|_| !self.is_read()) }
+
     pub const fn is_read(&self) -> bool { matches!(self.origin, Origin::Existing(_)) }
 
     pub fn logins(&self) -> impl Iterator<Item = (&Address, Cow<'_, str>)> {
@@ -43,26 +48,15 @@ impl Share {
         own.chain(self.kind.senders().map(|(owner, sender)| (owner, Cow::Borrowed(sender.role.as_str()))))
     }
 
-    pub(super) fn database(&self) -> Option<(&str, &BTreeSet<Extension>)> {
-        match &self.kind {
-            ShareKind::Database { extensions, .. } => Some((self.object(), extensions)),
-            ShareKind::Bucket(_) | ShareKind::Prefix | ShareKind::Identity(_) => None,
-        }
-    }
+    pub(super) fn database(&self) -> Option<(&str, &BTreeSet<Extension>)> { Some((self.object(), &self.kind.try_as_database_ref()?.extensions)) }
 
     pub(crate) fn installation(&self) -> Result<Installation, InvalidSettings> { installation(self.database()) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, schemars::JsonSchema, zirbana::Rewrite)]
-#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, strum::EnumTryAs, schemars::JsonSchema, zirbana::Rewrite)]
+#[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ShareKind {
-    Database {
-        extensions: BTreeSet<Extension>,
-        settings: BTreeMap<String, SettingValue> = BTreeMap::new(),
-        structure: Option<Structure>,
-        limits: Limits = Limits { .. },
-        messages: BTreeSet<MessageBinding> = BTreeSet::new(),
-    },
+    Database(DatabaseShare),
     Bucket(BucketPolicy),
     #[serde(deserialize_with = "no_settings")]
     Prefix,
@@ -70,7 +64,7 @@ pub enum ShareKind {
 }
 
 impl ShareKind {
-    pub fn messages(&self) -> impl Iterator<Item = &MessageBinding> { if let Self::Database { messages, .. } = self { Some(messages) } else { None }.into_iter().flatten() }
+    pub fn messages(&self) -> impl Iterator<Item = &MessageBinding> { self.try_as_database_ref().into_iter().flat_map(|database| &database.messages) }
 
     pub fn senders(&self) -> impl Iterator<Item = (&Address, &DirectSender)> { self.messages().flat_map(|message| message.delivery.senders()) }
 }
@@ -78,13 +72,14 @@ impl ShareKind {
 impl fmt::Display for ShareKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Database { extensions, settings, structure, limits: Limits { reserved_connections, temp_files, unused_space }, messages } => {
+            Self::Database(DatabaseShare { extensions, settings, structure, max_staleness, limits: Limits { reserved_connections, temp_files, unused_space }, messages }) => {
                 let releases = extensions.iter().map(|extension| iter::chain([extension.name()], extension.version()).format(" "));
                 let extended = (!extensions.is_empty()).then(|| format!("extensions {}", releases.format(", ")));
                 let configured = settings.iter().map(|(name, value)| format!("PostgreSQL {name} = {value}"));
                 let temporary = temp_files.map(|part| format!("temporary files up to {part} of the free disk"));
                 let unused = (*unused_space != Limits::default().unused_space).then(|| format!("tables rewritten above {unused_space} of unused space"));
-                let limited = chain!([format!("direct connections reserved {reserved_connections}")], temporary, unused).join(", ");
+                let stale = max_staleness.map(|age| format!("reads up to {age} old from a standby"));
+                let limited = chain!([format!("direct connections reserved {reserved_connections}")], temporary, unused, stale).join(", ");
                 let structured = structure.iter().map(|structure| {
                     let permitted = structure.approved().into_iter().map(|hazard| format!("permits {hazard}"));
                     let renamed = structure.renames.pairs().filter_map(|(former, renamed)| Some(format!("{former} becomes {}", renamed.path(former)?)));
@@ -102,6 +97,24 @@ impl fmt::Display for ShareKind {
             }
             Self::Prefix | Self::Identity(_) => Ok(()),
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, schemars::JsonSchema, zirbana::Rewrite)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DatabaseShare {
+    pub extensions: BTreeSet<Extension> = BTreeSet::new(),
+    pub settings: BTreeMap<String, SettingValue> = BTreeMap::new(),
+    pub structure: Option<Structure> = None,
+    pub max_staleness: Option<Duration> = None,
+    pub limits: Limits = Limits { .. },
+    pub messages: BTreeSet<MessageBinding> = BTreeSet::new(),
+}
+
+impl DatabaseShare {
+    pub fn ordered(app: &App, postgres: &Postgres) -> Self {
+        let Postgres { extensions, settings, structure: _, queries: _, limits, max_staleness, copies: _, options: _ } = postgres.clone();
+        Self { extensions, settings, structure: app.structure(postgres), max_staleness, limits, messages: BTreeSet::new() }
     }
 }
 

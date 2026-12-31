@@ -6,12 +6,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 #[cfg(feature = "suppliers")]
-use zirbana_accounts::reconciliation::Order;
+use zirbana_accounts::Order;
 
 use crate::errors::{ChangeError, Fault};
-use crate::graph::{Action, Change, Hold, Reason};
+use crate::graph::{Action, Change, Conflict, Hold, Reason};
 use crate::outputs::Outputs;
-use crate::procedure::Withdrawal;
+use crate::procedure::{Awaited, Withdrawal};
 use crate::resources::{Resource, Resources};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -27,24 +27,7 @@ impl Order {
     const fn is_open(&self) -> bool { match *self {} }
 }
 
-// --- [REQUESTS]
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields, bound = "")]
-#[schemars(rename = "Outcome", bound = "R: JsonSchema, R::Outputs: JsonSchema")]
-pub struct Outcome<R: Resources> {
-    #[schemars(with = "String")]
-    pub at: Timestamp,
-    pub result: Result<Outputs<R>, String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum Awaited {
-    Time,
-    NextRun,
-    Action,
-}
+// --- [STATES]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +41,48 @@ pub struct Waiting {
 impl Waiting {
     pub const fn requires_action(&self) -> bool { matches!(self.awaited, Awaited::Action) }
 }
+
+#[expect(unevaluated_default_field_value, reason = "the defaults are the same for all resources")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, bound = "")]
+#[schemars(rename = "OpenRequest", bound = "R: JsonSchema")]
+pub struct Open<R: Resources> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub secrets: Option<R::Secrets> = None,
+    pub waiting: Option<Waiting> = None,
+    pub has_ordered: bool = false,
+    pub withdrawal: Option<Withdrawal> = None,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, strum::EnumTryAs, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, bound = "")]
+#[schemars(rename = "RequestState", bound = "R: JsonSchema, R::Outputs: JsonSchema")]
+pub enum State<R: Resources> {
+    Open(Open<R>),
+    Completed {
+        #[schemars(with = "String")]
+        at: Timestamp,
+        outputs: Outputs<R>,
+    },
+    Rejected {
+        #[schemars(with = "String")]
+        at: Timestamp,
+        reason: String,
+    },
+}
+
+impl<R: Resources> State<R> {
+    pub fn map<S: Resources>(self, secrets: impl FnOnce(R::Secrets) -> Option<S::Secrets>, outputs: impl FnOnce(Outputs<R>) -> Outputs<S>) -> State<S> {
+        match self {
+            Self::Open(open) => State::Open(Open { secrets: open.secrets.and_then(secrets), ..open }),
+            Self::Completed { at, outputs: values } => State::Completed { at, outputs: outputs(values) },
+            Self::Rejected { at, reason } => State::Rejected { at, reason },
+        }
+    }
+}
+
+// --- [REQUESTS]
 
 #[expect(unevaluated_default_field_value, reason = "the defaults are the same for all resources")]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -77,19 +102,10 @@ pub struct Request<R: Resources> {
     pub protected: bool = false,
     pub basis: Option<Uuid>,
     pub receipt: Option<R::Receipt> = None,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(skip)]
-    pub secrets: Option<R::Secrets> = None,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(with = "Vec<serde_json::Value>")]
     pub orders: Vec<Order> = Vec::new(),
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub waiting: Option<Waiting> = None,
-    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
-    pub has_ordered: bool = false,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub withdrawal: Option<Withdrawal> = None,
-    pub outcome: Option<Outcome<R>> = None,
+    pub state: State<R> = State::Open(Open { .. }),
 }
 
 impl<R: Resources> Request<R> {
@@ -101,7 +117,7 @@ impl<R: Resources> Request<R> {
 
     pub fn completed<K: Resource<R>>(work: K, outputs: K::Outputs) -> Self {
         let request = Self::new(Action::Create, work);
-        Self { outcome: Some(Outcome { at: request.at, result: Ok(Outputs::of::<K>(outputs)) }), ..request }
+        Self { state: State::Completed { at: request.at, outputs: Outputs::of::<K>(outputs) }, ..request }
     }
 
     pub fn work_of<K: Resource<R>>(&self) -> Option<&K> { K::work(&self.work) }
@@ -110,7 +126,7 @@ impl<R: Resources> Request<R> {
 
     pub fn outputs_of<K: Resource<R>>(&self) -> Option<&K::Outputs> { self.outputs()?.values_of::<K>() }
 
-    pub fn secrets_of<K: Resource<R>>(&self) -> Option<&K::Secrets> { K::secrets(self.secrets.as_ref()?) }
+    pub fn secrets_of<K: Resource<R>>(&self) -> Option<&K::Secrets> { K::secrets(self.secrets()?) }
 
     // --- [STATES]
 
@@ -120,11 +136,14 @@ impl<R: Resources> Request<R> {
     }
 
     pub(crate) fn superseded(&self, change: &Change<R>) -> (Box<Change<R>>, Box<Self>) {
-        let former = Change { within: change.within, ..self.resumed(change.address.clone()) };
-        (Box::new(former), Box::new(Self { withdrawal: Some(Withdrawal::Superseded), ..self.clone() }))
+        let mut withdrawn = Box::new(self.clone());
+        withdrawn.state.try_as_open_mut().into_iter().for_each(|open| open.withdrawal = Some(Withdrawal::Superseded));
+        (Box::new(Change { within: change.within, ..self.resumed(change.address.clone()) }), withdrawn)
     }
 
-    pub const fn is_sent(&self) -> bool { self.receipt.is_some() || self.has_ordered || self.outcome.is_some() }
+    pub const fn is_open(&self) -> bool { matches!(self.state, State::Open(_)) }
+
+    pub const fn is_sent(&self) -> bool { self.receipt.is_some() || !matches!(self.state, State::Open(Open { has_ordered: false, .. })) }
 
     pub fn has_open_order(&self) -> bool { self.orders.iter().any(Order::is_open) }
 
@@ -133,19 +152,25 @@ impl<R: Resources> Request<R> {
             feature = "suppliers" => self.orders.iter().find_map(Order::awaiting).map(Waiting::from),
             _ => None,
         };
-        ordered.or_else(|| self.waiting.clone())
+        ordered.or_else(|| self.state.try_as_open_ref()?.waiting.clone())
     }
 
-    pub fn is_rejected(&self) -> bool { self.outcome.as_ref().is_some_and(|outcome| outcome.result.is_err()) }
+    pub fn secrets(&self) -> Option<&R::Secrets> { self.state.try_as_open_ref()?.secrets.as_ref() }
 
-    pub fn outputs(&self) -> Option<&Outputs<R>> { self.outcome.as_ref()?.result.as_ref().ok() }
+    pub const fn withdrawal(&self) -> Option<&Withdrawal> { if let State::Open(open) = &self.state { open.withdrawal.as_ref() } else { None } }
+
+    pub const fn outputs(&self) -> Option<&Outputs<R>> { if let State::Completed { outputs, .. } = &self.state { Some(outputs) } else { None } }
+
+    pub const fn rejection(&self) -> Option<&str> { if let State::Rejected { reason, .. } = &self.state { Some(reason.as_str()) } else { None } }
+
+    pub const fn ended(&self) -> Option<Timestamp> { if let State::Completed { at, .. } | State::Rejected { at, .. } = &self.state { Some(*at) } else { None } }
 
     pub fn holds(&self) -> impl Iterator<Item = (&R::Address, Hold)> {
         let named = self.references.iter().map(|address| (address, Hold::Reference));
         self.dependencies.iter().map(|address| (address, Hold::Dependency)).chain(named)
     }
 
-    pub fn redacted(self) -> Self { Self { secrets: None, outcome: self.outcome.map(|outcome| Outcome { result: outcome.result.map(Outputs::redacted), ..outcome }), ..self } }
+    pub fn redacted(self) -> Self { Self { state: self.state.map(|_| None, Outputs::redacted), ..self } }
 
     // --- [COMPARISON]
 
@@ -173,35 +198,53 @@ impl<R: Resources> Request<R> {
     }
 
     fn continued(&self, change: &Change<R>, planned: &Self) -> Option<Self> {
-        let is_resumed = change.reason == Reason::Unfinished;
+        let (is_resumed, supersedes) = (change.reason == Reason::Unfinished, change.conflict == Conflict::Supersede);
+        let is_amended = change.conflict == Conflict::Amend && self.work != planned.work;
+        let open = if is_amended { self.amended(planned.work.clone()) } else { self.clone() };
         let is_intended = is_resumed || self.release.is_some() && self.release == planned.release;
-        let has_inputs = self.inputs == planned.inputs || change.supersedes && !self.has_open_order();
+        let has_inputs = self.inputs == planned.inputs || supersedes && !self.has_open_order();
         match (&self.dependencies, &planned.dependencies) {
-            _ if !self.has_work_of(planned) => None,
-            (_, stated) if is_resumed && stated.is_empty() => Some(self.clone()),
-            (recorded, stated) if has_inputs && (recorded == stated || change.supersedes || is_intended && recorded.is_empty()) => {
+            _ if !open.has_work_of(planned) => None,
+            (_, stated) if is_resumed && stated.is_empty() => Some(open),
+            (recorded, stated) if has_inputs && (recorded == stated || supersedes || is_intended && recorded.is_empty()) => {
                 let (inputs, dependencies, references) = (planned.inputs.clone(), planned.dependencies.clone(), planned.references.clone());
-                Some(Self { release: self.release.or(planned.release), inputs, dependencies, references, protected: planned.protected, ..self.clone() })
+                Some(Self { release: self.release.or(planned.release), inputs, dependencies, references, protected: planned.protected, ..open })
             }
             _ => None,
         }
     }
 
-    fn gives_way(&self, change: &Change<R>) -> bool { !self.is_sent() && (self.secrets.is_some() || change.supersedes && self.action != Action::Remove) }
+    fn amended(&self, work: R::Work) -> Self {
+        let stays = |order: &&Order| {
+            cfg_select! {
+                feature = "suppliers" => order.is_open() || order.object().is_some(),
+                _ => order.is_open(),
+            }
+        };
+        Self { work, orders: self.orders.iter().filter(stays).cloned().collect(), ..self.clone() }
+    }
+
+    fn gives_way(&self, change: &Change<R>) -> bool {
+        !self.is_sent() && (matches!(self.state, State::Open(Open { secrets: Some(_), .. })) || change.conflict == Conflict::Supersede && self.action != Action::Remove)
+    }
 
     #[cfg(not(feature = "suppliers"))]
     const fn left(&self, order: Order) -> Option<Self> { match order {} }
 
     pub(crate) fn leave(&mut self) -> Vec<Self> { mem::take(&mut self.orders).into_iter().filter_map(|order| self.left(order)).collect() }
 
-    pub(crate) fn wait(&mut self, reason: &str, awaited: Awaited) {
-        let known = self.waiting.take().filter(|waiting| waiting.reason == reason);
-        self.waiting = Some(Waiting { since: known.map_or_else(Timestamp::now, |waiting| waiting.since), reason: reason.to_owned(), awaited });
+    pub(crate) fn wait(&mut self, awaited: Option<(&str, Awaited)>) {
+        let Some(open) = self.state.try_as_open_mut() else { return };
+        let known = open.waiting.take();
+        open.waiting = awaited.map(|(reason, awaited)| {
+            let since = known.filter(|waiting| waiting.reason == reason).map_or_else(Timestamp::now, |waiting| waiting.since);
+            Waiting { since, reason: reason.to_owned(), awaited }
+        });
     }
 
     pub(crate) fn end(&mut self, result: Result<Outputs<R>, String>) {
-        (self.secrets, self.waiting, self.withdrawal) = (None, None, None);
-        self.outcome = Some(Outcome { at: Timestamp::now(), result });
+        let at = Timestamp::now();
+        self.state = result.map_or_else(|reason| State::Rejected { at, reason }, |outputs| State::Completed { at, outputs });
     }
 }
 
@@ -224,7 +267,9 @@ impl<R: Resources> Default for Record<R> {
 impl<R: Resources> Record<R> {
     // --- [STATES]
 
-    pub fn open(&self) -> Option<&Request<R>> { self.latest.as_ref().filter(|request| request.outcome.is_none()) }
+    pub fn open(&self) -> Option<&Request<R>> { self.latest.as_ref().filter(|request| request.is_open()) }
+
+    pub fn open_mut(&mut self) -> Option<&mut Request<R>> { self.latest.as_mut().filter(|request| request.is_open()) }
 
     pub(crate) fn is_open(&self, request: Uuid) -> bool { self.open().is_some_and(|open| open.id == request) }
 
@@ -249,7 +294,7 @@ impl<R: Resources> Record<R> {
 
     pub fn outputs(&self) -> Option<&Outputs<R>> { self.current.as_ref()?.outputs() }
 
-    pub fn outputs_mut(&mut self) -> Option<&mut Outputs<R>> { self.current.as_mut()?.outcome.as_mut()?.result.as_mut().ok() }
+    pub fn outputs_mut(&mut self) -> Option<&mut Outputs<R>> { if let State::Completed { outputs, .. } = &mut self.current.as_mut()?.state { Some(outputs) } else { None } }
 
     // --- [KINDS]
 
@@ -261,6 +306,11 @@ impl<R: Resources> Record<R> {
 
     // --- [TRANSITIONS]
 
+    pub fn revise_outputs<K: Resource<R, Outputs: Clone>>(&mut self, revision: impl FnOnce(K::Outputs) -> K::Outputs) {
+        let revised = self.outputs_of::<K>().cloned().map(revision).map(K::into_outputs);
+        self.outputs_mut().zip(revised).into_iter().for_each(|(outputs, revised)| outputs.values = revised);
+    }
+
     pub fn map<S: Resources>(self, mut describe: impl FnMut(Request<R>) -> Request<S>) -> Record<S> {
         Record { current: self.current.map(&mut describe), abandoned: self.abandoned.into_iter().map(&mut describe).collect(), latest: self.latest.map(describe) }
     }
@@ -268,10 +318,10 @@ impl<R: Resources> Record<R> {
     pub fn protect(&mut self, protected: bool) { self.current.iter_mut().chain(&mut self.latest).for_each(|request| request.protected = protected); }
 
     pub fn intend(&mut self, address: &R::Address, request: Request<R>) -> Result<Uuid, ChangeError<R::Address>> {
-        let continued = self.latest.take_if(|open| open.outcome.is_none() && (open.action, &open.work) == (request.action, &request.work));
-        self.open().map_or(Ok(()), |open| Err(ChangeError { address: address.clone(), request: Some(open.id), fault: Fault::Open }))?;
-        let request = match continued {
-            Some(open) => Request { release: open.release.or(request.release), receipt: request.receipt.or(open.receipt), ..open },
+        let request = match self.open() {
+            Some(open) if (open.action, &open.work) == (request.action, &request.work) =>
+                Request { release: open.release.or(request.release), receipt: request.receipt.or_else(|| open.receipt.clone()), ..open.clone() },
+            Some(open) => return Err(ChangeError { address: address.clone(), request: Some(open.id), fault: Fault::Open }),
             None => Request { protected: self.is_protected(), basis: self.basis(), ..request },
         };
         let id = request.id;
@@ -279,38 +329,33 @@ impl<R: Resources> Record<R> {
         Ok(id)
     }
 
-    pub fn amend<K: Resource<R>>(&mut self, work: K) -> Result<&Request<R>, Fault> {
-        let open = self.latest.as_mut().filter(|request| request.outcome.is_none() && request.work_of::<K>().is_some()).ok_or(Fault::Stale)?;
-        open.work = work.into();
-        Ok(open)
-    }
-
     pub fn complete(&mut self, outputs: Outputs<R>) { self.end(Ok(outputs)); }
 
     pub fn reject(&mut self, reason: String) { self.end(Err(reason)); }
 
     fn end(&mut self, result: Result<Outputs<R>, String>) {
-        if let Some(mut open) = self.latest.take_if(|request| request.outcome.is_none()) {
+        if let Some(mut open) = self.latest.take_if(|request| request.is_open()) {
             open.end(result);
             self.place(open);
         }
     }
 
     pub fn place(&mut self, mut request: Request<R>) {
-        if request.is_rejected() {
-            self.abandoned.extend(request.leave());
-        }
-        let is_left = request.is_rejected() && self.abandoned.iter().any(|left| left.id == request.id);
-        (self.current, self.latest) = match (request.outputs(), request.action) {
-            (Some(_), Action::Remove) => (None, Some(request)),
-            (Some(_), _) => (Some(request), None),
-            (None, _) => (self.current.take(), (!is_left).then_some(request)),
+        (self.current, self.latest) = match request.state {
+            State::Open(_) => (self.current.take(), Some(request)),
+            State::Completed { .. } if request.action == Action::Remove => (None, Some(request)),
+            State::Completed { .. } => (Some(request), None),
+            State::Rejected { .. } => {
+                self.abandoned.extend(request.leave());
+                let is_left = self.abandoned.iter().any(|left| left.id == request.id);
+                (self.current.take(), (!is_left).then_some(request))
+            }
         };
     }
 
     pub(crate) fn admit(&self, change: &Change<R>, planned: Box<Request<R>>) -> Result<ControlFlow<Outputs<R>, Box<Request<R>>>, ChangeError<R::Address>> {
         let is_repeated = |last: &&Request<R>| planned.action != Action::Check && last.has_work_of(&planned) && last.has_edges_of(&planned) && last.inputs == planned.inputs;
-        let repeated = self.history().find(|last| last.outcome.is_some()).filter(is_repeated).and_then(Request::outputs);
+        let repeated = self.history().find(|last| !last.is_open()).filter(is_repeated).and_then(Request::outputs);
         match self.open() {
             Some(open) if let Some(continued) = open.continued(change, &planned) => Ok(ControlFlow::Continue(Box::new(continued))),
             Some(open) if !open.gives_way(change) => Err(change.refused(Some(open.id), Fault::Open)),

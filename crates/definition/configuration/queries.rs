@@ -2,11 +2,13 @@ use core::fmt;
 use core::iter;
 
 use itertools::Itertools;
-use nonempty_collections::NEVec;
+use validated::Validated;
 use zirbana::errors::grouped;
 use zirbana_bindings::{pascal, unique_names};
 use zirbana_postgres::installation::QualifiedName;
 use zirbana_postgres::statements::{BuiltIn, Description, Type};
+
+use crate::errors::RenderError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -29,22 +31,20 @@ impl Query<'_> {
 
 // --- [VALUES]
 
-pub(crate) struct Value<'query> {
+pub(crate) struct Value<'query, Codec> {
     pub(crate) scalar: Scalar<'query>,
+    pub(crate) form: Form,
+    pub(crate) codec: Codec,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Form {
     pub(crate) items: Option<Items>,
     pub(crate) is_nullable: bool,
 }
 
-impl<'query> Value<'query> {
-    fn new(data_type: &'query Type, is_nullable: bool, enumerations: &'query [Enumeration<'query>]) -> Self {
-        let (scalar, items) = match data_type.base() {
-            Type::Array(item) => (item.base(), Some(Items { is_nullable: item.is_nullable(), is_domain: matches!(**item, Type::Domain { .. }) })),
-            scalar => (scalar, None),
-        };
-        Self { scalar: Scalar::new(scalar, enumerations), items, is_nullable }
-    }
-
-    pub(crate) fn annotation<T>(&self, scalar: T, optional: impl Fn(T) -> T, array: impl Fn(T) -> T) -> T {
+impl Form {
+    pub(crate) fn annotation<T>(self, scalar: T, optional: impl Fn(T) -> T, array: impl Fn(T) -> T) -> T {
         let value = match self.items {
             None => scalar,
             Some(Items { is_nullable: true, .. }) => array(optional(scalar)),
@@ -62,17 +62,17 @@ pub(crate) struct Items {
 
 pub(crate) enum Scalar<'query> {
     BuiltIn(BuiltIn),
-    Enumeration(&'query Enumeration<'query>),
+    Enumeration(Enumeration<'query>),
     Range { name: &'query str, subtype: BuiltIn },
     Extension(&'query QualifiedName),
     Unmapped,
 }
 
 impl<'query> Scalar<'query> {
-    fn new(data_type: &'query Type, enumerations: &'query [Enumeration<'query>]) -> Self {
+    fn new(data_type: &'query Type, enumerations: &[Enumeration<'query>]) -> Self {
         match data_type {
             Type::BuiltIn(built_in) => Self::BuiltIn(*built_in),
-            Type::Enumeration { name, .. } => enumerations.iter().find(|enumeration| enumeration.type_name == name).map_or(Self::Unmapped, Self::Enumeration),
+            Type::Enumeration { name, .. } => enumerations.iter().find(|enumeration| enumeration.type_name == name).cloned().map_or(Self::Unmapped, Self::Enumeration),
             Type::Range { name, subtype }
                 if name.schema == "pg_catalog"
                     && let Type::BuiltIn(subtype) = subtype.base() =>
@@ -83,6 +83,7 @@ impl<'query> Scalar<'query> {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Enumeration<'query> {
     pub(crate) type_name: &'query QualifiedName,
     pub(crate) labels: &'query [String],
@@ -92,26 +93,13 @@ pub(crate) struct Enumeration<'query> {
 // --- [FUNCTIONS]
 
 pub(crate) trait Driver {
-    type Text;
-    type Reading;
+    type Codec;
 
     fn name(&self, file: &str) -> String;
 
     fn reserved(&self, _resource: &str, _functions: &[String]) -> Vec<String> { Vec::new() }
 
-    fn parameter(&self, number: usize, value: Value<'_>) -> Result<Parameter<Self::Text>, Vec<&'static str>>;
-
-    fn column(&self, index: usize, value: Value<'_>) -> Result<Column<Self::Text, Self::Reading>, Vec<&'static str>>;
-}
-
-pub(crate) struct Parameter<Text> {
-    pub(crate) annotation: Text,
-    pub(crate) argument: Text,
-}
-
-pub(crate) struct Column<Text, Reading> {
-    pub(crate) annotation: Text,
-    pub(crate) reading: Reading,
+    fn codec(&self, place: &Place, scalar: &Scalar<'_>) -> Result<Self::Codec, Vec<&'static str>>;
 }
 
 pub(crate) struct Database<'query, D: Driver> {
@@ -121,7 +109,7 @@ pub(crate) struct Database<'query, D: Driver> {
 }
 
 impl<'query, D: Driver> Database<'query, D> {
-    fn new(driver: &D, resource: &'query str, queries: &[&'query Query<'query>]) -> Result<Self, NEVec<QueryError>> {
+    fn new(driver: &D, resource: &'query str, queries: &[&'query Query<'query>]) -> Validated<Self, RenderError> {
         let names = queries.iter().map(|query| driver.name(&query.description.name)).collect_vec();
         let enumerations = queries.iter().flat_map(|query| query.scalars());
         let enumerations = enumerations.filter_map(|scalar| if let Type::Enumeration { name, labels } = scalar { (!labels.is_empty()).then_some((name, labels.as_slice())) } else { None });
@@ -133,40 +121,39 @@ impl<'query, D: Driver> Database<'query, D> {
         let files = grouped::<_, _, Vec<_>>(iter::zip(&names, queries).map(|(name, query)| (name.as_str(), [*query])));
         let repeated = files.into_iter().flat_map(|(name, queries)| {
             let pairs = queries.array_windows();
-            pairs.map(|pair: &[_; 2]| QueryError::RepeatedName { resource: resource.to_owned(), queries: pair.map(|query| query.description.name.clone()), name: name.to_owned() }).collect_vec()
+            pairs.map(|pair: &[_; 2]| Err(RenderError::RepeatedName { resource: resource.to_owned(), queries: pair.map(|query| query.description.name.clone()), name: name.to_owned() })).collect_vec()
         });
-        let repeated = repeated.collect_vec();
-        let (functions, refusals): (Vec<_>, Vec<_>) = iter::zip(queries, names).map(|(query, name)| Function::new(driver, query, name, &enumerations)).partition_result();
-        NEVec::try_from_vec(refusals.into_iter().flatten().chain(repeated).collect()).map_or(Ok(Self { resource, enumerations, functions }), Err)
+        let repeated = repeated.collect::<Validated<(), _>>();
+        let functions = iter::zip(queries, names).map(|(query, name)| Function::new(driver, query, name, &enumerations)).collect::<Validated<Vec<_>, _>>();
+        functions.map2(repeated, |functions, ()| Self { resource, enumerations, functions })
     }
 }
 
 pub(crate) struct Function<'query, D: Driver> {
     pub(crate) query: &'query Query<'query>,
     pub(crate) name: String,
-    pub(crate) parameters: Vec<Parameter<D::Text>>,
-    pub(crate) columns: Vec<Column<D::Text, D::Reading>>,
+    pub(crate) parameters: Vec<Value<'query, D::Codec>>,
+    pub(crate) columns: Vec<Value<'query, D::Codec>>,
 }
 
 impl<'query, D: Driver> Function<'query, D> {
-    fn new(driver: &D, query: &'query Query<'query>, name: String, enumerations: &[Enumeration<'query>]) -> Result<Self, NEVec<QueryError>> {
+    fn new(driver: &D, query: &'query Query<'query>, name: String, enumerations: &[Enumeration<'query>]) -> Validated<Self, RenderError> {
         let Description { parameters, columns, .. } = &query.description;
-        let refused = |place: Place, data_type: &Type, features| QueryError::UnsupportedType { file: query.file(), place, data_type: data_type.to_string(), features };
-        let repeated = columns.iter().map(|column| &column.name).duplicates().map(|column| QueryError::RepeatedColumn { file: query.file(), column: column.clone() });
-        let (parameters, unsent): (Vec<_>, Vec<_>) = iter::zip(1.., parameters)
-            .map(|(number, data_type)| {
-                driver.parameter(number, Value::new(data_type, data_type.is_nullable(), enumerations)).map_err(|features| refused(Place::Parameter(number), data_type, features))
-            })
-            .partition_result();
-        let (columns, unread): (Vec<_>, Vec<_>) = columns
-            .iter()
-            .enumerate()
-            .map(|(index, column)| {
-                let value = Value::new(&column.data_type, column.is_nullable, enumerations);
-                driver.column(index, value).map_err(|features| refused(Place::Column(column.name.clone()), &column.data_type, features))
-            })
-            .partition_result();
-        NEVec::try_from_vec(repeated.chain(unsent).chain(unread).collect()).map_or(Ok(Self { query, name, parameters, columns }), Err)
+        let value = |place: Place, data_type: &'query Type, is_nullable: bool| {
+            let (scalar, items) = match data_type.base() {
+                Type::Array(item) => (item.base(), Some(Items { is_nullable: item.is_nullable(), is_domain: matches!(**item, Type::Domain { .. }) })),
+                scalar => (scalar, None),
+            };
+            let scalar = Scalar::new(scalar, enumerations);
+            match driver.codec(&place, &scalar) {
+                Ok(codec) => Ok(Value { scalar, form: Form { items, is_nullable }, codec }),
+                Err(features) => Err(RenderError::UnsupportedType { file: query.file(), place, data_type: data_type.to_string(), features }),
+            }
+        };
+        let repeated = columns.iter().map(|column| &column.name).duplicates().map(|column| Err(RenderError::RepeatedColumn { file: query.file(), column: column.clone() }));
+        let parameters = iter::zip(1.., parameters).map(|(number, data_type)| value(Place::Parameter(number), data_type, data_type.is_nullable()));
+        let columns = columns.iter().map(|column| value(Place::Column(column.name.clone()), &column.data_type, column.is_nullable));
+        repeated.collect::<Validated<(), _>>().map3(parameters.collect(), columns.collect(), |(), parameters, columns| Self { query, name, parameters, columns })
     }
 }
 
@@ -197,19 +184,7 @@ impl fmt::Display for Place {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum QueryError {
-    #[error("{file} returns more than one column named `{column}`. Give each a name of its own with `AS`")]
-    RepeatedColumn { file: SqlFile, column: String },
-    #[error("`{}.sql` and `{}.sql` of `{resource}` both become `{name}`. Rename one of the two files", .queries[0], .queries[1])]
-    RepeatedName { resource: String, queries: [String; 2], name: String },
-    #[error("{file} {place} of type `{data_type}`, {}", remedy(.features))]
-    UnsupportedType { file: SqlFile, place: Place, data_type: String, features: Vec<&'static str> },
-    #[error("SQL queries need `sqlx` with its feature `postgres` among the dependencies of the app, neither optional nor renamed")]
-    MissingDriver,
-}
-
-fn remedy(features: &[&str]) -> impl fmt::Display {
+pub(crate) fn remedy(features: &[&str]) -> impl fmt::Display {
     fmt::from_fn(move |formatter| match features {
         [] => formatter.write_str("for which `sqlx` has no type. Cast it to `text`"),
         features =>
@@ -219,8 +194,7 @@ fn remedy(features: &[&str]) -> impl fmt::Display {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn resolve<'query, D: Driver>(driver: &D, queries: &'query [Query<'query>]) -> Result<Vec<Database<'query, D>>, NEVec<QueryError>> {
+pub(crate) fn resolve<'query, D: Driver>(driver: &D, queries: &'query [Query<'query>]) -> Validated<Vec<Database<'query, D>>, RenderError> {
     let resources = grouped::<_, _, Vec<_>>(queries.iter().map(|query| (query.resource, [query])));
-    let (databases, refusals): (Vec<_>, Vec<_>) = resources.into_iter().map(|(resource, queries)| Database::new(driver, resource, &queries)).partition_result();
-    NEVec::try_from_vec(refusals.into_iter().flatten().collect()).map_or(Ok(databases), Err)
+    resources.into_iter().map(|(resource, queries)| Database::new(driver, resource, &queries)).collect()
 }

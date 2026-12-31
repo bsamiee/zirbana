@@ -5,19 +5,12 @@ use std::{collections::BTreeMap, collections::BTreeSet, io};
 
 use itertools::Itertools;
 use serde::Deserialize;
-use tokio::task::spawn_blocking;
 use zirbana::decoding::read;
 
 use super::{Workspace, nearest};
-use crate::access::Library;
-use crate::errors::{ProjectError, inaccessible, refused};
+use crate::errors::{ProjectError, blocking, inaccessible, refused};
 use crate::reader::{Language, Reader};
 use crate::typescript::SOURCE_IMPORTS;
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const COMPILER: &str = "TypeScript";
-const LIBRARY: &str = "zirbana";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -45,30 +38,25 @@ struct Manifest {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn locate(workspace: &Workspace<'_>, folder: &Path, is_site: bool) -> Result<Reader, ProjectError> {
+pub(super) async fn locate(workspace: &Workspace<'_>, folder: &Path, checkout: &Path, is_site: bool) -> Result<Reader, ProjectError> {
     let folder = &folder.components().collect::<PathBuf>();
     let (start, root) = (folder.clone(), workspace.root.clone());
-    let discovered = spawn_blocking(move || Ok::<_, ProjectError>((discover_configs(&start, &root).map_err(inaccessible(&start))?, dependencies(&start, &root)?)));
-    let (configs, dependencies) = discovered.await.map_err(|stopped| inaccessible(folder)(stopped.into())).flatten()?;
-    let library = if dependencies.contains(LIBRARY) { Library::Referenced } else { Library::Embedded };
-    let reader = |folder: &Path, language, imports_source: bool| {
-        let features = dependencies.into_iter().chain(imports_source.then(|| SOURCE_IMPORTS.to_owned())).collect();
-        Reader { features, ..Reader::within(folder, language, library) }
-    };
+    let (configs, dependencies) = blocking(folder, move || Ok((discover_configs(&start, &root).map_err(inaccessible(&start))?, dependencies(&start, &root)?))).await?;
+    let reader = |folder: &Path, language, imports_source: bool| Reader::within(folder, language, dependencies.into_iter().chain(imports_source.then(|| SOURCE_IMPORTS.to_owned())));
     let Some(first) = configs.first() else { return Ok(reader(folder, Language::TypeScript, true)) };
     let (scripts, typed): (Vec<_>, Vec<_>) = configs.iter().partition(|path| path.ends_with("jsconfig.json"));
     let (language, extension, projects) = if typed.is_empty() { (Language::JavaScript, "js", scripts) } else { (Language::TypeScript, "ts", typed) };
-    let compiler = std::path::absolute(workspace.toolchain.compiler_root.unwrap_or(&workspace.root)).map_err(inaccessible(folder))?;
+    let file = Reader::within(Path::new(""), language, []).path.with_extension(extension);
     let mut command = Command::new("node");
     command.current_dir(&workspace.root).args(["--input-type=module-typescript", "-e", include_str!("typescript.mts"), "--"]);
-    command.args([&compiler, &Reader::within(Path::new(""), language, library).path.with_extension(extension), folder]).args(projects);
-    match workspace.evaluate(command, first, COMPILER, &[]).await? {
+    command.args([&std::path::absolute(checkout).map_err(inaccessible(checkout))?, &file, folder]).args(projects);
+    match workspace.evaluate(command, first, "TypeScript", &[]).await? {
         Reply::Located { folder, imports_source, incomplete_config } => {
             let is_script = language == Language::JavaScript;
             Ok(Reader { incomplete_config: incomplete_config.filter(|_| is_script && !is_site), ..reader(&folder, language, is_script || imports_source) })
         }
-        Reply::Refused { project, reason } => Err(ProjectError::Refused { project, reason }),
-        Reply::Unavailable(reason) => Err(ProjectError::Unavailable { tool: COMPILER, project: first.clone(), reason }),
+        Reply::Refused { project, reason } => Err(refused(&project, reason)),
+        Reply::Unavailable(reason) => Err(ProjectError::new(first, io::ErrorKind::Other, format_args!("cannot be evaluated by TypeScript: {reason}"))),
     }
 }
 

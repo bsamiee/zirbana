@@ -11,8 +11,8 @@ using System.Threading.Tasks;
 using Npgsql;
 using NpgsqlTypes;
 
-/// <summary>Named SQL queries of each database, for Npgsql.</summary>
-public static partial class Queries
+/// <summary>What the named SQL queries of an app take and return beside the types of Npgsql.</summary>
+public static class Sql
 {
     // --- [STATEMENTS]
 
@@ -92,16 +92,16 @@ public static partial class Queries
         internal T Read(string label) => read.TryGetValue(label, out T value) ? value : throw new InvalidCastException($"`{label}` is no {typeof(T).Name}. Run `zirbana generate` again");
     }
 
-    private static NpgsqlParameter Typed(object? value, string type) => new() { Value = value ?? DBNull.Value, DataTypeName = type };
+    internal static NpgsqlParameter Typed(object? value, string type) => new() { Value = value ?? DBNull.Value, DataTypeName = type };
 
-    private static NpgsqlParameter Text(string? value) => new() { Value = (object?)value ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Unknown };
+    internal static NpgsqlParameter Text(string? value) => new() { Value = (object?)value ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Unknown };
 
-    private static DateTimeOffset? Utc(DateTimeOffset? value) => value?.ToUniversalTime();
+    internal static DateTimeOffset? Utc(DateTimeOffset? value) => value?.ToUniversalTime();
 
-    private static DateTime? Unzoned(DateTime? value) => value is { } time ? DateTime.SpecifyKind(time, DateTimeKind.Unspecified) : null;
+    internal static DateTime? Unzoned(DateTime? value) => value is { } time ? DateTime.SpecifyKind(time, DateTimeKind.Unspecified) : null;
 
-    private static T? Read<T>(NpgsqlDataReader reader, int column) => reader.IsDBNull(column) ? default : reader.GetFieldValue<T>(column);
+    internal static T? Read<T>(NpgsqlDataReader reader, int column) => reader.IsDBNull(column) ? default : reader.GetFieldValue<T>(column);
 
     [return: NotNullIfNotNull(nameof(items))]
-    private static TResult[]? Each<T, TResult>(T[]? items, Converter<T, TResult> convert) => items is null ? null : Array.ConvertAll(items, convert);
+    internal static TResult[]? Each<T, TResult>(T[]? items, Converter<T, TResult> convert) => items is null ? null : Array.ConvertAll(items, convert);
 }

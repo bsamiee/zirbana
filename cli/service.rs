@@ -1,5 +1,5 @@
 use core::fmt::Display;
-use core::num::NonZero;
+use core::time::Duration;
 use std::{io, path::PathBuf, process::ExitCode};
 
 use clap::{ArgAction, Subcommand};
@@ -8,7 +8,7 @@ use jiff::SignedDuration;
 use rustix::process::setsid;
 use tokio::signal::unix::SignalKind;
 use uuid::Uuid;
-use zirbana::{app::process::Ready, decoding::read};
+use zirbana::app::process::{Probed, Ready};
 use zirbana_deployment::controller::{self, worker};
 use zirbana_deployment::definition::Definition;
 use zirbana_deployment::definition::target::Target;
@@ -17,9 +17,10 @@ use zirbana_deployment::development::sessions::SessionProcess;
 use zirbana_deployment::host::Run;
 use zirbana_deployment::machines::daemons::wait_ready;
 use zirbana_deployment::observation::monitoring;
-use zirbana_deployment::requests::Declaration;
+use zirbana_deployment::requests::Operation;
 use zirbana_deployment::requests::releases::Apply;
-use zirbana_deployment::{Context, DeploymentError, FailureClass};
+use zirbana_deployment::state::checkouts::CheckoutDocker;
+use zirbana_deployment::{Classified, Context, DeploymentError, FailureClass, during};
 use zirbana_jobs::bindings::{ServeError, Source, serve};
 use zirbana_leases::{Refusal, server::report_failure};
 use zirbana_service_manager::supervision::Stop;
@@ -29,7 +30,6 @@ use zirbana_terminal::standard_streams::{Reader, Writer};
 
 use crate::arguments::{ProjectOptions, RegisteredCommand, print_result};
 use crate::commands::{blocked, current_engine};
-use crate::errors::CliError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -56,8 +56,8 @@ pub(crate) enum ServiceCommand {
     Ready {
         #[arg(help = "The service's name in its manager")]
         name: String,
-        #[arg(value_parser = parse_readiness, help = "The daemon's `keep.ready` as JSON")]
-        ready: Ready<NonZero<u16>>,
+        #[arg(help = "The daemon's `keep.ready` as JSON")]
+        ready: Probed<Ready>,
     },
     #[command(about = "Do the work of one service the engine installed")]
     Maintain {
@@ -84,25 +84,28 @@ pub(crate) enum ServiceCommand {
 }
 
 impl ServiceCommand {
-    pub(crate) fn execute(self, project: &ProjectOptions) -> Result<ExitCode, CliError> {
+    pub(crate) fn execute(self, project: &ProjectOptions) -> Result<ExitCode, DeploymentError> {
         let runtime = match &self {
             Self::Controller { .. } | Self::Run { .. } => {
                 raise_file_limit()?;
                 Runtime::Pool { shutdown: <Stop>::GRACE }
             }
             Self::Leases { .. } => Runtime::Pool { shutdown: <Stop>::GRACE },
-            _ => Runtime::Current,
+            Self::AlertRequest { .. } | Self::Hold | Self::Maintain { .. } | Self::Operation { .. } | Self::Ready { .. } | Self::Work => Runtime::Current,
         };
         blocked(runtime, async {
             match self {
                 Self::Leases { docker_socket, daemon, grace, idle, reaper } => {
                     let prepare = || {
-                        setsid().map_err(io::Error::from).map_err(CliError::during("detach the process from its terminal"))?;
+                        setsid().map_err(io::Error::from).map_err(during("detach the process from its terminal"))?;
                         raise_file_limit()?;
-                        Ok::<_, CliError>((project.home()?, current_engine()?, Signals::listen([SignalKind::terminate(), SignalKind::hangup()])?))
+                        Ok::<_, DeploymentError>((project.home()?, current_engine()?, Signals::listen([SignalKind::terminate(), SignalKind::hangup()])?))
                     };
                     let (home, engine, stopped) = prepare().inspect_err(report_startup_failure)?;
-                    let process = SessionProcess::new(&home, &engine, &docker_socket, daemon).map_err(CliError::during("find the session process of this home")).inspect_err(report_startup_failure)?;
+                    let process = SessionProcess::new(&home, &engine, CheckoutDocker { daemon, socket: docker_socket })
+                        .map_err(during("find the session process of this home"))
+                        .inspect_err(report_startup_failure)?;
+                    let reaper = reaper.then_some(Duration::from_secs(10));
                     Box::pin(process.serve(grace.unsigned_abs(), idle.unsigned_abs(), reaper, io::stdout(), stopped.map(drop))).await?;
                 }
                 Self::Hold => {
@@ -115,11 +118,11 @@ impl ServiceCommand {
                     let served = Box::pin(serve(Reader::stdin()?, Writer::stdout()?, stopped.map(drop), Source::open)).await;
                     served.map_err(|error| {
                         let class = match &error {
-                            ServeError::Connection { source } => FailureClass::from(source),
+                            ServeError::Connection { source } => source.class(),
                             ServeError::Protocol { .. } => FailureClass::Refused,
-                            ServeError::Worker(failure) => failure.into(),
+                            ServeError::Worker(failure) => failure.class(),
                         };
-                        DeploymentError::foreign(class, error)
+                        DeploymentError::reported(class, error)
                     })?;
                 }
                 Self::Ready { name, ready } => wait_ready(&name, &ready).await?,
@@ -144,7 +147,7 @@ impl ServiceCommand {
                 }
                 Self::Operation { name } => {
                     let result = RegisteredCommand::invoke(project, &name).await;
-                    print_result(format_args!("{}\n", serde_json::to_string(&result).map_err(DeploymentError::from)?))?;
+                    print_result(format_args!("{}\n", serde_json::to_string(&result)?))?;
                 }
             }
             Ok(ExitCode::SUCCESS)
@@ -154,12 +157,8 @@ impl ServiceCommand {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn raise_file_limit() -> Result<(), CliError> { rlimit::increase_nofile_limit(u64::MAX).map(drop).map_err(CliError::during("raise the open-file limit")) }
+fn raise_file_limit() -> Result<(), DeploymentError> { rlimit::increase_nofile_limit(u64::MAX).map(drop).map_err(during("raise the open-file limit")) }
 
-fn parse_readiness(text: &str) -> Result<Ready<NonZero<u16>>, Box<dyn core::error::Error + Send + Sync>> {
-    read::<Ready>(text.as_bytes())?.at(None).ok_or_else(|| "its request names no port to ask".into())
-}
-
-fn report_startup_failure(error: &CliError) {
+fn report_startup_failure(error: &DeploymentError) {
     report_failure(io::stdout(), Refusal::internal(error)).unwrap_or_else(|source| tracing::warn!(error = %source, "could not report the session startup failure"));
 }

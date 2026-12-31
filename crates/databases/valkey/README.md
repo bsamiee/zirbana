@@ -30,7 +30,7 @@ async fn add_cart(host: Host, administrator: &SecretString, password: &SecretStr
     let server = Server::connect(&endpoint, Login { user: ADMINISTRATOR, password: administrator }, Duration::from_secs(5)).await?;
 
     let grant = Grant { scope: Scope::Namespace { name: "cart", access: Access::Write }, passwords: nev![password] };
-    server.reconcile(&Changes { users: [("cart", Some(grant))].into(), .. }).await.map_err(|failures| failures.first().to_string())?;
+    server.reconcile(&Changes { users: [("cart", Some(grant))].into(), .. }).await?;
     Ok((endpoint.url(Login { user: "cart", password })?, key_prefix("cart")))
 }
 ```
@@ -47,7 +47,7 @@ Give both results to the app. It opens the URL with any Redis client and puts th
 
 ## [02]-[USERS]
 
-`key_prefix` returns the beginning of every key in a namespace, also for names with special characters. Commands that read or write without naming a key, such as `SCAN`, `FLUSHALL` and the searches of Redis 8 over an index, are refused, and so are those the server counts as dangerous, such as `SORT` and `RESTORE`. `PSUBSCRIBE` takes the pattern of the whole prefix alone (`cart:*`), as servers compare patterns as text. With `Access::Read`, a user reads keys and has no channels. Both kinds of access include `INFO` and `TIME`, which clients send when they connect.
+`key_prefix` returns the beginning of every key in a namespace, also for names with special characters. Commands that read or write without naming a key, such as `SCAN`, `FLUSHALL` and the searches of Redis 8 over an index, are refused, and so are those the server counts as dangerous, such as `SORT` and `RESTORE`. `PSUBSCRIBE` takes the pattern of the whole prefix alone (`cart:*`), as servers compare patterns as text. With `Access::Read`, a user reads keys, also through `EVAL_RO` and the vector searches of Redis, and has no channels. Both kinds of access include `INFO` and `TIME`, which clients send when they connect.
 
 `Server::reconcile` applies one set of `Changes` in one transaction and saves the users:
 
@@ -59,7 +59,8 @@ Give both results to the app. It opens the URL with any Redis client and puts th
 |  [04]   | `erased_namespaces`  | Its keys are deleted, unless a change of a user was refused. Nothing else deletes keys |
 
 - Logins no change names stay as they are. Any number of programs can grant and revoke logins of their own on one server at once
-- Refused changes hold back none of the others. Each has its `ValkeyError::Command`, with the user or namespace as `subject`
+- Refused changes hold back none of the others. `NEVec::from(error)` lists them
+- Each refused change has its `ValkeyError::Command`, with the user or namespace as `subject`
 - `ValkeyError::kind` says in the words of `std::io::ErrorKind` what a failure asks of you, such as `PermissionDenied` another login
 - Call `reconcile` again with the same changes after a lost connection
 
@@ -76,7 +77,7 @@ Users are saved to the server's ACL file. A server without the setting `aclfile`
 - Servers without `aclfile` that loaded modules from files report `Unsaved`, and their configuration stays as it is
 - Set `aclfile` for the official Redis image. It loads its modules at every start, so a file that names them too would keep it from starting
 
-To change a password, grant the former and the next one, restart the clients, then grant the next one alone. A grant that takes a password or a right away ends every session of the user, so clients have to reconnect. For uninterrupted access, grant a second login on the same namespace, move the clients, then revoke the former one.
+To change a password, grant the former and the next one, restart the clients, then grant the next one alone. A grant ends every session of a user who had a password, a right or any other rule that it does not give, so clients have to reconnect. For uninterrupted access, grant a second login on the same namespace, move the clients, then revoke the former one.
 
 ## [03]-[SERVER_ON_DOCKER]
 
@@ -114,7 +115,7 @@ async fn run_carts(image: &str, administrator: &SecretString, password: &SecretS
 
     let carts = Container { docker: &shop, name: &id, engine: config.engine };
     let scope = Scope::Namespace { name: "cart", access: Access::Write };
-    carts.issue(administrator, Login { user: "cart", password }, scope, Duration::from_secs(5)).await.map_err(|failures| failures.first().to_string())?;
+    carts.issue(administrator, Login { user: "cart", password }, scope, Duration::from_secs(5)).await?;
 
     let mut file = File::create("carts.rdb").await?;
     let copying = async |dataset, snapshot: Snapshot| snapshot.write(&mut file).await.map(|_| dataset);
@@ -141,7 +142,7 @@ async fn run_carts(image: &str, administrator: &SecretString, password: &SecretS
 
 With a `certificate`, chain and key in PEM, the server also listens with TLS on `TLS_PORT`, beside the plain port for programs of its machine. The spec publishes that port on loopback, so publish it at the address your clients dial. To renew the certificate, pass the container with the next one to `ProjectClient::install`. The server takes it for new connections and ends none. When it refuses the file, such as a key of another certificate, `install` fails and the server goes on with the former one. A stopped server gets a new container with the next certificate, on the same volume.
 
-Administrators start as `default`. `Container::issue_administrator` creates another, signs in with it and stores both logins for the next start. Once clients moved, `Container::retire_administrator` ends the former login, and `default` unless that is the new one. Repeat either after an interruption. Once `retire_administrator` has stored the new login alone, no restart brings the former one back, also when the call fails later. For a password change under one name, call both with that name. `Container::administrator` reads the login a container holds.
+Administrators start as `default`. `Container::issue_administrator` creates another, signs in with it and stores both logins in one file of the container, from which every start restores them. Once clients moved, `Container::retire_administrator` ends the former login, and `default` unless that is the new one. Repeat either after an interruption. Once `retire_administrator` has stored the new login alone, no restart brings the former one back, also when the call fails later. For a password change under one name, call both with that name. `Container::administrator` reads the login a container holds.
 
 ## [04]-[COPIES]
 
@@ -153,12 +154,7 @@ Administrators start as `default`. `Container::issue_administrator` creates anot
 
 Servers of this package send each copy straight from memory. One with `repl-diskless-sync no` can hand out a file it already writes for another replica, which lacks the writes since that began, so `captured` is too late there.
 
-`Container::rehearse` loads a copy into a second server beside the running one, with its image and memory limit and without network. It checks the checksum and returns the number of loaded keys, the memory they take, and as `Capacity` what the server does with them. A copy the container has no memory for fails there as `ValkeyError::Memory`, before anything stops. To check a copy without a server for it, call `Dataset::rehearse` with an image. A `Restoration` puts the copy into the container of a durable server that `ServerConfig` started, also a new one. The example needs one more dependency:
-
-```toml
-[dependencies]
-uuid = "1"
-```
+`Container::rehearse` loads a copy into a second server beside the running one, with its image and memory limit and without network. It checks the checksum and returns the number of loaded keys, the memory they take, and as `Capacity` what the server does with them. A copy the container has no memory for fails there as `ValkeyError::Memory`, before anything stops. To check a copy without a server for it, call `Dataset::rehearse` with an image, which answers with the statistics of the server that loaded it. A `Restoration` puts the copy into the container of a durable server that `ServerConfig` started, also a new one:
 
 ```rust
 use std::error::Error;
@@ -167,7 +163,7 @@ use std::path::Path;
 use tokio::fs::File;
 use zirbana_valkey::container::{Container, Dataset, Rehearsal, Restoration};
 
-async fn restore(server: Container<'_>, dataset: &Dataset, copy: &Path, restoration: Restoration) -> Result<(), Box<dyn Error>> {
+async fn restore(server: Container<'_>, dataset: &Dataset, copy: &Path, restoration: &Restoration) -> Result<(), Box<dyn Error>> {
     let Rehearsal { keys, used_memory, capacity } = server.rehearse(dataset, File::open(copy).await?).await?;
     println!("{keys} keys in {used_memory} bytes. The server {capacity}");
     restoration.stage(server, File::open(copy).await?).await?;
@@ -184,16 +180,18 @@ Servers load every copy their container has memory for, also beyond their own `m
 |  [02]   | `Exhausted`  | Serves every key, and refuses writes with `OOM` until keys go or `max_memory` rises |
 |  [03]   | `Evicting`   | Drops keys until the others fit, as every `Cache` does                              |
 
-Save the ID of the `Restoration` before the first call. The volume records how far it came, so every call under that ID continues where the last one stopped, also from another program and in a container that was made again. Each finished restore leaves an empty folder there. `admit` returns the stage.
+`Restoration::of` makes one for the data the server has now. Save it before the first call. Each dataset has a folder of its own on the volume, and the file `datasets` beside them says which one the server loads. Every call reads that file first and continues where the last one stopped, also from another program and in a container that was made again.
 
-| [INDEX] | [CALL]    | [EFFECT]                                                      | [REFUSED]                    |
-| :-----: | :-------- | :------------------------------------------------------------ | :--------------------------- |
-|  [01]   | `stage`   | Uploads the copy while the server answers                     | Server that is not `Durable` |
-|  [02]   | `install` | Restarts the server, which exchanges its data before it loads | No copy is staged            |
-|  [03]   | `undo`    | Returns the former data, deletes the copy, starts the server  | Once `install` has answered  |
-|  [04]   | `forget`  | Deletes the former data                                       | While a restore is open      |
+| [INDEX] | [CALL]    | [EFFECT]                                                       | [REFUSED]                                          |
+| :-----: | :-------- | :------------------------------------------------------------- | :------------------------------------------------- |
+|  [01]   | `stage`   | Uploads the copy while the server answers                      |                                                    |
+|  [02]   | `staged`  | Checks that `install` can begin                                | No copy is staged, or the server serves other data |
+|  [03]   | `install` | Restarts the server with the copy and waits until it answers   | As `staged`                                        |
+|  [04]   | `undo`    | Returns the former data, starts the server, deletes the copy   | Once `install` has answered                        |
+|  [05]   | `settle`  | Undoes an open restore and finishes any other. `true` for that | Once a later restore has replaced the data         |
+|  [06]   | `forget`  | Deletes the former data                                        | While a restore is open                            |
 
-- Repeated calls do nothing twice, also after later restores. A repeated `install` keeps what clients have written since
+- Repeated calls do nothing twice. A repeated `install` keeps what clients have written since
 - Clients reconnect after `install`. Users and passwords of the server stay
 - `rehearse` and `install` return once the server has loaded the copy, however long that takes, or once it stops
 - When the server could not load the copy, `ValkeyError::Unloaded` holds its last output. Call `undo`, or restore another copy under a new ID
@@ -202,11 +200,10 @@ Save the ID of the `Restoration` before the first call. The volume records how f
 - Restores are open from the first call of `install` until it or `undo` has answered `Ok`. A later restore that has answered closes them too
 - While any restore of the server is open, `forget` is refused for all of them and names the open one. Their former data may be the last that loads
 - Once a later restore has exchanged the data, `undo` refuses the earlier one. Undo the later one first, then the earlier one works again
-- Former data stays in `Restoration::former` until you forget it
-- Exchanges and returns that were cut off are finished by the next start of the server, whoever starts it
-- When `install` ends before that, the server can stay stopped until `install` or `undo` is called again
+- Former data stays in `Restoration::former_directory` until you forget it
+- When `install` or `undo` is cut off before the server restarts, it serves on, and its next start finishes the exchange, whoever starts it
 - `Dataset::rehearse` needs `image` on the Docker host. State the image of the server that wrote the copy
-- `stage` refuses a cache, which never reads the copy, and a server in memory, which has no volume for it
+- `Restoration::of` refuses a cache, which never reads a copy, and a server in memory, which has no volume for one
 - Restore with the same engine, in the same or a later version. Only the same version is tested
 - Servers of this package have database 0 alone, and do not start from a copy with keys in another one
 

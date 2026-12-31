@@ -17,19 +17,20 @@ use zirbana::route::{Addressed, Ingress, Visibility};
 use zirbana_dns::records::RecordSet;
 use zirbana_kubernetes::Namespace;
 use zirbana_kubernetes::program;
-use zirbana_kubernetes::routes::{self, Listener, Route, RouteObstacle, Share};
+use zirbana_kubernetes::proposal::Finding;
+use zirbana_kubernetes::routes::{self, Listener, Route, Share};
 use zirbana_kubernetes::services::{self, Origin, StableService};
 use zirbana_kubernetes::traffic::Traffic;
 use zirbana_reverse_proxy::traefik::{Endpoint, Protocol, RouteState};
 use zirbana_state::records::Revision;
 
-use super::publications::{Backend, SharedRoute, proposed};
+use super::publications::{Backend, SharedRoute};
 use super::{Entrances, LOADS_WITHIN, LedRoute, dns};
 use crate::DeploymentError;
 use crate::clusters::version_id;
 use crate::errors::refused;
 use crate::network::connectivity::Connectivity;
-use crate::network::connectivity::names::{Names, listener};
+use crate::network::connectivity::names::Names;
 use crate::operator::Operator;
 use crate::state::Snapshot;
 use crate::state::work::routes::{Entrance, Exposure, Version};
@@ -42,7 +43,7 @@ impl Clusters {
     pub(super) async fn publish(&self) -> Result<(), DeploymentError> {
         let deadline = Instant::now() + LOADS_WITHIN;
         let publishing = self.0.iter().map(async |(cluster, namespace, [former, next])| namespace.publish(former, next, deadline).await.map_err(|error| DeploymentError::from(error).at(cluster)));
-        DeploymentError::collected(join_all(publishing).await).map(drop)
+        DeploymentError::settled(publishing).await
     }
 }
 
@@ -51,14 +52,14 @@ impl Clusters {
 // --- [GATEWAYS]
 
 impl Snapshot {
-    fn gateway(&self, cluster: &Id<{ Kind::Cluster }>) -> Option<&Entrance> { self.entrances.get(&Address::from(cluster).child(Segment::Ingress)) }
-
     pub(super) fn answering_gateways(&self, ingress: Option<&Ingress>, host: &Hostname, visibility: Visibility) -> impl Iterator<Item = &Entrance> {
         let name: &str = host.as_ref();
-        let routed = self.publications.values().filter(|publication| visibility == Visibility::Public && publication.answers(host, visibility)).map(|publication| {
-            let leads = publication.clusters.serving.iter().filter(|(_, traffic)| traffic.routes.values().any(|route| route.hostname == name));
-            leads.map(|(cluster, _)| cluster).collect::<BTreeSet<_>>()
-        });
+        let routed = self.publications.values().filter(|publication| visibility == Visibility::Public && publication.led().any(|led| led.hostname == host && led.route.visibility == visibility)).map(
+            |publication| {
+                let leads = publication.clusters.serving.iter().filter(|(_, traffic)| traffic.routes.values().any(|route| route.hostname == name));
+                leads.map(|(cluster, _)| cluster).collect::<BTreeSet<_>>()
+            },
+        );
         let leading = routed.reduce(|leading, others| &leading & &others).unwrap_or_default();
         let declared = ingress.into_iter().flat_map(Ingress::gateways).map(|gateway| &gateway.cluster).collect::<BTreeSet<_>>();
         leading.into_iter().filter(move |cluster| declared.contains(cluster)).filter_map(|cluster| self.gateway(cluster))
@@ -78,19 +79,15 @@ impl Entrances<'_> {
         if listeners.is_empty() {
             return Ok(BTreeSet::new());
         }
-        let is_declared = |Listener { gateway, name, .. }: &Listener| {
-            let mut declared = self.environment.ingress.iter().flat_map(Ingress::gateways);
-            declared.any(|declared| declared.cluster == *cluster && declared.name.to_string() == *gateway && declared.listener.to_string() == *name)
-        };
-        let state = self.state();
+        let (state, declared) = (self.state(), self.gateway_listeners(cluster).collect::<BTreeSet<_>>());
         let namespace = self.namespace(cluster).await?;
         let reading = listeners.iter().map(async |listener| match namespace.listener(listener).await {
             Ok(status) => Ok(Some((listener.clone(), status.addresses))),
             Err(failure) if failure.kind() == ErrorKind::PermissionDenied => Ok(Some((listener.clone(), Vec::new()))),
-            Err(failure) if failure.kind() == ErrorKind::NotFound && !is_declared(listener) => Ok(None),
+            Err(failure) if failure.kind() == ErrorKind::NotFound && !declared.contains(listener) => Ok(None),
             Err(failure) => Err(DeploymentError::from(failure)),
         });
-        let (present, reported): (BTreeSet<_>, Vec<_>) = DeploymentError::collected(join_all(reading).await)?.into_iter().flatten().unzip();
+        let (present, reported): (BTreeSet<_>, Vec<_>) = DeploymentError::settled::<_, Vec<_>>(reading).await?.into_iter().flatten().unzip();
         let (public, hostnames) = reported.into_iter().flatten().partition_map(|address| match address {
             routes::Address::Ip(address) => Either::Left(address),
             routes::Address::Hostname(hostname) => Either::Right(hostname),
@@ -100,13 +97,7 @@ impl Entrances<'_> {
             return Ok(present);
         }
         let address = Address::from(cluster).child(Segment::Ingress);
-        let recording = self.beside([address.operation()], async |claimed| {
-            let recording = claimed.claim.update(|state| {
-                state.entrances.insert(address.clone(), entrance);
-                Ok::<_, DeploymentError>(())
-            });
-            recording.await
-        });
+        let recording = self.beside([address.operation()], async |claimed| Ok(claimed.claim.update(|state| drop(state.entrances.insert(address.clone(), entrance))).await?));
         recording.await.map(|()| present)
     }
 
@@ -119,7 +110,7 @@ impl Entrances<'_> {
             let (former, next): (Vec<_>, Vec<_>) = sides.into_iter().unzip();
             Ok((cluster, namespace, [Traffic::from_iter(former), Traffic::from_iter(next)]))
         });
-        DeploymentError::collected(join_all(connecting).await).map(Clusters)
+        DeploymentError::settled(connecting).await.map(Clusters)
     }
 
     pub(super) async fn traffic(
@@ -138,9 +129,10 @@ impl Entrances<'_> {
                 Some(names) => self.lead_to(cluster, names, workload, versions, backends, &previous).await.map_err(|error| error.at(cluster))?,
                 None => Traffic::default(),
             };
-            Ok((!(previous.is_empty() && next.is_empty())).then(|| (cluster.clone(), [previous, next])))
+            Ok((!(previous.is_empty() && next.is_empty())).then(|| ((next != previous).then(|| (cluster.clone(), next)), (cluster.clone(), previous))))
         });
-        Ok(proposed(DeploymentError::collected(join_all(building).await)?.into_iter().flatten()))
+        let (next, serving): (Vec<_>, BTreeMap<_, _>) = DeploymentError::settled::<_, Vec<_>>(building).await?.into_iter().flatten().unzip();
+        Ok(RouteState { serving, next: next.into_iter().flatten().collect(), ..RouteState::default() })
     }
 
     async fn lead_to(
@@ -164,23 +156,23 @@ impl Entrances<'_> {
         let routes = direct.cartesian_product(&listeners).map(|(SharedRoute { led, timeout, versions }, listener)| {
             let timeout = timeout.map(routes::Duration::try_from).transpose().map_err(|reason| refused(workload, format!("has a `timeout` at {} that no gateway takes: {reason}", led.hostname)))?;
             let split = versions.keys().filter_map(|revision| shares.get(revision)?.clone()).collect();
-            Ok(route(workload, listener, led, timeout, routes::Split(split)))
+            Ok(route(workload, listener, led, timeout, split))
         });
         let routes = routes.collect::<Result<_, DeploymentError>>()?;
 
-        let shares = routes::Split(shares.into_values().flatten().collect());
+        let shares = shares.into_values().flatten().collect::<BTreeMap<_, _>>();
         let service = |name: &String, origin: Origin| {
             let former = previous.services.get(name).map(|service| &service.backend);
-            (name.clone(), StableService { origin, backend: shares.leading(former).cloned().unwrap_or(services::Backend::NOBODY) })
+            (name.clone(), StableService { origin, backend: Share::leading(&shares, former).cloned().unwrap_or(services::Backend::NOBODY) })
         };
         let adopting = adopted.iter().map(async |name| match previous.services.get(name).map(|service| &service.origin) {
-            Some(origin @ Origin::Adopted(_)) => Ok::<_, DeploymentError>(service(name, origin.clone())),
+            Some(origin @ Origin::Adopted { .. }) => Ok::<_, DeploymentError>(service(name, origin.clone())),
             Some(Origin::Created { .. }) | None => {
                 let namespace = self.namespace(cluster).await?;
-                Ok(service(name, Origin::Adopted(namespace.adoption(name).await?)))
+                Ok(service(name, namespace.adoption(name).await?))
             }
         });
-        let adopted = DeploymentError::collected(join_all(adopting).await)?;
+        let adopted = DeploymentError::settled::<_, Vec<_>>(adopting).await?;
         let created = created.iter().map(|(name, port)| service(name, Origin::Created { port: *port }));
         Ok(Traffic { routes, services: created.chain(adopted).collect() })
     }
@@ -205,26 +197,25 @@ fn share(weight: NonZero<u32>, backends: &[&Backend], place: &ComputeTarget) -> 
 
 impl Operator<'_> {
     pub(crate) async fn propose_routes(&self, cluster: &Cluster, state: &Snapshot) -> Result<(), DeploymentError> {
-        let (routed, _) = self.addressed_routes();
-        let gateways = self.environment.ingress.iter().flat_map(Ingress::gateways).filter(|gateway| gateway.cluster == cluster.id);
-        let listeners = gateways.map(|gateway| listener(&self.project, cluster, gateway)).collect_vec();
-        let direct = routed.iter().map(|(_, routed)| routed).filter(|routed| routed.route.visibility == Visibility::Public && routed.route.edge.is_none()).collect_vec();
+        let listeners = self.gateway_listeners(&cluster.id).collect_vec();
+        let direct = self.view.routes().filter(|routed| routed.route.visibility == Visibility::Public && routed.route.edge.is_none()).collect_vec();
         let led = direct.iter().filter_map(|routed| Some((routed.route.target.declared()?, LedRoute::from(*routed))));
-        let routes = led.cartesian_product(&listeners).map(|((workload, led), listener)| route(workload, listener, led, None, routes::Split::default())).collect::<BTreeMap<_, _>>();
+        let routes = led.cartesian_product(&listeners).map(|((workload, led), listener)| route(workload, listener, led, None, BTreeMap::new())).collect::<BTreeMap<_, _>>();
         if routes.is_empty() {
             return Ok(());
         }
         let namespace = self.namespace(&cluster.id, state).await?;
-        let (refusals, statuses) = join(namespace.propose_routes(&routes), join_all(listeners.iter().map(|listener| namespace.listener(listener)))).await;
-        let refusals = refusals?;
+        let (findings, statuses) = join(namespace.propose_routes(&routes), join_all(listeners.iter().map(|listener| namespace.listener(listener)))).await;
+        let findings = findings?;
         let mut reported = statuses.into_iter().filter_map(Result::ok).flat_map(|status| status.addresses);
         let reported = reported.find_map(|address| match address {
             routes::Address::Hostname(hostname) => Some(hostname),
             routes::Address::Ip(_) => None,
         });
         let unnamed = OptionFuture::from(reported.map(|reported| self.unnamed(&direct, reported))).await.unwrap_or_default();
-        let known = refusals.iter().filter(|refusal| !matches!(refusal.obstacle, RouteObstacle::Refused(_))).filter_map(|refusal| Some((routes.get(&refusal.route)?, &refusal.obstacle)));
-        let reasons = known.map(|(Route { listener, hostname, path, .. }, obstacle)| refused(&Address::from(&cluster.id), format!("cannot answer at {hostname}{path} by {listener}: {obstacle}")));
+        let known = routes.iter().flat_map(|(name, route)| findings.get(name).into_iter().flatten().map(move |finding| (route, finding)));
+        let known = known.filter(|(_, finding)| matches!(finding, Finding::Refused(_)));
+        let reasons = known.map(|(Route { listener, hostname, path, .. }, finding)| refused(&Address::from(&cluster.id), format!("cannot answer at {hostname}{path} by {listener}: {finding}")));
         DeploymentError::all(reasons.chain(unnamed))
     }
 
@@ -246,7 +237,7 @@ impl Operator<'_> {
     }
 }
 
-fn route(workload: &Address, listener: &Listener, led: LedRoute<'_>, timeout: Option<routes::Duration>, split: routes::Split) -> (String, Route) {
+fn route(workload: &Address, listener: &Listener, led: LedRoute<'_>, timeout: Option<routes::Duration>, split: BTreeMap<String, Share>) -> (String, Route) {
     let route = Route { listener: listener.clone(), hostname: led.hostname.to_string(), path: led.path().unwrap_or("/").to_owned(), timeout, split };
     let digest = hex::encode(Sha256::digest(format!("{workload} {listener} {}{}", route.hostname, route.path)));
     (format!("route-{digest:.12}"), route)

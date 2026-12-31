@@ -1,4 +1,3 @@
-use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
 use std::ffi::OsStr;
@@ -7,31 +6,24 @@ use std::path::Path;
 
 use fs_err::os::unix::fs::FileExt;
 use tempfile::TempDir;
-use tokio::time::timeout;
 use uuid::Uuid;
+use zirbana_accounts_tests::Outcome;
 use zirbana_code_hosts_tests::committed;
 
-use crate::support::deployment::{Deployment, eventually, internet};
-use crate::support::{ENGINE, Report, examples};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const PLATFORM: &str = cfg_select! {
-    target_arch = "aarch64" => "linux-arm64",
-    _ => "linux-x64",
-};
-
-const LOADERS: &str = cfg_select! {
-    target_arch = "aarch64" => "/lib",
-    _ => "/lib64",
-};
+use crate::support::deployment::{APPLY, Deployment, asset};
+use crate::support::fixtures::eventually;
+use crate::support::{ENGINE, examples};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn engine_for_images() -> Result<TempDir, Box<dyn Error>> {
+fn engine_for_images() -> Outcome<TempDir> {
     const STORE: &[u8] = b"/nix/store/";
-    let engines = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
-    let engine = engines.path().join(PLATFORM).join("native/zirbana");
+    const LOADERS: &str = cfg_select! {
+        target_arch = "aarch64" => "/lib",
+        _ => "/lib64",
+    };
+    let (engines, platform) = (TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?, asset()?.trim_start_matches("zirbana-"));
+    let engine = engines.path().join(platform).join("native/zirbana");
     fs_err::create_dir_all(engine.with_file_name(""))?;
     fs_err::copy(ENGINE, &engine)?;
     let file = fs_err::OpenOptions::new().read(true).write(true).open(engine)?;
@@ -49,7 +41,7 @@ fn engine_for_images() -> Result<TempDir, Box<dyn Error>> {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_csharp_team_deploys_its_typed_queue_and_an_order_over_http_has_the_receipt_of_its_job() -> Result<(), Box<dyn Error>> {
+async fn a_csharp_team_deploys_its_typed_queue_and_an_order_over_http_has_the_receipt_of_its_job() -> Outcome {
     const PORT: NonZero<u16> = NonZero::new(8080).unwrap();
     const WITH_A_BUILD: Duration = Duration::from_mins(7);
     let shop = Deployment::on("orders", ["server"]).await?;
@@ -59,15 +51,13 @@ async fn a_csharp_team_deploys_its_typed_queue_and_an_order_over_http_has_the_re
     let declared = fs_err::read_to_string(root.join("backend.cs"))?;
     let definition = declared.replace("203.0.113.7", &server.address().to_string()).replace(r#"Backend("orders""#, &format!(r#"Backend("{}""#, shop.backend));
     committed(root, &[("backend.cs", &definition)], &[])?;
-
-    let mut applying = shop.engine(&["apply", "--json", "production"]);
-    Report::read(&timeout(WITH_A_BUILD, applying.envs(internet()).output()).await??)?.whole()?;
+    shop.applied(&mut shop.engine(APPLY), WITH_A_BUILD).await?.whole()?;
 
     let (visitor, orders) = (reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build()?, format!("http://127.0.0.1:{}/orders/a-1", server.reach(PORT).await?));
     let job = visitor.post(format!("{orders}?cents=1999")).send().await?.error_for_status()?.json::<Uuid>().await?;
-    let received = eventually(async || -> Result<Uuid, Box<dyn Error>> {
+    let received = eventually(async || {
         let receipt = visitor.get(format!("{orders}/receipt")).send().await?.error_for_status()?.json::<Option<Uuid>>().await?;
-        receipt.ok_or_else(|| "the worker has not handled the job of the order".into())
+        Ok(receipt.ok_or("the worker has not handled the job of the order")?)
     });
     assert_eq!(received.await?, job);
     assert_eq!(server.query("shop_db", "select id, cents, receipt from orders").await?, format!("a-1|1999|{job}"));

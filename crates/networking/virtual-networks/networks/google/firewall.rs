@@ -6,13 +6,14 @@ use google_cloud_compute_v1::model::firewall::{Allowed, Direction};
 use google_cloud_compute_v1::model::firewalls::UpdateRequest;
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_accounts::google::{Mutation, Project};
+use zirbana_accounts::google::{Mutation, PROVIDER, Project};
 use zirbana_accounts::{Condition, Discovery, Guarantees, Idempotency, Mutations, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Supplier};
+use zirbana_reachability::rules::{INTERNET, IngressRule, Protocol};
 
 use super::policies::{EffectiveFirewall, effective};
-use super::{PROVIDER, discover_by_network, insert, list_in_network, mark, remove};
+use super::{discover_by_network, insert, list_in_network, mark, remove};
 use crate::networks::part_name;
-use crate::resources::{Firewall, FirewallRequest, INTERNET, IngressRule, NativeRule, Protocol, Verdict};
+use crate::resources::{Firewall, FirewallRequest, NativeRule, Verdict};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -25,11 +26,7 @@ impl Supplier<Firewall> for Project {
     fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name } }
 
     fn list(&self) -> Discovery<'_, Firewall> {
-        discover_by_network(
-            self,
-            |native: &model::Firewall| native.network.as_deref(),
-            |network, natives| vec![firewall(network, &[EffectiveFirewall { rules: natives.to_vec(), policies: Vec::new() }], None, const { &BTreeSet::new() })],
-        )
+        discover_by_network(self, |network, rules| vec![firewall(network, &[EffectiveFirewall { rules, policies: Vec::new() }], None, const { &BTreeSet::new() })])
     }
 
     async fn find_order(&self, wanted: &FirewallRequest<'_>, owner: Uuid) -> Result<Option<Observation<Firewall>>, ProviderError> {

@@ -1,0 +1,6 @@
+{
+    "devices": {"nodeId": "n292kg92CNTRL", "id": "92960230385", "name": "web.example.ts.net", "hostname": "web", "addresses": ["100.87.74.78"], "user": "ops@example.com", "tags": ["tag:shop"], "authorized": true, "isExternal": false, "connectedToControl": true, "keyExpiryDisabled": true, "blocksIncomingConnections": false, "advertisedRoutes": [], "enabledRoutes": ["0.0.0.0/0"]},
+    "keys": {"id": "k123456CNTRL", "key": "tskey-auth-secret", "keyType": "auth", "description": "", "expirySeconds": 86400, "created": "2026-12-20T08:00:00Z", "expires": "2027-01-20T08:00:00Z", "invalid": false},
+    "settings": {"aclsExternallyManagedOn": false, "aclsExternalLink": "", "devicesApprovalOn": false},
+    "validate": {}
+}

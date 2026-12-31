@@ -17,6 +17,7 @@ use zirbana_accounts::{ProviderError, Refusal};
 use zirbana_accounts_tests::{Bytes, Outcome, reply};
 use zirbana_object_storage::transfers::{Condition, Properties, Upload, Uploaded};
 
+use crate::store::{Contents, Store};
 use crate::{B2, BUCKET, R2, STORE, asked, storage};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -57,7 +58,7 @@ async fn an_upload_nobody_waits_for_leaves_no_parts_behind_or_is_named(#[case] r
     });
     let file = file_of(32 << 20)?;
     tokio::select! {
-        stored = storage.upload(BUCKET, "video", file.path(), Upload::default()) => return Err(format!("no part is ever answered, and still {stored:?}").into()),
+        stored = storage.object(BUCKET, "video").upload(file.path(), Upload::default()) => return Err(format!("no part is ever answered, and still {stored:?}").into()),
         () = part.notified() => {}
     }
     assert_eq!(open.load(Ordering::Relaxed), 1, "the first part has reached the store");
@@ -75,7 +76,7 @@ async fn a_store_that_freezes_with_a_whole_request_ends_the_transfer() -> Outcom
         None
     });
     let storage = frozen.configured(|config| config.retry_config(RetryConfig::disabled()));
-    let ended = timeout(Duration::from_hours(2), storage.upload(BUCKET, "row", file_of(3)?.path(), Upload::default())).await?;
+    let ended = timeout(Duration::from_hours(2), storage.object(BUCKET, "row").upload(file_of(3)?.path(), Upload::default())).await?;
     let error = ended.err().ok_or("an upload without an answer succeeded")?;
     assert!(!error.is_rejected(), "the store can have kept the object: {error:?}");
     assert!(received.load(Ordering::Relaxed) > 0 && started.elapsed() >= Duration::from_mins(5), "{error:?} after {:?}", started.elapsed());
@@ -89,7 +90,7 @@ async fn a_store_that_freezes_with_a_whole_request_ends_the_transfer() -> Outcom
 #[tokio::test]
 async fn an_upload_is_refused_where_the_store_would_drop_a_part_of_it(#[case] url: &str, #[case] upload: Upload) -> Outcome {
     let storage = storage(url, |_| Some(reply(StatusCode::OK, "")));
-    let refused = storage.upload(BUCKET, "row", file_of(0)?.path(), upload).await.err().as_ref().and_then(ProviderError::refusal);
+    let refused = storage.object(BUCKET, "row").upload(file_of(0)?.path(), upload).await.err().as_ref().and_then(ProviderError::refusal);
     assert!(matches!(refused, Some(Refusal::Unsupported(_))), "{refused:?} at {url}");
     Ok(())
 }
@@ -113,24 +114,22 @@ async fn a_locked_bucket_of_b2_gets_the_digest_it_asks_for_with_each_request(#[v
         }
     });
     let lock = Some((ObjectLockRetentionMode::Compliance, Timestamp::constant(4_102_444_800, 0)));
-    let uploaded = storage.upload(BUCKET, "archive", file_of(size)?.path(), Upload { lock, ..Upload::default() }).await?;
+    let uploaded = storage.object(BUCKET, "archive").upload(file_of(size)?.path(), Upload { lock, ..Upload::default() }).await?;
     assert_eq!(uploaded, Uploaded::Stored { version: Some("v1".to_owned()) }, "{size} bytes");
     Ok(())
 }
 
 #[rstest]
 #[case::absent_key(Condition::Absent, None, true)]
-#[case::taken_key(Condition::Absent, Some("\"one\""), false)]
-#[case::reviewed_object(Condition::Matches("\"one\"".to_owned()), Some("\"one\""), true)]
-#[case::object_replaced_since(Condition::Matches("\"one\"".to_owned()), Some("\"two\""), false)]
+#[case::taken_key(Condition::Absent, Some("one"), false)]
+#[case::reviewed_object(Condition::Matches("\"one\"".to_owned()), Some("one"), true)]
+#[case::object_replaced_since(Condition::Matches("\"one\"".to_owned()), Some("two"), false)]
 #[case::object_gone_since(Condition::Matches("\"one\"".to_owned()), None, false)]
 #[tokio::test]
 async fn a_store_without_conditions_is_asked_before_the_upload(#[case] condition: Condition, #[case] current: Option<&'static str>, #[case] is_stored: bool) -> Outcome {
-    let storage = storage(B2, move |request| match (request.method(), current) {
-        (&Method::HEAD, None) => Some(reply(StatusCode::NOT_FOUND, "")),
-        (_, current) => Response::builder().header(ETAG, current.unwrap_or("\"new\"")).body(Bytes::new()).ok(),
-    });
-    let uploaded = storage.upload(BUCKET, "row", file_of(0)?.path(), Upload { condition, ..Upload::default() }).await?;
-    assert_eq!(uploaded != Uploaded::PreconditionFailed, is_stored, "{uploaded:?} over {current:?}");
+    let store = Store::from(Contents { objects: current.map(|etag| ("row".to_owned(), etag)).into_iter().collect(), ..Contents::default() });
+    let uploaded = store.open(B2).object(BUCKET, "row").upload(file_of(0)?.path(), Upload { condition, ..Upload::default() }).await?;
+    let left = if is_stored { Some("uploaded") } else { current };
+    assert_eq!((uploaded != Uploaded::PreconditionFailed, store.objects().get("row").copied()), (is_stored, left), "{uploaded:?} over {current:?}");
     Ok(())
 }

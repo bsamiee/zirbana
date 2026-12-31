@@ -3,8 +3,9 @@ use std::io::{self, ErrorKind};
 use std::sync::{Arc, OnceLock};
 use std::{collections::BTreeMap, error::Report};
 
-use backon::{ConstantBuilder, Retryable};
+use backon::{BackoffBuilder, ConstantBuilder, ExponentialBuilder, Retryable};
 use futures::future::{OptionFuture, join};
+use jiff::Timestamp;
 use sqlx::postgres::{PgConnectOptions, PgListener, PgNotification, PgPoolOptions};
 use sqlx::{Acquire, Connection, PgConnection, PgPool};
 use tokio::sync::{OnceCell, SetOnce, watch};
@@ -18,6 +19,7 @@ use crate::{errors::JobsError, job::InitialPosition, worker::Worker};
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod consumer;
+mod errors;
 pub mod homes;
 #[cfg(feature = "opentelemetry")]
 mod metrics;
@@ -25,7 +27,6 @@ pub mod moves;
 mod queue;
 mod relay;
 pub mod restoration;
-mod retention;
 pub mod schema;
 mod statistics;
 mod streams;
@@ -35,6 +36,7 @@ mod transactions;
 
 const REQUEST_LIMIT: Duration = Duration::from_secs(30);
 const RESPONSE_LIMIT: Duration = Duration::from_secs(1);
+const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const SILENCE_LIMIT: Duration = Duration::from_secs(10);
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -128,13 +130,11 @@ impl Subscriptions {
 
     async fn follow(&self, schema: &Schema) -> ! {
         let direct = self.direct.wait().await;
-        loop {
-            let started = Instant::now();
-            let Err(error) = self.listen(direct, schema).await;
+        let interrupted = |error| {
             self.wake(false, |_| true);
-            tracing::warn!(error = %Report::new(&error), "PostgreSQL job notifications interrupted");
-            sleep_until(started + REQUEST_LIMIT).await;
-        }
+            tracing::warn!(error = %Report::<JobsError>::new(error), "PostgreSQL job notifications interrupted");
+        };
+        Reconnection { refusal_limit: REQUEST_LIMIT, .. }.run(|| Box::pin(self.listen(direct, schema)), interrupted).await
     }
 
     async fn listen(&self, direct: &PgConnectOptions, schema: &Schema) -> Result<!, JobsError> {
@@ -149,6 +149,40 @@ impl Subscriptions {
                 notification = receive_notification(&mut listener) => Some(notification?),
             } {
                 self.wake(true, |queue| queue == notification.payload());
+            }
+        }
+    }
+}
+
+// --- [RECONNECTION]
+
+#[derive(Debug, Clone, Copy)]
+pub struct Reconnection {
+    pub outage_limit: Duration = REQUEST_LIMIT,
+    pub refusal_limit: Duration = Duration::from_hours(1),
+    pub wall_clock: fn() -> Timestamp = Timestamp::now,
+}
+
+impl Reconnection {
+    pub async fn run<T, Connected: Future<Output = Result<T, JobsError>>>(self, connect: impl Fn() -> Connected, interrupted: impl Fn(JobsError)) -> T {
+        let Self { outage_limit, refusal_limit, wall_clock } = self;
+        let delays = |limit: Duration| ExponentialBuilder::new().with_min_delay(RETRY_INTERVAL).with_max_delay(limit / 2).with_jitter().without_max_times().build();
+        let start = || [outage_limit, refusal_limit].map(delays);
+        let [mut outages, mut refusals] = start();
+        loop {
+            let begun = Instant::now();
+            let error = match connect().await {
+                Ok(answer) => break answer,
+                Err(error) => error,
+            };
+            if begun.elapsed() > outage_limit {
+                [outages, refusals] = start();
+            }
+            let delay = if error.is_transient() { outages.next() } else { refusals.next() }.unwrap_or(refusal_limit);
+            interrupted(error);
+            let (until, due) = (Instant::now() + delay, wall_clock() + delay);
+            while Instant::now() < until && wall_clock() < due {
+                sleep_until(until.min(Instant::now() + SILENCE_LIMIT)).await;
             }
         }
     }
@@ -225,6 +259,6 @@ async fn receive_notification(listener: &mut PgListener) -> Result<PgNotificatio
 use ask;
 
 pub use self::queue::{ConflictResolution, ConflictingMessage, DeadLetterEvent, Queue, Stream};
-pub use self::relay::{Clocks, Login, OutboxRelay, Reconnection};
+pub use self::relay::{Login, OutboxRelay};
 pub use self::statistics::{Backlog, GroupStatistics, OpenWork, OutboxStatistics, QueueStatistics, Statistics, StreamStatistics, Throughput, WorkerDrain, WorkerStatistics};
 pub use self::streams::{Changes, Cursor, StreamPage, StreamRecord};

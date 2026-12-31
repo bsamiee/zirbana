@@ -9,25 +9,27 @@ use ipnet::IpNet;
 use itertools::{Either, Itertools};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use zirbana::machine::Machine;
 use zirbana::names::Name;
 use zirbana::network::Vpc;
 use zirbana::provider::ProviderName;
 use zirbana::reference::{Address, Origin};
-use zirbana_accounts::{Condition, Identity};
-use zirbana_machine::sysctl;
+use zirbana_accounts::{Comparison, Condition, Identity, ObjectReference};
+use zirbana_compute::machines;
+use zirbana_machine::{forwarding, sysctl};
 use zirbana_provisioning::desired::ObservedState;
 use zirbana_provisioning::graph::{Action, DataEffect, Interruption};
 use zirbana_virtual_networks::resources::{ExplicitRoutes, InternetAccess, Ipv6Access, NetworkRanges, Resource, RouteTable};
 use zirbana_virtual_networks::topology::{self, NetworkSpec, Observed, Part, PartSpec, ResourceKey, RouteTarget};
 
-use super::{Topology, kernel_settings, specification};
+use super::{Topology, specification};
 use crate::DeploymentError;
 use crate::accounts::providers::network_capabilities;
 use crate::changes::comparison::{Field, Reading};
 use crate::changes::observation::ResourceObservation;
-use crate::state::Snapshot;
 use crate::state::work::networks::NetworkPart;
 use crate::state::work::steps::StepKind;
+use crate::state::{Identities, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -37,7 +39,7 @@ pub struct Network {
     pub observed: Observed,
     pub changes: Vec<(ResourceKey, Action)>,
     #[serde(skip)]
-    differences: BTreeMap<ResourceKey, BTreeSet<String>>,
+    comparisons: BTreeMap<ResourceKey, Comparison>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub internet_access: Option<InternetAccess>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -57,7 +59,11 @@ impl Topology<'_> {
             Ok(client) => Either::Left((network, client)),
             Err(error) => Either::Right((network.id.name().clone(), Err(error))),
         });
-        let native = self.native(&opened, self.state.into())?;
+        let is_unknown = |host: &&Machine| matches!(host.origin, Origin::Existing(_)) && self.state.server(&host.id).is_none() && self.forwards(host.id.name());
+        let borrowed = self.operator.environment.machines.iter().filter(is_unknown);
+        let borrowed = borrowed.map(async |host| Some((&host.id, ObjectReference::new::<machines::Machine>(self.operator.server(host, self.state.into()).await.ok()??.identity, None))));
+        let borrowed = join_all(borrowed).await.into_iter().flatten().collect::<BTreeMap<_, _>>();
+        let native = self.native(&opened, |host| Identities::from(self.state).server(host).ok()?.or_else(|| borrowed.get(&host.id).cloned()))?;
         let observed = stream::iter(&opened).map(async |(network, _)| (network.id.name().clone(), self.observe_network(&native, network).await));
         Ok(observed.buffer_unordered(self.operator.run.parallel.get()).chain(stream::iter(unavailable)).collect().await)
     }
@@ -69,12 +75,12 @@ impl Topology<'_> {
         native.check_gateways(name, &observed).await?;
         let removals = replaced.iter().flat_map(|address| self.operator.network_keys(address)).map(|key| (key, Action::Remove));
         let parts = native.compare(native.keys_of(name), &observed).filter(|(_, action, comparison)| action.is_some() || comparison.refusal.is_some()).collect_vec();
-        let differences = parts.iter().map(|(key, _, comparison)| (key.clone(), comparison.differences.iter().map(|difference| difference.field.to_string()).collect())).collect();
-        let changes = parts.into_iter().filter_map(|(key, action, _)| Some((key, action?))).chain(removals).collect();
+        let changes = parts.iter().filter_map(|(key, action, _)| Some((key.clone(), (*action)?))).chain(removals).collect();
+        let comparisons = parts.into_iter().map(|(key, _, comparison)| (key, comparison)).collect();
         let internet_access = native.internet_access(name, &observed, self.operator.operator_rules(network));
-        let members = self.operator.environment.members(network).filter(|_| network.provider.is_some() && network.origin == Origin::Create);
+        let members = self.operator.environment.members(network, None).filter(|_| network.provider.is_some() && network.origin == Origin::Create);
         let guarded = members.map(|member| (member.id.name().clone(), member.capacity.security_groups().to_vec())).filter(|(_, groups)| !groups.is_empty());
-        Ok(Network { observed, changes, differences, internet_access, guarded: guarded.collect() })
+        Ok(Network { observed, changes, comparisons, internet_access, guarded: guarded.collect() })
     }
 
     // --- [ADDRESSES]
@@ -101,18 +107,24 @@ impl Topology<'_> {
         };
         let (part, is_recorded) = (self.parts.get(address), state.work(address).is_some());
         let is_lost = is_recorded && part.is_some_and(|part| !part.is_empty_table()) && read.iter().any(|(key, network)| !network.observed.contains_key(key));
-        let native = read.iter().filter_map(|(key, network)| network.differences.get(key)).flatten().cloned();
+        let compared = read.iter().filter_map(|(key, network)| network.comparisons.get(key));
+        let refusal = compared.clone().find_map(|Comparison { refusal, differences, .. }| {
+            let told = differences.iter().format_with(", ", |difference, out| out(&format_args!("{}: {}", difference.field, difference.observed)));
+            Some(format!("{} ({told})", (*refusal)?))
+        });
+        let native = compared.flat_map(|comparison| &comparison.differences).map(|difference| difference.field.to_string());
         let differing = native.chain(guest.iter().map(|field| field.name.clone())).chain(is_lost.then(|| "resource".to_owned())).collect::<BTreeSet<_>>();
         let interruption = read.iter().filter_map(|(key, network)| self.interruption(network, key)).chain(is_lost.then_some(Interruption::None)).max();
         let effects = interruption.map(|interruption| (interruption, DataEffect::None));
         let evidence = read.iter().filter_map(|(key, network)| {
             let subject = matches!(key.part, Part::Peering(_) | Part::IpForwarding(_)).then(|| key.network.clone());
             let identity = state.outputs::<NetworkPart>(address).map(|outputs| &outputs.object.identity);
-            Some((subject, self.evidence(key, network, part?, state.work_of::<NetworkPart>(address), identity)))
+            let fields = self.evidence(key, network, part?, state.work_of::<NetworkPart>(address), identity);
+            Some(fields.into_iter().map(move |field| Field { subject: subject.clone(), ..field }))
         });
-        let fields = evidence.chain([(None, guest.to_vec())]).filter(|(_, fields)| !fields.is_empty()).collect();
+        let fields = evidence.flatten().chain(guest.iter().cloned()).collect();
         let state = if is_recorded { ObservedState::from(differing) } else { ObservedState::Absent };
-        Some(ResourceObservation { state, effects, fields, .. })
+        Some(ResourceObservation { state, effects, fields, .. }.refused(refusal))
     }
 
     fn interruption(&self, network: &Network, key: &ResourceKey) -> Option<Interruption> {
@@ -124,7 +136,7 @@ impl Topology<'_> {
     async fn guest(&self, host: &Name, login: Option<&zirbana_ssh::Client>) -> Result<Vec<Field>, String> {
         let client = login.ok_or("nobody reached it, so whether its system forwards is unknown")?;
         let Some((owner, destinations)) = self.forwarding(host) else { return Ok(Vec::new()) };
-        let settings = kernel_settings(&destinations);
+        let settings = forwarding::settings(&destinations);
         let machine = zirbana_machine::Machine::from(client.clone());
         let kernel = sysctl::observe(&machine, &owner, settings.keys().copied()).await.map_err(|error| Report::new(error).to_string())?;
         let is_recorded = self.state.work(&StepKind::Forwarding(host).into()).is_some();
@@ -214,7 +226,7 @@ fn routes_of(key: &ResourceKey, observed: &Observed, table: &RouteTable, declare
 pub(crate) fn write_internet_routes(out: &mut fmt::Formatter<'_>, network: &Vpc, observed: Option<&Network>) -> fmt::Result {
     let Some(capabilities) = network.provider.as_ref().map(network_capabilities) else { return Ok(()) };
     let name = network.id.name().to_string();
-    let spec = NetworkSpec { peers: BTreeSet::new(), ..specification(network, &Snapshot::default()) };
+    let spec = NetworkSpec { peers: BTreeSet::new(), ..specification(network, &Snapshot::default(), |_| BTreeSet::new()) };
     let outline = topology::Topology::outline([(name.clone(), capabilities, spec)]);
     let exits = network.subnets.iter().filter_map(|subnet| {
         let Some(PartSpec::RouteTable { routes }) = outline.part(&ResourceKey { part: Part::RouteTable(subnet.cidr), network: name.clone() }) else { return None };

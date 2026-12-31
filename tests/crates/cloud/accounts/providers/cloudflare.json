@@ -12,5 +12,9 @@
         "soa": {"mname": null, "rname": "dns.cloudflare.com", "refresh": 10000, "retry": 2400, "expire": 604800, "min_ttl": 1800, "ttl": 3600}
     },
     "usage": {"record_quota": 200},
+    "buckets": {"name": "example-bucket", "creation_date": "2026-01-01T00:00:00.000Z", "location": "WNAM", "jurisdiction": "default", "storage_class": "Standard"},
+    "lock": {"rules": []},
+    "domains/custom": {"domains": []},
+    "domains/managed": {"bucketId": "0113a9e4549cf9b1ff1bf56e04da0cef", "domain": "pub-0113a9e4549cf9b1ff1bf56e04da0cef.r2.dev", "enabled": false},
     "dns_records": {"id": "023e105f4ecef8ad9ca31a8372d0c353", "name": "example.com", "type": "A", "content": "198.51.100.4", "proxied": false, "proxiable": true, "ttl": 3600, "comment": null, "modified_on": "2014-01-01T05:20:00.12345Z"}
 }

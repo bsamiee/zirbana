@@ -1,16 +1,17 @@
-use core::{future::ready, iter, num::NonZero, slice};
+use core::{future::ready, iter, slice};
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::{LocalBoxFuture, OptionFuture, join_all};
 use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
+use zirbana_machine::files::Content;
 
 use crate::collections::grouped;
 use crate::errors::ServiceError;
 use crate::journal::{Attempt, Failure, Invocation, Journal, Stage};
-use crate::manager::ServiceManager;
-use crate::plan::{Action, Change, Group, Plan, Process, Transition};
+use crate::manager::{ServiceGroup, ServiceManager};
+use crate::plan::{Action, Change, Plan, Process, Transition};
 use crate::readiness::{is_ready, wait_until_ready_or_exit};
 use crate::service::{Service, ServiceId};
 use crate::status::ServiceStatus;
@@ -20,12 +21,12 @@ use crate::supervisor::{Control, Supervisor};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct Transaction<'run> {
-    group: Group<'run>,
+    group: ServiceGroup<'run>,
     supervisors: BTreeMap<Scope, Option<Box<dyn Supervisor + 'run>>>,
 }
 
 impl<'run> Transaction<'run> {
-    async fn open(group: Group<'run>, scopes: &BTreeSet<Scope>) -> Result<Self, ServiceError> {
+    async fn open(group: ServiceGroup<'run>, scopes: &BTreeSet<Scope>) -> Result<Self, ServiceError> {
         let manager = group.manager;
         let connecting = scopes.iter().map(async |&scope| manager.connect(scope, scope.into(), None).await.map(|supervisor| (scope, supervisor)));
         Ok(Self { group, supervisors: join_all(connecting).await.into_iter().collect::<Result<_, _>>()? })
@@ -39,10 +40,10 @@ impl<'run> Transaction<'run> {
 
     // --- [STEPS]
 
-    async fn each(&self, attempts: Vec<Result<Attempt, Failure>>, work: impl AsyncFn(&Attempt, Option<&dyn Supervisor>) -> Result<(), ServiceError>) -> Vec<Result<Attempt, Failure>> {
+    async fn each(&self, attempts: Vec<Result<Attempt, Failure>>, work: impl AsyncFn(&Attempt) -> Result<(), ServiceError>) -> Vec<Result<Attempt, Failure>> {
         let working = stream::iter(attempts).map(async |attempt| {
             let attempt = attempt?;
-            let outcome = work(&attempt, self.supervisor(attempt.id.scope)).await;
+            let outcome = work(&attempt).await;
             outcome.map_err(|error| Failure { service: attempt.id.clone(), error }).map(|()| attempt)
         });
         working.buffered(self.group.bound.get()).collect().await
@@ -51,31 +52,31 @@ impl<'run> Transaction<'run> {
     async fn together(&self, attempts: Vec<Result<Attempt, Failure>>, work: impl AsyncFn(Scope, &[Attempt]) -> Result<(), ServiceError>) -> Vec<Result<Attempt, Failure>> {
         let (attempts, failures): (Vec<_>, Vec<_>) = attempts.into_iter().partition_result();
         let scopes = grouped::<_, _, Vec<_>>(attempts.into_iter().map(|attempt| (attempt.id.scope, [attempt])));
-        let working = scopes.into_iter().map(async |(scope, attempts)| {
+        let working = stream::iter(scopes.into_iter().rev()).then(async |(scope, attempts)| {
             let outcome = work(scope, &attempts).await;
             match outcome {
                 Ok(()) => attempts.into_iter().map(Ok).collect(),
                 Err(error) if attempts.len() > 1 && !error.is_connection_lost() => {
                     let alone = attempts.into_iter().map(Ok).collect();
-                    self.each(alone, async |attempt, _| work(scope, slice::from_ref(attempt)).await).await
+                    self.each(alone, async |attempt| work(scope, slice::from_ref(attempt)).await).await
                 }
                 Err(error) => iter::zip(attempts, [error]).map(|(attempt, error)| Err(Failure { service: attempt.id, error })).collect::<Vec<_>>(),
             }
         });
-        join_all(working).await.into_iter().flatten().chain(failures.into_iter().map(Err)).collect()
+        working.concat().await.into_iter().chain(failures.into_iter().map(Err)).collect()
     }
 
     // --- [EXCHANGE]
 
     async fn replace(&self, attempts: Vec<Result<Attempt, Failure>>, planned: &BTreeSet<ServiceId>) -> Vec<Result<Attempt, Failure>> {
         let manager = self.group.manager;
-        let ended = self.each(attempts, async |attempt, supervisor| match (supervisor, attempt.transition.ending) {
+        let ended = self.each(attempts, async |attempt| match (self.supervisor(attempt.id.scope), attempt.transition.ending) {
             (Some(supervisor), Some(ending)) => supervisor.end(&attempt.id.name, ending).await.map(drop),
             (None, _) | (_, None) => Ok(()),
         });
         let replacing = self.together(ended.await, async |scope, attempts| {
             let journals = attempts.iter().map(|attempt| manager.journaled(attempt, Stage::Replacing)).collect::<Result<Vec<_>, _>>()?;
-            let own = journals.into_iter().chain(attempts.iter().flat_map(|attempt| attempt.own.clone())).collect();
+            let own = journals.into_iter().chain(attempts.iter().flat_map(|attempt| attempt.own.clone()));
             manager.place_files(scope, own, planned, &attempts.iter().map(|attempt| (&attempt.id, &attempt.files)).collect()).await?;
             OptionFuture::from(self.supervisor(scope).map(Supervisor::reload_units)).await.unwrap_or(Ok(()))
         });
@@ -84,7 +85,7 @@ impl<'run> Transaction<'run> {
 
     async fn proceed(&self, attempts: Vec<Result<Attempt, Failure>>) -> Vec<Result<Attempt, Failure>> {
         let manager = self.group.manager;
-        let reloaded = self.each(attempts, async |attempt, supervisor| match (supervisor, &attempt.transition.process) {
+        let reloaded = self.each(attempts, async |attempt| match (self.supervisor(attempt.id.scope), &attempt.transition.process) {
             (Some(supervisor), Process::Reload { by: Some(by), within }) => supervisor.reload(&attempt.id.name, by, *within).await,
             (None, _) | (_, Process::Keep | Process::Start | Process::Restart | Process::Reload { by: None, .. }) => Ok(()),
         });
@@ -94,15 +95,15 @@ impl<'run> Transaction<'run> {
                 let after = Some(invocation).filter(|former| attempt.transition.process == Process::Restart || !former.is_active);
                 manager.journaled(attempt, Stage::Placed { after })
             });
-            manager.write(scope, join_all(placing).await.into_iter().collect::<Result<_, _>>()?).await
+            manager.write(scope, join_all(placing).await.into_iter().collect::<Result<Vec<_>, _>>()?).await
         });
-        self.each(placed.await, async |attempt, supervisor| self.launch(attempt, supervisor).await).await
+        self.each(placed.await, async |attempt| self.launch(attempt).await).await
     }
 
-    async fn launch(&self, attempt: &Attempt, supervisor: Option<&dyn Supervisor>) -> Result<(), ServiceError> {
+    async fn launch(&self, attempt: &Attempt) -> Result<(), ServiceError> {
         let (manager, ServiceId { name, scope }) = (self.group.manager, &attempt.id);
         let Transition { process, readiness, .. } = &attempt.transition;
-        let Some(supervisor) = supervisor else {
+        let Some(supervisor) = self.supervisor(*scope) else {
             tracing::warn!(service = name, reason = %manager.offline(*scope), "changed on disk alone");
             return Ok(());
         };
@@ -122,23 +123,24 @@ impl<'run> Transaction<'run> {
 
     async fn change(&self, plan: &Plan, stage: &[Change], blocked: &BTreeSet<String>) -> Vec<Failure> {
         let manager = self.group.manager;
-        let planned = plan.effective().filter(|id| !blocked.contains(&id.name)).cloned().collect();
+        let planned = plan.effective().filter(|id| !blocked.contains(&id.name)).cloned().collect::<BTreeSet<_>>();
         let beginning = stage.iter().filter(|change| !blocked.contains(&change.service.name)).map(async |change| {
-            let begun = self.begin(change, blocked).await;
+            let begun = self.begin(change, &planned, blocked).await;
             begun.map_err(|error| Failure { service: change.service.clone(), error }).transpose()
         });
         let begun = stream::iter(beginning).buffered(self.group.bound.get()).filter_map(ready).collect::<Vec<_>>().await;
         let recorded = self.together(begun, async |scope, attempts| manager.record(scope, attempts).await).await;
-        let changed = self.proceed(self.replace(recorded, &planned).await).await;
+        let halted = recorded.iter().filter_map(|attempt| Some(attempt.as_ref().err()?.service.name.clone())).collect::<BTreeSet<_>>();
+        let whole = recorded.into_iter().filter(|attempt| attempt.as_ref().ok().is_none_or(|attempt| !halted.contains(&attempt.id.name)));
+        let changed = self.proceed(self.replace(whole.collect(), &planned).await).await;
 
         let (changed, failures): (Vec<_>, Vec<_>) = changed.into_iter().partition_result();
         if is_disconnected(&failures) {
             return failures;
         }
         let failed = failures.iter().map(|failure| failure.service.name.as_str()).collect::<BTreeSet<_>>();
-        let (halves, finished) = changed.iter().map(|attempt| &attempt.id).partition::<Vec<_>, _>(|id| failed.contains(id.name.as_str()));
-        let forgotten = manager.forget(finished).await;
-        let scopes = failures.iter().map(|failure| &failure.service).chain(halves).map(|id| id.scope).collect();
+        let forgotten = manager.forget(changed.iter().map(|attempt| &attempt.id).filter(|id| !failed.contains(id.name.as_str()))).await;
+        let scopes = stage.iter().map(|change| &change.service).filter(|id| failed.contains(id.name.as_str())).map(|id| id.scope).collect();
         let undone = match self.group.journals(&scopes).await {
             Ok(journals) => self.undo(journals.into_iter().filter(|(id, _)| failed.contains(id.name.as_str())).collect()).await,
             Err(error) => iter::zip(&failures, [error]).map(|(failure, error)| Failure { service: failure.service.clone(), error }).collect(),
@@ -146,7 +148,7 @@ impl<'run> Transaction<'run> {
         failures.into_iter().chain(forgotten).chain(undone).collect()
     }
 
-    async fn begin(&self, Change { service: id, after, action, .. }: &Change, blocked: &BTreeSet<String>) -> Result<Option<Attempt>, ServiceError> {
+    async fn begin(&self, Change { service: id, after, action, .. }: &Change, planned: &BTreeSet<ServiceId>, blocked: &BTreeSet<String>) -> Result<Option<Attempt>, ServiceError> {
         let manager = self.group.manager;
         let failed = NEVec::try_from_vec(after.intersection(blocked).cloned().collect());
         failed.map_or(Ok(()), |dependencies| Err(ServiceError::FailedDependencies { service: id.name.clone(), dependencies }))?;
@@ -164,7 +166,11 @@ impl<'run> Transaction<'run> {
         };
         let is_left = id.scope == Scope::User && process == Process::Keep;
         (self.supervisor(id.scope).is_some() || is_left).ok_or_else(|| manager.offline(id.scope))?;
-        Ok(Some(manager.attempt(id, &status, Transition { process, ..exchange.transition.clone() }, exchange)))
+        let files = exchange.files.iter().map(|(path, change)| (path.clone(), change.content.clone())).collect::<BTreeMap<_, _>>();
+        let is_released = matches!(action, Action::Update(_)) && id.scope == Scope::User && planned.contains(&ServiceId::new(id.name.clone(), Scope::System));
+        let saved = files.iter().filter(|(_, content)| !is_released || **content == Content::Absent).map(|(path, _)| path.clone()).collect();
+        let transition = Transition { process, ..exchange.transition.clone() };
+        Ok(Some(Attempt { id: id.clone(), former: Invocation::from(&status), transition, own: exchange.units.clone(), files, saved }))
     }
 
     // --- [RECOVERY]
@@ -200,36 +206,31 @@ impl<'run> Transaction<'run> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ServiceManager {
-    pub async fn install(&self, service: &Service) -> Result<(), NEVec<ServiceError>> { self.reconcile(&service.id.name, slice::from_ref(service), |_| true, NonZero::<usize>::MIN).await }
+    pub async fn install(&self, service: &Service) -> Result<(), NEVec<ServiceError>> { self.group(&service.id.name).reconcile(slice::from_ref(service)).await }
 
-    pub async fn uninstall(&self, name: &str) -> Result<(), NEVec<ServiceError>> { self.reconcile(name, &[], |_| true, NonZero::<usize>::MIN).await }
+    pub async fn uninstall(&self, name: &str) -> Result<(), NEVec<ServiceError>> { self.group(name).reconcile(&[]).await }
+}
 
-    pub async fn reconcile(&self, prefix: &str, services: &[Service], is_selected: impl Fn(&ServiceId) -> bool, bound: NonZero<usize>) -> Result<(), NEVec<ServiceError>> {
-        let group = Group { manager: self, prefix, is_selected: &is_selected, bound };
-        match group.reconcile(services).await {
-            Err(errors) if errors.iter().any(ServiceError::is_connection_lost) => {
+impl ServiceGroup<'_> {
+    pub async fn reconcile(&self, services: &[Service]) -> Result<(), NEVec<ServiceError>> {
+        match self.apply(services).await {
+            Err(mut errors) if errors.iter().any(ServiceError::is_connection_lost) => {
                 let recovering = async {
-                    let manager = Self { machine: self.machine.reconnect().await.map_err(ServiceError::from)?, ..self.clone() };
-                    Group { manager: &manager, ..group }.recover().await
+                    let manager = ServiceManager { machine: self.manager.machine.reconnect().await.map_err(ServiceError::from)?, ..self.manager.clone() };
+                    ServiceGroup { manager: &manager, ..*self }.recover().await
                 };
-                let left = recovering.await.err().into_iter().flatten();
-                NEVec::try_from_vec(errors.into_iter().chain(left).collect()).map_or(Ok(()), Err)
+                errors.extend(recovering.await.err().into_iter().flatten());
+                Err(errors)
             }
-            reconciled => reconciled,
+            applied => applied,
         }
     }
 
-    pub async fn recover(&self, prefix: &str, is_selected: impl Fn(&ServiceId) -> bool, bound: NonZero<usize>) -> Result<(), NEVec<ServiceError>> {
-        Group { manager: self, prefix, is_selected: &is_selected, bound }.recover().await
-    }
-}
-
-impl Group<'_> {
     // --- [RECOVERY]
 
     async fn unfinished_scopes(&self) -> Result<BTreeSet<Scope>, ServiceError> { Ok(self.journals(&Scope::ALL.into()).await?.into_keys().map(|id| id.scope).collect()) }
 
-    async fn recover(&self) -> Result<(), NEVec<ServiceError>> {
+    pub async fn recover(&self) -> Result<(), NEVec<ServiceError>> {
         let scopes = self.unfinished_scopes().await?;
         self.while_locked(&scopes, async { raised(self.resume(&scopes).await?) }.boxed_local()).await
     }
@@ -252,9 +253,9 @@ impl Group<'_> {
 
     // --- [APPLICATION]
 
-    async fn reconcile(&self, services: &[Service]) -> Result<(), NEVec<ServiceError>> {
+    async fn apply(&self, services: &[Service]) -> Result<(), NEVec<ServiceError>> {
         let mut scopes = match self.unfinished_scopes().await? {
-            finished if finished.is_empty() => Some(self.observed_plan(services).await?).filter(|plan| plan.changes().next().is_some()).map(|plan| plan.scopes()),
+            finished if finished.is_empty() => Some(self.plan(services).await?).filter(|plan| !plan.is_empty()).map(|plan| plan.scopes()),
             unfinished => Some(unfinished),
         };
         while let Some(locked) = scopes {
@@ -263,11 +264,9 @@ impl Group<'_> {
         Ok(())
     }
 
-    async fn observed_plan(&self, services: &[Service]) -> Result<Plan, NEVec<ServiceError>> { self.plan(services, &self.manager.observe(self.prefix, services).await?) }
-
     async fn converge(&self, services: &[Service], scopes: &BTreeSet<Scope>) -> Result<Option<BTreeSet<Scope>>, NEVec<ServiceError>> {
         let recovered = self.resume(scopes).await?;
-        let plan = self.observed_plan(services).await?;
+        let plan = self.plan(services).await?;
         let needed = &plan.scopes() | scopes;
         if needed != *scopes {
             return Ok(Some(needed));

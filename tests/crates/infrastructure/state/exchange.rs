@@ -14,9 +14,7 @@ use rstest::rstest;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_faults::{Failpoint, Fault, Schedule, SweepError, block_on_paused, cancel_after, sweep};
-use zirbana_state::exchange::{
-    Absence, Announcement, Borrowing, Connection, ContractId, Effect, Exchange, Grant, Holding, Home, Lease, Ledger, Lending, Offer, Participant, Reading, Receipt, Task, Use,
-};
+use zirbana_state::exchange::{Absence, Borrowing, Connection, ContractId, Effect, Exchange, Holding, Home, Lease, Ledger, Lending, Offer, Participant, Reading, Receipt, Task, Use};
 use zirbana_state::{Partition, Scope, StateFailure, StateKey, Store, records::Fingerprint};
 use zirbana_state_tests::Memory;
 
@@ -215,7 +213,7 @@ impl World {
         tasks.into_iter().map(Ok).collect()
     }
 
-    async fn begin(&self, shop: &Participant<Databases>) -> Result<Announcement<Databases>, Failure> { Ok(shop.begin(&self.starting()).await?) }
+    async fn begin(&self, shop: &Participant<Databases>) -> Result<Reading<Databases>, Failure> { Ok(shop.begin(&self.starting()).await?) }
 
     async fn deploy(&self, shop: &Participant<Databases>) -> Result<BTreeMap<String, Absence>, Failure> {
         let announcement = self.begin(shop).await?;
@@ -229,7 +227,7 @@ impl World {
         Ok(refused)
     }
 
-    async fn start(&self, announcement: &Announcement<Databases>, program: &str, contract: &ContractId<String>) -> Result<(), Absence> {
+    async fn start(&self, announcement: &Reading<Databases>, program: &str, contract: &ContractId<String>) -> Result<(), Absence> {
         let connection = announcement.supply(&program.to_owned(), contract).await?;
         let is_served = self.logins.borrow().get(&connection.receipt.generation).is_some_and(|(server, _)| connection.supply.url == Database::on(server, &[]).url);
         self.lost.borrow_mut().extend((!is_served).then(|| program.to_owned()));
@@ -263,9 +261,7 @@ impl World {
 
     fn holds_former(&self) -> bool { self.leases(|_, lease| vec![lease.holds_former()]).contains(&true) }
 
-    fn leases<T>(&self, read: impl Fn(&String, &Lease<Databases>) -> Vec<T>) -> Vec<T> {
-        self.ledger.borrow().grants.values().flat_map(Grant::leases).flat_map(|(consumer, _, lease)| read(consumer, lease)).collect()
-    }
+    fn leases<T>(&self, read: impl Fn(&String, &Lease<Databases>) -> Vec<T>) -> Vec<T> { self.ledger.borrow().leases().flat_map(|(_, consumer, lease)| read(consumer, lease)).collect() }
 
     async fn take(&self, step: Step) -> Result<(), Failure> {
         let contract = self.contract();

@@ -4,7 +4,7 @@ use core::{num::Saturating, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use futures::stream::{self, Stream, StreamExt};
+use futures::stream::{self, Stream, StreamExt, TryStreamExt};
 use itertools::Itertools;
 use jiff::Timestamp;
 use uuid::Uuid;
@@ -105,19 +105,16 @@ impl<E: Exchange> Participant<E> {
     }
 
     pub fn changes<Others: IntoIterator<Item = E::Environment>>(&self, others: Others, interval: Duration) -> impl Stream<Item = Result<(), StateFailure>> + Send + use<E, Others> {
-        stream::select_all(others.into_iter().map(|other| self.document(&other).changes(interval).boxed()).collect::<Vec<_>>())
+        stream::select_all(others.into_iter().map(|other| self.document(&other).changes(interval).map_ok(drop).boxed()).collect::<Vec<_>>())
     }
 
     async fn reading(&self, own: Result<Arc<Publication<E>>, Absence>, others: BTreeSet<E::Environment>) -> Reading<E> {
-        Reading { participant: self.clone(), own, others: self.answers(others).await, at: Timestamp::now() }
-    }
-
-    async fn answers(&self, of: BTreeSet<E::Environment>) -> BTreeMap<E::Environment, Result<Arc<Publication<E>>, Absence>> {
-        let asking = stream::iter(of.into_iter().filter(|of| *of != self.environment)).map(async |of| {
+        let asking = stream::iter(others.into_iter().filter(|of| *of != self.environment)).map(async |of| {
             let answer = self.answer(&of).await;
             (of, answer)
         });
-        asking.buffer_unordered(MAX_CONCURRENT_REQUESTS).collect().await
+        let others = asking.buffer_unordered(MAX_CONCURRENT_REQUESTS).collect::<BTreeMap<_, _>>().await;
+        Reading { participant: self.clone(), publications: others.into_iter().chain([(self.environment.clone(), own)]).collect(), at: Timestamp::now() }
     }
 
     async fn answer(&self, of: &E::Environment) -> Result<Arc<Publication<E>>, Absence> {
@@ -142,7 +139,7 @@ impl<E: Exchange> Participant<E> {
         let next = |former: Option<Publication<E>>| self.presented(former, scope, &change);
         match document.read().await? {
             None if next(None)?.is_empty() => Ok(Publication::default()),
-            Some(_) | None => document.revise(|former| next(former).map(|next| (next.clone(), next))).await,
+            Some(_) | None => document.try_revise(|former| next(former).map(|next| (next.clone(), next))).await,
         }
     }
 
@@ -175,8 +172,8 @@ impl<E: Exchange> Participant<E> {
         let reading = self.read(ledger.consumers(lending)).await;
         let observed = ledger.clone().observe(&reading, lending)?;
         let next = |former: Option<Publication<E>>| self.presented(former, &lending.scope, |former| observed.publication(former, lending));
-        let is_published = match &reading.own {
-            Ok(own) => Fingerprint::of(&**own)? == Fingerprint::of(&next(Some(Publication::clone(own)))?)?,
+        let is_published = match reading.publication(&self.environment) {
+            Ok(own) => Fingerprint::of(own)? == Fingerprint::of(&next(Some(own.clone()))?)?,
             Err(Absence::Unread(_)) => true,
             Err(_) => next(None)?.is_empty(),
         };
@@ -208,13 +205,13 @@ impl<E: Exchange> Participant<E> {
 
     // --- [BORROWING]
 
-    pub async fn begin(&self, borrowing: &Borrowing<E>) -> Result<Announcement<E>, StateFailure> {
+    pub async fn begin(&self, borrowing: &Borrowing<E>) -> Result<Reading<E>, StateFailure> {
         let mut reading = self.read(borrowing.producers()).await;
         loop {
             let announced = self.revise(&borrowing.scope, |former| Ok(former.announcing(reading.taking(borrowing)))).await?;
             reading = self.reading(Ok(Arc::new(announced)), borrowing.producers()).await;
             if reading.announces(borrowing) {
-                break Ok(Announcement(reading));
+                break Ok(reading);
             }
         }
     }
@@ -222,6 +219,6 @@ impl<E: Exchange> Participant<E> {
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use ledger::{Effect, Grant, Lease, Ledger, Login, Permit, Stage, Task};
-pub use publication::{Admission, Contract, ContractId, Holding, Issued, Use};
-pub use reading::{Absence, Announcement, Connection, Reading, Receipt};
+pub use ledger::{Effect, Grant, Lease, Ledger, Login, Stage, Task};
+pub use publication::{Contract, ContractId, Holding, Permit, Use};
+pub use reading::{Absence, Connection, Reading, Receipt};

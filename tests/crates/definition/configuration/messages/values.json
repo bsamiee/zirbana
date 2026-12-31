@@ -1,0 +1,30 @@
+[
+  { "id": 9007199254740993, "lines": [{ "name": "pen", "None": false }, { "name": "cup" }], "state": "open" },
+  { "type": "moved", "read-at": 1.5, "root": { "label": "a", "next": { "label": "b" }, "children": [] }, "visits": 3 },
+  { "type": "paid", "amount": 7, "method": "card" },
+  { "type": "moved", "address": "here", "visits": 3 },
+  [[], [[]]],
+  { "id": 7 },
+  { "kind": "card", "last4": "4242" },
+  { "kind": "card", "last4": "4242" },
+  { "kind": "card", "last4": "4242", "id": 7 },
+  { "kind": "card", "last4": "4242" },
+  { "state": "held", "at": [1, "a"] },
+  {
+    "first": { "kind": "card", "last4": "4242" },
+    "paid": { "kind": "bank", "last4": "11" },
+    "effect": { "Mail": { "to": "a" } },
+    "levels": { "high": 7, "urgent": 9 },
+    "status": { "code": 2 },
+    "amount": "0.10"
+  },
+  {
+    "first": { "kind": "card", "last4": "4242" },
+    "paid": { "kind": "cash", "last4": "", "bills": 3 },
+    "effect": { "Fax": 1 },
+    "levels": { "high": 7, "urgent": 9 },
+    "status": { "code": 2 },
+    "amount": 0.5
+  },
+  { "kind": "card", "last4": "4242", "size": 7 }
+]

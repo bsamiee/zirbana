@@ -1,0 +1,11 @@
+{
+    "b2_authorize_account": {
+        "accountId": "account", "applicationKeyExpirationTimestamp": null, "authorizationToken": "token",
+        "apiInfo": {"storageApi": {"absoluteMinimumPartSize": 5000000, "apiUrl": "https://api004.backblazeb2.com", "downloadUrl": "https://f004.backblazeb2.com", "recommendedPartSize": 100000000, "s3ApiUrl": "https://s3.us-west-004.backblazeb2.com", "allowed": {"buckets": null, "capabilities": ["listBuckets", "writeBuckets"], "namePrefix": null}}}
+    },
+    "buckets": {
+        "accountId": "account", "bucketId": "4a48fe8875c6214145260818", "bucketInfo": {}, "bucketName": "files", "bucketType": "allPrivate", "corsRules": [], "lifecycleRules": [], "options": ["s3"], "revision": 1,
+        "defaultServerSideEncryption": {"isClientAuthorizedToRead": true, "value": {"algorithm": null, "mode": null}},
+        "fileLockConfiguration": {"isClientAuthorizedToRead": true, "value": {"defaultRetention": {"mode": null, "period": null}, "isFileLockEnabled": false}}
+    }
+}

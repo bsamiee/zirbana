@@ -20,9 +20,9 @@ path = "../../../tests/crates/storage/volumes/main.rs"
 required-features = ["aws", "azure", "google", "machine"]
 
 [features]
-archives = ["dep:digest-io", "dep:hex", "dep:sha2", "dep:tar"]
-aws = ["suppliers", "dep:aws-sdk-ec2", "dep:aws-sdk-efs", "dep:aws-smithy-types-convert", "dep:rust_decimal", "dep:serde_json", "dep:uuid", "zirbana-accounts/aws-compute", "zirbana-accounts/aws-quotas", "zirbana-costs/aws-prices"]
-azure = ["suppliers", "dep:serde_json", "dep:uuid", "zirbana-accounts/azure", "zirbana-costs/azure"]
+archives = ["dep:digest-io", "dep:hex", "dep:jdx-tar", "dep:sha2"]
+aws = ["suppliers", "dep:aws-sdk-ec2", "dep:aws-sdk-efs", "dep:aws-smithy-types-convert", "dep:rust_decimal", "dep:uuid", "zirbana-accounts/aws-compute", "zirbana-accounts/aws-quotas", "zirbana-costs/aws-prices"]
+azure = ["suppliers", "dep:uuid", "zirbana-accounts/azure", "zirbana-costs/azure"]
 google = ["suppliers", "dep:google-cloud-filestore-v1", "dep:google-cloud-gax", "dep:google-cloud-wkt", "dep:uuid", "zirbana-accounts/google-filestore", "zirbana-accounts/google-quotas", "zirbana-costs/google"]
 machine = [
     "archives",
@@ -40,13 +40,14 @@ machine = [
     "dep:thiserror",
     "dep:tokio",
     "dep:uuid",
+    "dep:walkdir",
     "dep:zirbana-certificates",
     "dep:zirbana-machine",
     "dep:zirbana-service-manager",
     "dep:zirbana-terminal",
     "schemars/uuid1",
 ]
-suppliers = ["dep:async-trait", "dep:bytesize", "dep:futures", "dep:itertools", "dep:jiff", "dep:strum", "dep:zirbana-accounts", "dep:zirbana-costs"]
+suppliers = ["dep:async-trait", "dep:bytesize", "dep:futures", "dep:itertools", "dep:jiff", "dep:serde_json", "dep:strum", "dep:zirbana-accounts", "dep:zirbana-costs"]
 
 [dependencies]
 async-trait = { workspace = true, optional = true }
@@ -54,7 +55,7 @@ aws-sdk-ec2 = { workspace = true, optional = true }
 aws-sdk-efs = { workspace = true, optional = true }
 aws-smithy-types-convert = { workspace = true, optional = true }
 bytesize = { workspace = true, optional = true }
-derive_more.workspace = true
+derive_more = { workspace = true, features = ["from", "try_into"] }
 digest-io = { workspace = true, optional = true }
 fs-err = { workspace = true, optional = true }
 futures = { workspace = true, features = ["async-await"], optional = true }
@@ -63,6 +64,7 @@ google-cloud-gax = { workspace = true, optional = true }
 google-cloud-wkt = { workspace = true, optional = true }
 hex = { workspace = true, features = ["std"], optional = true }
 itertools = { workspace = true, optional = true }
+jdx-tar = { workspace = true, optional = true }
 jiff = { workspace = true, features = ["serde"], optional = true }
 nonempty-collections = { workspace = true, features = ["serde"], optional = true }
 rust_decimal = { workspace = true, optional = true }
@@ -75,11 +77,11 @@ serde_json = { workspace = true, optional = true }
 serde_with.workspace = true
 sha2 = { workspace = true, optional = true }
 strum = { workspace = true, optional = true }
-tar = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "time"], optional = true }
 url.workspace = true
 uuid = { workspace = true, features = ["serde", "v4", "v5"], optional = true }
+walkdir = { workspace = true, optional = true }
 zirbana-accounts = { workspace = true, optional = true }
 zirbana-certificates = { workspace = true, optional = true }
 zirbana-costs = { workspace = true, features = ["accounts"], optional = true }

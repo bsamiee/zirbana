@@ -1,12 +1,12 @@
 use core::{fmt::Display, iter, time::Duration};
 use std::collections::BTreeSet;
 
-use itertools::{Itertools, chain};
+use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use sqlx::{Connection, PgConnection};
 
 use super::catalog::{Catalog, Id, Kind, Object, Scope, lineage};
-use super::changes::{Conflict, Retention};
+use super::changes::Retention;
 use super::digest;
 use crate::server::{execute, identifier, literal, milliseconds, rolled_back};
 use crate::{errors::PostgresError, hazards::HazardKind, installation::LOCK_TIMEOUT};
@@ -69,9 +69,51 @@ struct Observed {
 }
 
 impl SchemaObjects<'_> {
-    async fn settle(&self, connection: &mut PgConnection, repairs: bool) -> Result<SchemaChange, PostgresError> {
+    pub async fn is_current(&self, connection: &mut PgConnection) -> Result<Option<bool>, PostgresError> {
+        let mut transaction = connection.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY; SET LOCAL search_path = pg_catalog, pg_temp").await?;
+        let observed = self.observed(&mut transaction).await?;
+        transaction.commit().await?;
+        Ok(observed.map(|observed| observed.is_current))
+    }
+
+    pub async fn plan(&self, connection: &mut PgConnection) -> Result<Installation, PostgresError> {
         let mut transaction = connection.begin().await?;
-        match self.change(&mut transaction, repairs).await {
+        let planning = async {
+            self.enter(&mut transaction).await?;
+            let Installation { change, statements } = self.compared(&mut transaction).await?;
+            let rows = (change != SchemaChange::Unchanged && !self.rows.is_empty()).then(|| self.rows.to_owned());
+            Ok(Installation { change, statements: statements.into_iter().chain(rows).collect() })
+        };
+        let planned = planning.await;
+        rolled_back(transaction, planned).await
+    }
+
+    pub async fn install(&self, connection: &mut PgConnection) -> Result<bool, PostgresError> {
+        let missing_rows = |change| match change {
+            SchemaChange::Created => Ok(self.rows),
+            SchemaChange::Unchanged => Ok(""),
+            SchemaChange::Repaired => Err(PostgresError::SchemaChanged { schema: self.name.to_owned() }),
+        };
+        Ok(self.settle(connection, missing_rows).await? == SchemaChange::Created)
+    }
+
+    pub async fn reconcile(&self, connection: &mut PgConnection) -> Result<SchemaChange, PostgresError> { self.settle(connection, |_| Ok(self.rows)).await }
+
+    async fn settle<'rows>(&self, connection: &mut PgConnection, rows: impl FnOnce(SchemaChange) -> Result<&'rows str, PostgresError>) -> Result<SchemaChange, PostgresError> {
+        let mut transaction = connection.begin().await?;
+        let settling = async {
+            let former = self.enter(&mut transaction).await?;
+            let Installation { change, statements } = self.compared(&mut transaction).await?;
+            let rows = rows(change)?;
+            execute(&mut transaction, statements.join(";\n")).await?;
+            if change == SchemaChange::Repaired {
+                let left = self.compared(&mut transaction).await?.statements;
+                left.is_empty().ok_or_else(|| PostgresError::refused(format_args!("schema `{}`", self.name), format_args!("still differs from its declaration: {}", left.join("; "))))?;
+            }
+            execute(&mut transaction, format!("{rows};\n{former}")).await?;
+            Ok(change)
+        };
+        match settling.await {
             Ok(change) => Ok(transaction.commit().await.map(|()| change)?),
             Err(failure) => {
                 drop(transaction.rollback().await);
@@ -80,31 +122,21 @@ impl SchemaObjects<'_> {
         }
     }
 
-    async fn change(&self, transaction: &mut PgConnection, repairs: bool) -> Result<SchemaChange, PostgresError> {
-        let former = self.enter(&mut *transaction).await?;
-        let (change, statements, repaired) = self.compared(&mut *transaction, repairs).await?;
-        execute(&mut *transaction, statements.join(";\n")).await?;
-        if let Some(declared) = repaired {
-            self.confirm(&mut *transaction, &declared).await?;
+    async fn compared(&self, transaction: &mut PgConnection) -> Result<Installation, PostgresError> {
+        let observed = self.observed(&mut *transaction).await?;
+        if observed.as_ref().is_some_and(|observed| observed.is_current) {
+            return Ok(Installation { change: SchemaChange::Unchanged, statements: Vec::new() });
         }
-        let rows = if repairs || change == SchemaChange::Created { self.rows } else { "" };
-        execute(transaction, format!("{rows};\n{former}")).await?;
-        Ok(change)
-    }
-
-    async fn compared(&self, transaction: &mut PgConnection, repairs: bool) -> Result<(SchemaChange, Vec<String>, Option<Catalog>), PostgresError> {
-        match self.observed(&mut *transaction).await? {
-            None => self.evaluate(transaction).await.map(|(_, completion)| (SchemaChange::Created, completion, None)),
-            Some(Observed { is_current: true, .. }) => Ok((SchemaChange::Unchanged, Vec::new(), None)),
-            Some(_) if !repairs => Err(PostgresError::SchemaChanged { schema: self.name.to_owned() }),
-            Some(observed) => {
-                let mut scratch = transaction.begin().await?;
-                execute(&mut scratch, format!("ALTER SCHEMA {} RENAME TO {}", identifier(self.name), identifier(&format!("former {:.16}", digest([self.name]))))).await?;
-                let (declared, completion) = self.evaluate(&mut scratch).await?;
-                scratch.rollback().await?;
-                Ok((SchemaChange::Repaired, observed.repairs(&declared)?.into_iter().chain(completion).collect(), Some(declared)))
-            }
-        }
+        let mut scratch = transaction.begin().await?;
+        let aside = observed.as_ref().map(|_| format!("ALTER SCHEMA {} RENAME TO {}", identifier(self.name), identifier(&format!("former {:.16}", digest([self.name])))));
+        execute(&mut scratch, aside.unwrap_or_default()).await?;
+        let (declared, completion) = self.evaluate(&mut scratch).await?;
+        scratch.rollback().await?;
+        let (change, changes) = match observed {
+            None => (SchemaChange::Created, vec![self.creation()]),
+            Some(observed) => (SchemaChange::Repaired, observed.repairs(&declared)?),
+        };
+        Ok(Installation { change, statements: changes.into_iter().chain(completion).collect() })
     }
 
     // --- [OBSERVATION]
@@ -113,10 +145,11 @@ impl SchemaObjects<'_> {
         let entering = sqlx::query_as::<_, (String, String, String, String)>(
             "SELECT format('SELECT set_config(''role'', %L, true), set_config(''search_path'', %L, true), set_config(''check_function_bodies'', %L, true), set_config(''lock_timeout'', %L, true)',
                            current_setting('role'), current_setting('search_path'), current_setting('check_function_bodies'), current_setting('lock_timeout')),
-                    set_config('search_path', 'pg_catalog, pg_temp', true), set_config('check_function_bodies', 'off', true), set_config('lock_timeout', $1, true)",
+                    set_config('search_path', 'pg_catalog, pg_temp', true), set_config('check_function_bodies', 'off', true), set_config('lock_timeout', '0', true)",
         );
-        let (former, ..) = entering.bind(milliseconds(self.lock_timeout).to_string()).fetch_one(&mut *connection).await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))").bind(self.name).execute(&mut *connection).await?;
+        let (former, ..) = entering.fetch_one(&mut *connection).await?;
+        let locking = sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0)), set_config('lock_timeout', $2, true)");
+        locking.bind(self.name).bind(milliseconds(self.lock_timeout).to_string()).execute(&mut *connection).await?;
         if let Some(owner) = self.owner {
             let granting = sqlx::query_scalar::<_, String>(
                 "SELECT format('GRANT CONNECT, CREATE ON DATABASE %I TO %I', current_database(), $1)
@@ -166,27 +199,22 @@ impl SchemaObjects<'_> {
         let receipt = serde_json::to_string(&receipt).map_err(|source| sqlx::Error::Encode(source.into()))?;
         Ok((catalog, privileges.into_iter().chain([format!("COMMENT ON SCHEMA {} IS {}", identifier(self.name), literal(&receipt))]).collect()))
     }
-
-    async fn confirm(&self, connection: &mut PgConnection, declared: &Catalog) -> Result<(), PostgresError> {
-        let repaired = self.catalog(connection).await?.installed(&declared.ids().cloned().collect()).map_err(replaced)?;
-        let left = repaired.changes(declared, &Retention { .. }).map_err(|conflict| conflicting(self.name, conflict))?;
-        left.is_empty().ok_or_else(|| PostgresError::refused(format_args!("schema `{}`", self.name), format_args!("still differs from its declaration: {left}")))
-    }
 }
 
 impl Observed {
     fn repairs(&self, declared: &Catalog) -> Result<Vec<String>, PostgresError> {
         self.live.added(&self.receipt.objects, declared).map_or(Ok(()), |added| Err(foreign(added)))?;
-        let changes = self.live.changes(declared, &Retention { .. }).map_err(|conflict| conflicting(&self.receipt.schema, conflict))?;
+        let changes =
+            self.live.changes(declared, &Retention { .. }).map_err(|conflict| PostgresError::Conflict { subject: format!("schema `{}`", self.receipt.schema), conflict: Box::new(conflict) })?;
         let lost = changes.hazards.iter().find(|hazard| hazard.kind != HazardKind::ExposeRows);
-        lost.map_or(Ok(()), |hazard| Err(replaced(&hazard.path)))?;
+        lost.map_or(Ok(()), |hazard| Err(PostgresError::refused(&hazard.path, "cannot change to its declaration without being replaced")))?;
         Ok(self.privileges.iter().chain(changes.statements()).cloned().collect())
     }
 }
 
 impl Catalog {
     fn foreign(&self, known: &BTreeSet<Id>) -> BTreeSet<Id> {
-        let is_known = |id: &Id| lineage(&self.objects, id).any(|held| known.contains(held));
+        let is_known = |id: &Id| lineage(|id| self.objects.get(id), id).any(|held| known.contains(held));
         self.objects.keys().filter(|id| id.kind != Kind::External && !is_known(id)).cloned().collect()
     }
 
@@ -204,32 +232,4 @@ impl Catalog {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn is_current(connection: &mut PgConnection, declared: &SchemaObjects<'_>) -> Result<Option<bool>, PostgresError> {
-    let mut transaction = connection.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY").await?;
-    let observed = declared.observed(&mut transaction).await?;
-    transaction.commit().await?;
-    Ok(observed.map(|observed| observed.is_current))
-}
-
-pub async fn plan(connection: &mut PgConnection, declared: &SchemaObjects<'_>) -> Result<Installation, PostgresError> {
-    let mut transaction = connection.begin().await?;
-    let planning = async {
-        declared.enter(&mut transaction).await?;
-        let (change, statements, _) = declared.compared(&mut transaction, true).await?;
-        let created = (change == SchemaChange::Created).then(|| declared.creation());
-        let rows = (change != SchemaChange::Unchanged && !declared.rows.is_empty()).then(|| declared.rows.to_owned());
-        Ok::<_, PostgresError>(Installation { change, statements: chain!(created, statements, rows).collect() })
-    };
-    let planned = planning.await;
-    rolled_back(transaction, planned).await
-}
-
-pub async fn install(connection: &mut PgConnection, declared: &SchemaObjects<'_>) -> Result<bool, PostgresError> { Ok(declared.settle(connection, false).await? == SchemaChange::Created) }
-
-pub async fn reconcile(connection: &mut PgConnection, declared: &SchemaObjects<'_>) -> Result<SchemaChange, PostgresError> { declared.settle(connection, true).await }
-
-fn conflicting(schema: &str, conflict: Conflict) -> PostgresError { PostgresError::Conflict { subject: format!("schema `{schema}`"), conflict: Box::new(conflict) } }
-
 fn foreign(object: impl Display) -> PostgresError { PostgresError::refused(object, "exists in this schema and its owner did not install it") }
-
-fn replaced(object: impl Display) -> PostgresError { PostgresError::refused(object, "cannot change to its declaration without being replaced") }

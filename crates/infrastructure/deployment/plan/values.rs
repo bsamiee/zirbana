@@ -1,6 +1,5 @@
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
 use std::path::Path;
 
 use itertools::{Either, Itertools};
@@ -8,27 +7,26 @@ use nonempty_collections::{NEVec, NonEmptyIterator, nev};
 use schemars::JsonSchema;
 use secrecy::{ExposeSecret, SecretSlice, SecretString};
 use serde::{Deserialize, Serialize};
-use zirbana::app::App;
 use zirbana::declaration::Lookup;
 use zirbana::environment::Environment;
 use zirbana::errors::{Subject, grouped, prefixed};
-use zirbana::names::{Key, Name, VariableName};
+use zirbana::names::VariableName;
 use zirbana::overrides::Binding;
-use zirbana::program::{self, Destination};
-use zirbana::reference::{Address, Id, Kind, LOCAL, Producer, RecordedAddress, Segment};
+use zirbana::program::Destination;
+use zirbana::reference::{Address, Id, Kind, LOCAL, Producer, Segment};
 use zirbana::resource::connection::{Connection, Encoding, Property};
-use zirbana::values::{Content, Form, Output, SettingValue, Source};
+use zirbana::values::{Content, Output, SettingValue, Source};
 use zirbana_placement::connection::{Bindings, Servers};
 use zirbana_placement::services::Hosting;
 use zirbana_reachability::paths::Namespace;
 
-use crate::definition::values::{Program, Suppliers, Unstarted, Values};
-use crate::errors::waiting;
+use crate::definition::values::{Issuer, Program, Suppliers, Unstarted, Values};
+use crate::errors::{Unsupplied, waiting};
 use crate::grants::Grants;
 use crate::host::paths::EngineHome;
 use crate::machines::daemons::trust;
-use crate::machines::hosts::{Provision, Reached};
-use crate::network::connectivity::{Connectivity, Position};
+use crate::machines::hosts::{Facts, Provision};
+use crate::network::connectivity::Connectivity;
 use crate::plan::inventory::Inventory;
 use crate::{DeploymentError, FailureClass};
 
@@ -63,8 +61,10 @@ impl Extend<Either<(String, Input), (String, Input)>> for Inputs {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Input {
-    #[serde(flatten)]
-    pub description: Description,
+    #[serde(rename = "type")]
+    pub encoding: Encoding,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub sources: BTreeSet<InputSource>,
     pub declared: Address,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
@@ -74,29 +74,10 @@ pub struct Input {
 
 impl fmt::Display for Input {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { description: Description { encoding, sources }, declared, content, state } = self;
+        let Self { encoding, sources, declared, content, state } = self;
         let declared = Some(declared).filter(|declared| declared.kind() == Kind::Environment);
         let sources = (!sources.is_empty()).then(|| sources.iter().format(" and "));
         write!(out, "({encoding}){}{}{state}{}", prefixed(" of ", declared), prefixed(" from ", sources), prefixed(", as ", content.as_ref()))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct Description {
-    #[serde(rename = "type")]
-    pub encoding: Encoding,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub sources: BTreeSet<InputSource>,
-}
-
-impl From<&program::Input<'_>> for Description {
-    fn from(input: &program::Input<'_>) -> Self {
-        let sources = input.content.sources().filter_map(|(_, source)| match source {
-            Source::Field(field) => Some(InputSource::Output(field.output.clone())),
-            Source::Secret(name) => Some(InputSource::Secret(name.clone().into_owned())),
-            Source::Literal(_) | Source::Authority(..) => None,
-        });
-        Self { encoding: input.content.encoding, sources: sources.collect() }
     }
 }
 
@@ -137,8 +118,10 @@ impl State {
 
     fn new(encoding: Encoding, visibility: Visibility, content: Result<Option<SecretSlice<u8>>, DeploymentError>) -> Self {
         match (content, visibility) {
-            (Err(DeploymentError::Unsupplied(needs)), _) => Self::Pending { needs },
-            (Err(error), _) => Self::Failed { reason: Report::new(&error).to_string() },
+            (Err(error), _) => match error.only() {
+                Some(Unsupplied(needs)) => Self::Pending { needs: needs.clone() },
+                None => Self::Failed { reason: error.to_string() },
+            },
             (Ok(None), _) => Self::Null,
             (Ok(Some(_)), Visibility::Private) => Self::Private,
             (Ok(Some(_)), Visibility::Typed) => Self::Known { value: None },
@@ -202,34 +185,29 @@ pub(crate) struct MachineAddresses<'plan> {
     pub environment: &'plan Environment,
     pub grants: &'plan Grants,
     pub inventory: &'plan Inventory,
-    pub machines: &'plan BTreeMap<Name, Reached>,
 }
 
 impl Suppliers for MachineAddresses<'_> {
-    fn machine(&self, id: &Id<{ Kind::Machine }>) -> Result<String, DeploymentError> {
-        let is_reconnecting = self.inventory.machines.get(id.name()).and_then(|machine| machine.provision).is_some_and(Provision::is_reconnecting);
-        let declared = self.environment.machines.iter().find(|machine| machine.id == *id);
-        let host = declared.and_then(|machine| Reached::host(machine, self.machines.get(id.name()).filter(|_| !is_reconnecting)));
-        host.map_or_else(|| Unstarted.machine(id), Ok)
+    fn value(&self, issuer: &Issuer<'_>, property: Property) -> Result<Option<SecretString>, DeploymentError> {
+        match issuer {
+            Issuer::Machine(id) => {
+                let seen = self.inventory.machines.get(id.name()).filter(|machine| !machine.provision.is_some_and(Provision::is_reconnecting));
+                let declared = self.environment.machines.find(id);
+                let host = declared.and_then(|machine| Facts::host(machine, seen.and_then(|seen| seen.host.as_ref())));
+                host.map_or_else(|| Unstarted.value(issuer, property), |host| Ok(Some(host.into())))
+            }
+            Issuer::Granted(contract) => self.grants.field(None, contract, property, self.authorities()),
+            Issuer::Connection(..) | Issuer::Workload(_) => Unstarted.value(issuer, property),
+        }
     }
-
-    fn granted(&self, contract: &RecordedAddress, property: Property) -> Result<Option<SecretString>, DeploymentError> { self.grants.field(None, contract, property, self.authorities()) }
 }
 
 pub(crate) struct Unread;
 
-impl Unread {
-    fn answer<T>() -> Result<T, DeploymentError> { Err(DeploymentError::reported(FailureClass::Unavailable, "the state of this environment could not be read")) }
-}
-
 impl Suppliers for Unread {
-    fn connection(&self, _: &App, _: &Key, _: Property) -> Result<Option<SecretString>, DeploymentError> { Self::answer() }
-
-    fn granted(&self, _: &RecordedAddress, _: Property) -> Result<Option<SecretString>, DeploymentError> { Self::answer() }
-
-    fn machine(&self, _: &Id<{ Kind::Machine }>) -> Result<String, DeploymentError> { Self::answer() }
-
-    fn workload(&self, _: &Address, _: Property) -> Result<Option<String>, DeploymentError> { Self::answer() }
+    fn value(&self, _: &Issuer<'_>, _: Property) -> Result<Option<SecretString>, DeploymentError> {
+        Err(DeploymentError::reported(FailureClass::Unavailable, "the state of this environment could not be read"))
+    }
 }
 
 struct Planned<'plan> {
@@ -242,20 +220,16 @@ struct Planned<'plan> {
 }
 
 impl Suppliers for Planned<'_> {
-    fn connection(&self, app: &App, key: &Key, property: Property) -> Result<Option<SecretString>, DeploymentError> {
-        match self.values.view().binding(app, key) {
-            Some((_, Binding::Granted(contract))) => self.granted(contract, property),
-            Some((_, Binding::Existing(_) | Binding::Adopt(_) | Binding::Endpoint(_))) | None => Ok(self.bindings.field(self.values.view(), app, (key, property), &self.servers)?),
+    fn value(&self, issuer: &Issuer<'_>, property: Property) -> Result<Option<SecretString>, DeploymentError> {
+        let view = self.values.view;
+        match issuer {
+            Issuer::Connection(app, key) if let Some((_, Binding::Granted(contract))) = view.binding(app, key) => self.value(&Issuer::Granted(contract), property),
+            Issuer::Connection(app, key) => Ok(self.bindings.field(view, app, (key, property), &self.servers)?),
+            Issuer::Granted(contract) => self.addresses.grants.field(Some((&self.consumer, &self.machine.clone().into())), contract, property, &self.servers.authorities),
+            Issuer::Machine(_) => self.addresses.value(issuer, property),
+            Issuer::Workload(workload) => Ok(self.servers.workload(workload, property)?.map(SecretString::from)),
         }
     }
-
-    fn granted(&self, contract: &RecordedAddress, property: Property) -> Result<Option<SecretString>, DeploymentError> {
-        self.addresses.grants.field(Some((&self.consumer, &self.machine.clone().into())), contract, property, &self.servers.authorities)
-    }
-
-    fn machine(&self, id: &Id<{ Kind::Machine }>) -> Result<String, DeploymentError> { self.addresses.machine(id) }
-
-    fn workload(&self, workload: &Address, property: Property) -> Result<Option<String>, DeploymentError> { Ok(self.servers.workload(workload, property)?) }
 
     fn authorities(&self) -> &str { &self.servers.authorities }
 }
@@ -268,11 +242,10 @@ pub(crate) fn placed<'plan>(connectivity: &'plan Connectivity<'plan>, addresses:
         let (owner, resources) = (program.owner(), &placement.resources);
         let daemon = placement.daemon(owner);
         let trust = daemon.map(|daemon| trust(EngineHome::new(daemon.scope, Path::new("~")), &connectivity.project));
-        let alone = placement.container(owner).map(|container| &container.on).or_else(|| daemon.map(|daemon| &daemon.on));
-        let runs = placement.run(owner).into_iter().flat_map(|run| run.on.machines()).chain(alone).map(|machine| {
+        let runs = placement.machines(owner).map(|machine| {
             let namespace = if trust.is_some() { Namespace::Host } else { Namespace::Container };
-            let servers = connectivity.planned(Position { host: machine.into(), namespace }, trust.clone());
-            Box::new(Planned { values, bindings: Bindings::new(&resources.instances), servers, consumer: owner.root().clone().into(), machine, addresses }) as Box<dyn Suppliers + 'plan>
+            let servers = connectivity.planned(connectivity.caller(machine.into(), namespace), trust.clone());
+            Box::new(Planned { values, bindings: Bindings::new(&resources.instances), servers, consumer: owner.owner(), machine, addresses }) as Box<dyn Suppliers + 'plan>
         });
         NEVec::try_from_vec(runs.collect()).unwrap_or_else(|| nev![Box::new(Unstarted) as Box<dyn Suppliers + 'plan>])
     })
@@ -288,11 +261,16 @@ pub(crate) fn inputs<'plan>(values: Values<'plan>, suppliers: impl Fn(&Program<'
                 Destination::Connection(..) => input.destination.subject().unwrap_or_else(|| owner.clone()),
                 Destination::Variable(_) | Destination::File(..) | Destination::Argument(_) | Destination::Mount(..) => owner.clone(),
             };
-            let content = match (&input.content.form, &state) {
-                (_, State::Known { value: Some(_) }) | (Form::Source(Source::Secret(_) | Source::Field(_) | Source::Authority(..)), _) => None,
-                (Form::Source(Source::Literal(_)) | Form::Join(_) | Form::Json(_) | Form::Toml(_) | Form::Base64(_) | Form::Endpoint(_), _) => Some(input.content.to_string()),
+            let content = match (input.content.source(), &state) {
+                (_, State::Known { value: Some(_) }) | (Some(Source::Secret(_) | Source::Field(_) | Source::Authority(..)), _) => None,
+                (Some(Source::Literal(_)) | None, _) => Some(input.content.to_string()),
             };
-            let read = (input.name(), Input { description: Description::from(input), declared: place(&input.content.at.subject), content, state });
+            let sources = input.content.sources().filter_map(|(_, source)| match source {
+                Source::Field(field) => Some(InputSource::Output(field.output.clone())),
+                Source::Secret(name) => Some(InputSource::Secret(name.clone().into_owned())),
+                Source::Literal(_) | Source::Authority(..) => None,
+            });
+            let read = (input.name(), Input { encoding: input.content.encoding, sources: sources.collect(), declared: place(&input.content.at.subject), content, state });
             (reader, [if let Destination::File(..) = input.destination { Either::Left(read) } else { Either::Right(read) }])
         });
         own.chain(requested(values, &program, &runs)).collect_vec()
@@ -301,19 +279,19 @@ pub(crate) fn inputs<'plan>(values: Values<'plan>, suppliers: impl Fn(&Program<'
 }
 
 fn requested(values: Values<'_>, program: &Program<'_>, runs: &NEVec<Box<dyn Suppliers + '_>>) -> Vec<(Address, [Either<(String, Input), (String, Input)>; 1])> {
-    let Some(app) = program.owner().root().try_as_app_ref().and_then(|name| values.document.apps.find(name)) else { return Vec::new() };
+    let Some(app) = values.document.apps.find(&program.owner().owner()) else { return Vec::new() };
     let bound = program.inputs().iter().filter_map(|input| if let Destination::Connection(_, key, _) = input.destination { Some(key) } else { None }).collect::<BTreeSet<_>>();
     let unbound = app.connections().filter(|(key, _)| !bound.contains(key));
     let fields = unbound.filter_map(|(key, Connection { fields, .. })| Some((key, app.address(key)?, fields))).flat_map(|(key, address, fields)| {
-        let contract = values.view().binding(app, key).and_then(|(_, binding)| if let Binding::Granted(contract) = binding { Some(contract) } else { None });
+        let contract = values.binding(app, key).and_then(|(_, binding)| if let Binding::Granted(contract) = binding { Some(contract) } else { None });
         fields.into_iter().map(move |field| {
             let output = Output { from: address.clone().into(), field: field.property };
             let state = State::read(runs, field.encoding, field.encoding.into(), |suppliers| {
-                let value = contract.map_or_else(|| suppliers.connection(app, key, field.property), |contract| suppliers.granted(contract, field.property))?;
+                let value = suppliers.value(&contract.map_or(Issuer::Connection(app, key), Issuer::Granted), field.property)?;
                 Ok(value.map(|value| value.expose_secret().as_bytes().to_vec().into()))
             });
-            let description = Description { encoding: field.encoding, sources: BTreeSet::from([InputSource::Output(output)]) };
-            (address.clone(), [Either::Right((field.variable.to_string(), Input { description, declared: (&app.id).into(), content: None, state }))])
+            let input = Input { encoding: field.encoding, sources: [InputSource::Output(output)].into(), declared: (&app.id).into(), content: None, state };
+            (address.clone(), [Either::Right((field.variable.to_string(), input))])
         })
     });
     fields.collect()
@@ -331,6 +309,6 @@ fn typed(encoding: Encoding, text: &str) -> SettingValue {
 fn place(subject: &Subject) -> Address {
     match subject {
         Subject::Declared(address) => address.clone(),
-        Subject::Local | Subject::Backend => Segment::Environment(zirbana::literal!(Name, LOCAL)).into(),
+        Subject::Backend => Segment::Environment(zirbana::literal!(Name, LOCAL)).into(),
     }
 }

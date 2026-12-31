@@ -1,7 +1,7 @@
-use core::num::NonZero;
+use zirbana_volumes::Throughput;
 
 use crate::names::VariableName;
-use crate::provider::{AssetOption, Login, Offering, ProviderLocation, ProviderName, ProviderScope};
+use crate::provider::{AssetOption, Attachment, BootDiskOption, LaunchTerms, Login, Offering, ProviderAccount, ProviderName, ProviderScope};
 use crate::reference::Origin;
 use crate::schema::record;
 
@@ -24,13 +24,17 @@ pub struct Ec2 {
 
 impl Ec2 {
     pub(crate) fn offering(&self) -> Offering<'_> {
-        Offering {
-            scope: ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Aws { region: &self.region, zone: self.zone.as_deref() }, .. },
-            launches: self.launch.is_some(),
+        let launch = self.launch.as_ref().map(|Launch { subnet, public_ip, .. }| LaunchTerms {
             login: Login::Stated,
-            unattached: self.launch.as_ref().is_some_and(|launch| launch.subnet.is_none()),
-            subnet: self.launch.as_ref().and_then(|launch| launch.subnet.as_deref()),
-            private: self.launch.as_ref().is_some_and(|launch| launch.public_ip == Some(false)),
+            attachment: subnet.as_deref().map_or(Attachment::Missing, Attachment::Network),
+            private: Some(*public_ip == Some(false)),
+            withheld: public_ip.is_some_and(|is_public| !is_public).then_some("publicIp"),
+            ..
+        });
+        Offering {
+            scope: ProviderScope { zone: self.zone.as_deref(), ..ProviderAccount::Aws.scope(self.credential.as_ref(), Some(&self.region)) },
+            launch,
+            boot: BootDiskOption::Speed,
             options: &[AssetOption::Device, AssetOption::DiskKind, AssetOption::Interface],
             ..
         }
@@ -90,21 +94,6 @@ pub struct Efs {
     pub credential: Option<VariableName> = None,
     #[serde(flatten)]
     pub origin: Origin = Origin::Create,
-}
-
-impl Efs {
-    pub(crate) fn scope(&self) -> ProviderScope<'_> { ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Aws { region: &self.region, zone: self.zone.as_deref() }, .. } }
-}
-
-#[record(Copy)]
-#[schemars(rename = "aws.Throughput", description = "Throughput mode of an EFS filesystem.")]
-pub enum Throughput {
-    #[schemars(description = "Follow the load, and pay for each byte read or written.")]
-    Elastic,
-    #[schemars(description = "Follow the amount of stored data, with credits for bursts.")]
-    Bursting,
-    #[schemars(description = "Hold a fixed throughput in MiB per second.")]
-    Provisioned(NonZero<u32>),
 }
 
 #[record]

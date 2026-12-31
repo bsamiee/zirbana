@@ -18,6 +18,7 @@
         "CLAUDE.md": "AGENTS.md",
         "ecosystems.rs": "images.toml",
         "flake.nix": "flake.lock",
+        "images.rs": "images.toml",
         "package.json": ".oxlintrc.json, bun.lock, bunfig.toml, package-lock.json, pnpm-lock.yaml, pnpm-workspace.yaml, tsconfig*.json, yarn.lock",
         "pyproject.toml": "uv.lock",
         "README.md": "LICENSE",

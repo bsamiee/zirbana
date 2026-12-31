@@ -1,5 +1,6 @@
 use core::cell::{Cell, RefCell};
 use core::error::Error;
+use core::future::ready;
 use core::iter;
 use core::net::{Ipv4Addr, SocketAddr};
 use core::pin::pin;
@@ -10,7 +11,7 @@ use std::sync::{Arc, mpsc::channel};
 
 use axum::Router;
 use axum::http::{Method, StatusCode, Uri};
-use futures::FutureExt;
+use futures::{FutureExt, StreamExt, stream};
 use proptest::prelude::{Strategy, any, prop_assert_eq};
 use proptest::property_test;
 use proptest::strategy::ValueTree;
@@ -22,16 +23,18 @@ use tokio::task::yield_now;
 use tokio::time::{sleep, timeout};
 use tokio_util::task::AbortOnDropHandle;
 use zirbana_faults::wire::{http_over_tcp, postgres, served};
-use zirbana_faults::{Failpoint, Fault, Pause, Schedule, SweepError, block_on_paused, sweep};
+use zirbana_faults::{Failpoint, Fault, Pause, Schedule, SweepError, block_on_paused, interleave, sweep};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display, derive_more::Error)]
 struct Lost;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const SLOW: Duration = Duration::from_secs(5);
+
+const RIVAL: usize = 9;
 
 async fn effect(point: &Failpoint, effects: &RefCell<Vec<usize>>, id: usize, takes: Duration) -> Result<usize, Lost> {
     let work = async {
@@ -62,17 +65,19 @@ async fn is_answered(address: SocketAddr, method: Method, path: &str) -> io::Res
 // --- [FAULTS]
 
 #[rstest]
-#[case::lost_request(Fault::LostRequest, &[0, 2], Some([Ok(0), Err(Lost), Ok(2)]))]
-#[case::lost_reply(Fault::LostReply, &[0, 1, 2], Some([Ok(0), Err(Lost), Ok(2)]))]
-#[case::unreachable(Fault::Unreachable, &[0], Some([Ok(0), Err(Lost), Err(Lost)]))]
-#[case::crash_before(Fault::CrashBefore, &[0], None)]
-#[case::crash_after(Fault::CrashAfter, &[0, 1], None)]
-#[case::cancellation(Fault::Cancellation, &[0, 1], None)]
+#[case::lost_request(Fault::LostRequest, &[0, RIVAL, 2], Some([Ok(0), Err(Lost), Ok(2)]))]
+#[case::lost_reply(Fault::LostReply, &[0, 1, RIVAL, 2], Some([Ok(0), Err(Lost), Ok(2)]))]
+#[case::delayed_request(Fault::DelayedRequest, &[0, RIVAL, 1, 2], Some([Ok(0), Ok(1), Ok(2)]))]
+#[case::delayed_reply(Fault::DelayedReply, &[0, 1, RIVAL, 2], Some([Ok(0), Ok(1), Ok(2)]))]
+#[case::unreachable(Fault::Unreachable, &[0, RIVAL], Some([Ok(0), Err(Lost), Err(Lost)]))]
+#[case::crash_before(Fault::CrashBefore, &[0, RIVAL], None)]
+#[case::crash_after(Fault::CrashAfter, &[0, 1, RIVAL], None)]
+#[case::cancellation(Fault::Cancellation, &[0, 1, RIVAL], None)]
 #[tokio::test(start_paused = true)]
-async fn a_fault_decides_what_took_effect_and_what_the_program_learns(#[case] fault: Fault, #[case] applied: &[usize], #[case] answers: Option<[Result<usize, Lost>; 3]>) {
+async fn a_fault_decides_what_took_effect_before_a_rival_and_what_the_program_learns(#[case] fault: Fault, #[case] applied: &[usize], #[case] answers: Option<[Result<usize, Lost>; 3]>) {
     let (point, effects) = (fault.at(1), RefCell::new(Vec::new()));
-    let answered = point.run(program(&point, &effects)).await;
-    assert_eq!((effects.borrow().as_slice(), answered), (applied, answers), "{point}");
+    let (answered, rival) = point.preempt(program(&point, &effects), effect(&Failpoint::off(), &effects, RIVAL, SLOW)).await;
+    assert_eq!((effects.borrow().as_slice(), answered, rival), (applied, answers, Ok(RIVAL)), "{point}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -115,14 +120,30 @@ async fn a_paused_call_waits_until_its_case_resumes_it_while_others_go_on(#[case
 #[tokio::test(start_paused = true)]
 async fn a_sweep_runs_the_whole_program_once_and_once_with_the_fault_at_each_call() -> Result<(), SweepError<Lost>> {
     let (outcomes, trials) = (RefCell::new(BTreeSet::new()), Cell::new(0));
-    let reached = sweep(Fault::LostRequest, 2, async |point| {
+    let sweeping = sweep(Fault::LostRequest, 2, async |point| {
         trials.update(|trials| trials + 1);
         let effects = RefCell::new(Vec::new());
-        drop(program(point, &effects).await);
+        _ = program(point, &effects).await;
         outcomes.borrow_mut().insert(effects.into_inner());
         Ok(())
     });
-    assert_eq!((reached.await?, trials.get(), outcomes.into_inner()), (3, 4, BTreeSet::from([vec![1, 2], vec![0, 2], vec![0, 1], vec![0, 1, 2]])));
+    sweeping.await?;
+    assert_eq!((trials.get(), outcomes.into_inner()), (4, BTreeSet::from([vec![1, 2], vec![0, 2], vec![0, 1], vec![0, 1, 2]])));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_interleaving_leads_two_programs_through_every_order_with_two_switches() -> Result<(), Box<dyn Error>> {
+    let orders = RefCell::new(BTreeSet::new());
+    let interleaving = interleave(async |point| {
+        let effects = RefCell::new(Vec::new());
+        let twice = async |point: &Failpoint, id| [effect(point, &effects, id, Duration::ZERO).await, effect(point, &effects, id, Duration::ZERO).await];
+        assert_eq!(point.run(twice(&point.first, 0), twice(&point.second, 1)).await, ([Ok(0); 2], [Ok(1); 2]), "{point}");
+        orders.borrow_mut().insert(effects.into_inner());
+        Ok::<_, Lost>(())
+    });
+    interleaving.await?;
+    assert_eq!(orders.into_inner(), BTreeSet::from([[0, 0, 1, 1], [0, 1, 0, 1], [0, 1, 1, 0], [1, 0, 0, 1], [1, 1, 0, 0]].map(Vec::from)));
     Ok(())
 }
 
@@ -164,18 +185,19 @@ async fn a_request_whose_server_is_gone_still_meets_its_fault(#[case] fault: Fau
 
 #[tokio::test]
 async fn silence_reaches_the_connections_that_are_open_and_no_later_one() -> Result<(), Box<dyn Error>> {
+    const OPENING: u64 = (0x8 << 32) | 0x3_0000;
     const READY: &[u8] = b"Z\0\0\0\x05I";
     let database = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let (point, upstream) = (Failpoint::off(), database.local_addr()?.to_string());
     let _answering = AbortOnDropHandle::new(tokio::spawn(async move {
         while let Ok((mut session, _)) = database.accept().await {
-            tokio::spawn(async move { while session.read_u8().await.is_ok() && session.write_all(READY).await.is_ok() {} });
+            tokio::spawn(async move { while session.read_u64().await.is_ok() && session.write_all(READY).await.is_ok() {} });
         }
     }));
     let (port, _proxy) = postgres(upstream, &point).await?;
     let connect = || TcpStream::connect((Ipv4Addr::LOCALHOST, port));
     let ask = async |session: &mut TcpStream| {
-        session.write_all(b"?").await?;
+        session.write_u64(OPENING).await?;
         timeout(Duration::from_millis(500), session.read_exact(&mut [0; READY.len()])).await.ok().transpose()
     };
     let mut open = connect().await?;
@@ -202,7 +224,7 @@ fn a_schedule_runs_each_program_to_its_end_and_answers_in_their_order(schedule: 
 }
 
 #[test]
-fn drawn_schedules_lead_two_programs_through_every_order_of_their_steps() -> Result<(), Box<dyn Error>> {
+fn drawn_schedules_lead_two_programs_through_every_order_of_their_buffered_steps() -> Result<(), Box<dyn Error>> {
     let mut runner = TestRunner::deterministic();
     let drawn = iter::repeat_with(|| any::<Schedule>().new_tree(&mut runner).map(|tree| tree.current())).take(4_096);
     let schedules = drawn.collect::<Result<Vec<_>, _>>().map_err(|reason| reason.to_string())?;
@@ -214,7 +236,7 @@ fn drawn_schedules_lead_two_programs_through_every_order_of_their_steps() -> Res
                 let order = &order;
                 async move {
                     order.borrow_mut().push(id);
-                    yield_now().await;
+                    stream::iter([yield_now()]).buffer_unordered(1).for_each(ready).await;
                     order.borrow_mut().push(id);
                 }
                 .boxed_local()

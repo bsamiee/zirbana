@@ -6,11 +6,15 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use k8s_openapi::api::core::v1::NodeSystemInfo;
 use nonempty_collections::{NEVec, nev};
-use zirbana_k3s::configuration::{Cluster, Node, NodeName, Phase, Role, Token};
-use zirbana_k3s::members::{Activity, BootstrapKey, Database, Expiration, Host, Started, Store};
-use zirbana_k3s::membership::{Absence, Action, ControlPlane, Cordon, Departure, EtcdMember, Installation, Observation, Quorum, Reason, Registration, Step, System, Topology, Voter};
+use zirbana_k3s::Members;
+use zirbana_k3s::configuration::{Cluster, InvalidToken, Node, NodeName, Phase, Role, Token, Tokens};
+use zirbana_k3s::members::{Activity, BootstrapKey, Database, Expiration, Host, Started};
+use zirbana_k3s::membership::{Absence, Action, Quorum, Reason, Topology};
+use zirbana_k3s::observation::{Cordon, EtcdMember, Installation, Observation, Registration, Seat, Status};
 use zirbana_k3s::release::{Release, Version};
+use zirbana_k3s::snapshots::{Recovery, Snapshot, Stage};
 use zirbana_kubernetes::nodes::{self, Occupancy, Occupant, Readiness};
+use zirbana_machine::Machine;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -39,10 +43,12 @@ pub(super) struct Declaration {
 impl Declaration {
     fn topology(&self) -> Result<Topology, Box<dyn Error>> {
         let nodes = |names: &[&str]| names.iter().map(|&name| Node { name: name.into(), addresses: nev![address(name)], .. }).collect::<Vec<_>>();
-        let cluster = Cluster { token: self.token.parse()?, pods: nev!["10.42.0.0/16".parse()?], services: nev!["10.43.0.0/16".parse()?], .. };
+        let cluster = Cluster { pods: nev!["10.42.0.0/16".parse()?], services: nev!["10.43.0.0/16".parse()?], .. };
         let servers = NEVec::try_from_vec(nodes(&self.servers)).ok_or("a cluster needs a server")?;
         Ok(Topology::new(cluster, Release { version: self.release, .. }, servers, nodes(&self.agents))?)
     }
+
+    fn tokens(&self) -> Result<Tokens, InvalidToken> { Ok(Tokens { declared: self.token.parse()?, .. }) }
 
     fn role(&self, node: &NodeName) -> Option<Role> {
         let is_among = |names: &[&str]| names.iter().any(|name| NodeName::from(*name) == *node);
@@ -54,7 +60,6 @@ impl Declaration {
 pub(super) enum Cut {
     Never,
     BeforeStart,
-    BeforeConfirmation,
 }
 
 #[derive(Debug, Clone)]
@@ -68,21 +73,23 @@ pub(super) enum Event {
     Displace(&'static str),
     Expire(&'static str, Expiration),
     Outage,
+    Save,
+    Recover,
 }
 
 // --- [HOSTS]
 
 #[derive(Debug, Clone)]
 struct Computer {
-    system: System,
+    system: NodeSystemInfo,
     is_on: bool,
     k3s: Option<Installed>,
 }
 
 impl Computer {
     fn new(serial: u32) -> Self {
-        let id = |kind: &str| Some(format!("{kind}-{serial}"));
-        Self { system: System { machine_id: id("machine"), boot_id: id("boot"), uuid: id("uuid") }, is_on: true, k3s: None }
+        let id = |kind: &str| format!("{kind}-{serial}");
+        Self { system: NodeSystemInfo { machine_id: id("machine"), boot_id: id("boot"), system_uuid: id("uuid"), ..NodeSystemInfo::default() }, is_on: true, k3s: None }
     }
 }
 
@@ -92,13 +99,14 @@ struct Installed {
     release: Version,
     revision: String,
     is_enabled: bool,
+    has_left: bool,
 }
 
 impl Installed {
     fn start(&mut self) {
         self.is_enabled = true;
         let started = self.host.configured.clone().map(|token| Started { release: Ok(self.release), revision: self.revision.clone(), token, at: Timestamp::UNIX_EPOCH });
-        self.host = Host { activity: Activity::Starting, started, expiration: None, failure: None, ..self.host.clone() };
+        self.host = Host { activity: Activity::Changing, started, expiration: None, failure: None, ..self.host.clone() };
     }
 }
 
@@ -115,15 +123,28 @@ enum Launch {
 // --- [WORLD]
 
 #[derive(Debug, Clone)]
+struct Saved {
+    snapshot: Snapshot,
+    key: BootstrapKey,
+    nodes: BTreeMap<NodeName, Registration>,
+    passwords: BTreeMap<NodeName, String>,
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct World {
-    pub(super) topology: Topology,
+    topology: Topology,
+    tokens: Tokens,
     declaration: Declaration,
     computers: BTreeMap<NodeName, Computer>,
     members: Vec<EtcdMember>,
     nodes: BTreeMap<NodeName, Registration>,
+    passwords: BTreeMap<NodeName, String>,
     key: Option<BootstrapKey>,
+    saved: Option<Saved>,
+    recovery: Option<Recovery>,
+    replaced: BTreeSet<String>,
     fenced: BTreeSet<NodeName>,
-    displaced: BTreeSet<String>,
+    displaced: BTreeMap<String, NodeName>,
     clusters: usize,
     issued: u32,
 }
@@ -132,8 +153,24 @@ impl World {
     pub(super) fn new(declaration: &Declaration) -> Result<Self, Box<dyn Error>> {
         let computers = HOSTS.into_iter().zip(1_u32..).map(|(name, serial)| (name.into(), Computer::new(serial))).collect::<BTreeMap<_, _>>();
         let issued = u32::try_from(computers.len())?;
-        let (topology, declaration) = (declaration.topology()?, declaration.clone());
-        Ok(Self { topology, declaration, computers, members: Vec::new(), nodes: BTreeMap::new(), key: None, fenced: BTreeSet::new(), displaced: BTreeSet::new(), clusters: 0, issued })
+        let (topology, tokens, declaration) = (declaration.topology()?, declaration.tokens()?, declaration.clone());
+        Ok(Self {
+            topology,
+            tokens,
+            declaration,
+            computers,
+            members: Vec::new(),
+            nodes: BTreeMap::new(),
+            passwords: BTreeMap::new(),
+            key: None,
+            saved: None,
+            recovery: None,
+            replaced: BTreeSet::new(),
+            fenced: BTreeSet::new(),
+            displaced: BTreeMap::new(),
+            clusters: 0,
+            issued,
+        })
     }
 
     pub(super) fn history(events: impl IntoIterator<Item = Event>) -> Result<Self, Box<dyn Error>> {
@@ -150,20 +187,20 @@ impl World {
     }
 
     fn declare(&mut self, declaration: Declaration) -> Result<(), Box<dyn Error>> {
-        (self.topology, self.declaration) = (declaration.topology()?, declaration);
+        (self.topology, self.tokens, self.declaration) = (declaration.topology()?, declaration.tokens()?, declaration);
         Ok(())
     }
 
     fn change_key(&mut self, token: Option<&Token>) {
         let revision = self.key.as_ref().map_or(1, |key| key.revision + 1);
-        self.key = token.map(|token| BootstrapKey { revision, token: token.hash() });
+        self.key = token.map(|token| BootstrapKey { revision, token: token.hash.clone() });
     }
 
     // --- [CONTROL_PLANE]
 
     fn holder(&self, member: &EtcdMember) -> Option<&Computer> {
-        let computer = self.computers.get(&member.node()?)?;
-        computer.k3s.as_ref().is_some_and(|k3s| k3s.host.database.holds(&member.name)).then_some(computer)
+        let computer = self.computers.get(&member.node())?;
+        computer.k3s.as_ref().is_some_and(|k3s| k3s.host.holds(&member.name)).then_some(computer)
     }
 
     fn is_up(&self, member: &EtcdMember) -> bool {
@@ -173,50 +210,56 @@ impl World {
 
     fn voters(&self) -> impl Iterator<Item = &EtcdMember> { self.members.iter().filter(|member| !member.is_learner) }
 
-    fn up(&self) -> BTreeSet<NodeName> { self.voters().filter(|voter| self.is_up(voter)).filter_map(EtcdMember::node).collect() }
+    fn up(&self) -> BTreeSet<NodeName> { self.voters().filter(|voter| self.is_up(voter)).map(EtcdMember::node).collect() }
 
     fn is_serving(&self) -> bool { self.voters().next().is_some() && self.up().len() >= Quorum { voters: self.voters().count() }.needed() }
 
     // --- [OBSERVATION]
 
     pub(super) fn observe(&self) -> Observation {
-        let (on, off) = self.computers.iter().partition::<Vec<_>, _>(|(_, computer)| computer.is_on);
-        let hosts = on
-            .into_iter()
-            .map(|(name, Computer { system, k3s, .. })| (name.clone(), k3s.as_ref().map_or_else(|| Installation::None(system.clone()), |k3s| Installation::K3s(k3s.host.clone().into()))));
         let is_running = |member: &EtcdMember| self.holder(member).and_then(|computer| computer.k3s.as_ref()).is_some_and(|k3s| k3s.host.activity == Activity::Running);
-        let voters = self.voters().filter_map(|voter| Some((voter.node()?, Voter { member: voter.clone(), is_ready: self.is_up(voter) && is_running(voter) })));
-        let nodes = self.nodes.iter().map(|(name, registration)| {
+        let is_serving = self.is_serving();
+        let seat = |member: &EtcdMember| if member.is_learner { Seat::Learner(member.clone()) } else { Seat::Voter { member: member.clone(), is_ready: self.is_up(member) && is_running(member) } };
+        let register = |registration: &Registration| {
             let is_open = registration.node.readiness == Readiness::Ready && registration.node.is_schedulable && !registration.node.is_out_of_service;
-            (name.clone(), Registration { occupants: registration.occupants.clone().filter(|_| !is_open), ..registration.clone() })
+            Registration { occupants: registration.occupants.clone().filter(|_| !is_open), ..registration.clone() }
+        };
+        let nodes = self.computers.iter().map(|(name, Computer { system, is_on, k3s })| {
+            let installation = match (is_on, k3s) {
+                (false, _) => Installation::Unknown,
+                (true, None) => Installation::None(system.clone().into()),
+                (true, Some(k3s)) => Installation::K3s(k3s.host.clone().into()),
+            };
+            let member = self.members.iter().find(|member| is_serving && member.node() == *name);
+            (name.clone(), Status { installation, seat: member.map(seat), registration: self.nodes.get(name).filter(|_| is_serving).map(register) })
         });
-        let joining = self.members.iter().filter(|member| member.is_learner).cloned().collect();
-        let control_plane = ControlPlane { voters: voters.collect(), joining, others: BTreeSet::new(), nodes: nodes.collect(), renewals: BTreeMap::new() };
-        Observation {
-            hosts: hosts.collect(),
-            silent: off.into_iter().map(|(name, _)| name.clone()).collect(),
-            control_plane: self.is_serving().then_some(control_plane).ok_or_else(|| self.members.first().map(|_| "etcd has no leader".to_owned())),
-        }
+        let control_plane = is_serving.then(BTreeMap::new).ok_or_else(|| self.members.first().map(|_| "etcd has no leader".to_owned()));
+        Observation { nodes: nodes.collect(), control_plane }
     }
 
-    pub(super) fn step(&self, fenced: &BTreeSet<NodeName>) -> Result<Step, String> {
+    pub(super) fn plan(&self, observation: &Observation, fenced: &BTreeSet<NodeName>) -> Result<Option<Action>, Reason> {
+        let machines = BTreeMap::from(HOSTS.map(|host| (NodeName::from(host), Machine::LOCAL)));
+        Members { topology: &self.topology, tokens: &self.tokens, machines: &machines, fenced, recovery: self.recovery.as_ref(), .. }.plan(observation)
+    }
+
+    fn is_due(&self) -> bool { self.recovery.as_ref().is_some_and(|recovery| recovery.stage != Stage::Restored) }
+
+    pub(super) fn step(&self, fenced: &BTreeSet<NodeName>) -> Result<Result<Option<Action>, Reason>, String> {
         let observation = self.observe();
         if self.is_serving() {
             let (voters, up) = (self.voters().count(), self.up());
-            self.voters().filter_map(EtcdMember::node).try_for_each(|node| {
-                let left = up.iter().filter(|other| **other != node).count();
-                let [temporary, last] = [Departure::Temporary, Departure::Final].map(|departure| observation.absence(&node, departure));
+            self.voters().map(EtcdMember::node).try_for_each(|node| {
+                let (left, absence) = (up.iter().filter(|other| **other != node).count(), observation.absence(&node));
                 let is_noticed = left < Quorum { voters }.needed();
-                let is_safe = match temporary {
+                let is_safe = match absence {
                     Ok(Absence::Unnoticed) => !is_noticed,
                     Ok(Absence::Interrupting) => is_noticed && left + 1 == voters,
                     Err(_) => true,
                 };
-                let is_dispensable = last.is_err() || (voters > 1 && left >= Quorum { voters: voters - 1 }.needed());
-                (is_safe && is_dispensable).ok_or_else(|| format!("`{node}` may not go: {temporary:?} and {last:?} with {up:?} of {voters} voters"))
+                is_safe.ok_or_else(|| format!("`{node}` may not go: {absence:?} with {up:?} of {voters} voters"))
             })?;
         }
-        Ok(self.topology.next(&observation, fenced))
+        Ok(self.plan(&observation, fenced))
     }
 
     // --- [PASSAGE_OF_TIME]
@@ -234,49 +277,52 @@ impl World {
             }
             self.report(is_serving);
         }
+        if self.is_serving() && !self.is_due() {
+            self.fenced.retain(|node| self.nodes.contains_key(node));
+        }
     }
 
     fn launch(&mut self, name: &NodeName) {
         let (is_serving, serial) = (self.is_serving(), self.issue());
         let entrances = self.voters().filter(|voter| self.is_up(voter)).filter_map(|voter| {
             let host = &self.holder(voter)?.k3s.as_ref()?.host;
-            Some((voter.address, host.started.as_ref().filter(|_| host.activity == Activity::Running)?.token.hash()))
+            Some((voter.address, host.started.as_ref().filter(|_| host.activity == Activity::Running)?.token.hash.clone()))
         });
         let entrances = entrances.collect::<BTreeMap<_, _>>();
-        let (own, others) = self.members.iter().partition::<Vec<_>, _>(|member| member.node().as_ref() == Some(name));
+        let (own, others) = self.members.iter().partition::<Vec<_>, _>(|member| member.node() == *name);
         let (own, has_learner) = (own.first().map(|&member| member.clone()), others.iter().any(|member| member.is_learner));
         let live = self.key.clone();
-        let former = self.nodes.get(name).map(|registration| registration.node.system.machine_id.clone()).filter(|id| !id.is_empty());
-        let Some(Computer { system, is_on: true, k3s: Some(k3s) }) = self.computers.get_mut(name) else { return };
-        let host = &mut k3s.host;
-        if host.activity != Activity::Starting || host.failure.is_some() {
+        if self.computers.get(name).and_then(|computer| computer.k3s.as_ref()?.host.database.as_ref()).is_some_and(|database| database.is_reset) {
+            self.passwords.remove(name);
+        }
+        let former = self.passwords.get(name).cloned();
+        let Some(Computer { system, is_on: true, k3s: Some(Installed { host, has_left, .. }) }) = self.computers.get_mut(name) else { return };
+        if host.activity != Activity::Changing || host.failure.is_some() {
             return;
         }
-        if host.database == Database::Tombstone && matches!(host.phase, Phase::Joining(_)) {
-            host.database = Database::None;
-        }
-        let configured = host.configured.as_ref().map(Token::hash);
+        *has_left &= !matches!(host.phase, Phase::Joining(_));
+        let configured = host.configured.as_ref().map(|token| token.hash.clone());
         let entrance = if let Phase::Joining(join) = &host.phase { entrances.get(&join.server).filter(|_| is_serving) } else { None };
         let is_let_in = entrance.is_some();
         let is_accepted = entrance.is_some_and(|token| Some(token) == configured.as_ref());
-        let opens = host.database.store().and_then(|store| store.key.as_ref()).is_none_or(|key| Some(&key.token) == configured.as_ref());
-        let is_known = former.is_none_or(|id| Some(id) == system.machine_id);
+        let opens = host.database.as_ref().and_then(|database| database.key.as_ref()).is_none_or(|key| Some(&key.token) == configured.as_ref());
+        let is_known = former.is_none_or(|id| id == system.machine_id);
         let launch = match (host.role, &host.database, &host.phase) {
-            (Role::Server, Database::Tombstone, _) => Launch::Failure("its database left the cluster"),
-            (Role::Server, Database::None, Phase::Voting) => Launch::NoCluster,
-            (Role::Server, Database::None, Phase::Founding) => Launch::Founding,
-            (Role::Server, Database::Initialized(_) | Database::Reset(_), _) if !opens => Launch::Failure("bootstrap data already found and encrypted with different token"),
-            (Role::Server, Database::Initialized(Store { member, .. }) | Database::Reset(Store { member, .. }), _) => match own {
+            (Role::Server, None, _) if *has_left => Launch::Failure("its database left the cluster"),
+            (Role::Server, None, Phase::Voting) => Launch::NoCluster,
+            (Role::Server, None, Phase::Founding) => Launch::Founding,
+            (Role::Server, Some(_), _) if !opens => Launch::Failure("bootstrap data already found and encrypted with different token"),
+            (Role::Server, Some(Database { member, .. }), _) => match own {
                 Some(own) if is_serving && !own.is_learner && member.as_ref() == Some(&own.name) && live.as_ref().is_some_and(|key| Some(&key.token) != configured.as_ref()) => Launch::Superseded,
                 Some(own) if is_serving && !own.is_learner && member.as_ref() == Some(&own.name) && is_known => Launch::Running,
                 Some(own) if is_serving && !own.is_learner && member.as_ref() == Some(&own.name) => Launch::Failure("node password rejected"),
                 Some(_) | None => Launch::Waiting,
             },
-            (Role::Server, Database::None, Phase::Joining(_)) | (Role::Agent, ..) if !is_let_in => Launch::Waiting,
-            (Role::Server, Database::None, Phase::Joining(_)) | (Role::Agent, ..) if !is_accepted => Launch::Failure("the server does not accept the token"),
-            (Role::Server, Database::None, Phase::Joining(_)) if own.is_some() => Launch::Failure("duplicate node name found"),
-            (Role::Server, Database::None, Phase::Joining(_)) if has_learner => Launch::Waiting,
-            (Role::Server, Database::None, Phase::Joining(_)) => Launch::Learning,
+            (Role::Server, None, Phase::Joining(_)) | (Role::Agent, ..) if !is_let_in => Launch::Waiting,
+            (Role::Server, None, Phase::Joining(_)) | (Role::Agent, ..) if !is_accepted => Launch::Failure("the server does not accept the token"),
+            (Role::Server, None, Phase::Joining(_)) if own.is_some() => Launch::Failure("duplicate node name found"),
+            (Role::Server, None, Phase::Joining(_)) if has_learner => Launch::Waiting,
+            (Role::Server, None, Phase::Joining(_)) => Launch::Learning,
             (Role::Agent, ..) if is_known => Launch::Running,
             (Role::Agent, ..) => Launch::Failure("node password rejected"),
         };
@@ -284,8 +330,8 @@ impl World {
             Launch::Failure(reason) => host.failure = Some(reason.to_owned()),
             Launch::Superseded => {
                 host.failure = Some("bootstrap data already found and encrypted with different token".to_owned());
-                if let Database::Initialized(store) = &mut host.database {
-                    store.key = live;
+                if let Some(database) = &mut host.database {
+                    database.key = live;
                 }
             }
             Launch::Waiting => (),
@@ -293,7 +339,7 @@ impl World {
             Launch::Founding | Launch::Learning => {
                 let member = EtcdMember { name: format!("{name}-{serial}"), address: address(&name.to_string()), is_learner: matches!(launch, Launch::Learning) };
                 let founder = host.configured.clone().filter(|_| !member.is_learner);
-                host.database = Database::Initialized(Store { member: Some(member.name.clone()), ..Store::default() });
+                host.database = Some(Database { member: Some(member.name.clone()), ..Database::default() });
                 self.members.push(member);
                 if founder.is_some() {
                     self.clusters += 1;
@@ -303,16 +349,13 @@ impl World {
             }
             Launch::Running => {
                 (host.activity, host.expiration) = (Activity::Running, None);
-                host.token = host.configured.as_ref().filter(|_| host.role == Role::Server).and_then(secured);
-                let info = NodeSystemInfo {
-                    boot_id: system.boot_id.clone().unwrap_or_default(),
-                    kubelet_version: host.started.iter().filter_map(|started| started.release.as_ref().ok()).join(""),
-                    machine_id: system.machine_id.clone().unwrap_or_default(),
-                    system_uuid: system.uuid.clone().unwrap_or_default(),
-                    ..NodeSystemInfo::default()
-                };
-                let registration = self.nodes.entry(name.clone()).or_insert_with(|| registration(name, serial));
-                registration.node.system = info;
+                if host.role == Role::Server {
+                    (host.phase, host.token) = (Phase::Voting, host.configured.as_ref().and_then(secured));
+                    host.database.iter_mut().for_each(|database| database.is_reset = false);
+                }
+                self.passwords.insert(name.clone(), system.machine_id.clone());
+                let kubelet_version = host.started.iter().filter_map(|started| started.release.as_ref().ok()).join("");
+                self.nodes.entry(name.clone()).or_insert_with(|| registration(name, serial)).node.system = NodeSystemInfo { kubelet_version, ..system.clone() };
             }
         }
     }
@@ -320,31 +363,31 @@ impl World {
     fn promote(&mut self) {
         let promoted = self.members.iter().filter(|member| !member.is_learner || self.is_up(member)).map(|member| EtcdMember { is_learner: false, ..member.clone() }).collect::<Vec<_>>();
         self.members = promoted;
-        let is_member = |database: &Database| self.members.iter().any(|member| database.holds(&member.name));
+        let is_member = |host: &Host| self.members.iter().any(|member| host.holds(&member.name));
         for Computer { is_on, k3s, .. } in self.computers.values_mut() {
-            let Some(Installed { host, .. }) = k3s.as_mut().filter(|_| *is_on) else { continue };
-            if matches!(host.database, Database::Initialized(_)) && host.activity != Activity::Stopped && host.failure.is_none() && !is_member(&host.database) {
-                *host = Host { activity: Activity::Starting, database: Database::Tombstone, ..host.clone() };
+            let Some(Installed { host, has_left, .. }) = k3s.as_mut().filter(|_| *is_on) else { continue };
+            if host.database.is_some() && host.activity != Activity::Stopped && host.failure.is_none() && !is_member(host) {
+                (host.activity, host.database, *has_left) = (Activity::Changing, None, true);
             }
         }
     }
 
     fn replicate(&mut self) {
-        let (key, members) = (self.key.clone(), self.voters().filter_map(EtcdMember::node).collect::<BTreeSet<_>>());
+        let (key, members) = (self.key.clone(), self.voters().map(EtcdMember::node).collect::<BTreeSet<_>>());
         let names = self.members.iter().map(|member| member.name.clone()).collect::<Vec<_>>();
         for host in self.computers.values_mut().filter(|computer| computer.is_on).filter_map(|computer| computer.k3s.as_mut()).map(|k3s| &mut k3s.host) {
-            let is_connected = host.activity != Activity::Stopped && host.failure.is_none() && names.iter().any(|name| host.database.holds(name));
-            if let Database::Initialized(store) = &mut host.database
+            let is_connected = host.activity != Activity::Stopped && host.failure.is_none() && names.iter().any(|name| host.holds(name));
+            if let Some(database) = &mut host.database
                 && is_connected
             {
-                (store.key, store.members) = (key.clone(), members.clone());
+                (database.key, database.members) = (key.clone(), members.clone());
             }
         }
     }
 
     fn report(&mut self, is_serving: bool) {
         for (name, Registration { node, occupants, .. }) in &mut self.nodes {
-            let computer = self.computers.get(name).filter(|computer| computer.is_on && computer.system.machine_id.as_ref() == Some(&node.system.machine_id));
+            let computer = self.computers.get(name).filter(|computer| computer.is_on && computer.system.machine_id == node.system.machine_id);
             let is_running = computer.and_then(|computer| computer.k3s.as_ref()).is_some_and(|k3s| k3s.host.activity == Activity::Running && k3s.host.failure.is_none());
             node.readiness = if is_serving && is_running { Readiness::Ready } else { Readiness::Silent { since: None } };
             match (&node.readiness, node.is_schedulable, node.is_out_of_service) {
@@ -360,7 +403,7 @@ impl World {
     fn boot(&mut self, name: &NodeName) {
         let serial = self.issue();
         let Some(computer) = self.computers.get_mut(name) else { return };
-        (computer.is_on, computer.system.boot_id) = (true, Some(format!("boot-{serial}")));
+        (computer.is_on, computer.system.boot_id) = (true, format!("boot-{serial}"));
         match &mut computer.k3s {
             Some(k3s) if k3s.is_enabled => k3s.start(),
             Some(k3s) => k3s.host.activity = Activity::Stopped,
@@ -369,14 +412,14 @@ impl World {
     }
 
     fn exchange(&mut self, name: &NodeName) -> Option<String> {
-        let left = self.voters().filter(|voter| voter.node().as_ref() != Some(name) && self.holder(voter).is_some()).count();
-        let is_voter = self.voters().any(|voter| voter.node().as_ref() == Some(name));
+        let left = self.voters().filter(|voter| voter.node() != *name && self.holder(voter).is_some()).count();
+        let is_voter = self.voters().any(|voter| voter.node() == *name);
         if is_voter && left < (Quorum { voters: self.voters().count() }).needed() {
             return None;
         }
         let computer = Computer::new(self.issue());
         let former = self.computers.insert(name.clone(), computer)?.system.machine_id;
-        former.filter(|id| self.nodes.get(name).is_some_and(|registration| registration.node.system.machine_id == *id))
+        self.nodes.get(name).filter(|registration| registration.node.system.machine_id == former).map(|_| former)
     }
 
     fn happen(&mut self, event: Event) -> Result<(), Box<dyn Error>> {
@@ -386,10 +429,7 @@ impl World {
         };
         match event {
             Event::Declare(declaration) => self.declare(declaration)?,
-            Event::Step(cut) => match self.step(&self.fenced)? {
-                Step::Run(command) => self.apply(command.action(), cut)?,
-                Step::Settled | Step::Wait(_) => (),
-            },
+            Event::Step(cut) => self.step(&self.fenced)?.ok().flatten().map_or(Ok(()), |action| self.apply(&action, cut))?,
             Event::PowerOff(name) => self.computers.get_mut(&NodeName::from(name)).into_iter().for_each(|computer| computer.is_on = false),
             Event::PowerOn(name) if self.computers.get(&NodeName::from(name)).is_some_and(|computer| !computer.is_on) => self.boot(&name.into()),
             Event::PowerOn(_) => (),
@@ -402,14 +442,22 @@ impl World {
             }
             Event::Displace(name) => {
                 let running = self.exchange(&name.into());
-                self.displaced.extend(running);
+                self.displaced.extend(running.map(|system| (system, name.into())));
             }
+            Event::Save => self.saved = self.save().or_else(|| self.saved.take()),
+            Event::Recover => self.recovery = self.saved.as_ref().map(|saved| Recovery::new(saved.snapshot.clone(), self.recovery.as_ref())),
         }
         self.advance();
         Ok(())
     }
 
-    // --- [COMMANDS]
+    fn save(&self) -> Option<Saved> {
+        let key = self.key.clone().filter(|_| self.is_serving())?;
+        let snapshot = Snapshot { name: format!("trial-{}", self.issued), taken: Timestamp::UNIX_EPOCH, token: Some(key.token.clone()), files: Vec::new() };
+        Some(Saved { snapshot, key, nodes: self.nodes.clone(), passwords: self.passwords.clone() })
+    }
+
+    // --- [ACTIONS]
 
     pub(super) fn apply(&mut self, action: &Action, cut: Cut) -> Result<(), String> {
         self.risk(action).map_or(Ok(()), |risk| Err(format!("{action}, and that {risk}")))?;
@@ -418,16 +466,21 @@ impl World {
         }
         match action {
             Action::Found(node) => self.install(node, &Phase::Founding, cut),
-            Action::Join { node, join, .. } => self.install(node, &Phase::Joining(join.clone()), cut),
+            Action::Join { node, join } => self.install(node, &Phase::Joining(join.clone()), cut),
             Action::Update { node, join } => self.install(node, &join.clone().map_or(Phase::Voting, Phase::Joining), cut),
-            Action::Start { nodes, .. } => self.k3s(nodes).for_each(Installed::start),
-            Action::Redirect { node, join, .. } => {
-                let declared = self.declaration.token.parse::<Token>().ok();
-                self.k3s([node]).for_each(|k3s| {
-                    (k3s.host.configured, k3s.host.phase) = (declared.clone(), Phase::Joining(join.clone()));
-                    k3s.start();
-                });
+            Action::Halt { first, .. } => {
+                let running = self.computers.values_mut().filter(|computer| computer.is_on).filter_map(|computer| computer.k3s.as_mut());
+                running.for_each(|k3s| (k3s.is_enabled, k3s.host.activity, k3s.host.failure) = (false, Activity::Stopped, None));
+                self.restore(first, cut);
             }
+            Action::Restore { first, .. } => self.restore(first, cut),
+            Action::Resume { first: node, .. } | Action::Start { node, token: None, .. } => self.k3s([node]).for_each(Installed::start),
+            Action::Start { node, token, .. } => self.k3s([node]).for_each(|k3s| {
+                (k3s.host.configured, k3s.host.phase) = (token.clone(), Phase::Voting);
+                if cut == Cut::Never {
+                    k3s.start();
+                }
+            }),
             Action::Rotate { through, former, .. } => {
                 let declared = self.declaration.token.parse::<Token>().ok();
                 self.k3s([through]).for_each(|k3s| k3s.host = Host { configured: Some(former.clone()), phase: Phase::Voting, token: declared.as_ref().and_then(secured), ..k3s.host.clone() });
@@ -435,12 +488,6 @@ impl World {
                     self.change_key(declared.as_ref());
                 }
             }
-            Action::Open { node, token } => self.k3s([node]).for_each(|k3s| {
-                (k3s.host.configured, k3s.host.phase) = (Some(token.clone()), Phase::Voting);
-                if cut != Cut::BeforeStart {
-                    k3s.start();
-                }
-            }),
             Action::Drain(node) => self.registration(node, |registration| {
                 registration.cordon = if registration.node.is_schedulable { Some(Cordon::Convergence) } else { registration.cordon };
                 (registration.node.is_schedulable, registration.occupants) = (false, Some(Vec::new()));
@@ -457,7 +504,7 @@ impl World {
             }
             Action::Remove(node) => self.computers.get_mut(node).into_iter().for_each(|computer| computer.k3s = None),
             Action::TakeOutOfService(node) => self.registration(node, |registration| registration.node.is_out_of_service = true),
-            Action::Forget { node, .. } => drop(self.nodes.remove(node)),
+            Action::Forget { node, .. } => drop((self.nodes.remove(node), self.passwords.remove(node))),
         }
         self.advance();
         Ok(())
@@ -470,25 +517,44 @@ impl World {
 
     fn registration(&mut self, node: &NodeName, change: impl FnOnce(&mut Registration)) { self.nodes.get_mut(node).map_or((), change) }
 
+    fn restore(&mut self, first: &NodeName, cut: Cut) {
+        let (serial, revision, release) = (self.issue(), self.topology.revision(first).map_or_default(str::to_owned), self.topology.release.version);
+        let (Some(saved), Some(computer)) = (self.saved.clone(), self.computers.get_mut(first)) else { return };
+        let token = TOKENS.into_iter().filter_map(|token| token.parse::<Token>().ok()).find(|token| token.hash == saved.key.token);
+        let member = EtcdMember { name: format!("{first}-{serial}"), address: address(&first.to_string()), is_learner: false };
+        let database = Database { member: Some(member.name.clone()), key: Some(saved.key.clone()), members: [first.clone()].into(), is_reset: true };
+        let former = computer.k3s.take().map_or_else(|| installed(Role::Server), |k3s| k3s.host);
+        let host =
+            Host { activity: Activity::Stopped, phase: Phase::Voting, token: token.as_ref().and_then(secured), configured: token, expiration: None, database: Some(database), failure: None, ..former };
+        computer.k3s = Some(Installed { host, release, revision, is_enabled: false, has_left: false });
+        self.replaced.extend(self.members.drain(..).map(|member| member.name));
+        (self.members, self.key, self.nodes, self.passwords) = (vec![member], Some(saved.key), saved.nodes, saved.passwords);
+        if cut == Cut::Never {
+            let others = self.computers.iter_mut().filter(|(name, computer)| *name != first && computer.is_on).filter_map(|(_, computer)| computer.k3s.as_mut());
+            others.for_each(|k3s| (k3s.host.phase, k3s.host.database, k3s.has_left) = (Phase::Voting, None, false));
+        }
+        let stage = if cut == Cut::Never { Stage::Restored } else { Stage::Begun };
+        self.recovery.iter_mut().for_each(|recovery| recovery.stage = stage);
+    }
+
     fn install(&mut self, node: &NodeName, phase: &Phase, cut: Cut) {
         let (Some(role), Some(revision)) = (self.declaration.role(node), self.topology.revision(node).map(str::to_owned)) else { return };
         let (release, configured) = (self.topology.release.version, self.declaration.token.parse::<Token>().ok());
+        if matches!(phase, Phase::Joining(_)) {
+            self.passwords.remove(node);
+        }
         let Some(computer) = self.computers.get_mut(node) else { return };
         let is_cleared = role == Role::Server && *phase != Phase::Voting;
-        let fresh = Host { role, activity: Activity::Stopped, phase: phase.clone(), configured, started: None, expiration: None, token: None, database: Database::None, failure: None };
-        let (former, is_enabled) = computer.k3s.take().map_or((None, false), |k3s| (Some(k3s.host), k3s.is_enabled));
+        let fresh = Host { phase: phase.clone(), configured, ..installed(role) };
+        let (former, is_enabled, has_left) = computer.k3s.take().map_or((None, false, false), |k3s| (Some(k3s.host), k3s.is_enabled, k3s.has_left && !is_cleared));
         let host = match former {
             Some(former) if is_cleared => Host { started: former.started, token: former.token, ..fresh },
             Some(former) => Host { phase: phase.clone(), configured: fresh.configured, ..former },
             None => fresh,
         };
-        computer.k3s = Some(Installed { host, release, revision, is_enabled });
-        if cut != Cut::BeforeStart {
+        computer.k3s = Some(Installed { host, release, revision, is_enabled, has_left });
+        if cut == Cut::Never {
             self.k3s([node]).for_each(Installed::start);
-            self.advance();
-        }
-        if cut == Cut::Never && role == Role::Server {
-            self.k3s([node]).filter(|k3s| k3s.host.activity == Activity::Running).for_each(|k3s| k3s.host.phase = Phase::Voting);
         }
     }
 
@@ -497,26 +563,36 @@ impl World {
     fn risk(&self, action: &Action) -> Option<String> {
         let (voters, up) = (self.voters().count(), self.up());
         let restarted = match action {
-            Action::Found(node) | Action::Join { node, .. } | Action::Open { node, .. } | Action::Update { node, .. } | Action::Redirect { node, .. } | Action::Remove(node) =>
+            Action::Found(node) | Action::Join { node, .. } | Action::Update { node, .. } | Action::Remove(node) | Action::Start { node, .. } | Action::Resume { first: node, .. } =>
                 BTreeSet::from([node.clone()]),
-            Action::Start { nodes, .. } => nodes.clone(),
-            Action::Rotate { .. } | Action::Drain(_) | Action::Readmit(_) | Action::Expel { .. } | Action::TakeOutOfService(_) | Action::Forget { .. } => BTreeSet::new(),
+            Action::Halt { .. }
+            | Action::Restore { .. }
+            | Action::Rotate { .. }
+            | Action::Drain(_)
+            | Action::Readmit(_)
+            | Action::Expel { .. }
+            | Action::TakeOutOfService(_)
+            | Action::Forget { .. } => BTreeSet::new(),
         };
         let (left, away) = (up.difference(&restarted).count(), up.intersection(&restarted).count());
         let is_alone = away == 1 && left + 1 == voters;
         let takes_quorum = self.is_serving() && away > 0 && left < (Quorum { voters }).needed() && !is_alone;
-        let votes = |node: &NodeName| self.voters().any(|voter| voter.node().as_ref() == Some(node) && self.holder(voter).is_some());
+        let votes = |node: &NodeName| self.voters().any(|voter| voter.node() == *node && self.holder(voter).is_some());
         let host = |node: &NodeName| self.computers.get(node).and_then(|computer| computer.k3s.as_ref()).map(|k3s| &k3s.host);
-        let opens = |node: &NodeName, token: &Token| host(node).and_then(|host| host.database.store()?.key.as_ref()).is_none_or(|key| key.token == token.hash());
+        let opens = |node: &NodeName, token: &Token| host(node).and_then(|host| host.database.as_ref()?.key.as_ref()).is_none_or(|key| key.token == token.hash);
+        let has_former = |node: &NodeName| host(node).and_then(|host| host.database.as_ref()?.member.as_ref()).is_some_and(|member| self.replaced.contains(member));
         let risk = match action {
             _ if takes_quorum => Some("takes the quorum"),
             Action::Found(_) if self.voters().any(|voter| self.holder(voter).is_some()) => Some("makes a second cluster beside a living one"),
             Action::Found(node) | Action::Join { node, .. } if votes(node) => Some("deletes a database that votes"),
             Action::Remove(node) if votes(node) => Some("removes a server that votes"),
-            Action::Open { node, token } if !opens(node, token) => Some("starts a server with a token that does not open its database"),
-            Action::Rotate { through, login, .. } if host(through).is_none_or(|host| host.started.as_ref().is_none_or(|started| started.token.hash() != login.hash())) =>
+            Action::Found(_) if self.is_due() => Some("makes a cluster in the place of a snapshot"),
+            Action::Resume { .. } if self.computers.keys().any(has_former) => Some("starts the restored cluster beside a former database"),
+            Action::Start { node, .. } if has_former(node) => Some("starts a database that a snapshot has replaced"),
+            Action::Start { node, token: Some(token), .. } if !opens(node, token) => Some("starts a server with a token that does not open its database"),
+            Action::Rotate { through, login, .. } if host(through).is_none_or(|host| host.started.as_ref().is_none_or(|started| started.token != *login)) =>
                 Some("is refused, as the server started with another token"),
-            Action::Rotate { through, .. } if host(through).and_then(|host| host.token.as_ref()).map(Token::hash) != self.key.as_ref().map(|key| key.token.clone()) =>
+            Action::Rotate { through, .. } if host(through).and_then(|host| host.token.as_ref()).map(|token| &token.hash) != self.key.as_ref().map(|key| &key.token) =>
                 Some("goes through a server that believes in another token"),
             Action::Expel { member, .. } if !member.is_learner => {
                 let others = self.voters().filter(|voter| voter.name != member.name).collect::<Vec<_>>();
@@ -525,8 +601,8 @@ impl World {
             }
             Action::TakeOutOfService(node) | Action::Forget { node, .. } => {
                 let system = self.nodes.get(node).map(|registration| &registration.node.system.machine_id);
-                let is_present = self.computers.get(node).is_some_and(|computer| computer.system.machine_id.as_ref() == system && computer.k3s.is_some());
-                let is_displaced = system.is_some_and(|system| self.displaced.contains(system));
+                let is_present = self.computers.get(node).is_some_and(|computer| Some(&computer.system.machine_id) == system && computer.k3s.is_some());
+                let is_displaced = system.is_some_and(|system| self.displaced.contains_key(system));
                 (is_present || is_displaced).then_some("gives up a host that may still run its pods")
             }
             Action::Update { node, .. } if self.declaration.token.parse::<Token>().is_ok_and(|token| !opens(node, &token)) => Some("gives a server a token that does not open its database"),
@@ -552,25 +628,25 @@ impl World {
         self.advance();
         for _ in 0..STEPS {
             match self.step(&self.fenced)? {
-                Step::Settled if self.declaration.token == declared.token => return self.unmet(),
-                Step::Settled => self.declare(declared.clone()).map_err(|failure| failure.to_string())?,
-                Step::Wait(Reason::UnknownToken(hash)) if let Some(token) = TOKENS.into_iter().find(|token| token.parse::<Token>().is_ok_and(|token| token.hash() == hash)) =>
+                Ok(None) if self.declaration.token == declared.token => return self.unmet(),
+                Ok(None) => self.declare(declared.clone()).map_err(|failure| failure.to_string())?,
+                Err(Reason::UnknownToken(hash)) if let Some(token) = TOKENS.into_iter().find(|token| token.parse::<Token>().is_ok_and(|token| token.hash == hash)) =>
                     self.declare(Declaration { token, ..self.declaration.clone() }).map_err(|failure| failure.to_string())?,
-                Step::Wait(Reason::Unfenced(node)) => {
-                    let former = self.nodes.get(&node).map(|registration| registration.node.system.machine_id.clone());
-                    self.displaced.retain(|system| Some(system) != former.as_ref());
+                Err(Reason::Unfenced(node)) => {
+                    self.displaced.retain(|_, name| *name != node);
                     self.fenced.insert(node);
                 }
-                Step::Wait(reason) => return Err(format!("nobody goes on, as {reason}")),
-                Step::Run(command) => self.apply(command.action(), Cut::Never)?,
+                Err(Reason::Unanswered(_)) if self.is_due() => self.recovery = None,
+                Err(reason) => return Err(format!("nobody goes on, as {reason}")),
+                Ok(Some(action)) => self.apply(&action, Cut::Never)?,
             }
         }
         Err(format!("no end after {STEPS} steps"))
     }
 
     fn unmet(mut self) -> Result<(), String> {
-        let is_token = |token: Option<&Token>| token.is_some_and(|token| self.declaration.token.parse::<Token>().is_ok_and(|declared| declared.hash() == token.hash()));
-        let voters = self.voters().filter_map(EtcdMember::node).collect::<BTreeSet<_>>();
+        let is_token = |token: Option<&Token>| token == Some(&self.tokens.declared);
+        let voters = self.voters().map(EtcdMember::node).collect::<BTreeSet<_>>();
         let nodes = self.nodes.keys().cloned().collect::<BTreeSet<_>>();
         let servers = self.declaration.servers.iter().map(|&name| NodeName::from(name)).collect::<BTreeSet<_>>();
         let declared = self.declaration.agents.iter().map(|&name| NodeName::from(name)).chain(servers.clone()).collect::<BTreeSet<_>>();
@@ -590,7 +666,7 @@ impl World {
             ("the nodes are the declared ones", nodes == declared),
             ("every node takes pods", self.nodes.values().all(is_open)),
             ("every host runs what is declared", self.computers.iter().all(is_as_declared)),
-            ("the declared token opens the database", self.declaration.token.parse::<Token>().is_ok_and(|token| self.key.as_ref().is_some_and(|key| key.token == token.hash()))),
+            ("the declared token opens the database", self.key.as_ref().is_some_and(|key| key.token == self.tokens.declared.hash)),
             ("there was one cluster", self.clusters == 1),
             ("no server founds or joins a cluster by itself", self.computers.values().all(stays_out)),
         ];
@@ -606,8 +682,12 @@ impl World {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn secured(token: &Token) -> Option<Token> {
-    let name = TOKENS.into_iter().find(|name| name.parse::<Token>().is_ok_and(|other| other.hash() == token.hash()))?;
+    let name = TOKENS.into_iter().find(|name| name.parse::<Token>().is_ok_and(|other| other == *token))?;
     format!("K10{AUTHORITY}::server:{name}").parse().ok()
+}
+
+const fn installed(role: Role) -> Host {
+    Host { role, activity: Activity::Stopped, phase: Phase::Voting, configured: None, started: None, expiration: None, token: None, database: None, failure: None }
 }
 
 fn address(name: &str) -> IpAddr { Ipv4Addr::new(10, 0, 0, name.bytes().next().unwrap_or_default()).into() }
@@ -624,7 +704,6 @@ fn registration(name: &NodeName, serial: u32) -> Registration {
         internal_addresses: vec![address(&name.to_string())],
         external_addresses: Vec::new(),
         system: NodeSystemInfo::default(),
-        conditions: Vec::new(),
     };
     Registration { node, cordon: None, occupants: Some(Vec::new()), volumes: BTreeSet::new() }
 }

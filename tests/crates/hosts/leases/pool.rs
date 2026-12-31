@@ -3,7 +3,7 @@ use core::cell::{Cell, RefCell};
 use core::error::Error;
 use core::future::ready;
 use core::time::Duration;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 
 use tokio::sync::Semaphore;
@@ -20,6 +20,7 @@ struct Folders {
     closings: Semaphore = Semaphore::const_new(0),
     refusal: Cell<Option<ErrorKind>> = Cell::new(None),
     broken: Cell<Option<u32>> = Cell::new(None),
+    closed: RefCell<Vec<Option<u32>>> = RefCell::new(Vec::new()),
 }
 
 impl Folders {
@@ -41,8 +42,9 @@ impl Shared for &'_ Folders {
 
     fn recycle(&self, number: &u32) -> impl Future<Output = io::Result<Option<u32>>> { ready(self.reach().map(|()| (self.broken.get() != Some(*number)).then_some(*number))) }
 
-    async fn close(&self, name: &&'static str) -> io::Result<()> {
+    async fn close(&self, name: &&'static str, number: Option<&u32>) -> io::Result<()> {
         self.closings.acquire().await.map_err(io::Error::other)?.forget();
+        self.closed.borrow_mut().push(number.copied());
         self.reach()?;
         self.contents.borrow_mut().remove(name);
         Ok(())
@@ -132,6 +134,7 @@ async fn a_close_that_failed_is_tried_again_though_nobody_joins() -> Result<(), 
         folders.refusal.set(None);
         sleep(GRACE).await;
         assert!(is_empty(&pool));
+        assert_eq!(folders.closed.take().into_iter().collect::<BTreeSet<_>>(), BTreeSet::from([Some(0)]), "each attempt gets what was opened");
         Ok(())
     })
     .await
@@ -157,7 +160,7 @@ async fn what_an_abandoned_opening_left_is_closed_before_the_next() -> Result<()
     assert_matches!(timeout(Duration::ZERO, join(&pool, "notes")).await, Err(_));
     assert_eq!(folders.contents.borrow().len(), 1, "the opening got as far as making the folder");
     assert_eq!(*join(&pool, "notes").await?, 0);
-    assert_eq!(folders.closings.available_permits(), 0);
+    assert_eq!(*folders.closed.borrow(), [None], "nobody knows what an abandoned opening made");
     Ok(())
 }
 

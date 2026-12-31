@@ -1,24 +1,19 @@
 use core::net::Ipv4Addr;
 use std::collections::BTreeSet;
-use std::sync::Arc;
-use std::sync::nonpoison::Mutex;
 
 use futures::future::join_all;
 use zirbana::reference::Address;
 use zirbana_accounts_tests::Outcome;
-use zirbana_declarations::{App, Environment, Process, ProcessRun, Ready, app, daemon, image, place, postgres};
-use zirbana_deployment::machines::daemons::service_prefix;
-use zirbana_faults::Failpoint;
+use zirbana_declarations::{Environment, Named, Process, ProcessHandle, ProcessRun, Ready, app, image, place, postgres};
+use zirbana_docker_tests::Call;
 use zirbana_placement::catalog::ServiceEngine;
 
-use crate::support::BUSYBOX;
-use crate::support::deployment::{Deployment, eventually};
+use crate::support::deployment::{Deployment, HOST};
+use crate::support::fixtures::eventually;
 use crate::support::machines::Machine;
-use crate::support::programs::{httpd, kill_on_stop};
+use crate::support::programs::{idle_daemon, kill_on_stop, site, unrouted};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
-
-const HOST: &str = "example.org";
 
 const MIGRATION: &str = r#"psql "$ZIRBANA_DB_URL" -X --set=ON_ERROR_STOP=1 -c "create table greeting as select 'migrated' as word""#;
 
@@ -42,7 +37,7 @@ async fn answers(web: &Machine, copies: [Ipv4Addr; 2]) -> Outcome {
     Ok(())
 }
 
-fn copy(app: &App, number: u8) -> Outcome<Address> { Ok(format!("{}/replica:{number}", app.select("serve").address()).parse()?) }
+fn copy(process: &ProcessHandle<Named>, number: u8) -> Outcome<Address> { Ok(format!("{}/replica:{number}", process.address()).parse()?) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -54,15 +49,14 @@ async fn a_whole_backend_starts_on_a_new_machine_rests_until_it_changes_and_answ
         .resources("db", postgres())
         .processes("serve", Process::new().entry(["sh", "-c", READER]).port(8080).keep(kill_on_stop().ready(Ready::http("/"))))
         .processes("migrate", Process::new().entry(["sh", "-c", MIGRATION]).run(ProcessRun::release()));
-    let notes = app("notes", image(BUSYBOX)).processes("serve", httpd("notes"));
-    let production = shop.serving(reader.select("serve"), web).daemons(daemon("agent", ["tail", "-f", "/dev/null"]));
-    shop.declare(&shop.backend().apps([&reader, &notes]).environments(production))?;
-    shop.converge().await?;
+    let notes = unrouted("notes", "notes");
+    let production = shop.serving(reader.select("serve"), web).daemons(idle_daemon("agent"));
+    shop.deploy(&shop.backend().apps([&reader, &notes]).environments(production)).await?;
 
-    let agent = || web.exec(&["systemctl", "show", "--property=ActiveState,MainPID", &format!("{}agent.service", service_prefix(&shop.project))]);
+    let agent = || web.state_of(&shop.unit("agent"), "MainPID");
     let (running, supervised) = (web.components().await?, agent()?);
-    assert!(supervised.contains("ActiveState=active"), "{supervised}");
-    let copies = [copy(&reader, 1)?, copy(&reader, 2)?, copy(&notes, 1)?];
+    assert_ne!(supervised, "0", "the daemon runs");
+    let copies = [copy(&reader.select("serve"), 1)?, copy(&reader.select("serve"), 2)?, copy(&notes.select("web"), 1)?];
     let [first, second, notes] = copies.try_map(|copy| running.get(&copy).cloned().ok_or_else(|| format!("{copy} is missing: {running:?}")))?;
     let network = shop.project.network().name;
     let address = async |copy: &str| -> Outcome<Ipv4Addr> {
@@ -73,20 +67,12 @@ async fn a_whole_backend_starts_on_a_new_machine_rests_until_it_changes_and_answ
     let [one, other, beside] = addresses().await?;
     answers(web, [one, other]).await?;
 
-    let writes = Arc::new(Mutex::new(Vec::new()));
-    let written = Arc::clone(&writes);
-    let docker = web.intercept(&Failpoint::off(), move |method, uri| {
-        let path = uri.path();
-        let is_in_a_container = path.contains("/containers/") && !path.ends_with("/containers/create");
-        if !(method.is_safe() || is_in_a_container || path.contains("/exec/")) {
-            written.lock().push(format!("{method} {uri}"));
-        }
-        false
-    })?;
+    let asks_inside = |call: &Call| call.is_exec() || matches!(call, Call::Other { path, .. } if path.starts_with("/exec/"));
+    let (docker, writes) = web.record(move |call| call.is_write() && !asks_inside(call))?;
     let ((), events) = web.changes(shop.converge()).await?;
     drop(docker);
     assert_eq!(events, Vec::<String>::new(), "a second apply changes no container");
-    assert_eq!(*writes.lock(), Vec::<String>::new(), "a second apply makes no helper, image, network or volume");
+    assert_eq!(*writes.lock(), Vec::<Call>::new(), "a second apply makes no helper, image, network or volume");
     assert_eq!(agent()?, supervised, "a second apply leaves the daemon alone");
 
     let mut copies = [(one, &first), (other, &second), (beside, &notes)];
@@ -103,23 +89,19 @@ async fn a_whole_backend_starts_on_a_new_machine_rests_until_it_changes_and_answ
 
 #[tokio::test]
 async fn the_proxy_leaves_with_the_last_route_and_the_port_of_an_app_still_answers_when_its_count_falls() -> Outcome {
-    let (shop, page) = (Deployment::start("fewer").await?, app("web", image(BUSYBOX)).processes("serve", httpd("page").port(8080)));
+    let (shop, page) = (Deployment::start("fewer").await?, site("web", "page"));
     let [web] = &shop.machines;
-    let deploy = async |environment: Environment| -> Outcome {
-        shop.declare(&shop.backend().apps(&page).environments(environment))?;
-        shop.converge().await
-    };
+    let deploy = async |environment: Environment| shop.deploy(&shop.backend().apps(&page).environments(environment)).await;
     let placed = |replicas: u16| shop.production().place(place(&page).on(web).replicas(replicas));
-    let dial = || web.exec(&["timeout", "5", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080"]);
     deploy(placed(2)).await?;
     let mut copies = web.components().await?;
-    dial()?;
+    assert!(web.reaches("127.0.0.1:8080"), "nobody answers at the port of the app");
 
     deploy(placed(1)).await?;
-    let first = copy(&page, 1)?;
+    let first = copy(&page.select("web"), 1)?;
     copies.retain(|address, _| *address == first);
     assert_eq!(web.components().await?, copies, "the first of both copies runs on alone, in the container it had");
-    dial()?;
+    assert!(web.reaches("127.0.0.1:8080"), "nobody answers at the port of the app once a copy has left");
 
     deploy(shop.serving(&page, web)).await?;
     let mut routed = web.components().await?;

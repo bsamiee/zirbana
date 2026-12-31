@@ -60,9 +60,9 @@ file static class JsonExtensions
 [JsonConverter(typeof(JsonStringEnumConverter<CancellationReason>))]
 public enum CancellationReason
 {
+    [JsonStringEnumMemberName("shutdown")] Shutdown,
     [JsonStringEnumMemberName("timeout")] Timeout,
     [JsonStringEnumMemberName("expired")] Expired,
-    [JsonStringEnumMemberName("shutdown")] Shutdown,
     [JsonStringEnumMemberName("lost")] Lost,
     [JsonStringEnumMemberName("suspended")] Suspended,
 }
@@ -79,28 +79,28 @@ public enum MissedTimes
 public sealed record RetryPolicy
 {
     /// <summary>(default: 5)</summary>
-    public uint? Attempts { get; init; }
+    [JsonPropertyName("attempts")] public uint? Attempts { get; init; }
     /// <summary>(default: "PT5M")</summary>
-    public TimeSpan? Cap { get; init; }
+    [JsonPropertyName("cap")] public TimeSpan? Cap { get; init; }
     /// <summary>(default: "PT1S")</summary>
-    public TimeSpan? Initial { get; init; }
+    [JsonPropertyName("initial")] public TimeSpan? Initial { get; init; }
     /// <summary>(default: false)</summary>
-    public bool? Jitter { get; init; }
+    [JsonPropertyName("jitter")] public bool? Jitter { get; init; }
 }
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record Schedule
 {
-    public required string Cron { get; init; }
+    [JsonPropertyName("cron")] public required string Cron { get; init; }
     /// <summary>(default: "newest")</summary>
-    public MissedTimes? Missed { get; init; }
+    [JsonPropertyName("missed")] public MissedTimes? Missed { get; init; }
     /// <summary>(default: "")</summary>
-    public string? Name { get; init; }
+    [JsonPropertyName("name")] public string? Name { get; init; }
 }
 
 internal static partial class Protocol
 {
-    internal const string Spoken = "ded0a36d";
+    internal const string Spoken = "efdb8d33";
 
     [JsonUnion(TypeClassifier = typeof(ActionClassifier))]
     internal union Action(ActionOpen, ActionRecord, ActionName);
@@ -126,27 +126,27 @@ internal static partial class Protocol
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record ActionOpen
     {
-        public required ActionOpenFields Open { get; init; }
+        [JsonPropertyName("open")] public required ActionOpenFields Open { get; init; }
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record ActionOpenFields
     {
-        public required Operation Operation { get; init; }
-        public uint? Within { get; init; }
+        [JsonPropertyName("operation")] public required Operation Operation { get; init; }
+        [JsonPropertyName("within")] public uint? Within { get; init; }
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record ActionRecord
     {
-        public required ActionRecordFields Record { get; init; }
+        [JsonPropertyName("record")] public required ActionRecordFields Record { get; init; }
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record ActionRecordFields
     {
-        public string? Receipt { get; init; }
-        public JsonElement? Result { get; init; }
+        [JsonPropertyName("receipt")] public string? Receipt { get; init; }
+        [JsonPropertyName("result")] public JsonElement? Result { get; init; }
     }
 
     [JsonUnion(TypeClassifier = typeof(AnswerClassifier))]
@@ -165,40 +165,40 @@ internal static partial class Protocol
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record AnswerOpened
     {
-        public required Reservation Opened { get; init; }
+        [JsonPropertyName("opened")] public required Reservation Opened { get; init; }
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record AnswerRecorded
     {
-        public required JsonElement Recorded { get; init; }
+        [JsonPropertyName("recorded")] public required JsonElement Recorded { get; init; }
     }
 
     internal sealed record Envelope
     {
-        public required string Id { get; init; }
-        public required string Delivery { get; init; }
-        public required uint Attempt { get; init; }
-        public required string Enqueued { get; init; }
-        public required IReadOnlyDictionary<string, string> Headers { get; init; }
-        public required JsonElement Payload { get; init; }
-        public string? Deadline { get; init; }
-        public long? Position { get; init; }
+        [JsonPropertyName("id")] public required string Id { get; init; }
+        [JsonPropertyName("delivery")] public required string Delivery { get; init; }
+        [JsonPropertyName("attempt")] public required uint Attempt { get; init; }
+        [JsonPropertyName("enqueued")] public required string Enqueued { get; init; }
+        [JsonPropertyName("headers")] public required IReadOnlyDictionary<string, string> Headers { get; init; }
+        [JsonPropertyName("payload")] public required JsonElement Payload { get; init; }
+        [JsonPropertyName("deadline")] public string? Deadline { get; init; }
+        [JsonPropertyName("position")] public long? Position { get; init; }
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record Failure
     {
-        public string? Code { get; init; }
-        public string? Reason { get; init; }
+        [JsonPropertyName("code")] public string? Code { get; init; }
+        [JsonPropertyName("reason")] public string? Reason { get; init; }
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record Group
     {
-        public required string Name { get; init; }
+        [JsonPropertyName("name")] public required string Name { get; init; }
         /// <summary>(default: "start")</summary>
-        public InitialPosition? From { get; init; }
+        [JsonPropertyName("from")] public InitialPosition? From { get; init; }
     }
 
     [JsonUnion(TypeClassifier = typeof(InitialPositionClassifier))]
@@ -217,7 +217,7 @@ internal static partial class Protocol
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record InitialPositionAt
     {
-        public required ulong At { get; init; }
+        [JsonPropertyName("at")] public required ulong At { get; init; }
     }
 
     [JsonConverter(typeof(JsonStringEnumConverter<InitialPositionName>))]
@@ -230,11 +230,11 @@ internal static partial class Protocol
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record Initialize
     {
-        public required string Protocol { get; init; }
-        public required Source Source { get; init; }
+        [JsonPropertyName("protocol")] public required string Protocol { get; init; }
+        [JsonPropertyName("source")] public required Source Source { get; init; }
         /// <summary>(default: 1)</summary>
-        public int? Slots { get; init; }
-        public WorkerConfig? Worker { get; init; }
+        [JsonPropertyName("slots")] public int? Slots { get; init; }
+        [JsonPropertyName("worker")] public WorkerConfig? Worker { get; init; }
     }
 
     [JsonUnion(TypeClassifier = typeof(OperationClassifier))]
@@ -253,53 +253,59 @@ internal static partial class Protocol
         };
     }
 
+    [JsonConverter(typeof(JsonStringEnumConverter<OperationCompletion>))]
+    internal enum OperationCompletion
+    {
+        [JsonStringEnumMemberName("completion")] Completion,
+    }
+
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record OperationEffect
     {
-        public required OperationEffectFields Effect { get; init; }
+        [JsonPropertyName("effect")] public required OperationEffectFields Effect { get; init; }
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record OperationEffectFields
     {
-        public required string Name { get; init; }
+        [JsonPropertyName("name")] public required string Name { get; init; }
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record OperationSleep
     {
-        public required OperationSleepFields Sleep { get; init; }
+        [JsonPropertyName("sleep")] public required OperationSleepFields Sleep { get; init; }
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record OperationSleepFields
     {
-        public required TimeSpan Duration { get; init; }
+        [JsonPropertyName("duration")] public required TimeSpan Duration { get; init; }
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record OperationStep
     {
-        public required OperationStepFields Step { get; init; }
+        [JsonPropertyName("step")] public required OperationStepFields Step { get; init; }
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record OperationStepFields
     {
-        public required string Name { get; init; }
+        [JsonPropertyName("name")] public required string Name { get; init; }
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record OperationWait
     {
-        public required OperationWaitFields Wait { get; init; }
+        [JsonPropertyName("wait")] public required OperationWaitFields Wait { get; init; }
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record OperationWaitFields
     {
-        public required string Name { get; init; }
-        public required TimeSpan Timeout { get; init; }
+        [JsonPropertyName("name")] public required string Name { get; init; }
+        [JsonPropertyName("timeout")] public required TimeSpan Timeout { get; init; }
     }
 
     [JsonUnion(TypeClassifier = typeof(OutcomeClassifier))]
@@ -319,13 +325,13 @@ internal static partial class Protocol
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record OutcomeFailed
     {
-        public required OutcomeFailedFields Failed { get; init; }
+        [JsonPropertyName("failed")] public required OutcomeFailedFields Failed { get; init; }
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record OutcomeFailedFields
     {
-        public string? Reason { get; init; }
+        [JsonPropertyName("reason")] public string? Reason { get; init; }
     }
 
     [JsonConverter(typeof(JsonStringEnumConverter<OutcomeName>))]
@@ -338,14 +344,14 @@ internal static partial class Protocol
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record OutcomeRetry
     {
-        public required OutcomeRetryFields Retry { get; init; }
+        [JsonPropertyName("retry")] public required OutcomeRetryFields Retry { get; init; }
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record OutcomeRetryFields
     {
-        public TimeSpan? Delay { get; init; }
-        public string? Reason { get; init; }
+        [JsonPropertyName("delay")] public TimeSpan? Delay { get; init; }
+        [JsonPropertyName("reason")] public string? Reason { get; init; }
     }
 
     [JsonUnion(TypeClassifier = typeof(RequestClassifier))]
@@ -363,52 +369,58 @@ internal static partial class Protocol
         };
     }
 
+    [JsonConverter(typeof(JsonStringEnumConverter<RequestShutdown>))]
+    internal enum RequestShutdown
+    {
+        [JsonStringEnumMemberName("shutdown")] Shutdown,
+    }
+
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record RequestCall
     {
-        public required RequestCallFields Call { get; init; }
+        [JsonPropertyName("call")] public required RequestCallFields Call { get; init; }
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record RequestCallFields
     {
-        public required string Delivery { get; init; }
-        public required uint Request { get; init; }
-        public required Action Action { get; init; }
+        [JsonPropertyName("delivery")] public required string Delivery { get; init; }
+        [JsonPropertyName("request")] public required uint Request { get; init; }
+        [JsonPropertyName("action")] public required Action Action { get; init; }
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record RequestComplete
     {
-        public required RequestCompleteFields Complete { get; init; }
+        [JsonPropertyName("complete")] public required RequestCompleteFields Complete { get; init; }
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record RequestCompleteFields
     {
-        public required string Delivery { get; init; }
-        public required Outcome Outcome { get; init; }
+        [JsonPropertyName("delivery")] public required string Delivery { get; init; }
+        [JsonPropertyName("outcome")] public required Outcome Outcome { get; init; }
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record RequestEnd
     {
-        public required RequestEndFields End { get; init; }
+        [JsonPropertyName("end")] public required RequestEndFields End { get; init; }
     }
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record RequestEndFields
     {
-        public required string Delivery { get; init; }
-        public required uint Request { get; init; }
-        public Failure? Failure { get; init; }
+        [JsonPropertyName("delivery")] public required string Delivery { get; init; }
+        [JsonPropertyName("request")] public required uint Request { get; init; }
+        [JsonPropertyName("failure")] public Failure? Failure { get; init; }
     }
 
     internal sealed record Reservation
     {
-        public required string Key { get; init; }
-        public required bool Unknown { get; init; }
-        public string? Receipt { get; init; }
+        [JsonPropertyName("key")] public required string Key { get; init; }
+        [JsonPropertyName("unknown")] public required bool Unknown { get; init; }
+        [JsonPropertyName("receipt")] public string? Receipt { get; init; }
     }
 
     [JsonUnion(TypeClassifier = typeof(ResponseClassifier))]
@@ -428,116 +440,104 @@ internal static partial class Protocol
         };
     }
 
-    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record ResponseAnswer
-    {
-        public required ResponseAnswerFields Answer { get; init; }
-    }
-
-    internal sealed record ResponseAnswerFields
-    {
-        public required string Delivery { get; init; }
-        public required uint Request { get; init; }
-        public required Answer Value { get; init; }
-    }
-
-    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record ResponseCancel
-    {
-        public required ResponseCancelFields Cancel { get; init; }
-    }
-
-    internal sealed record ResponseCancelFields
-    {
-        public required string Delivery { get; init; }
-        public required CancellationReason Reason { get; init; }
-    }
-
-    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record ResponseRefused
-    {
-        public required ResponseRefusedFields Refused { get; init; }
-    }
-
-    internal sealed record ResponseRefusedFields
-    {
-        public required string Delivery { get; init; }
-        public required uint Request { get; init; }
-        public required string Reason { get; init; }
-    }
-
-    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record ResponseRevoke
-    {
-        public required ResponseRevokeFields Revoke { get; init; }
-    }
-
-    internal sealed record ResponseRevokeFields
-    {
-        public required string Delivery { get; init; }
-        public required CancellationReason Reason { get; init; }
-    }
-
-    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record ResponseWork
-    {
-        public required Envelope Work { get; init; }
-    }
-
-    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record Source
-    {
-        public required string Url { get; init; }
-        public required string Name { get; init; }
-        public Group? Group { get; init; }
-        public string? PoolUrl { get; init; }
-    }
-
-    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record WorkerConfig
-    {
-        /// <summary>(default: "PT8S")</summary>
-        public TimeSpan? GracePeriod { get; init; }
-        /// <summary>(default: "PT30S")</summary>
-        public TimeSpan? Lease { get; init; }
-        public JsonElement? Message { get; init; }
-        public WorkerOrigin? Origin { get; init; }
-        /// <summary>(default: "PT1S")</summary>
-        public TimeSpan? PollInterval { get; init; }
-        public string? Replica { get; init; }
-        /// <summary>(default: {"attempts":5,"cap":"PT5M","initial":"PT1S","jitter":false})</summary>
-        public RetryPolicy? Retry { get; init; }
-        public IReadOnlyList<Schedule>? Schedules { get; init; }
-        public TimeSpan? Timeout { get; init; }
-        public string? Version { get; init; }
-    }
-
-    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-    internal sealed record WorkerOrigin
-    {
-        public required string Process { get; init; }
-        public required string Release { get; init; }
-    }
-
-    [JsonConverter(typeof(JsonStringEnumConverter<OperationCompletion>))]
-    internal enum OperationCompletion
-    {
-        [JsonStringEnumMemberName("completion")] Completion,
-    }
-
-    [JsonConverter(typeof(JsonStringEnumConverter<RequestShutdown>))]
-    internal enum RequestShutdown
-    {
-        [JsonStringEnumMemberName("shutdown")] Shutdown,
-    }
-
     [JsonConverter(typeof(JsonStringEnumConverter<ResponseShutdown>))]
     internal enum ResponseShutdown
     {
         [JsonStringEnumMemberName("shutdown")] Shutdown,
     }
 
-    [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower, AllowOutOfOrderMetadataProperties = true, GenerationMode = JsonSourceGenerationMode.Metadata, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull, RespectNullableAnnotations = true, MaxDepth = int.MaxValue, Converters = [typeof(MicrosecondsConverter)])]
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+    internal sealed record ResponseAnswer
+    {
+        [JsonPropertyName("answer")] public required ResponseAnswerFields Answer { get; init; }
+    }
+
+    internal sealed record ResponseAnswerFields
+    {
+        [JsonPropertyName("delivery")] public required string Delivery { get; init; }
+        [JsonPropertyName("request")] public required uint Request { get; init; }
+        [JsonPropertyName("value")] public required Answer Value { get; init; }
+    }
+
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+    internal sealed record ResponseCancel
+    {
+        [JsonPropertyName("cancel")] public required ResponseCancelFields Cancel { get; init; }
+    }
+
+    internal sealed record ResponseCancelFields
+    {
+        [JsonPropertyName("delivery")] public required string Delivery { get; init; }
+        [JsonPropertyName("reason")] public required CancellationReason Reason { get; init; }
+    }
+
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+    internal sealed record ResponseRefused
+    {
+        [JsonPropertyName("refused")] public required ResponseRefusedFields Refused { get; init; }
+    }
+
+    internal sealed record ResponseRefusedFields
+    {
+        [JsonPropertyName("delivery")] public required string Delivery { get; init; }
+        [JsonPropertyName("request")] public required uint Request { get; init; }
+        [JsonPropertyName("reason")] public required string Reason { get; init; }
+    }
+
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+    internal sealed record ResponseRevoke
+    {
+        [JsonPropertyName("revoke")] public required ResponseRevokeFields Revoke { get; init; }
+    }
+
+    internal sealed record ResponseRevokeFields
+    {
+        [JsonPropertyName("delivery")] public required string Delivery { get; init; }
+        [JsonPropertyName("reason")] public required CancellationReason Reason { get; init; }
+    }
+
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+    internal sealed record ResponseWork
+    {
+        [JsonPropertyName("work")] public required Envelope Work { get; init; }
+    }
+
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+    internal sealed record Source
+    {
+        [JsonPropertyName("url")] public required string Url { get; init; }
+        [JsonPropertyName("name")] public required string Name { get; init; }
+        [JsonPropertyName("group")] public Group? Group { get; init; }
+        [JsonPropertyName("pool_url")] public string? PoolUrl { get; init; }
+    }
+
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+    internal sealed record WorkerConfig
+    {
+        /// <summary>(default: "PT8S")</summary>
+        [JsonPropertyName("grace_period")] public TimeSpan? GracePeriod { get; init; }
+        /// <summary>(default: "PT30S")</summary>
+        [JsonPropertyName("lease")] public TimeSpan? Lease { get; init; }
+        [JsonPropertyName("message")] public JsonElement? Message { get; init; }
+        [JsonPropertyName("origin")] public WorkerOrigin? Origin { get; init; }
+        /// <summary>(default: "PT1S")</summary>
+        [JsonPropertyName("poll_interval")] public TimeSpan? PollInterval { get; init; }
+        [JsonPropertyName("replica")] public string? Replica { get; init; }
+        /// <summary>(default: {"attempts":5,"cap":"PT5M","initial":"PT1S","jitter":false})</summary>
+        [JsonPropertyName("retry")] public RetryPolicy? Retry { get; init; }
+        [JsonPropertyName("schedules")] public IReadOnlyList<Schedule>? Schedules { get; init; }
+        [JsonPropertyName("timeout")] public TimeSpan? Timeout { get; init; }
+        [JsonPropertyName("version")] public string? Version { get; init; }
+    }
+
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+    internal sealed record WorkerOrigin
+    {
+        [JsonPropertyName("process")] public required string Process { get; init; }
+        [JsonPropertyName("release")] public required string Release { get; init; }
+    }
+
+    [JsonSourceGenerationOptions(AllowOutOfOrderMetadataProperties = true, GenerationMode = JsonSourceGenerationMode.Metadata, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull, RespectNullableAnnotations = true, MaxDepth = int.MaxValue, Converters = [typeof(MicrosecondsConverter)])]
     [JsonSerializable(typeof(Initialize))]
     [JsonSerializable(typeof(Request))]
     [JsonSerializable(typeof(Response))]

@@ -11,7 +11,7 @@ use zirbana_accounts_tests::{Objects, Outcome, Shelf, accounts, online};
 use zirbana_volumes::filesystems::{ConnectMode, Connection, Files, Redundancy, Request, SharedFilesystem};
 use zirbana_volumes::{Locality, Network, Transport};
 
-use super::{FILESTORE, ordered};
+use super::{FILESTORE, TEBIBYTE, ordered};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -23,7 +23,7 @@ pub(super) fn instances(objects: &mut Objects) {
         "name": FOREIGN.trim_start_matches("v1/"), "state": "READY", "createTime": "2026-12-24T00:00:00.000000001Z", "tier": "ZONAL", "protocol": "NFS_V4_1",
         "labels": { "team": "media" }, "fileShares": shares, "networks": [{ "network": "default", "ipAddresses": ["10.0.0.3"] }],
     });
-    objects.stock("filestore", FOREIGN, &instance);
+    objects.stock(FOREIGN, &instance);
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -37,13 +37,15 @@ fn a_filestore_instance_stands_in_its_location(#[case] redundancy: Redundancy, #
     online(Arc::clone(&shelf), async |_| {
         let project = &accounts::google("shop", Location { region: None, zone: Some("us-west1-a".to_owned()) })?;
         let connection = Connection { network: "projects/shop/global/networks/default", mode: ConnectMode::PrivateServiceAccess, range: Some("filestore") };
-        let filesystem = ordered(project, Request { redundancy, tier, connection: Some(connection), ..FILESTORE }).await?;
+        let filesystem = ordered(project, Request { redundancy, tier, connection: Some(connection), capacity: Some(TEBIBYTE.saturating_add(1)), ..FILESTORE }).await?;
         assert_eq!(filesystem.observed.tier.as_deref(), Some(expected));
         assert!(filesystem.identity.id.starts_with(&format!("projects/shop/locations/{location}/")), "{}", filesystem.identity.id);
         let native = shelf.change(|objects| objects.get(&format!("v1/{}", filesystem.identity.id)).map(Instance::deserialize)).ok_or("the instance is missing")??;
         let networks = native.networks.iter().map(|network| (network.reserved_ip_range.as_str(), network.connect_mode.name())).collect::<Vec<_>>();
-        assert_eq!(networks, [("filestore", Some("PRIVATE_SERVICE_ACCESS"))]);
+        let capacities = native.file_shares.iter().map(|share| share.capacity_gb).collect::<Vec<_>>();
+        assert_eq!((networks, capacities), (vec![("filestore", Some("PRIVATE_SERVICE_ACCESS"))], vec![1_025]), "Filestore sells whole gibibytes");
         let export = project.export(&filesystem, &Locality { zone: Some("us-west1-b".to_owned()), .. }).await?;
+        assert_eq!(export.options(const { NonZero::new(4).unwrap() }).collect::<Vec<_>>(), ["vers=4.1", "nconnect=4"]);
         assert_eq!((export.source().to_string().as_str(), export.locality.zone.as_deref(), &export.transport), ("10.0.0.2:/share", zone, &Transport::Plain { network: Network::Supplier }));
         Ok(())
     })

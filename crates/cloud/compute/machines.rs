@@ -3,9 +3,10 @@ use core::{any::Any, fmt, net::IpAddr, num::NonZero};
 use bytesize::ByteSize;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
-use zirbana_accounts::{Comparison, Condition, Difference, Observation, Provider, ProviderError, Refusal, Resource, SyncStatus, http::omit_nulls};
+use zirbana_accounts::{Comparison, Condition, Difference, Observation, Provider, ProviderError, Refusal, Resource, SyncStatus};
 
 use crate::hardware::{DiskKind, Hardware};
+use crate::logins::LoginKey;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -45,7 +46,7 @@ pub struct Machine {
 
 impl Machine {
     pub fn address(&self, scope: Option<AddressScope>) -> Option<IpAddr> {
-        let first = |addresses: &[IpAddr]| addresses.iter().map(IpAddr::to_canonical).filter(is_unicast).min();
+        let first = |addresses: &[IpAddr]| addresses.iter().map(IpAddr::to_canonical).find(is_unicast);
         match scope {
             Some(AddressScope::Public) => first(&self.public),
             Some(AddressScope::Private) => first(&self.private),
@@ -62,43 +63,53 @@ impl Resource for Machine {
     const MANAGED: &'static [&'static str] = &["power", "size", "disks"];
 
     fn compare(machine: &Observation<Self>, change: &Change<'_>, (): ()) -> Comparison {
+        const UNKNOWN: SyncStatus = SyncStatus::Refused(Refusal::State("its power state is unknown"));
         let Self { power, lifecycle, size, disks, .. } = &machine.observed;
-        let is_leaving = matches!(power, PowerState::Deleting | PowerState::Deleted);
-        let (difference, fit) = match change {
-            Change::Power(requested) => (Difference::new("power", requested, power), Ok(requested.is_met(*power))),
-            Change::Resize(requested) => (Difference::new("size", requested, size), requested.fits(&machine.observed)),
+        let settled = |is_met: bool| match (machine.is_pending(), is_met) {
+            (true, _) => SyncStatus::Progressing,
+            (false, true) => SyncStatus::Synced,
+            (false, false) => SyncStatus::OutOfSync,
+        };
+        let status = match (change, power) {
+            (Change::Power(Power::On) | Change::Resize(_), PowerState::Deleting | PowerState::Deleted) => SyncStatus::Refused(Refusal::State("it is being deleted")),
+            (Change::Power(Power::Off) | Change::Retain(_), PowerState::Deleting | PowerState::Deleted) | (Change::Power(Power::Cut), PowerState::Deleted) => SyncStatus::Synced,
+            (Change::Power(Power::On), PowerState::Running)
+            | (Change::Power(Power::Off), PowerState::Stopped)
+            | (Change::Power(Power::Cut), PowerState::Stopped | PowerState::Suspended | PowerState::Deleting) => settled(true),
+            (Change::Power(Power::Off | Power::Cut), _) if *lifecycle == Lifecycle::Ephemeral => SyncStatus::Refused(Refusal::Unsupported("only its deletion ends it")),
+            (Change::Power(Power::Cut), _) => SyncStatus::OutOfSync,
+            (Change::Power(Power::On | Power::Off), PowerState::Unknown) => UNKNOWN,
+            (Change::Power(Power::On | Power::Off), _) => settled(false),
+            (Change::Retain(disposition), _) if disposition.changes(&machine.observed).any(|(disk, _)| disk.boot && disk.id.is_none()) =>
+                SyncStatus::Refused(Refusal::Unsupported("its boot disk goes with it")),
+            (Change::Retain(disposition), _) => settled(disposition.changes(&machine.observed).next().is_none()),
+            (Change::Resize(requested), _) => match requested.fits(&machine.observed) {
+                Ok(true) => settled(true),
+                _ if *power == PowerState::Unknown => UNKNOWN,
+                _ if machine.is_pending() => SyncStatus::Progressing,
+                Ok(false) if *power == PowerState::Stopped => SyncStatus::OutOfSync,
+                Ok(false) => SyncStatus::Refused(Refusal::State("it changes size while stopped")),
+                Err(refusal) => SyncStatus::Refused(refusal),
+            },
+        };
+        let difference = match change {
+            Change::Power(requested) => Difference::new("power", requested, power),
+            Change::Resize(requested) => Difference::new("size", requested, size),
             Change::Retain(disposition) => {
                 let (desired, observed) = disks.iter().map(|disk| (disposition.for_disk(disk), disk.retention)).collect::<(Vec<_>, Vec<_>)>();
-                (Difference::new("disks", &desired, &observed), Ok(is_leaving || desired == observed))
+                Difference::new("disks", desired, observed)
             }
         };
-        let is_met = fit == Ok(true);
-        let refusal = match change {
-            Change::Power(Power::On) | Change::Resize(_) if is_leaving => Some(Refusal::State("it is being deleted")),
-            _ if is_met => None,
-            Change::Power(Power::Off | Power::Cut) if *lifecycle == Lifecycle::Ephemeral => Some(Refusal::Unsupported("only its deletion ends it")),
-            Change::Power(Power::On | Power::Off) | Change::Resize(_) if *power == PowerState::Unknown => Some(Refusal::State("its power state is unknown")),
-            Change::Resize(_) if !machine.is_pending() => fit.err().or((*power != PowerState::Stopped).then_some(Refusal::State("it changes size while stopped"))),
-            Change::Power(_) | Change::Resize(_) | Change::Retain(_) => None,
-        };
-        let is_awaited = match change {
-            Change::Power(Power::On) | Change::Resize(_) => *power != PowerState::Unknown,
-            Change::Power(Power::Off) | Change::Retain(_) => !is_leaving,
-            Change::Power(Power::Cut) => is_met && *power != PowerState::Deleted,
-        };
-        Comparison { refusal, is_changing: is_awaited && machine.is_pending(), differences: Vec::from_iter((!is_met).then_some(difference)) }
+        Comparison::of(status, difference)
     }
 
     fn removal(machine: &Observation<Self>) -> SyncStatus {
-        match machine.observed.power {
-            PowerState::Deleted => SyncStatus::Synced,
-            PowerState::Deleting | PowerState::Stopping | PowerState::Stopped | PowerState::ShutDown if machine.is_pending() => SyncStatus::Progressing,
-            PowerState::Deleting | PowerState::Stopping | PowerState::Stopped | PowerState::ShutDown => SyncStatus::OutOfSync,
-            PowerState::Unknown if machine.failure().is_some() => SyncStatus::OutOfSync,
-            PowerState::Starting | PowerState::Running | PowerState::Paused | PowerState::Suspended | PowerState::Unknown => match machine.observed.lifecycle {
-                Lifecycle::Ephemeral | Lifecycle::Prepaid => SyncStatus::OutOfSync,
-                Lifecycle::Persistent { .. } => SyncStatus::Refused(Refusal::State("it must be stopped first")),
-            },
+        match (machine.observed.power, machine.observed.lifecycle) {
+            (PowerState::Deleted, _) => SyncStatus::Synced,
+            (PowerState::Deleting | PowerState::Stopping | PowerState::Stopped | PowerState::ShutDown, _) if machine.is_pending() => SyncStatus::Progressing,
+            (PowerState::Deleting | PowerState::Stopping | PowerState::Stopped | PowerState::ShutDown, _) | (_, Lifecycle::Ephemeral | Lifecycle::Prepaid) => SyncStatus::OutOfSync,
+            (PowerState::Unknown, _) if machine.failure().is_some() => SyncStatus::OutOfSync,
+            (_, Lifecycle::Persistent { .. }) => SyncStatus::Refused(Refusal::State("it must be stopped first")),
         }
     }
 }
@@ -191,60 +202,28 @@ pub struct NetworkInterface {
 #[derive(Debug, Clone, Copy)]
 pub struct Request<'input> {
     pub name: &'input str,
-    pub size: &'input Size,
-    pub boot: BootDisk<'input>,
-    pub network: Option<&'input NetworkAttachment>,
-    pub user: &'input str,
-    pub public_key: &'input str,
-    pub port: Option<NonZero<u16>>,
-    pub launch: &'input dyn Launch,
+    pub order: &'input MachineOrder,
+    pub login: LoginKey<'input>,
+    pub port: Option<NonZero<u16>> = None,
 }
 
 impl<'input> Request<'input> {
     pub fn launch<Settings: Launch>(&self, provider: Provider) -> Result<&'input Settings, ProviderError> {
-        self.network.is_none_or(|network| network.provider == provider).ok_or_else(|| provider.refuse(self.name, "the network attachment belongs to another provider"))?;
-        (self.launch as &dyn Any).downcast_ref().ok_or_else(|| provider.refuse(self.name, "its launch settings belong to another provider"))
+        self.order.launch(provider)?.ok_or_else(|| provider.refuse(self.name, "the order does not state what it launches"))
     }
+}
 
-    #[cfg(any(feature = "aws", feature = "digitalocean", feature = "google", feature = "incus"))]
-    pub(crate) fn networks(&self, provider: Provider, network: Option<&'input str>, subnet: Option<&'input str>) -> Result<(Option<&'input str>, Option<&'input str>), ProviderError> {
-        let names = |one: &str, other: &str| one.rsplit('/').zip(other.rsplit('/')).all(|(left, right)| left.eq_ignore_ascii_case(right));
-        let resolved = |declared: Option<&'input str>, prepared: Option<&'input String>| match (declared, prepared) {
-            (Some(declared), Some(prepared)) if !names(declared, prepared) => Err(provider.refuse(declared, "the declared network differs from the prepared one")),
-            (declared, prepared) => Ok(prepared.map(String::as_str).or(declared)),
-        };
-        Ok((resolved(network, self.network.map(|prepared| &prepared.network))?, resolved(subnet, self.network.map(|prepared| &prepared.subnet))?))
-    }
+#[derive(Debug)]
+pub struct MachineOrder {
+    pub size: Size,
+    pub boot: BootDisk = BootDisk { .. },
+    pub launch: Option<Box<dyn Launch>> = None,
+}
 
-    pub fn user_data(&self) -> String {
-        let settings = omit_nulls(serde_json::json!({
-            "disable_root": self.user != "root",
-            "users": [{
-                "name": self.user,
-                "groups": [self.user],
-                "primary_group": self.user,
-                "lock_passwd": true,
-                "sudo": "ALL=(ALL) NOPASSWD:ALL",
-                "ssh_authorized_keys": [self.public_key]
-            }],
-            "runcmd": self.ssh_port_script().map(|script| [script]),
-        }));
-        format!("#cloud-config\n{settings}\n")
-    }
-
-    pub(crate) fn ssh_port_script(&self) -> Option<String> {
-        let port = self.port?;
-        Some(format!(
-            r"echo '(allow sshd_t port_type (tcp_socket (name_bind)))' > /run/sshd-port.cil
-semodule -i /run/sshd-port.cil
-firewall-cmd --permanent --service=ssh --add-port={port}/tcp
-firewall-cmd --reload
-test -e /etc/ssh/sshd_config || cp /usr/etc/ssh/sshd_config /etc/ssh/
-sed -i '/^\s*port\b/Id' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf
-sed -i '1i Port {port}' /etc/ssh/sshd_config
-systemctl daemon-reload
-systemctl try-restart 'ssh.s*' 'sshd.s*'"
-        ))
+impl MachineOrder {
+    pub fn launch<Settings: Launch>(&self, provider: Provider) -> Result<Option<&Settings>, ProviderError> {
+        let settings = self.launch.as_deref().map(|launch| (launch as &dyn Any).downcast_ref());
+        settings.map(|settings| settings.ok_or_else(|| provider.refuse(&self.size, "its launch settings belong to another provider"))).transpose()
     }
 }
 
@@ -302,19 +281,10 @@ impl fmt::Display for Size {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct BootDisk<'input> {
-    pub bytes: Option<NonZero<u64>>,
-    pub kind: Option<&'input DiskKind>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct NetworkAttachment {
-    pub provider: Provider,
-    pub network: String,
-    pub subnet: String,
-    pub ip_forwarding: bool,
-    pub ipv6: Option<AddressScope> = None,
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BootDisk {
+    pub bytes: Option<NonZero<u64>> = None,
+    pub kind: Option<DiskKind> = None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -338,14 +308,6 @@ impl Power {
         match self {
             Self::Off => Some(Self::Cut),
             Self::On | Self::Cut => None,
-        }
-    }
-
-    const fn is_met(self, state: PowerState) -> bool {
-        match self {
-            Self::On => matches!(state, PowerState::Running),
-            Self::Off => matches!(state, PowerState::Stopped | PowerState::Deleting | PowerState::Deleted),
-            Self::Cut => matches!(state, PowerState::Stopped | PowerState::Suspended | PowerState::Deleting | PowerState::Deleted),
         }
     }
 }
@@ -376,11 +338,15 @@ impl DiskRetention {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskDisposition {
     pub boot: DiskRetention,
-    pub data: DiskRetention,
+    pub data: DiskRetention = DiskRetention::Retain,
 }
 
 impl DiskDisposition {
     pub const fn for_disk(self, disk: &MachineDisk) -> DiskRetention { if disk.boot { self.boot } else { self.data } }
+
+    pub(crate) fn changes(self, machine: &Machine) -> impl Iterator<Item = (&MachineDisk, DiskRetention)> {
+        machine.disks.iter().map(move |disk| (disk, self.for_disk(disk))).filter(|(disk, retention)| disk.retention != *retention)
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

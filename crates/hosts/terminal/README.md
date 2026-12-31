@@ -96,10 +96,11 @@ To talk to a program while it runs, read and write the `Process` as a stream. It
 
 - Ctrl+C does not reach these programs, as each has a process group of its own. Drop the `Process` to stop one
 - Standard error keeps its first and last 512 KiB. Standard output is held whole in memory
+- Messages name a program by its whole command line. Give one whose words hold a script or a secret another name with `named`
 
 ## [04]-[INTERACTIVE_SESSIONS]
 
-`Console::stdio` takes the terminal of the user, and `Client::attach` of `zirbana-ssh` joins it to a remote shell. `Console::interact` does the same for a transport of your own. `Console::relay` writes its frames to both outputs and stops once a reader has left. On a terminal, it reads on to the end.
+`Console::stdio` takes the terminal of the user, and `Client::attach` of `zirbana-ssh` joins it to a remote shell. `Console::interact` does the same for a transport of your own. `Console::relay` writes each frame, an `OutputStream` with its bytes, to that output and stops once a reader has left. On a terminal, it reads on to the end. An output you leave out takes what it gets and shows nothing.
 
 While a session runs, the terminal is in raw mode. The console restores its settings when the session ends, fails, panics or is dropped. A successful session returns any error restoring the settings. A failed session keeps its original error. After `SIGKILL` the terminal stays in raw mode, and `reset` in the shell repairs it. `raw_mode::Terminal::raw` sets raw mode without a console. The terminal stays raw until its last guard ends.
 
@@ -155,7 +156,77 @@ Without a terminal, `show` prints nothing and writers pass each line on as the p
 - Dropping `StatusLines` prints what is left and clears the lines. Writers keep working
 - Drop the status lines before you open others, as each process has one set. Text a user types shows over the first line until the next change
 
-## [07]-[TOOLS]
+## [07]-[LOGS]
+
+Feature `logs` reads the output of a program that something else keeps, such as a container engine. `Selection` states the first and the last time, the number of last lines, and whether to follow. Its method `read` gives each `Line` once, whole and with its ending, however often the connection breaks. [`zirbana-docker`](../../containers/docker/README.md#06-progress_and_logs) and [`zirbana-kubernetes`](../../containers/kubernetes/README.md#08-sessions) read theirs this way.
+
+```toml
+[dependencies]
+futures = "0.3"
+jiff = "1"
+tokio = { version = "1", features = ["fs"] }
+zirbana-terminal = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["logs"] }
+```
+
+Implement `Log` for the place your output is in. This one is a file with the time in seconds before each line:
+
+```rust
+#![feature(default_field_values)]
+
+use std::io::{self, ErrorKind};
+use std::path::PathBuf;
+
+use futures::stream::{self, BoxStream, StreamExt};
+use jiff::Timestamp;
+use zirbana_terminal::console::OutputStream;
+use zirbana_terminal::logs::{Line, Log, Opening, Selection};
+
+struct Journal(PathBuf);
+
+impl Log for Journal {
+    type Error = io::Error;
+
+    async fn open(&mut self, opening: Opening, unread: Selection) -> io::Result<Option<BoxStream<'static, io::Result<Line>>>> {
+        if opening == Opening::Ended && !unread.follow {
+            return Ok(None);
+        }
+        let written = tokio::fs::read_to_string(&self.0).await?;
+        let lines = written.split_inclusive('\n').map(|line| -> io::Result<Line> {
+            let (second, text) = line.split_once(' ').ok_or(ErrorKind::InvalidData)?;
+            let at = second.parse().ok().and_then(|second| Timestamp::from_second(second).ok()).ok_or(ErrorKind::InvalidData)?;
+            Ok(Line { at, stream: OutputStream::Stdout, bytes: text.as_bytes().to_vec() })
+        });
+        Ok(Some(stream::iter(lines.collect::<Vec<_>>()).boxed()))
+    }
+
+    fn is_lost(&self, failure: &io::Error) -> bool { failure.kind() == ErrorKind::Interrupted }
+}
+
+fn last_lines(path: PathBuf) -> impl futures::Stream<Item = io::Result<Line>> { Selection { tail: Some(10), .. }.read(Journal(path)) }
+```
+
+`read` calls `open` for the first records and again whenever they end, and `Opening` says why:
+
+| [INDEX] | [OPENING] | [BEFORE]                                       | [ANSWER]                                                    |
+| :-----: | :-------- | :--------------------------------------------- | :---------------------------------------------------------- |
+|  [01]   | `First`   | Nothing was opened                             | Records of the selection                                    |
+|  [02]   | `Ended`   | Stream ended by itself, so all it had was read | `None` once the program can print no more, or what is newer |
+|  [03]   | `Lost`    | Failure that `is_lost` returned `true` for     | What was open before, also of a program that has ended      |
+
+- `unread` is the selection without what was read. Its `since` is the time of the latest record, and `tail` is there until the first record came
+- Give all records from `since` on, those of that very time included, in the order they were written. Earlier records do no harm
+- `read` counts the records of that time that it had, and leaves them out
+- Records without a line end are parts of a line, and all have the time of the first part
+- `read` joins the parts of each stream. Once the stream ends, it gives a last part as it is
+- `follow` is `false` in `unread` when nobody follows, or when the time in `until` is over
+- Logs end when `open` returns `None`, at the first record after `until` that interrupts no line, and a second after `until` when nothing more comes
+- Errors for which `is_lost` returns `false` end the log and are its last item
+- Return `false` from `is_lost` until your source answered once, unless a log that was never reached is worth waiting for
+- Openings that give nothing new are 10 ms apart at first and a second apart in the end
+
+`Selection::left` is the time until `until` for a log that is followed, and without end for any other.
+
+## [08]-[TOOLS]
 
 Each failure of the library is a `TerminalError` with the operation and its cause. `TerminalError::kind` says what it asks of the caller, in the words of `std::io::ErrorKind`.
 

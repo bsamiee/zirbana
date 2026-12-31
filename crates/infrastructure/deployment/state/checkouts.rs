@@ -20,10 +20,10 @@ use zirbana_service_manager::ServiceId;
 
 use super::work::{Infrastructure, stored};
 use super::{ClaimStore, Snapshot};
-use crate::DeploymentError;
 use crate::definition::values::Endpoint;
 use crate::host::ownership::{checkout_name, network_alias};
 use crate::host::paths::{EngineHome, Location};
+use crate::{DeploymentError, during};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -109,8 +109,8 @@ pub(crate) struct Records {
 
 impl Records {
     pub(crate) async fn read(home: EngineHome<'_>) -> Result<(Self, Vec<DeploymentError>), DeploymentError> {
-        let directories = folders(home).await?;
-        let (unfinished, folders): (Vec<_>, Vec<_>) = directories.into_iter().partition(|path| path.file_name().and_then(OsStr::to_str).is_some_and(|name| name.starts_with('.')));
+        let directories = entries(home.path(Location::Checkouts)).await?.into_iter().filter(|(_, metadata)| metadata.is_dir()).map(|(records, _)| records);
+        let (unfinished, folders): (Vec<_>, Vec<_>) = directories.partition(|path| path.file_name().and_then(OsStr::to_str).is_some_and(|name| name.starts_with('.')));
         let names = folders.iter().filter_map(|path| path.file_name()?.to_str());
         let reading = names.map(async |project| Ok::<_, DeploymentError>((project.to_owned(), recorded(home, project).await?)));
         let (states, unread): (Vec<_>, _) = join_all(reading).await.into_iter().partition_result();
@@ -127,35 +127,26 @@ zirbana::Rewrite! { Infrastructure: OsString }
 
 // --- [LISTENERS]
 
-pub(crate) fn listening(project: &Project, document: &Document) -> impl Iterator<Item = Listening> { processes(project, document).chain(containers(project, document)) }
-
-fn processes(project: &Project, document: &Document) -> impl Iterator<Item = Listening> {
-    document.apps.iter().flat_map(move |app| {
+pub(crate) fn listening(project: &Project, document: &Document) -> impl Iterator<Item = Listening> {
+    let processes = document.apps.iter().flat_map(move |app| {
         app.processes().filter_map(move |(process, declared)| {
             let reference = ProcessReference { app: app.id.clone(), process: process.clone() };
             let (name, alias) = (format!("{process}.{}", app.id.name()), network_alias(project, reference.hostname()));
             Some(Listening { workload: (&reference).into(), name, alias, port: app.serving_port(declared)? })
         })
-    })
-}
-
-fn containers(project: &Project, document: &Document) -> impl Iterator<Item = Listening> {
-    document.local.containers.iter().filter_map(move |container| {
+    });
+    let containers = document.local.environment.containers.iter().filter_map(move |container| {
         let name = container.id.name();
         Some(Listening { workload: (&container.id).into(), name: name.to_string(), alias: network_alias(project, name), port: container.port? })
-    })
+    });
+    processes.chain(containers)
 }
 
 // --- [RECORDS]
 
-pub(crate) async fn folders(home: EngineHome<'_>) -> Result<Vec<PathBuf>, DeploymentError> {
-    let held = entries(home.path(Location::Checkouts)).await?;
-    Ok(held.into_iter().filter(|(_, metadata)| metadata.is_dir()).map(|(records, _)| records).collect())
-}
-
 pub(crate) async fn recorded(home: EngineHome<'_>, project: &str) -> Result<Snapshot, DeploymentError> {
     let reading = ClaimStore::checkout(home, project).read(&literal!(Name, LOCAL)).await;
-    reading.map_err(|failure| DeploymentError::from(failure).during(format!("read checkout `{project}`")))
+    reading.map_err(during(format_args!("read checkout `{project}`")))
 }
 
 pub(crate) fn mounted_at(folder: &Path) -> io::Result<Option<OsString>> {

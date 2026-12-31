@@ -50,6 +50,7 @@ pub enum Supplier<'document> {
     Process(&'document Address),
     Container(&'document Address),
     Machine(&'document Address),
+    Computer,
     Route(&'document Address),
     Granted(&'document RecordedAddress),
 }
@@ -59,12 +60,12 @@ pub enum Supplier<'document> {
 #[derive(Debug, Clone)]
 pub struct Content<'document> {
     pub at: Site,
-    pub form: Form<'document>,
+    pub(crate) form: Form<'document>,
     pub encoding: Encoding,
 }
 
 #[derive(Debug, Clone)]
-pub enum Form<'document> {
+pub(crate) enum Form<'document> {
     Source(Source<'document>),
     Join(Vec<Content<'document>>),
     Json(Box<Tree<Content<'document>>>),
@@ -73,35 +74,40 @@ pub enum Form<'document> {
     Endpoint(EndpointField<'document>),
 }
 
+impl<'document> Form<'document> {
+    fn parts(&self) -> Box<dyn Iterator<Item = &Content<'document>> + '_> {
+        match self {
+            Self::Source(_) => Box::new(iter::empty()),
+            Self::Join(parts) => Box::new(parts.iter()),
+            Self::Json(tree) | Self::Toml(tree) => tree.leaves(),
+            Self::Base64(encoded) => Box::new(iter::once(&**encoded)),
+            Self::Endpoint(field) => Box::new(iter::chain([&*field.value], field.authority.as_ref().filter(|_| field.property != Property::Authority).map(|authority| &authority.certificate))),
+        }
+    }
+}
+
 impl<'document> Content<'document> {
     pub(crate) fn new(at: Site, form: Form<'document>) -> Self {
-        let text = |is_public: bool| if is_public { Encoding::Text } else { Encoding::Secret };
+        let text = if form.parts().all(Self::is_public) { Encoding::Text } else { Encoding::Secret };
         let encoding = match &form {
             Form::Source(source) => source.encoding(),
-            Form::Join(parts) => text(parts.iter().all(Self::is_public)),
-            Form::Json(tree) | Form::Toml(tree) => text(tree.leaves().all(Self::is_public)),
-            Form::Base64(encoded) => text(encoded.is_public()),
-            Form::Endpoint(field) => field.encoding(),
+            Form::Endpoint(field) => field.interface.attributes(field.property).encoding,
+            Form::Join(_) | Form::Json(_) | Form::Toml(_) | Form::Base64(_) => text,
         };
         Self { at, form, encoding }
     }
 
     // --- [SOURCES]
 
-    fn parts(&self) -> Box<dyn Iterator<Item = &Self> + '_> {
-        let within: Box<dyn Iterator<Item = &Self> + '_> = match &self.form {
-            Form::Source(_) => Box::new(iter::empty()),
-            Form::Join(parts) => Box::new(parts.iter()),
-            Form::Json(tree) | Form::Toml(tree) => tree.leaves(),
-            Form::Base64(encoded) => Box::new(iter::once(&**encoded)),
-            Form::Endpoint(field) => Box::new(iter::chain([field.content()], field.authority().filter(|_| field.property != Property::Authority).map(|authority| &authority.certificate))),
-        };
-        Box::new(iter::once(self).chain(within.flat_map(Self::parts)))
+    fn parts(&self) -> Box<dyn Iterator<Item = &Self> + '_> { Box::new(iter::once(self).chain(self.form.parts().flat_map(Self::parts))) }
+
+    pub const fn source(&self) -> Option<&Source<'document>> { if let Form::Source(source) = &self.form { Some(source) } else { None } }
+
+    pub fn sources(&self) -> impl Iterator<Item = (&Site, &Source<'document>)> { self.parts().filter_map(|part| Some((&part.at, part.source()?))) }
+
+    pub fn authorities(&self) -> impl Iterator<Item = &EndpointAuthority<'document>> {
+        self.parts().filter_map(|part| if let Form::Endpoint(field) = &part.form { field.authority.as_deref() } else { None })
     }
-
-    pub fn sources(&self) -> impl Iterator<Item = (&Site, &Source<'document>)> { self.parts().filter_map(|part| if let Form::Source(source) = &part.form { Some((&part.at, source)) } else { None }) }
-
-    pub fn authorities(&self) -> impl Iterator<Item = &EndpointAuthority<'document>> { self.parts().filter_map(|part| if let Form::Endpoint(field) = &part.form { field.authority() } else { None }) }
 
     pub fn fields(&self) -> impl Iterator<Item = Field<'document>> { self.sources().filter_map(|(_, source)| if let Source::Field(field) = source { Some(*field) } else { None }) }
 
@@ -109,7 +115,7 @@ impl<'document> Content<'document> {
 
     // --- [ENCODING]
 
-    pub fn is_public(&self) -> bool { self.encoding.is_public() && if let Form::Endpoint(field) = &self.form { field.is_public() } else { true } }
+    pub fn is_public(&self) -> bool { self.encoding.is_public() && self.form.parts().all(Self::is_public) }
 
     pub(crate) const fn integer(&self) -> Option<i64> { if let Form::Source(Source::Literal(SettingValue::Integer(number))) = self.form { Some(*number) } else { None } }
 

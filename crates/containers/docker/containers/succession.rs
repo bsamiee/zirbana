@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::containers::Container;
 use crate::devices::{are_apart, mapped, requested};
-use crate::ports;
+use crate::ports::{self, PublishedPort};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -23,13 +23,16 @@ pub enum Order {
 
 impl Order {
     pub fn between(current: &Container, next: &ContainerCreateBody) -> Option<Self> {
-        let can_overlap = || Occupancy::from(next).can_overlap(current);
-        current.is_active().then(|| if can_overlap() { Self::StartFirst } else { Self::StopFirst })
+        let (running, host) = (current.inspection.host_config.as_ref(), next.host_config.as_ref());
+        let shares_namespace = |host: &HostConfig| host.network_mode.as_deref().is_some_and(|mode| mode == "host" || mode.starts_with("container:"));
+        let borrows_mounts = |host: &HostConfig| host.volumes_from.as_ref().is_some_and(|sources| !sources.is_empty());
+        let is_exclusive = || running.into_iter().chain(host).any(shares_namespace) || host.is_some_and(borrows_mounts) || Occupancy::from(next).conflicts(&current.into());
+        current.is_active().then(|| if current.is_running() && !is_exclusive() { Self::StartFirst } else { Self::StopFirst })
     }
 }
 
 pub(crate) struct Occupancy<'container> {
-    host: Option<&'container HostConfig>,
+    ports: Vec<PublishedPort>,
     addresses: BTreeSet<(&'container str, String)>,
     mounts: Vec<Mounted<'container>>,
     nodes: Vec<&'container Path>,
@@ -65,7 +68,7 @@ impl<'container> From<&'container ContainerCreateBody> for Occupancy<'container>
         let mounts = mounts.filter_map(|mount| Some(Mounted::new(mount_source(mount)?, mount.read_only == Some(true), Some(mount))));
         let binds = host.into_iter().flat_map(|host| host.binds.iter().flatten()).filter_map(|bind| Mounted::bind(bind));
         Self {
-            host,
+            ports: ports::requested(host).collect(),
             addresses: addresses(networks),
             mounts: mounts.chain(binds).collect(),
             nodes: host.into_iter().flat_map(mapped).collect(),
@@ -75,8 +78,8 @@ impl<'container> From<&'container ContainerCreateBody> for Occupancy<'container>
 }
 
 impl<'container> From<&'container Container> for Occupancy<'container> {
-    fn from(Container { inspection, .. }: &'container Container) -> Self {
-        let host = inspection.host_config.as_ref();
+    fn from(container: &'container Container) -> Self {
+        let (inspection, host) = (&container.inspection, container.inspection.host_config.as_ref());
         let networks = inspection.network_settings.as_ref().and_then(|settings| settings.networks.as_ref());
         let environment = inspection.config.as_ref().and_then(|config| config.env.as_deref());
         let stated = |mounted: &MountPoint| {
@@ -84,33 +87,27 @@ impl<'container> From<&'container Container> for Occupancy<'container> {
             host.and_then(|host| host.mounts.as_deref()).unwrap_or_default().iter().find(|mount| mount.target.as_deref().map(Path::new) == destination)
         };
         let mounts = inspection.mounts.iter().flatten().flat_map(|mounted| mount_sources(mounted).map(move |source| Mounted::new(source, mounted.rw == Some(false), stated(mounted))));
-        Self { host, addresses: addresses(networks), mounts: mounts.collect(), nodes: host.into_iter().flat_map(mapped).collect(), devices: host.map_or_default(|host| requested(host, environment)) }
+        Self {
+            ports: container.occupied().collect(),
+            addresses: addresses(networks),
+            mounts: mounts.collect(),
+            nodes: host.into_iter().flat_map(mapped).collect(),
+            devices: host.map_or_default(|host| requested(host, environment)),
+        }
     }
 }
 
 impl Occupancy<'_> {
-    pub(crate) fn takes_address_of(&self, container: &Container) -> bool { !self.addresses.is_disjoint(&Occupancy::from(container).addresses) }
+    pub(crate) fn shares_address(&self, current: &Self) -> bool { !self.addresses.is_disjoint(&current.addresses) }
 
-    pub(crate) fn conflicts(&self, container: &Container) -> bool {
-        let current = Occupancy::from(container);
-        ports::conflict(self.host, container.occupied())
-            || !self.addresses.is_disjoint(&current.addresses)
+    pub(crate) fn conflicts(&self, current: &Self) -> bool {
+        self.shares_address(current)
+            || iproduct!(&self.ports, &current.ports).any(|(next, published)| next.overlaps(published))
             || iproduct!(&self.mounts, &current.mounts).any(|(next, mounted)| next.conflicts(mounted))
-            || self.shares_device(&current)
-    }
-
-    fn can_overlap(&self, container: &Container) -> bool {
-        let shares_namespace = |host: &HostConfig| host.network_mode.as_deref().is_some_and(|mode| mode == "host" || mode.starts_with("container:"));
-        let borrows_mounts = self.host.and_then(|host| host.volumes_from.as_ref()).is_some_and(|sources| !sources.is_empty());
-        let mut hosts = [self.host, container.inspection.host_config.as_ref()].into_iter().flatten();
-        container.is_running() && !borrows_mounts && !hosts.any(shares_namespace) && !self.conflicts(container)
-    }
-
-    fn shares_device(&self, current: &Occupancy<'_>) -> bool {
-        iproduct!(&self.nodes, &current.nodes).any(|(next, mapped)| paths_overlap(next, mapped))
+            || iproduct!(&self.nodes, &current.nodes).any(|(next, mapped)| paths_overlap(next, mapped))
+            || iproduct!(&self.devices, &current.devices).any(|(next, requested)| !are_apart(next, requested))
             || !self.nodes.is_empty() && !current.devices.is_empty()
             || !self.devices.is_empty() && !current.nodes.is_empty()
-            || iproduct!(&self.devices, &current.devices).any(|(next, requested)| !are_apart(next, requested))
     }
 }
 

@@ -1,25 +1,31 @@
 #![feature(default_field_values, nonpoison_mutex, sync_nonpoison)]
 
 use core::error::Error;
-use core::{iter, num::NonZero, time::Duration};
+use core::future::{pending, ready};
+use core::net::Ipv4Addr;
+use core::{mem, num::NonZero, slice, time::Duration};
 use std::collections::BTreeMap;
 use std::sync::nonpoison::{Mutex, MutexGuard};
 use std::{io, sync::Arc};
 
-use axum::body::Bytes;
-use axum::{Router, http::HeaderMap};
+use axum::body::{Body, Bytes};
+use axum::http::header::RETRY_AFTER;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use futures::stream::{self, StreamExt};
 use jiff::{SignedDuration, Timestamp};
-use reqwest::StatusCode;
 use serde::Deserialize;
-use serde_json::Deserializer;
+use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::task::JoinSet;
-use zirbana_faults::wire::served;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::{task::JoinSet, time::Instant};
+use zirbana_faults::{Failpoint, wire::served};
 use zirbana_monitoring::MonitoringStore;
-use zirbana_monitoring::alerts::{Alert, AlertIdentity, AlertState, Coverage, Delivery, Evaluation, Notification, Occurrence, Receiver, Recipient, Severity};
+use zirbana_monitoring::alerts::{Alert, AlertState, Coverage, DeliveryReport, Evaluation, Notification, Occurrence, Peers, Receiver, Severity, Silence};
 use zirbana_monitoring::probes::ProbeIdentity;
 use zirbana_monitoring::storage::StoreError;
-use zirbana_monitoring::thresholds::{MetricRule, Reading, ThresholdState};
 use zirbana_telemetry::{ServiceIdentity, TelemetryStore};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -30,10 +36,8 @@ mod deliveries;
 mod objectives;
 mod peers;
 mod probes;
-mod receivers;
-mod schedules;
+mod rules;
 mod storage;
-mod thresholds;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -44,6 +48,7 @@ type Failure = Box<dyn Error + Send + Sync>;
 const PROBE: ProbeIdentity<'static> = ProbeIdentity { namespace: "shop", environment: "production", name: "cart", location: "external" };
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const SHOP: &str = "shop";
+const WEB: &str = "shop/web";
 
 fn at(second: i64) -> Timestamp { Timestamp::UNIX_EPOCH + SignedDuration::from_secs(second) }
 
@@ -61,73 +66,212 @@ fn subject(name: &str) -> BTreeMap<String, String> { [("location", "external"), 
 
 fn alert(rule: &str, name: &str, state: AlertState) -> Alert<()> { Alert { rule: rule.to_owned(), subject: subject(name), state, severity: Severity::Warning, since: None, evidence: () } }
 
-fn identity(definition: &str, rule: &str, name: &str) -> AlertIdentity { AlertIdentity { definition: definition.to_owned(), rule: rule.to_owned(), subject: subject(name) } }
-
 fn evaluation<Evidence>(rule: &str, alerts: impl IntoIterator<Item = Alert<Evidence>>) -> Evaluation<Evidence> {
     Evaluation { rules: [rule.to_owned()].into(), alerts: alerts.into_iter().collect(), coverage: Coverage::default() }
 }
 
-fn availability(state: AlertState) -> Evaluation<()> { evaluation("availability", [alert("availability", "cart", state)]) }
-
-fn metric(rule: &str, metric: &str) -> Result<MetricRule, Failure> {
-    Ok(MetricRule { rule: rule.parse()?, metric: metric.to_owned(), origin: ServiceIdentity::default(), reading: Reading::Value, .. })
-}
-
-async fn evaluated(store: &MonitoringStore, metric: &MetricRule, telemetry: &TelemetryStore, second: i64) -> Result<Evaluation<ThresholdState>, StoreError> {
-    let (evaluation, failures) = store.evaluate_metrics(SHOP, core::slice::from_ref(metric), telemetry, at(second)).await?;
-    failures.into_iter().next().map_or(Ok(evaluation), Err)
-}
-
-// --- [STORES]
-
-fn folder() -> io::Result<TempDir> {
-    cfg_select! {
-        target_os = "linux" => TempDir::new_in("/dev/shm"),
-        _ => TempDir::new(),
-    }
-}
-
-fn open_store() -> io::Result<(TempDir, MonitoringStore)> {
-    let folder = folder()?;
-    let store = MonitoringStore::new(&folder.path().join("checks.sqlite"));
-    Ok((folder, store))
-}
-
-async fn occurrences(store: &MonitoringStore, active: bool) -> Result<Vec<Occurrence>, StoreError> { Ok(store.history(active, None, NonZero::<u32>::MAX, Timestamp::MIN).await?.alerts) }
-
-async fn deliveries(store: &MonitoringStore) -> Result<Vec<Delivery>, StoreError> {
-    let recipients = occurrences(store, false).await?.into_iter().flat_map(|occurrence| occurrence.recipients.into_values());
-    Ok(recipients.flat_map(|Recipient { firing, recovery, .. }| iter::once(firing).chain(recovery)).collect())
-}
+fn silence(created: i64, until: i64) -> Silence { Silence { definition: SHOP.to_owned(), rule: None, subject: BTreeMap::new(), until: at(until), created: at(created), reason: None } }
 
 // --- [RECEIVERS]
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Transport {
+    Webhook,
+    Slack,
+    PagerDuty,
+    Mail,
+}
+
+impl Transport {
+    fn receiver(self, name: &str, endpoint: &str, timeout: Duration) -> Result<Receiver, Failure> {
+        let receiver = match self {
+            Self::Webhook => Receiver::webhook(name, endpoint.parse()?, HeaderMap::new(), timeout),
+            Self::Slack => Receiver::slack(name, endpoint.parse()?, timeout),
+            Self::PagerDuty => Receiver::pagerduty(name, Some(endpoint.parse()?), "key".to_owned().into(), timeout),
+            Self::Mail => Receiver::mail(name, &endpoint.to_owned().into(), "Shop <alerts@example.com>", "ann@example.com", timeout),
+        };
+        Ok(receiver?)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+enum Answer {
+    #[default]
+    Taken,
+    Status(&'static str),
+    Later,
+    Never,
+}
+
+#[derive(Debug)]
+struct Request {
+    key: Option<String>,
+    content: Value,
+    arrived: Instant,
+}
+
 #[derive(Debug, Default)]
-struct ReceiverState {
-    answer: StatusCode,
-    reason: String,
-    keys: Vec<String>,
-    notifications: Vec<Notification>,
+struct InboxState {
+    answer: Answer,
+    point: Option<Arc<Failpoint>>,
+    requests: Vec<Request>,
 }
 
 #[derive(Debug, Clone, Default)]
-struct Inbox(Arc<Mutex<ReceiverState>>);
+struct Inbox(Arc<Mutex<InboxState>>);
 
 impl Inbox {
-    fn state(&self) -> MutexGuard<'_, ReceiverState> { self.0.lock() }
+    fn state(&self) -> MutexGuard<'_, InboxState> { self.0.lock() }
 
-    fn told(&self) -> Vec<(String, bool)> { self.state().notifications.iter().map(|sent| (sent.alert.subject.get("name").cloned().unwrap_or_default(), sent.firing)).collect() }
+    fn requests(&self) -> Vec<Request> { mem::take(&mut self.state().requests) }
 
-    async fn served(&self) -> Result<([Receiver; 2], JoinSet<io::Result<()>>), Failure> {
+    fn notifications(&self) -> Vec<Notification> { self.requests().into_iter().filter_map(|request| Notification::deserialize(request.content).ok()).collect() }
+
+    async fn serve(&self, transport: Transport) -> io::Result<(String, JoinSet<io::Result<()>>)> {
         let inbox = self.clone();
-        let answer = async move |headers: HeaderMap, body: Bytes| {
-            let mut state = inbox.state();
-            state.keys.extend(headers.get("idempotency-key").and_then(|key| key.to_str().ok()).map(str::to_owned));
-            state.notifications.extend(Notification::deserialize(&mut Deserializer::from_slice(&body)));
-            (state.answer, state.reason.clone())
+        if transport != Transport::Mail {
+            return served(Router::new().fallback(move |headers: HeaderMap, message: Json<Value>| inbox.clone().answer(headers, message))).await;
+        }
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let endpoint = format!("smtp://{}", listener.local_addr()?);
+        let relay = async move {
+            let mut sessions = JoinSet::new();
+            loop {
+                sessions.spawn(inbox.clone().relay(listener.accept().await?.0));
+            }
         };
-        let (endpoint, serving) = served(Router::new().fallback(answer)).await?;
-        let receiver = |name| Ok::<_, Failure>(Receiver::webhook(name, format!("{endpoint}/{name}").parse()?, HeaderMap::new(), REQUEST_TIMEOUT)?);
-        Ok(([receiver("oncall")?, receiver("archive")?], serving))
+        Ok((endpoint, JoinSet::from_iter([relay])))
     }
+
+    fn receive(&self, key: Option<String>, content: Value) -> (Answer, Option<Arc<Failpoint>>) {
+        let mut state = self.state();
+        state.requests.push(Request { key, content, arrived: Instant::now() });
+        (state.answer, state.point.clone())
+    }
+
+    async fn answer(self, headers: HeaderMap, Json(message): Json<Value>) -> Response {
+        let incident = message.get("dedup_key").and_then(Value::as_str).map(str::to_owned);
+        let key = headers.get("idempotency-key").and_then(|key| key.to_str().ok()).map(str::to_owned).or_else(|| incident.clone());
+        let (answer, point) = self.receive(key, message);
+        if let Some(point) = point
+            && point.call(ready(Ok::<_, StatusCode>(())), StatusCode::default).await.is_err()
+        {
+            return pending().await;
+        }
+        match answer {
+            Answer::Taken => incident.map_or_else(|| "ok".into_response(), |key| (StatusCode::ACCEPTED, Json(json!({ "status": "success", "dedup_key": key }))).into_response()),
+            Answer::Status(line) => {
+                let (status, reason) = line.split_once(' ').unwrap_or_default();
+                let endless = stream::once(ready(Bytes::from_static(reason.as_bytes()))).chain(stream::repeat(Bytes::from_static(&[b' '; 1_024])));
+                (StatusCode::from_bytes(status.as_bytes()).unwrap_or_default(), Body::from_stream(endless.map(Ok::<_, io::Error>))).into_response()
+            }
+            Answer::Later => (StatusCode::TOO_MANY_REQUESTS, [(RETRY_AFTER, "50")]).into_response(),
+            Answer::Never => pending().await,
+        }
+    }
+
+    async fn relay(self, stream: TcpStream) -> io::Result<()> {
+        let mut session = BufReader::new(stream);
+        let (mut reply, mut line) = ("220 relay", String::new());
+        loop {
+            session.write_all(format!("{reply}\r\n").as_bytes()).await?;
+            line.clear();
+            if session.read_line(&mut line).await? == 0 {
+                return Ok(());
+            }
+            reply = "250 ok";
+            if line.starts_with("DATA") {
+                session.write_all(b"354 go on\r\n").await?;
+                let mut mail = String::new();
+                while !mail.ends_with("\r\n.\r\n") && session.read_line(&mut mail).await? > 0 {}
+                let key = mail.lines().find_map(|line| line.strip_prefix("Message-ID: ")).map(str::to_owned);
+                reply = match self.receive(key, mail.into()).0 {
+                    Answer::Taken => "250 queued",
+                    Answer::Status(line) => line,
+                    Answer::Later => "451 try later",
+                    Answer::Never => pending().await,
+                };
+            }
+        }
+    }
+}
+
+// --- [SITES]
+
+struct Site {
+    folder: TempDir,
+    telemetry: TelemetryStore,
+    inbox: Inbox,
+    endpoint: String,
+    receiver: Receiver,
+    _serving: JoinSet<io::Result<()>>,
+}
+
+impl Site {
+    async fn open(transport: Transport) -> Result<Self, Failure> {
+        let folder = cfg_select! {
+            target_os = "linux" => TempDir::new_in("/dev/shm"),
+            _ => TempDir::new(),
+        }?;
+        let (telemetry, inbox) = (TelemetryStore::new(&folder.path().join("telemetry.sqlite")), Inbox::default());
+        let (endpoint, serving) = inbox.serve(transport).await?;
+        let receiver = transport.receiver("oncall", &endpoint, REQUEST_TIMEOUT)?;
+        Ok(Self { folder, telemetry, inbox, endpoint, receiver, _serving: serving })
+    }
+
+    fn monitor(&self, name: &str) -> Monitor<'_> { Monitor { site: self, store: MonitoringStore::new(&self.folder.path().join(name)) } }
+
+    fn peers(&self) -> Peers<'_> {
+        let origin = ServiceIdentity::new(PROBE.namespace, PROBE.environment, "monitor");
+        Peers { telemetry: &self.telemetry, origin, destinations: &[], definitions: &[SHOP], probes: &[], receivers: &[], wait: Duration::ZERO }
+    }
+}
+
+// --- [MONITORS]
+
+#[derive(Debug)]
+enum Event {
+    Reading(AlertState),
+    Acknowledgement,
+    Silence(Silence),
+    Delivery(Answer),
+}
+
+const FIRING: Event = Event::Reading(AlertState::Firing);
+const ENDED: Event = Event::Reading(AlertState::Clear);
+const TAKEN: Event = Event::Delivery(Answer::Taken);
+const REFUSED: Event = Event::Delivery(Answer::Status("401 revoked"));
+const UNCONFIRMED: Event = Event::Delivery(Answer::Status("503 overloaded"));
+
+struct Monitor<'site> {
+    site: &'site Site,
+    store: MonitoringStore,
+}
+
+impl Monitor<'_> {
+    async fn play(&self, events: &[(i64, Event)]) -> Result<(), Failure> {
+        for (second, event) in events {
+            let second = *second;
+            match event {
+                Event::Reading(state) => {
+                    let evaluated = evaluation("availability", [alert("availability", "cart", *state)]);
+                    self.store.observe(WEB, &evaluated, at(second), slice::from_ref(&self.site.receiver)).await?;
+                }
+                Event::Acknowledgement =>
+                    for open in self.occurrences(true).await? {
+                        self.store.acknowledge_alert(open.id, at(second)).await?;
+                    },
+                Event::Silence(silence) => self.store.silence(silence).await?,
+                Event::Delivery(answer) => {
+                    self.site.inbox.state().answer = *answer;
+                    self.deliver(second).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn deliver(&self, second: i64) -> Result<DeliveryReport, StoreError> { self.store.deliver_to(SHOP, slice::from_ref(&self.site.receiver), at(second)).await }
+
+    async fn occurrences(&self, active: bool) -> Result<Vec<Occurrence>, StoreError> { Ok(self.store.history(active, None, NonZero::<u32>::MAX, Timestamp::MIN).await?.alerts) }
 }

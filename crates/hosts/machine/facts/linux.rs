@@ -37,38 +37,31 @@ const PROBES: [&str; 12] = [
 
 pub(super) async fn observe(machine: &Machine) -> Result<Host, MachineError> {
     let (probed, filesystems) = tokio::join!(machine.batch(PROBES), Filesystem::local(machine));
-    let mut commands = PROBES.into_iter();
-    let [names, release, boot, stat, meminfo, loadavg, cpu, memory, io, uptime, disks, interfaces] = probed?.map(|output| {
-        let command = commands.next().unwrap_or_default();
-        machine.require_success(output, command).map(|printed| (command, String::from_utf8_lossy_owned(printed)))
-    });
-    let (_, names) = names?;
-    let Platform { operating_system, kernel, architecture } = Platform::parse(&names).ok_or_else(|| machine.malformed("names of the platform", None))?;
-    let stat = read(machine, stat, |text| Ok(KernelStats::from_buf_read(text.as_bytes(), &system(&architecture))?));
+    let [names, release, boot, stat, meminfo, loadavg, cpu, memory, io, uptime, disks, interfaces] = probed?;
+    let platform = Platform::parse(machine, &names?)?;
+    let stat = read(machine, "processor statistics", stat, |text| Ok(KernelStats::from_buf_read(text.as_bytes(), &system(&platform.architecture))?));
     let pressure = |(resource, report)| {
-        let pressure = read(machine, report, |text| {
+        let pressure = read(machine, &format!("{resource} pressure"), report, |text| {
             let record = |scope| text.lines().find(|line| line.starts_with(scope)).map(parse_pressure_record).transpose();
             Ok(Pressure { some: record("some ")?.ok_or("no share of stalled tasks")?, full: record("full ")?.filter(|_| resource != PressureResource::Cpu) })
         });
         (resource, pressure)
     };
     Ok(Host {
-        architecture,
-        operating_system,
-        kernel,
-        distribution: read(machine, release, |text| Ok(Distribution::parse(text.as_bytes())?)),
-        boot_id: read(machine, boot, |text| Ok(Uuid::parse_str(text.trim_ascii())?)),
+        platform,
+        distribution: read(machine, "distribution", release, |text| Ok(Distribution::parse(text.as_bytes())?)),
+        boot_id: read(machine, "boot identity", boot, |text| Ok(Uuid::parse_str(text.trim_ascii())?)),
         cpus: stat.and_then(|stats| u32::try_from(stats.cpu_time.len()).ok().and_then(NonZero::new).ok_or_else(|| machine.malformed("online CPU count", None))),
-        memory: read(machine, meminfo, |text| {
+        memory: read(machine, "memory", meminfo, |text| {
             let Meminfo { mem_total, mem_available, swap_total, swap_free, .. } = Meminfo::from_buf_read(text.as_bytes())?;
             let swap = NonZero::new(swap_total).map(|total| Swap { total, free: swap_free });
             Ok(Memory { total: NonZero::new(mem_total).ok_or("no memory")?, available: mem_available, swap })
         }),
-        load: read(machine, loadavg, |text| Ok(LoadAverage::from_read(text.as_bytes()).map(|LoadAverage { one, five, fifteen, .. }| [one, five, fifteen])?)),
+        load: read(machine, "load average", loadavg, |text| Ok(LoadAverage::from_read(text.as_bytes()).map(|LoadAverage { one, five, fifteen, .. }| [one, five, fifteen])?)),
         pressure: [(PressureResource::Cpu, cpu), (PressureResource::Memory, memory), (PressureResource::Io, io)].map(pressure).into(),
-        uptime_seconds: read(machine, uptime, |text| Ok(Uptime::from_read(text.as_bytes())?.uptime)),
+        uptime_seconds: read(machine, "uptime", uptime, |text| Ok(Uptime::from_read(text.as_bytes())?.uptime)),
         cpu_seconds: stat.and_then(|stats| Ok(modes(&stats.total))),
-        disks: read(machine, disks, |text| {
+        disks: read(machine, "disk activity", disks, |text| {
             const SECTOR: u64 = 512;
             let active = DiskStats::from_buf_read(text.as_bytes())?.0.into_iter().filter(|disk| disk.reads > 0 || disk.writes > 0);
             let activity = active.map(|disk| {
@@ -78,7 +71,7 @@ pub(super) async fn observe(machine: &Machine) -> Result<Host, MachineError> {
             });
             Ok(activity.collect())
         }),
-        interfaces: read(machine, interfaces, |text| {
+        interfaces: read(machine, "network activity", interfaces, |text| {
             let devices = InterfaceDeviceStatus::from_buf_read(text.as_bytes())?.0.into_values();
             let activity = devices
                 .map(|device| (device.name, InterfaceActivity { received_bytes: device.recv_bytes, receive_errors: device.recv_errs, sent_bytes: device.sent_bytes, send_errors: device.sent_errs }));
@@ -88,8 +81,8 @@ pub(super) async fn observe(machine: &Machine) -> Result<Host, MachineError> {
     })
 }
 
-fn read<T>(machine: &Machine, printed: Result<(&'static str, String), MachineError>, decode: impl FnOnce(&str) -> Result<T, Box<dyn core::error::Error + Send + Sync>>) -> Fact<T> {
-    printed.and_then(|(command, text)| decode(&text).map_err(|source| machine.malformed(format!("reply to `{command}`"), Some(source)))).into()
+fn read<T>(machine: &Machine, subject: &str, printed: Result<Vec<u8>, MachineError>, decode: impl FnOnce(&str) -> Result<T, Box<dyn core::error::Error + Send + Sync>>) -> Fact<T> {
+    printed.and_then(|printed| decode(&String::from_utf8_lossy(&printed)).map_err(|source| machine.malformed(subject, Some(source)))).into()
 }
 
 const fn system(architecture: &Arch) -> ExplicitSystemInfo {

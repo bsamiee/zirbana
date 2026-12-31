@@ -4,17 +4,14 @@ use std::collections::BTreeMap;
 use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType};
 use futures::future::join_all;
 use itertools::chain;
-use tokio::runtime::Handle;
 use uuid::Uuid;
-use zirbana_docker::containers::{exec::Limits, temporary};
-use zirbana_docker::{DockerError, ProjectClient};
+use zirbana_docker::{Docker, ProjectClient, containers::temporary};
 use zirbana_registry::PinnedImage;
 
 use crate::docker::Container;
 use crate::docker::containers::Storage;
 use crate::docker::programs::{Session, with_container};
 use crate::errors::PostgresError;
-use crate::installation::ADMINISTRATOR;
 use crate::pgbackrest::BaseBackup;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -70,7 +67,7 @@ impl DataVolume {
     }
 
     pub(super) async fn with_directory<T>(&self, directory: &str, run: impl AsyncFnOnce(Session<'_>) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
-        with_container(&self.docker, self.body(directory), (ADMINISTRATOR, None), run).await
+        with_container(&self.docker, self.body(directory), None, run).await
     }
 
     // --- [CONSUMERS]
@@ -97,36 +94,39 @@ impl DataVolume {
 
     // --- [ISOLATED_DATA]
 
-    pub(super) fn isolated_directory(source: &str) -> String { format!("{}/{ISOLATED}{}", parent(source), Uuid::now_v7().simple()) }
+    pub(super) async fn isolated<T>(&self, beside: &str, run: impl AsyncFnOnce(Session<'_>, &str) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
+        let directory = format!("{}/{ISOLATED}{}", parent(beside), Uuid::now_v7().simple());
+        let own = directory.clone();
+        let discard = async move |docker: Docker, volume: Self| Self { docker: volume.docker.with(|_| docker), ..volume }.discard_isolated(&own).await;
+        let cancelled = self.docker.guard(self.clone(), "a folder of an isolated run may stay on its volume", discard);
+        self.discard_isolated(&directory).await?;
+        let outcome = self.with_directory(&directory, async |session| run(session, &directory).await).await;
+        let discarded = self.discard_isolated(&directory).await;
+        drop(DropGuard::dismiss(cancelled));
+        PostgresError::cleaned(outcome, discarded)
+    }
 
     pub(super) fn is_abandoned(directory: &str, runs: &BTreeMap<String, String>) -> bool {
         directory.rsplit('/').next().is_some_and(|name| name.starts_with(ISOLATED)) && !runs.contains_key(directory)
     }
 
-    pub(super) async fn discard_isolated(&self, own: &str) -> Result<(), PostgresError> {
+    async fn discard_isolated(&self, own: &str) -> Result<(), PostgresError> {
         const LIST: &str = r#"[ ! -d "$1" ] || find "$1" -mindepth 1 -maxdepth 1 -type d"#;
         let Some(_) = self.mounts else { return Ok(()) };
         self.end_run(own).await?;
         let folder = parent(own);
         let helper = temporary::Container::start(&self.docker, self.body(folder), None).await?;
         let discarding = async {
-            let listed = output(&helper, ["sh", "-ec", LIST, "sh", folder].map(str::to_owned).into()).await?;
+            let commands = helper.commands().within(Duration::MAX);
+            let listed = commands.clone().exec(["sh", "-ec", LIST, "sh", folder]).await?;
             let runs = self.runs().await?;
             let listed = String::from_utf8_lossy(&listed);
             let abandoned = listed.lines().filter(|directory| Self::is_abandoned(directory, &runs));
-            output(&helper, chain!(["rm", "-rf", "--"], abandoned).map(str::to_owned).collect()).await?;
+            commands.exec(chain!(["rm", "-rf", "--"], abandoned)).await?;
             Ok(())
         };
         let discarded = discarding.await;
         PostgresError::cleaned(discarded, helper.close().await.map_err(PostgresError::from))
-    }
-
-    pub(super) fn discard_when_cancelled(&self, own: &str) -> DropGuard<Self, impl FnOnce(Self) + use<>> {
-        let (runtime, own) = (Handle::current(), own.to_owned());
-        DropGuard::new(self.clone(), move |volume: Self| {
-            let docker = volume.docker.clone();
-            docker.release_later(&runtime, async move |docker| drop(Self { docker, ..volume }.discard_isolated(&own).await));
-        })
     }
 }
 
@@ -140,11 +140,6 @@ impl Container<'_> {
             None => Ok(self.docker.image_of(&self.primary_name()).await?.id.to_string()),
         }
     }
-}
-
-async fn output(helper: &temporary::Container, command: Vec<String>) -> Result<Vec<u8>, DockerError> {
-    let program = command.join(" ");
-    helper.run(command, Limits { within: Duration::MAX, .. }).await?.success(program).map_err(DockerError::exited(helper.id()))
 }
 
 fn mounted(container: &zirbana_docker::containers::Container, volume: &str) -> Option<Vec<Mount>> {

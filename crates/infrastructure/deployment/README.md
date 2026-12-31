@@ -21,10 +21,11 @@ use std::error::Error;
 use zirbana::names::Name;
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::definition::Definition;
+use zirbana_deployment::definition::target::Apps;
 use zirbana_deployment::host::engine::Engine;
 use zirbana_deployment::host::{Host, Run};
 use zirbana_deployment::plan::Review;
-use zirbana_deployment::requests::Declaration;
+use zirbana_deployment::requests::Operation;
 use zirbana_deployment::requests::releases::Apply;
 
 #[tokio::main(flavor = "current_thread")]
@@ -35,7 +36,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let host = Host::new(env::current_dir()?, env::home_dir().ok_or("no home directory")?, engine);
     let run = Run::new(Apply::NAME, host.started).with_signals()?;
     Definition::load(&run, &host).await?.operate(&run, &host, &name, async |operator| {
-        let intended = operator.intended().await?;
+        let intended = operator.intended(&Apps::new()).await?;
         let proposal = operator.plan(&intended, Review::default()).await?;
         println!("{}", proposal.plan);
         let outcome = proposal.apply().await?.outcome;
@@ -68,7 +69,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 |  [02]   | `Operator::plan`, then `Proposal::apply`           | Plans, then releases                                             |
 |  [03]   | `Operator::apply`                                  | Releases to an environment without showing a plan                |
 |  [04]   | `plan::Executable::apply`                          | Releases a plan you saved                                        |
-|  [05]   | `Operator::rollback`, then `Redeployment::apply`   | Returns to an earlier release. `promotion` takes a tested one    |
+|  [05]   | `Operator::rollback`, then `Operator::plan`        | Returns to an earlier release. `promotion` takes a tested one    |
 |  [06]   | `Operator::retirement`, then `Retirement::apply`   | Removes apps, data or an environment, and empties former servers |
 |  [07]   | `Call::perform` of `requests::development::Up`     | Runs the backend on this computer and follows edits              |
 |  [08]   | `Operator::back_up`                                | Archives databases, key-value stores, buckets and named volumes  |
@@ -94,6 +95,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 |  [28]   | `Operator::alerts` and `silence_alerts`            | Reads and silences the alerts of the monitors                    |
 |  [29]   | `Host::initialize`                                 | Finds the apps of a folder and writes a definition               |
 |  [30]   | `Operator::costs`                                  | Prices what an environment declares, and reads its bills         |
+|  [31]   | `Monitor::new` and `run`                           | Collects and evaluates on a machine, as its `monitor` does       |
 
 Read `Report::unread` alongside `Report::differences`. A missing observation leaves the value unknown. A supplier that confirms removal reports the value absent. `Field::is_drifted` compares the recorded and observed values when both are known. The report identifies the last whole release. An individual resource can have a later record from a partial deployment.
 
@@ -113,23 +115,24 @@ Call `Collection::has_failures` to detect a partial sample. Display or serialize
 
 With `sanitized`, `requests::backups::BackupCreate` leaves out what `copies` of each resource names. It changes the rows of PostgreSQL at a supplier on a temporary copy of the server there. `continuity::CreatedArchives::copies` names each copy it deleted. A copy that an interruption left stands in the state as `state::work::servers::CopiedServer`, and later calls delete it. On a schedule, the leader makes these archives in `controller::Duty::SanitizedArchives`. [Sanitized archives](../../../docs/design/backup-and-movement.md#073-sanitized_archives) says which ones and what the copy costs.
 
-`containers::volumes::Declaration::open` creates or reopens a [named volume](../../../docs/design/machines.md#051-volumes). Pass the mount of the supplier disk when the volume declares one. It returns a `NamedVolume` with the name Docker knows, the `place` that holds the files, the machines it is mounted `on` and the `archive` address the volume was first saved under.
+`containers::volumes::Declaration::open` creates or reopens a [named volume](../../../docs/design/machines.md#051-volumes). Pass the mount that holds it when the volume declares a `storage`, with `Origin::disk` for a disk at a supplier. It returns a `StoredVolume` with the name Docker knows, the `place` that holds the files, the machines it is mounted `on` and the `archive` address the volume was first saved under.
 
 Read the `outcome` of `Applied` to see which changes ran and what remains.
 
 - `released` and `removed` name the apps that changed or are gone
-- `unfinished` maps each unfinished change to its state: `Failed`, `Pending`, `Withheld` or `Rolling`
+- `unfinished` maps each unfinished change to its state: `Failed`, `Withheld` or `Rolling`
+- `awaited` in the JSON of a failure says that the change waits for something and goes on later
 - `Rolling` stands for a release that waits for a person between steps
 - `failures` holds errors that belong to no address, such as an interruption of the run itself
 - `notes` says what the run found that somebody else has to change, such as a closed UDP port of a mesh or rules for a policy file kept in Git
 
 Pending requests stay open, for example because an order is unpaid. Withheld changes map the producers they lack to the reason for each, and the map is empty if the run stopped first. `is_complete` answers whether nothing is left. `into_errors` joins the errors of both fields, each at its address. It includes the pending requests, so a caller never takes a release that waits for a finished one.
 
-Read removal errors with `retirement::Applied::unresolved`. After an interruption, repeat the operation from its saved plan while the review still matches. A release with an empty app selection remains a valid rollback target.
+`Retirement::removals` holds what goes, each with its target, its effect and its step. `retirement::Applied::into_parts` gives the outcomes of a removal and its errors. After an interruption, repeat the operation from its saved plan while the review still matches. Once it does not, `apply` fails with `Stale` as for a plan. A release with an empty app selection remains a valid rollback target.
 
 `Operator::previews` of the production environment returns the preview names, revisions, expiry times and URLs. Pass a preview name to `Operator::remove_preview` to retire its resources and mark its recorded GitHub deployments inactive. A preview stays listed until both operations finish. A subsequent pull request update can create it again with fresh data and the template's current state key.
 
-`definition::target::Apps` selects apps and their dependencies. An empty set covers the environment. Only a complete deployment of the whole environment removes undeclared apps. Protected apps stay in place, and so does an app that another backend [uses](../../../docs/design/definition.md#034-grants).
+`definition::target::Apps` selects apps and their dependencies. `Operator::intended` takes such a selection. `Operator::rollback` and `Operator::promotion` answer with an `Intended` too, which `Operator::plan` takes in the same way. An empty set covers the environment. Only a complete deployment of the whole environment removes undeclared apps. Protected apps stay in place, and so does an app that another backend [uses](../../../docs/design/definition.md#034-grants).
 
 ### [01.1]-[SAVED_PLANS]
 
@@ -137,9 +140,9 @@ To exchange deployment plans with a [release build](../../../.github/workflows/r
 
 For a file that `apply --plan` can read, set `out` on `requests::releases::Plan` for a named environment. The request can stage app sources in a registry. It seals the file when the environment has state readers. The serialized report omits the executable plan.
 
-To store a plan yourself, ask `Operator::plan` for `Review::default().saving()`, or for `Review::from(&apps).saving()` of selected apps. `Proposal::executable` is then the `plan::Executable` to store. Partial reports, local plans and plans awaiting operator access have no executable.
+To store a plan yourself, pass `Review::saving()` to `Operator::plan`. `Proposal::executable` is then the `plan::Executable` to store. Partial reports, local plans and plans awaiting operator access have no executable.
 
-Protect the executable plan as you would the state. On the first deployment it can contain the key used to hide secrets in future plans. Call `Executable::apply` with the current definition. A change that invalidates the review returns `DeploymentError::Stale`.
+Protect the executable plan as you would the state. On the first deployment it can contain the key used to hide secrets in future plans. Call `Executable::apply` with the current definition. A change that invalidates the review returns a failure whose `find::<Stale>()` says why.
 
 ### [01.2]-[STOPPING_A_RUN]
 
@@ -177,9 +180,9 @@ After a state move, reinstall each controller using the definition of the destin
 
 ### [01.4]-[HOST_MAINTENANCE]
 
-Set `maintenance` on the environment and apply it. `requests::upkeep::Maintenance` and the controller then install security updates of the distribution and updates of Docker in that window, one host after the other. An update is a recorded change of its machine: the host is drained, updated, restarted where that is due, and returns with what ran on it. Whoever runs next goes on with an open one.
+Set `maintenance` on the environment and apply it. `requests::machines::Maintenance` and the controller then install security updates of the distribution and updates of Docker in that window, one host after the other. An update is a recorded change of its machine: the host is drained, updated, restarted where that is due, and returns with what ran on it. Whoever runs next goes on with an open one.
 
-Each host runs its updates in one systemd unit, which goes on without a connection. After a failed command or an interruption, the host returns to service, and `HostUpdate::outcome` says what happened. The controller tries again in the next window. A call of `requests::upkeep::Maintenance` in an open window repeats it at once.
+Each host runs its updates in one systemd unit, which goes on without a connection. After a failed command or an interruption, the host returns to service, and `HostUpdate::outcome` says what happened. The controller tries again in the next window. A call of `requests::machines::Maintenance` in an open window repeats it at once.
 
 Hosts with running jobs or programs of others are deferred, with the reason. The next host follows once the one before it is back in service. A restart that missed its window waits for the next one, and the host serves meanwhile.
 
@@ -204,7 +207,7 @@ Use `Context::start_workload` to start a deployed manual container or a manual o
 - For a separate lease, pass the home directory, engine and Docker client to `development::sessions::SessionProcess::connect`
 - `SessionProcess::session` leases the session of a `SessionKey`. Keep what it returns and label the objects with `SessionProcess::owner`
 - `Context::generate` writes the typed readers of apps, as `zirbana generate` does
-- `development::cleanup::collect` removes what ended sessions and deleted checkouts left, until a future you pass ends it
+- `development::cleanup::collect` removes what ended sessions and deleted checkouts left, until a future you pass gives the error that ends it
 - On Linux, Docker is installed if there is none, and your user joins the group `docker`. A plan names both and does neither
 - When `DeploymentError::needs_group` is true, start your program again with `zirbana_terminal::process::with_group`
 
@@ -221,19 +224,21 @@ Use `Context::start_workload` to start a deployed manual container or a manual o
 |  [05]   | `Forbidden`   | Correct the credential or the host key                          |
 |  [06]   | `Defect`      | Report it, as the engine is at fault                            |
 
-`find::<E>()` returns the error of a library or operation behind a failure, through every layer around it. `advice` returns the request that helps, and prints as its command. When another run holds an address, it is `state inspect`, which ends nothing. Release that claim only when [the run has stopped](../../../cli/README.md#042-another_run_holds_an_address). The advice is the same when an order got no reply. [Look at the supplier](../../../cli/README.md#043-order_without_answer) before you send another, or you can pay twice.
+Failures are lists of causes. `causes` returns each with its class and `site`, and printing a cause gives what was going on around it. `find::<E>()` returns the error of a library or operation behind any of them, and `only::<E>()` the one that failed by itself, without anything around it. `advice` returns the request that helps, and prints as its command. When another run holds an address, it is `state inspect`, which ends nothing. Release that claim only when [the run has stopped](../../../cli/README.md#042-another_run_holds_an_address). The advice is the same when an order got no reply. [Look at the supplier](../../../cli/README.md#043-order_without_answer) before you send another, or you can pay twice.
 
 ## [04]-[OWN_INTERFACE]
 
-`requests::each` shows every operation to your `Visitor` as a type, as the command line, the [MCP server](../mcp/README.md) and the generator of the SDKs read them:
-- `Declaration` has the `NAME` on a command line (`state inspect`), the `ID` for a tool (`state-inspect`), `ABOUT` and `EFFECT`
-- `Arguments` is a `clap::Args`, a `Deserialize` and a `JsonSchema`, so arguments come from words or JSON
+Call the methods of an `Operator`, a `Context` or a `Host` from Rust. Interfaces that offer every operation read them from `requests::each`, which shows each one to your `Visitor` as a type. The command line, the [MCP server](../mcp/README.md) and the generator of the SDKs do so:
+- `Operation` has the `NAME` on a command line (`state inspect`), the `ID` for a tool (`state-inspect`), `ABOUT` and `EFFECT`
+- Each one is a `clap::Args`, a `Deserialize` and a `JsonSchema`, so arguments come from words or JSON
 - `Operation::KIND` says how it answers, and `Output` is the type to publish a schema of
 - `Request::<O>::read` takes the arguments of a call that arrives as JSON, and refuses unknown names
-- `Request::<O>::read` applies `conflicts_with`, `requires` and `required_unless_present`, as the command line does
-- Rules between options of a subcommand hold on the command line alone
+- What a call leaves out has the `default` of its schema, which is the value it has on the command line
+- Arguments that exclude each other are one property with a case for each, such as `course: "withdraw"`
+- Objects with more than one case are refused, as are `plan` and `environment` in one `apply`
+- `conflicts_with` and `requires` word a refusal of the command line alone. What JSON may state follows from the types
 - `Request::place` is what every call can state under `in`: the `directory` it works in, a `timeout` and a compiled `definition`
-- `Request<O>` is the type to publish an input schema of, and `Request::<O>::describe` adds the help of each option to it
+- `Request<O>` is the type to publish an input schema of, with the help and the default of each option
 
 | [INDEX] | [KIND]    | [GIVES]                                                                                                   |
 | :-----: | :-------- | :-------------------------------------------------------------------------------------------------------- |
@@ -242,7 +247,7 @@ Use `Context::start_workload` to start a deployed manual container or a manual o
 |  [03]   | `Watch`   | One report that changes while the operation goes on. With `overlaps`, a next one can start before it ends |
 |  [04]   | `Process` | Output and exit of a program                                                                              |
 
-Open a request with `request.open(run, &host).await`. The search for its project starts in `Host::root`, and `Host::definition` serves a call that states none. The `Call` you get has the project's root in `call.host`, and in `call.run` the shorter of both time limits. Nothing else makes a `Call`, so no operation starts in a folder nobody resolved. `Request::from(operation)` is a request without `in`.
+Open a request with `request.open(run, &host).await`. The search for its project starts in `Host::root`, and `Host::definition` serves a call that states none. The `Call` you get has the project's root in `call.host`, and in `call.run` the shorter of both time limits. Nothing else makes a `Call`, so no operation starts in a folder nobody resolved. `Request::from(operation)` is a request without `in`. For a call of your own beside the operations, `Place::open` gives the same `Run` and `Host`.
 
 - `in.directory` starts in `Host::root` or is an absolute path. `~` is not expanded
 - `in.definition` takes the place of `Host::definition`. Refuse a call that states both where your users can write both, as the CLI does
@@ -251,11 +256,9 @@ Open a request with `request.open(run, &host).await`. The search for its project
 
 Implement `Surface` for where answers go, and run an opened call with `call.perform(&mut surface).await`. `report` borrows each report as it arrives, to print or encode it, and `settle` tells that a watched report has settled. `perform` returns how a process ended. When a report names failures, it returns them as its error after the report.
 
-With an `Operator` or a `Context` at hand, call `Unary::answer` of the request on it.
+For JSON, `request.invoke(run, &host, Capture::default).await` opens a request and performs it. `Invocation::result` is what SDKs and MCP clients get: the last report, or an array for a `List`, or a failure with any partial result. `into_result()` turns it into a `Result`. `Invocation::ended` has the outcome with its types. After a successful `run follow`, read `RunReport.status` to learn whether the deployment succeeded.
 
-For JSON, `request.invoke(run, &host, Capture::default).await` opens a request and performs it. `Invocation::result` is what SDKs and MCP clients get: the last report, or an array for a `List`, or a failure with any partial result. `Invocation::ended` has the outcome with its types. After a successful `run follow`, read `RunReport.status` to learn whether the deployment succeeded.
-
-State the project directory a caller passed with `Run::with_directory`, and each suggested call in progress and run reports repeats it. `open` does so for `in.directory`, by its whole path. Register a callback with `Run::with_progress` to receive changes and [run events](#012-stopping_a_run). Fold the events of `up` with `Session::apply` for its state and a line to print. `progress::Steps` turns what Docker and BuildKit report on a component into the step to show, with its bytes. Warnings before a bucket restore or Slack retry reach the callback as `Progress::BucketRestore` or `Progress::Resend`. Following a run replays only numbered events.
+State the project directory a caller passed with `Run::with_directory`, and each suggested call in progress and run reports repeats it. `open` does so for `in.directory`, by its whole path. Register a callback with `Run::with_progress` to receive changes and [run events](#012-stopping_a_run). Fold the events of `up` with `Session::apply` for its state and a line to print. `progress::Steps` turns what Docker and BuildKit report on a component into the `Phase::Advanced` to show, with its bytes. Warnings before a bucket restore or Slack retry reach the callback as `Progress::BucketRestore` or `Progress::Resend`. Following a run replays only numbered events.
 
 Report what is no operation with `Run::answer`, and an error alone with `Run::failure`. Both keep the source positions and run identity, also if sending the reply failed, and name the folder in `next`. When `failure.next` supplies a `SuggestedCall`, match the variant for the recovery arguments and the project folder in `place`. Stale removals suggest a new review with the original selection.
 
@@ -271,47 +274,67 @@ Each `Execution` sets one of `exit_code`, `signal` or `interruption`. Nonzero ex
 
 ### [04.3]-[ANOTHER_OPERATION]
 
-Declare the arguments of an operation in the request module of its subject. One line in the table of that module says the rest.
+Write the operation as a method of `Operator` or `Context` in the module of its subject. One row in the request module of that subject offers it to all interfaces.
 
 ```rust
-#[request(environment)]
-pub struct Inventory {
-    #[arg(long, help = "List only objects with no matching declaration")]
-    #[serde(default)]
-    pub undeclared: bool,
-}
-
 operations! {
-    inventory: Read Inventory(undeclared) = operator.account_objects(undeclared) => Partial<drift::Inventory>, "List objects visible in the environment's configured accounts";
+    inventory: Read Inventory(environment) {
+        #[arg(long, help = "List only objects with no matching declaration")]
+        undeclared: bool,
+    } = |operator| operator.account_objects(undeclared) => drift::Inventory, "List objects visible in the environment's configured accounts";
 }
 ```
 
-State in the line the words of the command, its effect, the request with the arguments that the call takes, the call and its answer. Name what the operation works on as you like, here `operator`. `#[request(…)]` writes the derives of the arguments and says what that is:
+State in the row the words of the command, its effect, the name of the request, what it works on, its arguments, the call and the report. Arguments are fields with the attributes of `clap`, `serde` and `schemars`, and each is a variable of the same name in the call. The call is any future, such as an `async` block that turns arguments into other values first. What the request works on adds arguments and decides what the call gets:
 
-| [INDEX] | [REQUEST]            | [ADDS]                                                 | [GETS]          |
-| :-----: | :------------------- | :----------------------------------------------------- | :-------------- |
-|  [01]   | `environment`        | `environment`, which the caller has to name            | `&Operator<'_>` |
-|  [02]   | `target`             | `environment`, which is this checkout by default       | `&Context<'_>`  |
-|  [03]   | `review`             | `environment`, and `review` for what happens to a plan | `Reviewer<'_>`  |
-|  [04]   | `subject, target`    | Same as `target`, behind the first field               | `&Context<'_>`  |
-|  [05]   | `Target::Local`      | Nothing                                                | `&Context<'_>`  |
-|  [06]   | `Project::Required`  | Nothing                                                | `Folder`        |
-|  [07]   | `Project::Directory` | Nothing, and the folder needs no definition            | `Folder`        |
+| [INDEX] | [PLACE]                         | [ADDS]                                                       | [GETS]          |
+| :-----: | :------------------------------ | :----------------------------------------------------------- | :-------------- |
+|  [01]   | `environment`                   | `environment`, which the caller has to name                  | `&Operator<'_>` |
+|  [02]   | `target`                        | `environment`, which is this checkout by default             | `&Context<'_>`  |
+|  [03]   | `review`                        | `environment`, and `review` for what happens to a plan       | `Reviewer<'_>`  |
+|  [04]   | `queue`                         | `address`, `environment` and `database` of a queue or stream | `Queue<'_>`     |
+|  [05]   | `subject, target`               | Same as `target`, behind the first field                     | `&Context<'_>`  |
+|  [06]   | `Target::Local`                 | Nothing                                                      | `&Context<'_>`  |
+|  [07]   | `Project::Required`             | Nothing                                                      | `Folder`        |
+|  [08]   | `Project::Directory`            | Nothing, and the folder needs no definition                  | `Folder`        |
+|  [09]   | `Project, \|request\| request…` | Nothing. The arguments decide whether a definition is needed | `Folder`        |
 
-- Answer with a report that owns what it holds, or with a `Partial` when failures can stand beside it
-- For a `Partial`, return the report and its failures as a pair from the call, so a Rust program gets both too
-- Implement `Unary` where a request decides or reads something before the call, with its `Answer` and `async fn answer(self, at: At<'_, Self>)`
-- Such a line ends after the request, as in `reindex: Change Reindex, "…";`
-- `Partial::failing` renders a report that holds its failures, and then takes them out
-- Operations without further arguments need this line alone, such as `controller status: Read Controllers = Operator::controllers => Status, "…";`
-- State arguments that exclude or need each other with `conflicts_with` and `requires`, which hold in JSON too
-- Where the values decide, let `decoded!(Arguments => Value)` turn them into one value. Both refuse before the definition is read
-- Answer with `reviewer.answer(plan)` for a plan that a person can look at, save or apply. The plan type implements `Reviewable`
-- Implement `Operation` in place of `Unary` to report more than once, lend a report or run a program
-- Its `perform` calls `reply.send(&report)` for each report and returns how it ended. `reply.output()` has the streams for a program
+- Say more about the environment behind a comma, as in `environment, "The named environment that lends the object"`
+- Name arguments that operations share as groups behind the place, as in `Serve(Project::Directory)[history: History]`
+- Declare each group as a `clap::Args`, whose fields stand beside those of the operation, also in JSON
+- Return the report, or a pair of the report and the failures beside it, which a Rust program then gets too
+- Name behind the report what takes the failures out of one that holds them, as in `=> drift::Report: drift::Report::into_failures`
+- Reports own what they hold, are written as JSON and text, and hold no secret
+- Flags, lists and arguments with a `default_value` may be left out in JSON as well. They need nothing from `serde`
+- Put `#[schemars(transform = describe::<Self>)]` on arguments that are a group in JSON, such as `http` of `telemetry probe`, for their help
+- Answer with `reviewer.answer(|| plan)` for a plan that a person can look at, save or apply. The plan type implements `Reviewable`
+- Take the reply as a second name to report more than once, lend a report or run a program, and say behind the report how the operation answers
+- `|folder, reply| … => Update<'answer> as Watch { overlaps: true }` calls `reply.send(&report)` for each report
 - Call `reply.settled()` once a watched report has settled
+- `|context, reply| … => Execution as Process` gives a program the streams of `reply.output(stdin)` and returns how it ended
 - Set `overlaps` to `false` for a report whose next session needs what the former one holds, such as a port
-- Write `#[request]` alone and implement `Arguments` when the arguments decide whether a definition is needed
 - Fields can have any name, as what all calls share stands under `in`
 - Options that the command line has for itself stop a debug build of it at the first call
 - Tables that `requests::each` does not call are unused code, so a new module takes one line there
+
+Make one enum of arguments that exclude each other. Its cases are the JSON of the argument, and `choice!` names the words that stand for each case on the command line:
+
+```rust
+choice! {
+    Course {
+        Withdraw { #[arg(long, help = "Lead the programs back to the former filesystem")] withdraw: bool } => Self::Withdraw,
+        Forget { #[arg(long, help = "Delete what a finished move left there")] forget: bool } => Self::Forget,
+        Forward {} => Self::Forward,
+    }
+}
+```
+
+Operations take it as a field with `#[command(flatten)]` and `#[serde(default)]`. `--withdraw` is `course: "withdraw"` in JSON.
+
+- Each case is a group of arguments to `clap`, which refuses words of more than one group
+- Put the case that needs no word last, as a command line without any of these words gives that one
+- Where somebody has to choose, state `required_unless_present` at a word of the last case, as at `id` of `state settle`
+- Each argument of a case is a variable in the expression behind it
+- In the schema, the field has the help of all these words
+
+`apply` and `backup restore` keep such arguments beside the others in JSON too. `apply` takes `environment` and `apps` where the operation `plan` has them, and in `backup restore` the text of `data` decides what the rest means. One private record then has all the arguments, for `clap` and for JSON, and its `TryFrom` refuses what contradicts itself. The enum stands in the brackets behind the place, reads its JSON by `serde(try_from)` and its words by `choice!` with that record as its only case. Give no argument of the record a `default_value`. `Request::read` states it for a caller who left the argument out, and the conversion would find it beside the other case.

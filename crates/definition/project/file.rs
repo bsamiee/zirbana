@@ -15,10 +15,10 @@ use zirbana_service_manager::supervision::OnChange;
 use crate::decoding::Peeked;
 use crate::errors::{InvalidValue, Refusal};
 use crate::names::text;
-use crate::program::{Assignment, Destination};
+use crate::program::{Destination, Input};
 use crate::reference::{Id, Kind};
 use crate::schema::record;
-use crate::values::Expression;
+use crate::values::{Derived, Expression};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -39,23 +39,23 @@ pub struct ProgramFile {
     pub change: OnChange = OnChange::Restart,
 }
 
-impl From<ContentOrFile> for ProgramFile {
-    fn from(stated: ContentOrFile) -> Self {
+impl From<FileContent> for ProgramFile {
+    fn from(stated: FileContent) -> Self {
         match stated {
-            ContentOrFile::Content(content) => Self { content, .. },
-            ContentOrFile::File(file) => file,
+            FileContent::Content(content) => Self { content, .. },
+            FileContent::File(file) => file,
         }
     }
 }
 
 #[derive(JsonSchema)]
-#[schemars(untagged, inline)]
-pub(crate) enum ContentOrFile {
+#[schemars(untagged, description = "Contents of a file a program reads, alone or beside its owner, its mode and what the program needs when they change.")]
+pub(crate) enum FileContent {
     Content(Expression),
     File(ProgramFile),
 }
 
-impl<'de> Deserialize<'de> for ContentOrFile {
+impl<'de> Deserialize<'de> for FileContent {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         UntaggedEnumVisitor::new()
             .expecting("contents, such as text or `secret`, or an object with `content`")
@@ -64,7 +64,7 @@ impl<'de> Deserialize<'de> for ContentOrFile {
             .bool(|flag| Ok(Self::Content(flag.into())))
             .map(|mut rest| {
                 let first = rest.next_key::<String>()?;
-                let form = first.clone().filter(|key| Expression::VARIANTS.contains(&key.as_str()));
+                let form = first.clone().filter(|key| Derived::VARIANTS.contains(&key.as_str()));
                 let value = form.map(|form| Expression::deserialize(MapAccessDeserializer::new(Peeked { first: Some(form), rest: &mut rest }))).transpose()?;
                 let content = value.map(|value| rest.next_key::<IgnoredAny>().map(|more| more.is_none().then_some(value))).transpose()?.flatten();
                 content.map_or_else(|| ProgramFile::deserialize(MapAccessDeserializer::new(Peeked { first, rest })).map(Self::File), |content| Ok(Self::Content(content)))
@@ -75,7 +75,7 @@ impl<'de> Deserialize<'de> for ContentOrFile {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display, crate::Rewrite)]
 #[display("{_0:04o}")]
-#[schemars(with = "String", description = "POSIX permission bits in octal, such as `0640`.", extend("pattern" = "^0?[0-7]{3}$", "examples" = ["0640"]))]
+#[schemars(with = "String", description = "POSIX permission bits in octal, such as `0640`.", extend("pattern" = "^0?[0-7]{3}$"))]
 #[expect(clippy::module_name_repetitions, reason = "`Mode` alone names no file permission where readers import it")]
 pub struct FileMode(u16);
 
@@ -97,20 +97,18 @@ impl FromStr for FileMode {
 }
 
 text! {
-    FilePath(named "an absolute file path without empty components, dot components or NUL", ABSOLUTE)
+    FilePath(named "an absolute file path such as `/etc/shop.toml`, without empty components, dot components or NUL", ABSOLUTE)
         where |text: &str| text.split('/').all(|part| !matches!(part, "." | ".."));
     DaemonPath(named "an absolute file path, or one below the home folder such as `~/.config/shop.toml`", &format!("~?{ABSOLUTE}"))
         where |text: &str| FilePath::check(text.strip_prefix('~').unwrap_or(text)).is_ok();
     FileOwner(withheld "an owner such as `mosquitto` or `mosquitto:tls`: a user and an optional group, each by name or number", r"[^\x00-\x20\x7F:/]+(?::[^\x00-\x20\x7F:/]+)?");
-    MountPath(named "an absolute directory other than the container's root, such as `/data`", ABSOLUTE) like "/data" where |path: &str| path.parse::<FilePath>().is_ok();
+    MountPath(named "an absolute directory other than the container's root, such as `/data`", ABSOLUTE) where |path: &str| path.parse::<FilePath>().is_ok();
 }
-
-crate::Rewrite! { FilePath, DaemonPath, FileOwner, MountPath }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn check<'program>(assignments: impl IntoIterator<Item = Assignment<'program>>, mounts: &BTreeMap<MountPath, Id<{ Kind::Volume }>>) -> Vec<Refusal> {
-    let files = assignments.into_iter().filter_map(|Assignment { at, destination, .. }| if let Destination::File(path, _) = destination { Some((Path::new(path), at)) } else { None });
+pub(crate) fn check<'program, Value>(inputs: impl IntoIterator<Item = Input<'program, Value>>, mounts: &BTreeMap<MountPath, Id<{ Kind::Volume }>>) -> Vec<Refusal> {
+    let files = inputs.into_iter().filter_map(|Input { at, destination, .. }| if let Destination::File(path, _) = destination { Some((Path::new(path), at)) } else { None });
     let files = files.sorted_by_key(|(path, _)| *path).collect_vec();
     let mounted = files.iter().filter_map(|(path, at)| {
         let mount = mounts.keys().map(|mount| Path::new::<str>(mount.as_ref())).find(|mount| path.starts_with(mount) || mount.starts_with(path))?;

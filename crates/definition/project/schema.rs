@@ -1,8 +1,10 @@
+use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
+use itertools::Itertools;
 use schemars::{Schema, transform::Transform};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::resource::connection::Encoding;
 
@@ -64,10 +66,20 @@ pub(crate) trait Declared<const FIELD: usize> {
 }
 
 macro_rules! record {
+    attr(managed $(, $($derive:tt)+)?) { $(#[$attr:meta])* $vis:vis struct $name:ident $(<$($param:ident $(= $argument:ty)?),+ $(,)?>)? { $($fields:tt)* } } => {
+        #[$crate::schema::record($($($derive)+)?)]
+        $(#[$attr])*
+        $vis struct $name $(<$($param $(= $argument)?),+>)? {
+            $($fields)*
+            #[serde(flatten)]
+            pub origin: $crate::reference::Origin = $crate::reference::Origin::Create,
+            #[serde(flatten)]
+            pub options: $crate::reference::ResourceOptions = $crate::reference::ResourceOptions { .. },
+        }
+    };
     attr(Default $(, $derive:path)*) { $(#[$attr:meta])* $vis:vis struct $($shape:tt)* } => {
         $crate::schema::record! { @derive (Default $(, $derive)*) $(#[$attr])* #[serde(default)] $vis struct $($shape)* }
     };
-    attr($($derive:path),*) { #[serde(default)] $($shape:tt)* } => { $crate::schema::record! { @derive ($($derive),*) #[serde(default)] $($shape)* } };
     attr($($derive:path),*) { $(#[$attr:meta])* $vis:vis struct $name:ident $(<$($param:ident $(= $argument:ty)?),+ $(,)?>)? {
         $($(#[$rule:meta])* $seen:vis $field:ident: $type:ty $(= $default:expr)?),* $(,)?
     } } => {
@@ -113,6 +125,18 @@ pub(crate) fn group(name: &'static str) -> impl Transform {
         let properties = schema.get_mut("properties").and_then(Value::as_object_mut).into_iter().flat_map(Map::values_mut).filter_map(Value::as_object_mut);
         properties.for_each(|property| drop(property.insert(GROUP.to_owned(), name.into())));
     }
+}
+
+pub(crate) fn exemplify(schema: &mut Schema, sentence: &str) {
+    let stated = sentence.split_once("such as `").map(|(_, stated)| iter::once(", ").chain(stated.split('`')).tuples::<(_, _)>());
+    let examples = stated.map(|stated| stated.take_while(|(before, _)| [", ", " or "].contains(before)).map(|(_, example)| example).collect_vec());
+    examples.into_iter().for_each(|examples| drop(schema.insert("examples".to_owned(), json!(examples))));
+}
+
+pub(crate) fn exemplify_described(schema: &mut Schema) {
+    let is_open = schema.get("type").is_some_and(|word| word == "string") && schema.get("examples").is_none();
+    let sentence = schema.get("description").and_then(Value::as_str).filter(|_| is_open).map(str::to_owned);
+    sentence.into_iter().for_each(|sentence| exemplify(schema, &sentence));
 }
 
 pub(crate) fn omit_null(schema: &mut Schema) {

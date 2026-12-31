@@ -31,15 +31,6 @@ pub enum Artifact {
     Archive { root: PathBuf, executable: PathBuf },
 }
 
-impl Artifact {
-    fn is_current(&self, sha256: [u8; 32]) -> io::Result<bool> {
-        match self {
-            Self::Executable(file) => is_executable(file, sha256),
-            Self::Archive { root, executable } => Release::is_complete(root, executable, sha256),
-        }
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DownloadError {
@@ -59,25 +50,19 @@ impl DownloadError {
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Request { source, .. } if source.is_timeout() => ErrorKind::TimedOut,
-            Self::Request { .. } => ErrorKind::Other,
+            Self::Request { source, .. } if source.is_builder() || source.is_redirect() => ErrorKind::InvalidInput,
+            Self::Request { .. } => ErrorKind::HostUnreachable,
             Self::Status { status, .. } => match *status {
                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ErrorKind::PermissionDenied,
                 StatusCode::NOT_FOUND | StatusCode::GONE => ErrorKind::NotFound,
                 StatusCode::REQUEST_TIMEOUT => ErrorKind::TimedOut,
                 StatusCode::CONFLICT | StatusCode::LOCKED | StatusCode::TOO_MANY_REQUESTS => ErrorKind::ResourceBusy,
+                status if status.is_server_error() => ErrorKind::ResourceBusy,
                 status if status.is_client_error() => ErrorKind::InvalidInput,
                 _ => ErrorKind::Other,
             },
             Self::Digest { .. } | Self::MissingExecutable { .. } => ErrorKind::InvalidData,
             Self::Io(source) => source.kind(),
-        }
-    }
-
-    fn is_transient(&self) -> bool {
-        match self {
-            Self::Request { source, .. } => !source.is_builder() && !source.is_redirect(),
-            Self::Status { status, .. } => status.is_server_error() || matches!(*status, StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS),
-            Self::Digest { .. } | Self::MissingExecutable { .. } | Self::Io(_) => false,
         }
     }
 }
@@ -93,7 +78,11 @@ impl Download<'_> {
 
     pub async fn is_installed(&self, artifact: Artifact) -> Result<bool, DownloadError> {
         let sha256 = self.sha256;
-        Ok(blocking(move || artifact.is_current(sha256)).await?)
+        let is_current = move || match &artifact {
+            Artifact::Executable(file) => is_executable(file, sha256),
+            Artifact::Archive { root, executable } => Release::is_complete(root, executable, sha256),
+        };
+        Ok(blocking(is_current).await?)
     }
 
     pub async fn install(&self, artifact: Artifact) -> Result<(), DownloadError> {
@@ -222,7 +211,8 @@ async fn transfer<W: AsyncWrite + Unpin>(url: &str, target: impl Fn() -> io::Res
         builder.no_decompression().build()
     };
     let client = CLIENT.get_or_try_init(build).map_err(|source| DownloadError::Request { url: url.to_owned(), source })?;
-    (|| attempt(client, url, &target)).retry(ExponentialBuilder::default().with_jitter()).when(DownloadError::is_transient).await
+    let may_succeed_later = |failure: &DownloadError| matches!(failure.kind(), ErrorKind::HostUnreachable | ErrorKind::ResourceBusy | ErrorKind::TimedOut);
+    (|| attempt(client, url, &target)).retry(ExponentialBuilder::default().with_jitter()).when(may_succeed_later).await
 }
 
 async fn attempt<W: AsyncWrite + Unpin>(client: &Client, url: &str, target: &impl Fn() -> io::Result<W>) -> Result<(W, [u8; 32]), DownloadError> {

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bollard::models::ContainerCreateBody;
 use http::Method;
 use itertools::Itertools;
-use zirbana::app::process::{Probe, Ready};
+use zirbana::app::process::{Probe, Probed, Ready};
 use zirbana::names::Name;
 use zirbana::network::INTERNET;
 use zirbana_certificates::Certificate;
@@ -16,7 +16,7 @@ use zirbana_object_storage::servers::CREATE_ONLY;
 use zirbana_registry::PinnedImage;
 use zirbana_reverse_proxy::traefik::docker::Container;
 use zirbana_reverse_proxy::traefik::startup::{AliasHeaders, EntryPoint, Startup, Tls, TrustedHeaders};
-use zirbana_reverse_proxy::traefik::{Administration, Backend, CertificateName, Endpoint, Http, Proxy, Revision, Route, RouteError, Routes};
+use zirbana_reverse_proxy::traefik::{Backend, CertificateName, Endpoint, Http, Proxy, Revision, Route, RouteError, Routes};
 
 use super::ServiceTarget;
 use crate::DeploymentError;
@@ -27,9 +27,7 @@ const DIRECTORY: &str = "/etc/traefik/dynamic";
 
 const FRONTS: &str = "fronts";
 
-pub(super) const ADMINISTRATION: Administration = Administration { .. };
-
-const STARTUP: Startup<'static> = Startup { administration: ADMINISTRATION, directory: DIRECTORY, entry_points: &[], .. };
+pub(super) const STARTUP: Startup<'static> = Startup { directory: DIRECTORY, entry_points: &[], .. };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -92,7 +90,7 @@ pub(crate) const fn entry_point(front: &str, port: NonZero<u16>) -> EntryPoint<'
 
 // --- [CONTAINERS]
 
-pub(super) fn ready() -> (NonZero<u16>, Ready<NonZero<u16>>) { (ADMINISTRATION.port, Ready { probe: Probe::Exec(STARTUP.healthcheck()), .. }) }
+pub(super) fn ready() -> (NonZero<u16>, Probed<Ready>) { (STARTUP.administration.port, Probe::Exec(STARTUP.healthcheck()).into()) }
 
 pub(super) fn container(target: ServiceTarget<'_>, image: PinnedImage, fronts: &[Front<'_>], certificate: Option<&Certificate>) -> Result<ContainerSpec, RouteError> {
     let fronts = fronts.iter().map(|front| Front { tls: certificate.map_or(front.tls, |_| Tls::Optional), ..*front }).collect::<Vec<_>>();
@@ -100,9 +98,8 @@ pub(super) fn container(target: ServiceTarget<'_>, image: PinnedImage, fronts: &
     let certificates = certificate.map(|certificate| (CertificateName::Default, certificate)).into_iter().collect::<Vec<_>>();
     let called = target.stored.member.fronts.values().sorted().map(|&port| (front(port), port)).collect::<Vec<_>>();
     let entry_points = fronts.iter().map(|front| front.entry_point()).chain(called.iter().map(|(front, port)| entry_point(front, *port))).collect::<Vec<_>>();
-    let startup = Startup { entry_points: &entry_points, certificates: &certificates, ..STARTUP };
-    let files = iter::once((format!("{DIRECTORY}/{FRONTS}.yml"), routes.render(FRONTS))).chain(startup.files());
-    let uploads = files.map(|(path, bytes)| Upload { path, owner: FileOwner::Ids(0, 0), bytes, on_change: UploadChange::Replace, .. }).collect();
+    let startup = Startup { entry_points: &entry_points, routes: &[(FRONTS, &routes)], certificates: &certificates, ..STARTUP };
+    let uploads = startup.files().into_iter().map(|(path, bytes)| Upload { path, owner: FileOwner::Ids(0, 0), bytes, on_change: UploadChange::Replace, .. }).collect();
     let ports = fronts.iter().map(|front| front.listen).chain(called.iter().map(|(_, port)| *port)).map(|port| (port, Some(port))).collect::<Vec<_>>();
     let stop_timeout = i64::try_from(startup.stop_timeout().as_secs()).ok();
     let body = ContainerCreateBody { cmd: Some(startup.command().into()), stop_timeout, ..ContainerCreateBody::default() };
@@ -112,9 +109,7 @@ pub(super) fn container(target: ServiceTarget<'_>, image: PinnedImage, fronts: &
 
 // --- [BUCKETS]
 
-pub(crate) fn proxy(docker: &ProjectClient, id: String) -> Proxy<Container> {
-    Proxy { host: Container { docker: docker.clone(), id }, administration: ADMINISTRATION, directory: DIRECTORY.to_owned() }
-}
+pub(crate) fn proxy(docker: &ProjectClient, id: String) -> Proxy<Container> { Proxy { host: Container { docker: docker.clone(), id }, directory: DIRECTORY.to_owned(), .. } }
 
 fn serving(target: ServiceTarget<'_>) -> Proxy<Container> { proxy(target.docker, target.container()) }
 

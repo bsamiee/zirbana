@@ -10,14 +10,13 @@ use google_cloud_storage::model::{self, object::Retention, object::retention::Mo
 use google_cloud_storage::retry_policy::RetryableErrors;
 use google_cloud_wkt::FieldMask;
 use jiff::Timestamp;
-use zirbana_accounts::google::{items, optional, write_error};
+use zirbana_accounts::google::{PROVIDER, items, optional, write_error};
 use zirbana_accounts::{Provider, ProviderError, Refusal, present};
 
-use super::{Backend, DELETE, DOWNLOAD, Hold, Object, ObjectVersion, READ, Store, UPLOAD, Upload, Versions, write_to};
+use super::{Backend, DELETE, DOWNLOAD, Hold, Object, ObjectVersion, READ, RECORD, Store, UPLOAD, Upload, Versions, write_to};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const PROVIDER: Provider = Provider::Google;
 const LOCKED_IN_JSON: &str = "Locked";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -58,25 +57,25 @@ impl Backend for Google {
     async fn find(&self, key: &str, version: Option<&str>) -> Result<Option<Object>, ProviderError> {
         self.object(key, version)
             .await?
-            .map(|object| {
+            .map(|mut object| {
                 let retention = object.retention.and_then(|retention| retention.retain_until_time);
                 let until = object.retention_expire_time.into_iter().chain(retention).map(|date| timestamp(date).map_or(Hold::Indefinite, Hold::Until));
                 let is_held = object.temporary_hold || object.event_based_hold == Some(true);
                 Ok(Object {
                     version: Some(object.generation.to_string()),
                     bytes: u64::try_from(object.size).map_err(ProviderError::sdk(PROVIDER, READ))?,
-                    metadata: object.metadata,
+                    record: object.metadata.remove(RECORD),
                     hold: is_held.then_some(Hold::Indefinite).or_else(|| until.max()),
                 })
             })
             .transpose()
     }
 
-    async fn create(&self, key: &str, Upload { file, content_type, metadata, retain_until, .. }: Upload<'_>) -> Result<Option<String>, ProviderError> {
+    async fn create(&self, key: &str, Upload { file, content_type, record, retain_until, .. }: Upload<'_>) -> Result<Option<String>, ProviderError> {
         const ATTEMPTS: u32 = 10;
         let file = fs_err::tokio::File::open(file).await.map_err(ProviderError::sdk(PROVIDER, UPLOAD))?;
         let upload = self.storage.write_object(&self.bucket, key, file.into_parts().0).with_retry_policy(RetryableErrors.with_attempt_limit(ATTEMPTS));
-        let upload = upload.set_if_generation_match(0).set_content_type(content_type).set_metadata(metadata);
+        let upload = upload.set_if_generation_match(0).set_content_type(content_type).set_metadata(record.map(|record| (RECORD, record)));
         let upload = retain_until.map(|until| retention(LOCKED_IN_JSON.into(), until)).into_iter().fold(upload, WriteObject::set_retention);
         Box::pin(upload.send_unbuffered()).await.map(|stored| Some(stored.generation.to_string())).map_err(write_error(UPLOAD))
     }
@@ -86,13 +85,13 @@ impl Backend for Google {
         let request = version.map(generation).transpose()?.into_iter().fold(request, ReadObject::set_generation);
         let Some(response) = optional(request.send().await, DOWNLOAD)? else { return Ok(false) };
         let contents = stream::unfold(response, async |mut response| response.next().await.map(|chunk| (chunk, response)));
-        write_to(file, contents.map_err(ProviderError::sdk(PROVIDER, DOWNLOAD)), PROVIDER).await.map(|()| true)
+        write_to(file, contents.map_err(ProviderError::sdk(PROVIDER, DOWNLOAD)), PROVIDER).await
     }
 
     async fn remove(&self, key: &str, version: Option<&str>) -> Result<(), ProviderError> {
         let request = self.control.delete_object().set_bucket(&self.bucket).set_object(key);
         let answer = request.set_generation(version.map(generation).transpose()?.unwrap_or_default()).send().await;
-        present(answer.map_err(write_error(DELETE))).map(drop)
+        present(answer.map_err(write_error(DELETE))).map(drop).map_err(ProviderError::about(key))
     }
 
     async fn has_object_lock(&self) -> Result<bool, ProviderError> {

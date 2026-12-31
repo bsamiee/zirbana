@@ -1,18 +1,20 @@
-use core::num::NonZero;
+use core::{num::NonZero, time::Duration};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize, de::IgnoredAny};
-use sqlx::{AssertSqlSafe, Connection, PgConnection, PgExecutor, Row, SqlSafeStr, SqlStr, Transaction, types::Json};
+use sqlx::{AssertSqlSafe, Connection, PgConnection, PgExecutor, PgPool, Row, SqlSafeStr, SqlStr, Transaction, types::Json};
+use tokio::time::sleep;
 use uuid::Uuid;
 use zirbana_postgres::roles::privileges::{Routines, SchemaGrant, SequencePrivilege, TablePrivilege};
-use zirbana_postgres::schema::installation::{self, IdentityColumn, Privileges, SchemaChange, SchemaObjects};
+use zirbana_postgres::schema::installation::{IdentityColumn, Privileges, SchemaChange, SchemaObjects};
 use zirbana_postgres::{PostgresError, installation::MAX_IDENTIFIER_LENGTH};
 
-use super::ask;
-use crate::{errors::JobsError, schedule::PositiveDuration};
+use super::{REQUEST_LIMIT, ask, with_connection};
+use crate::errors::{ErrorCode, JobsError};
+use crate::schedule::PositiveDuration;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -87,13 +89,6 @@ impl QueueDefinition {
             QueueLocation::Remote { destination, .. } => destination.as_deref(),
         }
     }
-
-    pub const fn receiver(&self) -> Option<Uuid> {
-        match &self.location {
-            QueueLocation::Remote { receiver: Some(Receiver { origin, .. }), .. } => Some(*origin),
-            QueueLocation::Remote { receiver: None, .. } | QueueLocation::Local(_) => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,7 +114,7 @@ pub struct StreamStorage {
 pub struct StoredQueue {
     #[serde(flatten)]
     pub definition: QueueDefinition,
-    pub moving: Option<OpenMove>,
+    pub stage: Stage,
     pub former: BTreeMap<Uuid, Uuid>,
     pub route: Uuid,
     pub is_retired: bool,
@@ -127,10 +122,14 @@ pub struct StoredQueue {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OpenMove {
-    Departing { id: Uuid, target: Uuid },
-    Arriving { id: Uuid, source: Uuid },
+#[serde(rename_all = "lowercase")]
+pub enum Stage {
+    Sending(Option<Uuid>),
+    Reserved(Uuid),
+    Frozen(Uuid),
+    Closing(Uuid),
+    Serving,
+    Arrived(Uuid),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
@@ -146,7 +145,11 @@ pub enum Contents {
 impl StoredQueue {
     pub const fn is_stored(&self) -> bool { self.definition.storage().is_some() }
 
-    pub(super) const fn has_contents(&self) -> bool { self.is_stored() || matches!(self.moving, Some(OpenMove::Departing { .. })) }
+    pub const fn is_moving(&self) -> bool { !matches!(self.stage, Stage::Serving | Stage::Sending(_)) }
+
+    pub(super) const fn has_contents(&self) -> bool { !matches!(self.stage, Stage::Sending(_) | Stage::Reserved(_)) }
+
+    pub const fn receiver(&self) -> Option<Uuid> { if let Stage::Sending(receiver) = self.stage { receiver } else { None } }
 
     pub fn holds(&self, contents: Contents) -> bool { self.contents.contains(&contents) }
 
@@ -160,12 +163,8 @@ impl StoredQueue {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Installation {
     pub origin: Uuid,
-    pub runs_schedules: bool,
+    pub runs_schedules: bool = true,
     pub queues: BTreeMap<String, StoredQueue>,
-}
-
-impl Default for Installation {
-    fn default() -> Self { Self { origin: Uuid::nil(), runs_schedules: true, queues: BTreeMap::new() } }
 }
 
 impl Installation {
@@ -228,10 +227,10 @@ impl Schema {
         Definition { name: Arc::clone(&self.0), declaration, rows }
     }
 
-    pub async fn install(&self, connection: &mut PgConnection) -> Result<bool, JobsError> { installation::install(connection, &self.definition().schema_objects()).await.map_err(self.failed()) }
+    pub async fn install(&self, connection: &mut PgConnection) -> Result<bool, JobsError> { self.definition().schema_objects().install(connection).await.map_err(self.failed()) }
 
     pub async fn reconcile(&self, connection: &mut PgConnection, owner: Option<&str>) -> Result<SchemaChange, JobsError> {
-        installation::reconcile(connection, &SchemaObjects { owner, ..self.definition().schema_objects() }).await.map_err(self.failed())
+        SchemaObjects { owner, ..self.definition().schema_objects() }.reconcile(connection).await.map_err(self.failed())
     }
 
     pub async fn installed(&self, connection: &mut PgConnection, owner: Option<&str>) -> Result<Installed, JobsError> {
@@ -243,7 +242,7 @@ impl Schema {
     }
 
     pub(super) async fn read<T>(&self, connection: &mut PgConnection, owner: Option<&str>, question: impl AsyncFn(&mut PgConnection) -> Result<T, JobsError>) -> Result<Installed<T>, JobsError> {
-        match installation::is_current(&mut *connection, &self.definition().schema_objects()).await {
+        match self.definition().schema_objects().is_current(&mut *connection).await {
             Ok(None) => Ok(Installed::Absent),
             Err(PostgresError::UnmanagedSchema { .. }) => Ok(Installed::Foreign),
             Ok(Some(true)) => question(connection).await.map(Installed::Current),
@@ -261,7 +260,9 @@ impl Schema {
         }
     }
 
-    pub(super) fn failed(&self) -> impl Fn(PostgresError) -> JobsError { |source| JobsError::Schema { schema: self.to_string(), source: Arc::new(source) } }
+    pub(super) fn failed(&self) -> impl Fn(PostgresError) -> JobsError {
+        |source| JobsError::Schema { schema: self.to_string(), code: source.query().map_or(ErrorCode::Refused, ErrorCode::from), kind: source.kind(), source: Arc::new(source) }
+    }
 
     pub async fn declare(&self, connection: &mut PgConnection, owner: Option<&str>, queues: &[QueueDefinition]) -> Result<BTreeMap<String, StoredQueue>, JobsError> {
         Box::pin(self.reconcile(&mut *connection, owner)).await?;
@@ -293,7 +294,7 @@ impl Schema {
     pub async fn identity(&self, executor: impl PgExecutor<'_>) -> Result<Uuid, JobsError> { Ok(ask!(self, executor, "(SELECT origin FROM jobs.installation)")) }
 
     pub async fn record_recoverable_since(&self, connection: &mut PgConnection, since: Option<Timestamp>) -> Result<bool, JobsError> {
-        let is_current = match installation::is_current(&mut *connection, &self.definition().schema_objects()).await {
+        let is_current = match self.definition().schema_objects().is_current(&mut *connection).await {
             Err(PostgresError::UnmanagedSchema { .. }) => false,
             observed => observed.map_err(self.failed())? == Some(true),
         };
@@ -301,6 +302,15 @@ impl Schema {
             let IgnoredAny = ask!(self, connection, "jobs.record_recoverable_since($1)", since.map(jiff_sqlx::Timestamp::from));
         }
         Ok(is_current)
+    }
+
+    pub async fn maintain(&self, executor: impl PgExecutor<'_>) -> Result<Duration, JobsError> { Ok(Duration::from_micros(ask!(self, executor, "jobs.microseconds(jobs.maintain())"))) }
+
+    pub(super) async fn keep_maintained(&self, pool: &PgPool) -> ! {
+        loop {
+            let maintained = with_connection(pool, REQUEST_LIMIT, async |connection| self.maintain(connection).await).await;
+            sleep(maintained.unwrap_or(REQUEST_LIMIT)).await;
+        }
     }
 
     pub async fn hold_deliveries(&self, transaction: &mut Transaction<'_, sqlx::Postgres>) -> Result<(), JobsError> {
@@ -312,7 +322,7 @@ impl Schema {
         Ok(sqlx::raw_sql(self.sql(hold)).execute(&mut **transaction).await.map(drop)?)
     }
 
-    pub async fn define(&self, executor: impl PgExecutor<'_>, queue: &QueueDefinition) -> Result<(), JobsError> {
+    pub async fn define(&self, executor: impl PgExecutor<'_>, queue: &QueueDefinition<impl Serialize + Sync>) -> Result<(), JobsError> {
         let IgnoredAny = ask!(self, executor, "jobs.define_queue($1)", Json(queue));
         Ok(())
     }

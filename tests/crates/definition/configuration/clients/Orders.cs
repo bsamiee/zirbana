@@ -13,9 +13,9 @@ internal static class OrderCalls
 {
     public static async Task RunAsync()
     {
-        EndpointConnection leased = new(Host: "localhost", Port: 443, Url: Variable("SECURE_URL"), Tls: true, Authority: Variable("AUTHORITY"), PublicUrl: "");
+        EndpointConnection leased = new(Host: "localhost", Port: 443, Url: Variable("ORDERS_SECURE_URL"), Tls: true, Authority: Variable("AUTHORITY"), PublicUrl: "");
         using HttpClient own = new(leased.CreateHandler()) { BaseAddress = new($"{leased.Url}/"), DefaultRequestHeaders = { Authorization = new("Bearer", "amber") } };
-        using OrdersClient read = new(Resources.Orders.Read());
+        using OrdersClient read = new();
         using OrdersClient trusted = new(leased);
         using OrdersClient injected = new(own);
         foreach (OrdersClient orders in new[] { read, trusted, injected })

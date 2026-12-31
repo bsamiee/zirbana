@@ -1,8 +1,4 @@
-"""Builders of a definition, and the types they accept.
-
-`zirbana-bindings` writes this file from the schema of the definition. Change a type or a description
-where the schema declares it, and the form of this file in the generator's `python.rs`.
-"""
+"""Builders of a definition and the types they take, written by `cargo xtask generate` from the schema of the definition."""
 
 from zirbana import _values
 lazy import zirbana
@@ -17,12 +13,15 @@ __all__ = ["Endpoint", "EndpointHttps", "EndpointUnix", "Launch", "Machine", "ma
 type Endpoint = EndpointUnix | EndpointHttps
 
 
+
 class EndpointHttps(TypedDict, closed=True):
     https: str
 
 
+
 class EndpointUnix(TypedDict, closed=True):
     unix: str
+
 
 
 class Launch(TypedDict, closed=True):
@@ -42,6 +41,7 @@ class Machine(_values.Declaration):
     """Virtual machine in an Incus project. Without `launch`, the plan reads its capacity and creates nothing."""
 
     __slots__ = ()
+
 
 
 def machine(

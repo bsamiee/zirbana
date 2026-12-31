@@ -13,7 +13,7 @@ use zirbana_docker_tests::{docker, engine_socket, image, unique_name};
 use zirbana_faults::Failpoint;
 use zirbana_reverse_proxy::traefik::docker::Container;
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Startup};
-use zirbana_reverse_proxy::traefik::{Administration, Backend, HealthRequest, Host, Http, Proxies, Proxy, Revision, Route, RouteError};
+use zirbana_reverse_proxy::traefik::{Backend, HealthRequest, Host, Http, Proxies, Proxy, Revision, Route, RouteError};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -49,6 +49,8 @@ impl Host for Interruptible {
     async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, RouteError> { self.call(self.container.read(path)).await }
 
     async fn write(&self, files: &BTreeMap<String, Option<SecretSlice<u8>>>) -> Result<(), RouteError> { self.call(self.container.write(files)).await }
+
+    async fn restart_with(&self, files: &BTreeMap<String, SecretSlice<u8>>) -> Result<(), RouteError> { self.call(self.container.restart_with(files)).await }
 
     async fn get(&self, url: &str) -> Result<Vec<u8>, RouteError> { self.call(self.container.get(url)).await }
 
@@ -86,7 +88,7 @@ pub(crate) async fn start_proxy(docker: &ProjectClient, network: &str, options: 
     let command = ["--entrypoint", "sh", &image, "-c", &start, "traefik"].into_iter().chain(arguments.iter().map(String::as_str));
     let (id, address) = start_container(network, &options.iter().copied().chain(command).collect::<Vec<_>>())?;
     let container = Container { docker: docker.clone(), id };
-    let proxy = Proxy { host: Interruptible { container, address, point: None }, administration: Administration { .. }, directory: DIRECTORY.to_owned() };
+    let proxy = Proxy { host: Interruptible { container, address, point: None }, directory: DIRECTORY.to_owned(), .. };
     proxy.answering(WITHIN).await?;
     Ok(proxy)
 }

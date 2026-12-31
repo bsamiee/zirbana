@@ -142,7 +142,7 @@ impl Route {
             endpoint,
             protocol,
             headers,
-            timeout: if timeout.is_zero() { Duration::MAX } else { timeout },
+            timeout: Some(timeout).filter(|timeout| !timeout.is_zero()),
             request_bytes: destinations.request_bytes.get(),
             response_bytes: destinations.response_bytes.get(),
             is_compressed,

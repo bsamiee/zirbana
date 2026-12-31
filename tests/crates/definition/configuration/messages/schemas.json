@@ -1,0 +1,134 @@
+{
+  "amounts": { "type": "array", "items": { "anyOf": [{ "type": "number" }, { "type": "integer" }] } },
+  "any": { "type": "object", "properties": {} },
+  "dotnet": {
+    "type": ["object", "null"],
+    "required": ["kind"],
+    "anyOf": [
+      { "properties": { "kind": { "const": "card" }, "last4": { "type": "string" } }, "required": ["last4"] },
+      { "properties": { "kind": { "const": "bank" }, "iban": { "$ref": "#/anyOf/0/properties/last4", "default": "" } }, "required": ["iban"] }
+    ]
+  },
+  "folders": { "type": "array", "items": { "$ref": "#" } },
+  "inbox": {
+    "type": "object",
+    "properties": { "state": { "enum": ["open", "paid"] }, "at": { "type": "array", "prefixItems": [{ "type": "integer" }, { "type": "string" }], "minItems": 2, "maxItems": 2 }, "note": true },
+    "required": ["state"]
+  },
+  "moves": {
+    "$defs": {
+      "Node": {
+        "type": "object",
+        "properties": { "label": { "type": "string" }, "next": { "$ref": "#/$defs/Node" }, "children": { "type": "array", "items": { "$ref": "#/$defs/Node" } } },
+        "required": ["label"],
+        "additionalProperties": false
+      }
+    },
+    "anyOf": [
+      { "const": 1 },
+      {
+        "type": "object",
+        "properties": { "type": { "const": "moved" }, "read-at": { "type": "number" }, "to string": { "type": "boolean" }, "root": { "$ref": "#/$defs/Node" } },
+        "required": ["type"],
+        "additionalProperties": { "type": "integer" }
+      }
+    ]
+  },
+  "origin": { "oneOf": [{ "type": "string" }, { "type": "null" }] },
+  "payments": {
+    "$defs": {
+      "Paid": {
+        "type": "object",
+        "properties": { "type": { "const": "paid" }, "amount": { "type": "integer" }, "method": { "oneOf": [{ "const": "card", "description": "Card of the <customer>" }, { "const": "cash" }] } },
+        "required": ["type", "amount"],
+        "additionalProperties": false
+      }
+    },
+    "oneOf": [
+      { "type": "object", "properties": { "type": { "const": "moved" }, "address": { "type": "string" } }, "required": ["type"], "additionalProperties": { "type": "integer" } },
+      { "$ref": "#/$defs/Paid" }
+    ]
+  },
+  "ping": { "type": "object", "properties": {}, "additionalProperties": false },
+  "pydantic": {
+    "$defs": {
+      "Card": { "type": "object", "properties": { "kind": { "const": "card", "default": "card", "type": "string" }, "last4": { "type": "string" } }, "required": ["last4"] },
+      "Bank": { "type": "object", "properties": { "kind": { "const": "bank", "default": "bank", "type": "string" }, "iban": { "type": "string" } }, "required": ["iban"] }
+    },
+    "discriminator": { "mapping": { "bank": "#/$defs/Bank", "card": "#/$defs/Card" }, "propertyName": "kind" },
+    "oneOf": [{ "$ref": "#/$defs/Card" }, { "$ref": "#/$defs/Bank" }]
+  },
+  "receipt": { "oneOf": [{ "type": "object", "properties": { "id": { "type": "integer" } }, "required": ["id"] }, { "type": "null" }] },
+  "receipts": {
+    "type": "object",
+    "description": "Receipt of one \"order\", */ & <all>",
+    "properties": {
+      "id": { "type": "integer" },
+      "lines": { "type": "array", "items": { "type": "object", "properties": { "name": { "type": "string" }, "None": { "type": "boolean" } }, "required": ["name"] } },
+      "note": { "type": "string" },
+      "state": { "enum": ["open", "paid"] },
+      "amounts": { "type": "array", "items": { "type": "number" } },
+      "ledger": { "const": 9007199254740993 }
+    },
+    "required": ["id", "lines", "state"]
+  },
+  "schemars": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "Payment",
+    "oneOf": [
+      { "type": "object", "properties": { "kind": { "type": "string", "const": "card" }, "last4": { "type": "string" } }, "required": ["kind", "last4"] },
+      { "type": "object", "properties": { "kind": { "type": "string", "const": "bank" }, "iban": { "type": "string" } }, "required": ["kind", "iban"] }
+    ]
+  },
+  "sent": {
+    "$defs": {
+      "Card": { "type": "object", "properties": { "last4": { "type": "string" }, "size": { "type": "integer", "format": "uint8", "minimum": 0, "maximum": 255 } }, "required": ["last4", "size"] }
+    },
+    "oneOf": [
+      { "type": "object", "properties": { "kind": { "type": "string", "const": "card" } }, "required": ["kind"], "$ref": "#/$defs/Card" },
+      { "type": "object", "properties": { "kind": { "type": "string", "const": "copy" } }, "required": ["kind"], "$ref": "#/$defs/Card" }
+    ]
+  },
+  "shapes": {
+    "$defs": {
+      "Card": { "type": "object", "properties": { "kind": { "const": "card" }, "last4": { "type": "string" } }, "required": ["kind", "last4"] },
+      "Level": { "type": "string", "enum": ["low", "high"] }
+    },
+    "type": "object",
+    "properties": {
+      "first": { "$ref": "#/$defs/Card" },
+      "paid": { "oneOf": [{ "$ref": "#/$defs/Card" }, { "type": "object", "properties": { "kind": { "const": "bank" }, "last4": { "type": "string" } }, "required": ["kind", "last4"] }] },
+      "effect": {
+        "oneOf": [
+          { "type": "string", "enum": ["None"] },
+          {
+            "type": "object",
+            "properties": { "Mail": { "type": "object", "properties": { "to": { "type": "string" } }, "required": ["to"] } },
+            "required": ["Mail"],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "levels": { "type": "object", "propertyNames": { "$ref": "#/$defs/Level" }, "additionalProperties": { "type": "integer", "format": "uint8", "minimum": 0, "maximum": 255 } },
+      "status": {
+        "anyOf": [
+          { "allOf": [{ "type": "object", "properties": { "code": { "const": 1 }, "note": { "type": "string" } } }, { "required": ["code"] }] },
+          { "allOf": [{ "type": "object", "properties": { "code": { "const": 2 }, "note": { "type": "string" } } }, { "required": ["code"] }] }
+        ]
+      },
+      "amount": { "type": ["string", "number"], "pattern": "^-?\\d+(\\.\\d+)?$" }
+    },
+    "required": ["first", "paid", "effect", "levels", "status", "amount"]
+  },
+  "zod": {
+    "oneOf": [
+      {
+        "type": "object",
+        "properties": { "kind": { "const": "card" }, "last4": { "type": "string" }, "id": { "type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991 } },
+        "required": ["kind", "last4", "id"],
+        "additionalProperties": false
+      },
+      { "type": "object", "properties": { "kind": { "const": "bank" }, "iban": { "type": "string" } }, "required": ["kind", "iban"], "additionalProperties": false }
+    ]
+  }
+}

@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use serde_with::{DefaultOnError, serde_as};
 use zirbana_accounts::ProviderError;
 use zirbana_accounts::hostinger::{Client, MinorUnits};
-use zirbana_costs::prices::{Charge, Price, Term};
+use zirbana_costs::prices::Term;
 use zirbana_costs::rates::{Currency, Period};
 
 use crate::hardware::Hardware;
@@ -50,13 +50,11 @@ pub(crate) struct PlanPrice {
 }
 
 impl PlanPrice {
-    pub(crate) fn term(&self) -> Option<(Currency, Term)> {
+    pub(crate) fn term(&self) -> Option<Term> {
         let currency = self.currency?;
         let [amount, first_amount] = [self.price, self.first_period_price.filter(|first| Some(*first) != self.price)].map(|units| units?.in_currency(&currency.to_string()));
-        Some((currency, Term { id: self.id.clone()?, amount: amount?, first_amount, count: self.period?, period: self.period_unit? }))
+        Some(Term { id: self.id.clone()?, currency, amount: amount?, first_amount, count: self.period?, period: self.period_unit? })
     }
-
-    pub(crate) fn price(&self, plan: &str) -> Option<Price> { self.term().map(|(currency, term)| Price { product: plan.to_owned(), charge: Charge::Prepaid { currency, terms: vec![term] } }) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

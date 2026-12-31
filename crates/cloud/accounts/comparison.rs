@@ -1,4 +1,3 @@
-use core::iter;
 use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
@@ -41,10 +40,7 @@ pub struct Comparison {
 
 impl Comparison {
     pub fn of(status: SyncStatus, difference: Difference) -> Self {
-        let refusal = match status {
-            SyncStatus::Refused(reason) => Some(reason),
-            _ => None,
-        };
+        let refusal = if let SyncStatus::Refused(reason) = status { Some(reason) } else { None };
         let changed = status != SyncStatus::Synced && difference.desired != difference.observed;
         Self { refusal, is_changing: status == SyncStatus::Progressing, differences: Vec::from_iter(changed.then_some(difference)) }
     }
@@ -56,11 +52,5 @@ impl Comparison {
             Self { differences, .. } if differences.is_empty() => SyncStatus::Synced,
             Self { .. } => SyncStatus::OutOfSync,
         }
-    }
-
-    pub(crate) fn fields(self) -> impl Iterator<Item = (Cow<'static, str>, SyncStatus)> {
-        let status = self.status();
-        let whole = (self.differences.is_empty() && status != SyncStatus::Synced).then_some(Cow::Borrowed("object"));
-        iter::chain(self.differences.into_iter().map(|difference| difference.field), whole).map(move |field| (field, status))
     }
 }

@@ -1,8 +1,9 @@
 use core::marker::PhantomData;
+use std::ffi::OsString;
 
 use crate::connections::{Queue, QueueReceiver, QueueSender};
 use crate::message::Channel;
-use crate::reading::{Rejection, Resource, Value, Variables, record};
+use crate::reading::{Fault, Resource, Value, record};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -13,22 +14,6 @@ pub struct Request {
     pub key: &'static str,
     pub declaration: &'static str,
     pub local: Option<&'static str>,
-}
-
-pub trait QueueSide {
-    type Queue;
-}
-
-impl QueueSide for QueueSender {
-    type Queue = Queue;
-}
-
-impl QueueSide for QueueReceiver {
-    type Queue = Queue;
-}
-
-impl<Connection: QueueSide, Message> QueueSide for Channel<Connection, Message> {
-    type Queue = Channel<Connection::Queue, Message>;
 }
 
 // --- [APPS]
@@ -88,19 +73,25 @@ impl<T> Resource<T> {
     }
 }
 
-impl<T: QueueSide> Resource<T, Request> {
-    pub const fn queue(self) -> Resource<T::Queue, Request> {
-        Resource {
-            app: self.app,
-            variable: self.variable,
-            request: self.request,
-            value: PhantomData,
+macro_rules! queues {
+    ($($side:ty $(, $message:ident)? => $queue:ty;)+) => {$(
+        impl$(<$message>)? Resource<$side, Request> {
+            pub const fn queue(self) -> Resource<$queue, Request> {
+                Resource::new(self.app, self.variable).with_request(self.request)
+            }
         }
-    }
+    )+};
+}
+
+queues! {
+    QueueSender => Queue;
+    QueueReceiver => Queue;
+    Channel<QueueSender, Message>, Message => Channel<Queue, Message>;
+    Channel<QueueReceiver, Message>, Message => Channel<Queue, Message>;
 }
 
 impl Value for () {
-    fn read(_: &mut Variables<'_>) -> Result<Self, Rejection> {
+    fn read(_: &mut dyn FnMut(&str) -> Option<OsString>, _: &str) -> Result<Self, Vec<Fault>> {
         Ok(())
     }
 }

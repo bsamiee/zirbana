@@ -4,11 +4,11 @@ use std::collections::BTreeSet;
 use itertools::Itertools;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{InterfaceAddress, NETWORK_INTERFACES, NetworkInterface, PUBLIC_ADDRESSES, PublicAddress, Resource, ResourceIndex, ResourceType, Subscription};
+use zirbana_accounts::azure::{InterfaceAddress, NETWORK_INTERFACES, NetworkInterface, PROVIDER, PUBLIC_ADDRESSES, PublicAddress, Resource, ResourceIndex, ResourceType, Subscription};
 use zirbana_accounts::{Observation, Owner, ProviderError, Refusal};
 
-use super::{Launch, PROVIDER};
-use crate::machines::{self, Machine, NetworkAttachment, Request};
+use super::{Interface, Launch};
+use crate::machines::{self, Machine, Request};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -29,16 +29,12 @@ impl Interfaces {
         Self::read(subscription, machine.observed.interfaces.iter().map(|interface| interface.id.clone()).collect()).await
     }
 
-    pub(crate) fn card(&self, id: &str) -> Option<&NetworkInterface> { self.cards.properties(id) }
-
-    pub(crate) fn tag(&self, id: &str, tag: &str) -> Option<&str> { self.cards.get(id)?.tag(tag) }
-
     pub(crate) fn public_address(&self, configuration: &InterfaceAddress) -> Option<&Resource<PublicAddress>> { self.addresses.get(configuration.public_ip_address.as_ref()?.id.as_deref()?) }
 
     pub(super) fn addresses(&self, attached: &[machines::NetworkInterface]) -> Result<(Vec<IpAddr>, Vec<IpAddr>), ProviderError> {
         let cards = attached.iter().sorted_by_key(|interface| !interface.primary).filter_map(|interface| self.cards.get(&interface.id));
         let configurations = cards.flat_map(configurations).sorted_by_key(|configuration| configuration.primary != Some(true)).collect::<Vec<_>>();
-        let public = configurations.iter().filter_map(|configuration| self.public_address(configuration)?.properties.as_ref()?.ip_address).collect();
+        let public = configurations.iter().filter_map(|configuration| self.public_address(configuration)?.properties.ip_address).collect();
         let private = configurations.iter().filter_map(|configuration| configuration.private_ip_address.as_deref()).filter(|address| !address.contains('/'));
         Ok((public, machines::addresses(PROVIDER, private)?))
     }
@@ -46,7 +42,7 @@ impl Interfaces {
     pub(super) fn marked<'index>(&'index self, card: &str) -> impl Iterator<Item = (ResourceType, &'index str, Owner)> + use<'index> {
         self.cards.get(card).into_iter().flat_map(move |card| {
             let public = configurations(card).filter_map(move |configuration| self.public_address(configuration));
-            let bundled = public.filter(|address| address.properties.as_ref().is_some_and(PublicAddress::is_bundled));
+            let bundled = public.filter(|address| address.properties.is_bundled());
             let parts = iter::once((NETWORK_INTERFACES, card.id.as_deref(), card.owner())).chain(bundled.map(|address| (PUBLIC_ADDRESSES, address.id.as_deref(), address.owner())));
             parts.filter_map(|(kind, id, mark)| Some((kind, id?, mark?)))
         })
@@ -55,17 +51,13 @@ impl Interfaces {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn configurations(card: &Resource<NetworkInterface>) -> impl Iterator<Item = &InterfaceAddress> {
-    card.properties.iter().flat_map(|settings| &settings.ip_configurations).filter_map(|configuration| configuration.properties.as_ref())
-}
+fn configurations(card: &Resource<NetworkInterface>) -> impl Iterator<Item = &InterfaceAddress> { card.properties.ip_configurations.iter().map(|configuration| &configuration.properties) }
 
 pub(super) fn network(request: &Request<'_>, owner: Uuid) -> Result<Value, ProviderError> {
-    let launch = request.launch::<Launch>(PROVIDER)?;
-    match (&launch.network_interface, request.network) {
-        (Some(id), _) => Ok(json!({ "networkInterfaces": [{ "id": id, "properties": { "primary": true, "deleteOption": "Detach" } }] })),
-        (None, Some(NetworkAttachment { ipv6: Some(_), .. })) =>
-            Err(PROVIDER.refuse(request.name, Refusal::Unsupported("a new server gets IPv4 addresses alone. Name a network interface that has IPv6"))),
-        (None, Some(attachment)) => {
+    let Launch { interface, subnet, ip_forwarding, .. } = request.launch::<Launch>(PROVIDER)?;
+    match (interface, subnet) {
+        (Interface::Existing(id), _) => Ok(json!({ "networkInterfaces": [{ "id": id, "properties": { "primary": true, "deleteOption": "Detach" } }] })),
+        (Interface::New { public_ip }, Some(subnet)) => {
             let tags = json!({ (Owner::KEY): owner });
             let address = json!({
                 "name": Owner::name("address", owner),
@@ -76,22 +68,24 @@ pub(super) fn network(request: &Request<'_>, owner: Uuid) -> Result<Value, Provi
             let settings = json!({
                 "primary": true,
                 "deleteOption": "Delete",
-                "enableIPForwarding": attachment.ip_forwarding,
+                "enableIPForwarding": ip_forwarding,
                 "ipConfigurations": [{
                     "name": "primary",
-                    "properties": { "primary": true, "subnet": { "id": attachment.subnet }, "publicIPAddressConfiguration": (!launch.private).then_some(address) }
+                    "properties": { "primary": true, "subnet": { "id": subnet }, "publicIPAddressConfiguration": public_ip.then_some(address) }
                 }]
             });
             Ok(json!({ "networkApiVersion": "2022-11-01", "networkInterfaceConfigurations": [{ "name": Owner::name("interface", owner), "tags": tags, "properties": settings }] }))
         }
-        (None, None) => Err(PROVIDER.refuse(request.name, "a virtual machine needs a network, or the ID of a network interface")),
+        (Interface::New { .. }, None) => Err(PROVIDER.refuse(request.name, "a new network interface needs a subnet")),
     }
 }
 
-pub(super) async fn check_interface(subscription: &Subscription, id: &str, attachment: &NetworkAttachment) -> Result<(), ProviderError> {
+pub(super) async fn check_interface(subscription: &Subscription, Launch { interface, subnet, ip_forwarding, .. }: &Launch) -> Result<(), ProviderError> {
+    let Interface::Existing(id) = interface else { return Ok(()) };
     let resource = subscription.client.find::<Resource<NetworkInterface>>(&subscription.url(NETWORK_INTERFACES, id)?).await?;
-    let interface = resource.and_then(|native| native.properties).ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
-    let is_joined = interface.ip_configurations.iter().filter_map(|part| part.properties.as_ref()?.subnet.as_ref()?.id.as_deref()).any(|subnet| subnet.eq_ignore_ascii_case(&attachment.subnet));
-    let is_usable = is_joined && (!attachment.ip_forwarding || interface.enable_ip_forwarding == Some(true));
+    let card = resource.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?.properties;
+    let mut subnets = card.ip_configurations.iter().filter_map(|part| part.properties.subnet.as_ref()?.id.as_deref());
+    let is_joined = subnet.as_deref().is_none_or(|expected| subnets.any(|subnet| subnet.eq_ignore_ascii_case(expected)));
+    let is_usable = is_joined && (!ip_forwarding || card.enable_ip_forwarding == Some(true));
     is_usable.ok_or_else(|| PROVIDER.refuse(id, "the network interface is in another subnet, or forwards no traffic"))
 }

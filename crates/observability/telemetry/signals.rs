@@ -1,4 +1,5 @@
 use core::{error::Error, time::Duration};
+use std::collections::BTreeSet;
 
 use jiff::{Timestamp, fmt::rfc2822::DateTimeParser};
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
@@ -14,14 +15,12 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 
 use crate::Protocol;
-use crate::metrics::points;
+use crate::metrics::metric_data_points;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub(crate) mod attributes;
 mod logs;
-#[cfg(feature = "storage")]
-pub(crate) mod stack_traces;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -48,30 +47,8 @@ pub enum Batch {
     Traces(#[cfg_attr(feature = "schema", schemars(with = "serde_json::Value"))] ExportTraceServiceRequest),
 }
 
-#[cfg(feature = "storage")]
-pub(crate) trait Grouped {
-    type Record;
-
-    fn retain(&mut self, keep: &mut dyn FnMut(&mut Self::Record) -> bool);
-}
-
 macro_rules! batches {
-    ($($signal:ident($request:ident { $groups:ident: $group:ident { $scopes:ident: $scope:ident { $records:ident: $record:ident } } }))+) => {$(
-        #[cfg(feature = "storage")]
-        impl Grouped for $request {
-            type Record = $record;
-
-            fn retain(&mut self, keep: &mut dyn FnMut(&mut $record) -> bool) {
-                self.$groups.retain_mut(|group| {
-                    group.$scopes.retain_mut(|scope| {
-                        scope.$records.retain_mut(&mut *keep);
-                        !scope.$records.is_empty()
-                    });
-                    !group.$scopes.is_empty()
-                });
-            }
-        }
-
+    ($($signal:ident($request:ident { $groups:ident: $group:ident { $scopes:ident: $scope:ident { $records:ident: $record:ident } } }) by $retain:ident;)+) => {$(
         impl FromIterator<$group> for Batch {
             fn from_iter<I: IntoIterator<Item = $group>>(resources: I) -> Self { Self::$signal($request { $groups: resources.into_iter().collect() }) }
         }
@@ -110,23 +87,52 @@ macro_rules! batches {
             pub fn to_protobuf(&self) -> Vec<u8> { match self { $(Self::$signal(request) => request.encode_to_vec(),)+ } }
 
             pub const fn signal(&self) -> Signal { match self { $(Self::$signal(_) => Signal::$signal,)+ } }
+
+            pub fn with_records(mut self, positions: &BTreeSet<usize>) -> Self {
+                let mut position = 0..;
+                let mut keep = || position.next().is_some_and(|position| positions.contains(&position));
+                match &mut self {
+                    $(Self::$signal(request) => request.$groups.retain_mut(|group| {
+                        group.$scopes.retain_mut(|scope| {
+                            scope.$records.retain_mut(|record| $retain(record, &mut keep));
+                            !scope.$records.is_empty()
+                        });
+                        !group.$scopes.is_empty()
+                    }),)+
+                }
+                self
+            }
         }
     };
 }
 
 batches! {
-    Metrics(ExportMetricsServiceRequest { resource_metrics: ResourceMetrics { scope_metrics: ScopeMetrics { metrics: Metric } } })
-    Logs(ExportLogsServiceRequest { resource_logs: ResourceLogs { scope_logs: ScopeLogs { log_records: LogRecord } } })
-    Traces(ExportTraceServiceRequest { resource_spans: ResourceSpans { scope_spans: ScopeSpans { spans: Span } } })
+    Metrics(ExportMetricsServiceRequest { resource_metrics: ResourceMetrics { scope_metrics: ScopeMetrics { metrics: Metric } } }) by retain_points;
+    Logs(ExportLogsServiceRequest { resource_logs: ResourceLogs { scope_logs: ScopeLogs { log_records: LogRecord } } }) by retain_record;
+    Traces(ExportTraceServiceRequest { resource_spans: ResourceSpans { scope_spans: ScopeSpans { spans: Span } } }) by retain_record;
 }
 
 impl Batch {
-    pub fn record_count(&self) -> usize { self.metrics().flat_map(|(_, metric)| points(metric)).count() + self.log_records().count() + self.spans().count() }
+    pub fn record_count(&self) -> usize {
+        let points = self.metrics().filter_map(|(_, metric)| metric.data.as_ref()).map(|data| metric_data_points!(series = data => series.data_points.len()));
+        points.sum::<usize>() + self.log_records().count() + self.spans().count()
+    }
 
     pub fn is_empty(&self) -> bool { self.record_count() == 0 }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn retain_record<R>(_: &mut R, keep: &mut dyn FnMut() -> bool) -> bool { keep() }
+
+fn retain_points(metric: &mut Metric, keep: &mut dyn FnMut() -> bool) -> bool {
+    metric.data.as_mut().is_some_and(|data| {
+        metric_data_points!(series = data => {
+            series.data_points.retain(|_| keep());
+            !series.data_points.is_empty()
+        })
+    })
+}
 
 pub(crate) fn instrumentation_scope() -> InstrumentationScope {
     InstrumentationScope { name: env!("CARGO_PKG_NAME").to_owned(), version: env!("CARGO_PKG_VERSION").to_owned(), ..InstrumentationScope::default() }
@@ -147,5 +153,3 @@ pub fn retry_delay(retry_after: &str, now: Timestamp) -> Option<Duration> {
 
 pub use self::attributes::{ServiceIdentity, resource_attributes, text};
 pub use self::logs::{OutputStream, Severity, log_record, output_record};
-#[cfg(feature = "storage")]
-pub(crate) use self::logs::{append, with_severity};

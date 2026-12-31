@@ -1,3 +1,4 @@
+use core::fmt::Display;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeSet;
@@ -12,14 +13,14 @@ use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, SeverityNumber};
 use opentelemetry_proto::transform::common::tonic::Attributes;
 use opentelemetry_semantic_conventions::attribute::{CONTAINER_ID, LOG_IOSTREAM, LOG_RECORD_UID, PROCESS_PID};
+use tokio::time::sleep;
 use zirbana::daemon::HostDuty;
 use zirbana_machine::Machine;
 use zirbana_service_manager::supervision::Scope;
 use zirbana_service_manager::{LogEntry, LogItem, LogQuery, LogSource, LogStart, ServiceManager, Severity};
 use zirbana_telemetry::ServiceIdentity;
-use zirbana_telemetry::serve::Forwarding;
 use zirbana_telemetry::signals::{OutputStream, log_record, output_record};
-use zirbana_telemetry::storage::JournalEntry;
+use zirbana_telemetry::storage::{Forwarding, JournalEntry};
 
 use super::Collector;
 use crate::DeploymentError;
@@ -27,79 +28,44 @@ use crate::host::ownership::journal_labels;
 use crate::machines::daemons::{UnitName, manager};
 use crate::observation::{Recorder, Source, container_name, unit, workload};
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-struct Journal<'run, Read> {
-    collector: &'run Collector<'run>,
-    manager: &'run ServiceManager,
-    source: Source,
-    entries: LogSource,
-    fields: BTreeSet<String>,
-    read: Read,
-}
-
-impl<Read: Fn(&LogEntry, Timestamp) -> Option<(ServiceIdentity, LogRecord)>> Journal<'_, Read> {
-    async fn collect(&self) {
-        while let Err(error) = self.follow().await {
-            let (now, error) = (Timestamp::now(), Report::new(error));
-            let lost = JournalEntry { records: vec![self.failure(now, &error)], ..JournalEntry::default() };
-            let Recorder { store, destinations } = self.collector.recorder;
-            if let Err(unrecorded) = store.record_journal(self.source.into(), &[lost], now, destinations, |error| self.failure(now, error)).await {
-                tracing::warn!(error = %Report::new(unrecorded), cause = %error, "Could not retain journal failure");
-            }
-            let Some(()) = self.collector.stop.run_until_cancelled(tokio::time::sleep(Forwarding::INTERVAL)).await else { break };
-        }
-    }
-
-    async fn follow(&self) -> Result<(), DeploymentError> {
-        let Collector { collecting, recorder, stop, .. } = self.collector;
-        let oldest = Timestamp::now().saturating_sub(Duration::from(collecting.keep.logs.age)).unwrap_or(Timestamp::UNIX_EPOCH).max(Timestamp::UNIX_EPOCH);
-        let start = recorder.store.position(self.source.into()).await?.map_or(LogStart::Since(oldest), LogStart::After);
-        let query = LogQuery { source: self.entries.clone(), fields: self.fields.clone(), start, follow: true };
-        let entries = self.manager.logs(&query).await?.take_until(stop.cancelled()).map_ok(|item| self.entry(item, Timestamp::now())).err_into::<DeploymentError>();
-        recorder.store.follow_journal(self.source.into(), entries, recorder.destinations, |at, error| self.failure(at, error)).await?;
-        stop.is_cancelled().ok_or_else(|| io::Error::new(ErrorKind::UnexpectedEof, format!("the {} journal stopped streaming", self.source)).into())
-    }
-
-    fn entry(&self, item: LogItem, received: Timestamp) -> JournalEntry {
-        match item {
-            LogItem::Gap => JournalEntry { position: None, records: vec![self.failure(received, "the journal no longer contains the saved position")] },
-            LogItem::Unreadable { cursor, error } => JournalEntry { position: cursor, records: vec![self.failure(received, Report::new(error))] },
-            LogItem::Entry(entry) => {
-                let records = (self.read)(&entry, entry.sent_at.or(entry.at).unwrap_or(received)).into_iter().collect();
-                JournalEntry { position: entry.cursor, records }
-            }
-        }
-    }
-
-    fn failure(&self, at: Timestamp, error: impl core::fmt::Display) -> (ServiceIdentity, LogRecord) { (self.collector.identity.clone(), self.source.failure(at, error)) }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Collector<'_> {
     pub(super) async fn follow_journals(&self) {
         const CONTAINER: [&str; 5] = ["CONTAINER_ID_FULL", "CONTAINER_NAME", "CONTAINER_PARTIAL_ID", "CONTAINER_PARTIAL_ORDINAL", "CONTAINER_PARTIAL_LAST"];
         let daemons = &self.collecting.sources.daemons;
-        let (manager, monitor) = (&manager(Machine::LOCAL, &daemons.home), UnitName::from(HostDuty::Monitor).id(&self.project, Scope::System));
-        let labels = &journal_labels(&self.project).map(|label| label.replace(|character: char| !character.is_ascii_alphanumeric(), "_").to_ascii_uppercase());
-        let containers = Journal {
-            collector: self,
-            manager,
-            source: Source::Containers,
-            entries: LogSource::Matches(NEVec::new(("CONTAINER_TAG".to_owned(), format!("{}.{}", self.project.namespace, self.project)))),
-            fields: CONTAINER.into_iter().map(str::to_owned).chain(labels.iter().cloned()).collect(),
-            read: |entry: &LogEntry, at| Some(self.container_record(labels, entry, at)),
+        let (manager, monitor) = (manager(Machine::LOCAL, &daemons.home), UnitName::from(HostDuty::Monitor).id(&self.project, Scope::System));
+        let labels = journal_labels(&self.project).map(|label| label.replace(|character: char| !character.is_ascii_alphanumeric(), "_").to_ascii_uppercase());
+        let containers = LogSource::Matches(NEVec::new(("CONTAINER_TAG".to_owned(), format!("{}.{}", self.project.namespace, self.project))));
+        let services = LogSource::Services { ids: NEVec::from((monitor, daemons.services.iter().cloned().collect())), login: daemons.login.clone() };
+        let fields = CONTAINER.into_iter().map(str::to_owned).chain(labels.iter().cloned()).collect();
+        let contained = self.follow(&manager, Source::Containers, containers, fields, |entry, at| Some(self.container_record(&labels, entry, at)));
+        let served = self.follow(&manager, Source::Services, services, BTreeSet::new(), |entry, at| self.service_record(entry, at));
+        Box::pin(join(contained, served)).await;
+    }
+
+    async fn follow(&self, manager: &ServiceManager, source: Source, entries: LogSource, fields: BTreeSet<String>, read: impl Fn(&LogEntry, Timestamp) -> Option<(ServiceIdentity, LogRecord)>) {
+        let Self { collecting, recorder: Recorder { store, destinations }, stop, .. } = self;
+        let lost = |position: Option<String>, error: &dyn Display| JournalEntry { position, record: Some((self.identity.clone(), source.failure(Timestamp::now(), error))) };
+        let entry = |item: LogItem| match item {
+            LogItem::Gap => lost(None, &"the journal no longer contains the saved position"),
+            LogItem::Unreadable { cursor, error } => lost(cursor, &Report::new(error)),
+            LogItem::Entry(entry) => JournalEntry { record: read(&entry, entry.sent_at.or(entry.at).unwrap_or_else(Timestamp::now)), position: entry.cursor },
         };
-        let services = Journal {
-            collector: self,
-            manager,
-            source: Source::Services,
-            entries: LogSource::Services { ids: NEVec::from((monitor, daemons.services.iter().cloned().collect())), login: daemons.login.clone() },
-            fields: BTreeSet::new(),
-            read: |entry: &LogEntry, at| self.service_record(entry, at),
+        let following = async || {
+            let oldest = Timestamp::now().saturating_sub(Duration::from(collecting.keep.logs.age)).unwrap_or(Timestamp::UNIX_EPOCH).max(Timestamp::UNIX_EPOCH);
+            let start = store.position(source.into()).await?.map_or(LogStart::Since(oldest), LogStart::After);
+            let query = LogQuery { source: entries.clone(), fields: fields.clone(), start, follow: true };
+            let items = manager.logs(&query).await?.take_until(stop.cancelled()).map_ok(&entry).err_into::<DeploymentError>();
+            store.follow_journal(source.into(), items, destinations).await?;
+            stop.is_cancelled().ok_or_else(|| DeploymentError::from(io::Error::new(ErrorKind::UnexpectedEof, format!("the {source} journal stopped streaming"))))
         };
-        Box::pin(join(containers.collect(), services.collect())).await;
+        while let Err(error) = following().await {
+            if let Err(unrecorded) = store.record_journal(source.into(), &[lost(None, &error)], Timestamp::now(), destinations).await {
+                tracing::warn!(error = %Report::new(unrecorded), cause = %error, "Could not retain journal failure");
+            }
+            let Some(()) = stop.run_until_cancelled(sleep(Forwarding::INTERVAL)).await else { break };
+        }
     }
 
     // --- [RECORDS]

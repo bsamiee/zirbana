@@ -5,7 +5,7 @@ use bytesize::ByteSize;
 use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use zirbana_costs::prices::Estimate;
+use zirbana_costs::{Partial, prices::Price};
 
 use crate::servers::{Engine, major_version};
 
@@ -37,8 +37,7 @@ pub struct Offer {
     pub vcpus: Option<u32> = None,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extensions: Option<BTreeSet<String>> = None,
-    #[serde(flatten)]
-    pub estimate: Estimate,
+    pub estimate: Partial<Price>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String> = Vec::new(),
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -59,18 +58,18 @@ pub enum Restriction {
 }
 
 impl Offer {
-    pub fn default_major(&self) -> Option<NonZero<u16>> { self.default_major.or_else(|| self.versions.iter().flatten().filter_map(|version| major_version(version)).max()) }
-
     pub(crate) fn reviewed(self, Terms { size, major, oldest_major, .. }: &Terms<'_>) -> Self {
-        let unavailable = self.versions.as_ref().and_then(|versions| match major {
-            _ if versions.is_empty() => Some(Restriction::Unversioned),
-            Some(major) if !versions.iter().any(|version| major_version(version) == Some(*major)) => Some(Restriction::Unlisted { major: *major }),
+        let majors = self.versions.as_ref().map(|versions| versions.iter().filter_map(|version| major_version(version)).collect::<BTreeSet<_>>());
+        let default_major = self.default_major.or_else(|| majors.as_ref()?.last().copied());
+        let unavailable = majors.as_ref().and_then(|majors| match major {
+            _ if majors.is_empty() => Some(Restriction::Unversioned),
+            Some(major) if !majors.contains(major) => Some(Restriction::Unlisted { major: *major }),
             Some(_) | None => None,
         });
-        let ordered = major.or_else(|| self.default_major()).zip(*oldest_major);
+        let ordered = major.or(default_major).zip(*oldest_major);
         let outdated = ordered.filter(|(major, oldest)| major < oldest).map(|(major, oldest)| Restriction::Outdated { major, oldest });
         let unreported = self.high_availability.is_none().then(|| format!("High availability support differs or is unreported for {size}"));
-        Self { notes: self.notes.into_iter().chain(unreported).collect(), restrictions: self.restrictions.into_iter().chain(unavailable).chain(outdated).collect(), ..self }
+        Self { default_major, notes: self.notes.into_iter().chain(unreported).collect(), restrictions: self.restrictions.into_iter().chain(unavailable).chain(outdated).collect(), ..self }
     }
 }
 

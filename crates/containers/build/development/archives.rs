@@ -4,7 +4,6 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use futures::future::join_all;
 use gix::traverse::tree::recorder::Entry;
@@ -39,8 +38,7 @@ impl Archives {
 
     pub(super) async fn find(&self, digest: &Digest) -> io::Result<Option<Lock>> { existing(LockFile::existing(self.revision(digest).archive).lock_async(Access::Shared).await) }
 
-    pub(super) async fn find_or_write<Writing>(&self, digest: &Digest, write: impl Fn(File) -> Writing) -> Result<Lock, BuildError>
-    where Writing: Future<Output = Result<(), BuildError>> {
+    pub(super) async fn find_or_write(&self, digest: &Digest, write: impl AsyncFn(File) -> Result<(), BuildError>) -> Result<Lock, BuildError> {
         loop {
             if let Some(archive) = self.find(digest).await? {
                 break Ok(archive);
@@ -97,7 +95,7 @@ pub(super) fn reader(archive: &Lock) -> io::Result<impl Read> {
     Ok(BufReader::new(file))
 }
 
-pub(super) async fn pack(files: &Snapshot, places: BTreeMap<String, String>, installation: Option<Arc<Lock>>, archive: File) -> Result<(), SourceError> {
+pub(super) async fn pack(files: &Snapshot, places: BTreeMap<String, String>, installation: Option<Lock>, archive: File) -> Result<(), SourceError> {
     let packing = files.open(move |repository, tree| {
         let entries = entries(&repository, tree)?;
         let placed = entries.iter().flat_map(|entry| placements(entry, &places).map(move |path| (path, entry))).collect::<BTreeMap<_, _>>();

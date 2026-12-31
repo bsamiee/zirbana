@@ -1,10 +1,12 @@
+use core::assert_matches;
 use std::{collections::BTreeSet, sync::Arc};
 
 use itertools::Itertools;
 use serde_json::{Value, json};
 use zirbana_accounts::Operation;
 use zirbana_accounts_tests::{Answers, Bytes, Internet, Outcome, Request, accounts, census, online};
-use zirbana_dns::records::{RecordKey, RecordSet, Ttl};
+use zirbana_dns::capabilities::Capacity;
+use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_dns::zones::{ApexTtls, Content, Zone};
 use zirbana_dns::{DnsError, RecordChange, ZoneClient};
 
@@ -63,69 +65,43 @@ fn answer(request: &Request<Bytes>) -> Option<Value> {
     Some(json!(format!("<{operation}Response>{answered}</{operation}Response>")))
 }
 
+fn printer() -> Result<RecordSet, DnsError> { RecordSet::parse(r"my\032printer._ipp._tcp.example.com", "TXT", Ttl::Seconds(300), ["\"grün\""]) }
+
 async fn opened(internet: &Internet) -> Result<ZoneClient, DnsError> { ZoneClient::open(Arc::new(accounts::aws(internet, "us-east-1").await), "example.com", Some("HELD")).await }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[test]
-fn a_zone_made_by_hand_has_no_owner_and_one_deleted_meanwhile_ends_no_listing() -> Outcome {
+fn a_zone_made_by_hand_is_read_with_its_limits_and_with_what_only_route53_can_answer() -> Outcome {
     online(Answers(answer), async |internet| {
         let zones = census::<Zone>(&accounts::aws(internet, "us-east-1").await).await?;
         let listed = zones.into_iter().map(|zone| (zone.identity.id, zone.owner, zone.observed.name_servers)).collect_vec();
-        assert_eq!(listed, [("HELD".to_owned(), None, BTreeSet::from(SERVERS.map(str::to_owned)))]);
-        Ok(())
-    })
-}
+        assert_eq!(listed, [("HELD".to_owned(), None, BTreeSet::from(SERVERS.map(str::to_owned)))], "one that was deleted meanwhile ends no listing");
 
-#[test]
-fn a_zone_states_its_quota_its_protections_and_whether_it_is_signed() -> Outcome {
-    online(Answers(answer), async |internet| {
-        let zone = opened(internet).await?;
-        let capacity = zone.capacity().await?;
-        assert_eq!((capacity.limit, capacity.used, capacity.is_signed), (Some(10_000), Some(5), true));
-        assert_eq!(capacity.protected, BTreeSet::from(["pay.example.com. A".parse::<RecordKey>()?]));
-        let desired = RecordSet::parse("pay.example.com", "A", Ttl::Seconds(300), ["192.0.2.1"])?;
+        let (zone, desired) = (opened(internet).await?, RecordSet::parse("pay.example.com", "A", Ttl::Seconds(300), ["192.0.2.1"])?);
+        let Capacity { limit, used, protected, is_signed, .. } = zone.capacity().await?;
+        assert_eq!((limit, used, protected, is_signed), (Some(10_000), Some(5), [desired.key().clone()].into(), true));
         let refused = zone.refusals(&[RecordChange { key: desired.key().clone(), previous: Vec::new(), desired: Some(desired) }]).await?;
-        assert!(matches!(refused.as_slice(), [DnsError::Unsupported { .. }]), "Route 53 changes no protected set: {refused:?}");
+        assert_matches!(refused.as_slice(), [DnsError::Unsupported { .. }], "Route 53 changes no protected set");
+
+        assert_eq!(zone.apex_ttls().await?, ApexTtls { name_servers: 172_800, start_of_authority: Some(900) });
+        let (alias, routed) = (Content::Alias { target: "d111.cloudfront.net.".to_owned() }, Content::Routed { policies: vec!["Weight".to_owned()] });
+        let rows = zone.contents().await?.into_iter().map(|row| (row.observed.key, row.observed.content)).collect_vec();
+        assert_eq!(rows, [(printer()?.key().clone(), Content::Set(printer()?)), ("shop.example.com. A".parse()?, alias), ("www.example.com. A".parse()?, routed)]);
         Ok(())
     })
 }
 
 #[test]
-fn an_octal_escape_is_read_and_written_as_its_octet() -> Outcome {
+fn a_change_repeats_an_octal_escape_and_puts_the_name_servers_of_the_apex_in_place() -> Outcome {
     online(Answers(answer), async |internet| {
-        let zone = opened(internet).await?;
-        let held = RecordSet::parse(r"my\032printer._ipp._tcp.example.com", "TXT", Ttl::Seconds(300), ["\"grün\""])?;
-        let rows = zone.records(Some(&BTreeSet::from([held.key().clone()]))).await?;
-        assert_eq!(rows.iter().map(|row| row.observed.set()).collect::<Result<Vec<_>, _>>()?, [&held]);
-        let change = RecordChange { key: held.key().clone(), previous: rows, desired: Some(held.with_ttl(Ttl::Seconds(600))?) };
-        assert_eq!(zone.send(&[change], None).await?, Operation::new("/change/C1"), "Route 53 accepted the rewritten record set");
-        Ok(())
-    })
-}
-
-#[test]
-fn an_alias_and_a_routing_policy_say_what_they_are() -> Outcome {
-    online(Answers(answer), async |internet| {
-        let rows = opened(internet).await?.contents().await?.into_iter().map(|row| (row.observed.key.to_string(), row.observed.content));
-        let bound = rows.filter(|(_, content)| content.set().is_none()).collect_vec();
-        let alias = Content::Alias { target: "d111.cloudfront.net.".to_owned() };
-        assert_eq!(bound, [("shop.example.com. A".to_owned(), alias), ("www.example.com. A".to_owned(), Content::Routed { policies: vec!["Weight".to_owned()] })]);
-        Ok(())
-    })
-}
-
-#[test]
-fn the_name_servers_of_the_apex_change_in_place() -> Outcome {
-    online(Answers(answer), async |internet| {
-        let zone = opened(internet).await?;
-        let current = zone.apex_ttls().await?;
-        assert_eq!(current, ApexTtls { name_servers: 172_800, start_of_authority: Some(900) });
-        let accepted = Operation::new("/change/C1");
-        assert_eq!(zone.set_apex_ttls(ApexTtls { name_servers: 300, ..current }).await?, accepted, "Route 53 deletes no records of the apex");
-        let previous = zone.records(Some(&BTreeSet::from(["example.com. NS".parse()?]))).await?;
-        let desired = RecordSet::parse("example.com", "NS", Ttl::Seconds(300), ["ns-1.awsdns-01.com."])?;
-        assert_eq!(zone.send(&[RecordChange { key: desired.key().clone(), previous, desired: Some(desired) }], None).await?, accepted);
+        let (zone, accepted) = (opened(internet).await?, Operation::new("/change/C1"));
+        let servers = RecordSet::parse("example.com", "NS", Ttl::Seconds(300), ["ns-1.awsdns-01.com."])?;
+        for desired in [printer()?.with_ttl(Ttl::Seconds(600))?, servers] {
+            let previous = zone.records(Some(&BTreeSet::from([desired.key().clone()]))).await?;
+            assert_eq!(zone.send(&[RecordChange { key: desired.key().clone(), previous, desired: Some(desired) }], None).await?, accepted);
+        }
+        assert_eq!(zone.set_apex_ttls(ApexTtls { name_servers: 300, start_of_authority: Some(900) }).await?, accepted, "Route 53 deletes no records of the apex");
         Ok(())
     })
 }

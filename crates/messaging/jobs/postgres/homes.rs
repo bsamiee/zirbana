@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 use super::moves::{Obstacle, Step, holder};
-use super::schema::{Contents, Installation, Installed, OpenMove, QueueDefinition, QueueLocation, StoredQueue};
+use super::schema::{Contents, Installation, Installed, QueueDefinition, QueueLocation, Stage, StoredQueue};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -77,30 +77,24 @@ impl<'reading, Key: Ord + Display> Databases<'reading, Key> {
     fn home(&self, queue: &str) -> Option<&'reading Key> { self.homes().find(|(stored, _)| stored.name == queue).map(|(_, home)| home) }
 
     pub fn transfers(&self) -> impl Iterator<Item = (&'reading QueueDefinition, &'reading Key, Transfer<'reading, Key>)> {
-        self.homes().map(|(queue, home)| {
-            let is_other_kind = |from: &Key| self.queues(from).any(|stored| stored.definition.name == queue.name && stored.has_contents() && stored.definition.is_stream() != queue.is_stream());
-            let transfer = match self.transfer(&queue.name, home) {
-                Transfer::Move { from, to, senders, holder, .. } if to == home && is_other_kind(from) => Transfer::Move { from, to, senders, holder, obstacle: Some(Obstacle::OtherKind) },
-                transfer => transfer,
-            };
-            (queue, home, transfer)
-        })
+        self.homes().map(|(queue, home)| (queue, home, self.transfer(&queue.name, queue.is_stream(), home)))
     }
 
-    pub fn transfer(&self, queue: &str, home: &'reading Key) -> Transfer<'reading, Key> {
-        match (self.open_move(queue), self.unread(queue, home)) {
+    pub fn transfer(&self, queue: &str, is_stream: bool, home: &'reading Key) -> Transfer<'reading, Key> {
+        match (self.open_move(queue, is_stream), self.unread(queue, home)) {
             (_, unread) if unread.contains(&home) => Transfer::Withheld { unread },
-            (Some(Ok([from, to])), _) => self.moving(queue, [from, to], home),
+            (Some(Ok([from, to])), _) => self.moving(queue, is_stream, [from, to], home),
             (Some(Err(database)), unread) if unread.is_empty() => Transfer::Orphaned { database },
             (Some(Err(_)), unread) => Transfer::Withheld { unread },
-            (None, unread) => self.placed(queue, home, unread),
+            (None, unread) => self.placed(queue, is_stream, home, unread),
         }
     }
 
     fn unread(&self, queue: &str, home: &Key) -> Vec<&'reading Key> {
-        let is_unlocated = self.rows(queue).any(|(_, _, stored)| match stored.moving {
-            Some(OpenMove::Departing { target: peer, .. } | OpenMove::Arriving { source: peer, .. }) => !self.origins.contains_key(&peer),
-            None => stored.definition.receiver().is_some_and(|receiver| !self.origins.contains_key(&receiver) && self.store_of(queue, receiver).is_none()),
+        let is_unlocated = self.rows(queue).any(|(_, _, stored)| match stored.stage {
+            Stage::Serving => false,
+            Stage::Sending(receiver) => receiver.is_some_and(|receiver| !self.origins.contains_key(&receiver) && self.store_of(queue, receiver).is_none()),
+            Stage::Reserved(peer) | Stage::Frozen(peer) | Stage::Closing(peer) | Stage::Arrived(peer) => !self.origins.contains_key(&peer),
         });
         let unread = self.readings.iter().filter(|(key, reading)| reading.installed.is_err_and(|stores| is_unlocated || **key == home || stores.contains(queue)));
         unread.map(|(&key, _)| key).collect()
@@ -108,52 +102,45 @@ impl<'reading, Key: Ord + Display> Databases<'reading, Key> {
 
     // --- [MOVES]
 
-    fn open_move(&self, queue: &str) -> Option<Result<[&'reading Key; 2], &'reading Key>> {
+    fn open_move(&self, queue: &str, is_stream: bool) -> Option<Result<[&'reading Key; 2], &'reading Key>> {
         let located = |origin: Uuid| self.origins.get(&origin).copied();
         let successor = |origin: Uuid, id: Uuid| self.stores(queue).find(|(_, _, stored)| stored.former.get(&origin) == Some(&id)).map(|(key, ..)| key);
         let moves = self.rows(queue).filter_map(|(key, installation, stored)| {
-            let (from, to) = match stored.moving? {
-                OpenMove::Arriving { source, .. } => (located(source), Some(key)),
-                OpenMove::Departing { id, target } => (Some(key), successor(installation.origin, id).or_else(|| located(target))),
+            let (from, to) = match stored.stage {
+                Stage::Sending(_) | Stage::Serving => return None,
+                Stage::Reserved(source) | Stage::Arrived(source) => (located(source), Some(key)),
+                Stage::Closing(target) | Stage::Frozen(target) => (Some(key), successor(installation.origin, stored.route).or_else(|| located(target))),
             };
             Some(from.zip(to).map(<[_; 2]>::from).ok_or(key))
         });
-        let is_ready = |ends: [&Key; 2]| self.obstacle(queue, ends).is_none();
+        let is_ready = |[from, to]: [&Key; 2]| Step::next(queue, is_stream, self.end(from), self.end(to)).is_ok();
         moves.min_by_key(|ends| (ends.is_err(), !ends.is_ok_and(is_ready)))
     }
 
-    fn obstacle(&self, queue: &str, ends: [&Key; 2]) -> Option<Obstacle> {
-        let empty = Installation::default();
-        let [source, target] = ends.map(|end| self.installation(end).unwrap_or(&empty));
-        Step::next(queue, source, target).err()
-    }
+    fn end(&self, key: &Key) -> &'reading Installation { self.installation(key).unwrap_or(const { &Installation { origin: Uuid::nil(), queues: BTreeMap::new(), .. } }) }
 
-    fn moving(&self, queue: &str, [from, to]: [&'reading Key; 2], home: &Key) -> Transfer<'reading, Key> {
-        let is_former = |receiver: Uuid| {
-            let mut ends = self.rows(queue).filter(|(key, ..)| *key == from || *key == to);
-            self.origins.get(&receiver) == Some(&from) || ends.any(|(_, _, stored)| stored.former.contains_key(&receiver))
-        };
-        let senders = self.rows(queue).filter(|(key, _, stored)| *key != from && *key != to && stored.definition.receiver().is_some_and(is_former));
-        let empty = Installation::default();
-        let holder = holder(queue, [from, to].map(|end| (end, self.installation(end).unwrap_or(&empty)))).unwrap_or(to);
-        let obstacle = Some(to).filter(|to| *to == home).and_then(|to| self.obstacle(queue, [from, to]));
+    fn moving(&self, queue: &str, is_stream: bool, [from, to]: [&'reading Key; 2], home: &Key) -> Transfer<'reading, Key> {
+        let [source, target] = [from, to].map(|end| self.end(end));
+        let is_former =
+            |receiver: Uuid| self.origins.get(&receiver) == Some(&from) || [source, target].iter().any(|end| end.queues.get(queue).is_some_and(|stored| stored.former.contains_key(&receiver)));
+        let senders = self.rows(queue).filter(|(key, _, stored)| *key != from && *key != to && stored.receiver().is_some_and(is_former));
+        let holder = holder(queue, [(from, source), (to, target)]).unwrap_or(to);
+        let obstacle = (to == home).then(|| Step::next(queue, is_stream, source, target).err()).flatten();
         Transfer::Move { from, to, senders: senders.map(|(key, ..)| key).collect(), holder, obstacle }
     }
 
     // --- [STORES]
 
-    fn stores(&self, queue: &str) -> impl Iterator<Item = (&'reading Key, &'reading Installation, &'reading StoredQueue)> {
-        self.rows(queue).filter(|(_, _, stored)| stored.is_stored() && stored.moving.is_none())
-    }
+    fn stores(&self, queue: &str) -> impl Iterator<Item = (&'reading Key, &'reading Installation, &'reading StoredQueue)> { self.rows(queue).filter(|(_, _, stored)| stored.stage == Stage::Serving) }
 
     fn store_of(&self, queue: &str, receiver: Uuid) -> Option<&'reading Key> {
         let own = self.stores(queue).find(|(_, installation, _)| installation.origin == receiver);
         own.or_else(|| self.stores(queue).find(|(_, _, stored)| stored.former.contains_key(&receiver))).map(|(key, ..)| key)
     }
 
-    fn placed(&self, queue: &str, home: &'reading Key, unread: Vec<&'reading Key>) -> Transfer<'reading, Key> {
+    fn placed(&self, queue: &str, is_stream: bool, home: &'reading Key, unread: Vec<&'reading Key>) -> Transfer<'reading, Key> {
         let reached = |receiver: Uuid| self.store_of(queue, receiver).or_else(|| self.origins.get(&receiver).copied().filter(|&database| database == home));
-        let sent = self.rows(queue).filter(|(_, _, stored)| stored.holds(Contents::Records)).filter_map(|(sender, _, stored)| Some((sender, reached(stored.definition.receiver()?))));
+        let sent = self.rows(queue).filter(|(_, _, stored)| stored.holds(Contents::Records)).filter_map(|(sender, _, stored)| Some((sender, reached(stored.receiver()?))));
         let sent = sent.filter(|&(_, store)| store != Some(home)).collect::<Vec<_>>();
         let is_in_use = |key: &Key, stored: &StoredQueue| stored.holds(Contents::Records) || sent.iter().any(|&(_, store)| store == Some(key));
         let used = self.stores(queue).filter(|(key, _, stored)| is_in_use(key, stored)).map(|(key, ..)| key).collect::<Vec<_>>();
@@ -163,7 +150,7 @@ impl<'reading, Key: Ord + Display> Databases<'reading, Key> {
             _ if !unread.is_empty() => Transfer::Withheld { unread },
             ([_, _, ..], _) => Transfer::Divided { stores: used },
             (_, [_, ..]) => Transfer::Lost { senders: lost },
-            (&[from], []) if from != home => self.moving(queue, [from, home], home),
+            (&[from], []) if from != home => self.moving(queue, is_stream, [from, home], home),
             ([] | [_], []) if self.stores(queue).any(|(key, ..)| key == home) => Transfer::Settled,
             ([] | [_], []) => Transfer::New,
         }
@@ -174,7 +161,7 @@ impl<'reading, Key: Ord + Display> Databases<'reading, Key> {
     pub fn definitions(&self, key: &Key) -> Vec<QueueDefinition> {
         let moving = self.transfers().filter(|(.., transfer)| !matches!(transfer, Transfer::New | Transfer::Settled)).map(|(queue, ..)| queue.name.as_str()).collect::<BTreeSet<_>>();
         let declared = self.declared.get(key).into_iter().flatten().filter(|queue| !moving.contains(queue.name.as_str())).map(|queue| self.addressed(queue));
-        let staying = self.queues(key).filter(|queue| !queue.is_retired && queue.moving.is_none() && moving.contains(queue.definition.name.as_str()));
+        let staying = self.queues(key).filter(|queue| !queue.is_retired && !queue.is_moving() && moving.contains(queue.definition.name.as_str()));
         declared.chain(staying.map(|queue| queue.definition.clone())).collect()
     }
 
@@ -220,7 +207,7 @@ impl<'reading, Key: Ord + Display> Databases<'reading, Key> {
     pub fn awaited(&self) -> BTreeSet<&'reading Key> {
         let left = self.transfers().filter_map(|(.., transfer)| if let Transfer::Move { from, .. } = transfer { Some(from) } else { None });
         let sent = self.installations().flat_map(|(_, installation)| installation.queues.values()).filter(|queue| queue.holds(Contents::Undelivered));
-        let is_open = |key: &Key| self.queues(key).any(|queue| queue.moving.is_some() || queue.holds(Contents::Undelivered) && !self.destinations(key).is_empty());
+        let is_open = |key: &Key| self.queues(key).any(|queue| queue.is_moving() || queue.holds(Contents::Undelivered) && !self.destinations(key).is_empty());
         let needed = left.chain(sent.filter_map(|queue| self.destination(&queue.definition))).chain(self.readings.keys().copied().filter(|key| is_open(key))).collect::<BTreeSet<_>>();
         let (is_unread, leaving) = (self.is_partly_unread(), self.readings.iter().filter(|(_, reading)| reading.is_leaving));
         leaving.filter(|(key, reading)| is_unread && reading.installation().is_some() || needed.contains(*key)).map(|(&key, _)| key).collect()
@@ -228,8 +215,8 @@ impl<'reading, Key: Ord + Display> Databases<'reading, Key> {
 
     pub fn drained(&self) -> BTreeSet<&'reading Key> {
         let queues = || self.installations().flat_map(|(_, installation)| installation.queues.values());
-        let receivers = queues().filter(|queue| !queue.is_retired).filter_map(|queue| queue.definition.receiver()).collect::<BTreeSet<_>>();
-        let has_left = |queue: &StoredQueue| queue.is_drained() && queue.definition.receiver().is_some();
+        let receivers = queues().filter(|queue| !queue.is_retired).filter_map(StoredQueue::receiver).collect::<BTreeSet<_>>();
+        let has_left = |queue: &StoredQueue| queue.is_drained() && queue.receiver().is_some();
         let is_left = |installation: &Installation| !installation.queues.is_empty() && installation.queues.values().all(has_left) && !receivers.contains(&installation.origin);
         let is_read = self.readings.values().all(|reading| reading.installed.is_ok());
         self.installations().filter(|(_, installation)| is_read && is_left(installation)).map(|(key, _)| key).collect()

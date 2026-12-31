@@ -4,10 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
 use nonempty_collections::{IntoNonEmptyIterator, NonEmptyIterator};
-use rand::{rand_core::UnwrapErr, rngs::SysRng};
-use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use serde_with::serde_as;
 use url::{Host, Url};
 use uuid::Uuid;
 use zirbana::errors::grouped;
@@ -16,18 +13,16 @@ use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::reference::{Address, ComputeTarget, EnvironmentAddress, Kind, RecordedName, Segment};
 use zirbana_accounts::Identity;
-use zirbana_placement::catalog::Generated;
 use zirbana_placement::services::{Share, ShareKind};
 use zirbana_postgres::connection::NamedPool;
-use zirbana_provisioning::outputs::Exposed;
 use zirbana_reachability::networks;
 use zirbana_reachability::paths::{Listener, Port, Server, Transport, Trust};
 use zirbana_state::exchange::{self, Exchange, Grant, Lease, Ledger};
 use zirbana_state::records::Fingerprint;
 
-use super::record::{BucketKey, draw};
+use super::Snapshot;
+use super::logins::{AccessKey, PasswordLogin};
 use super::work::Infrastructure;
-use super::{Snapshot, is_stored_alike};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -59,40 +54,45 @@ impl ServedObject {
             ShareKind::Bucket(_) => Content::Bucket(share.object().to_owned()),
             ShareKind::Identity(_) => return None,
         };
-        Some(state.served(instance, &share.native_name, content))
+        let hosted = state.object(&state.services.address(instance).child(Segment::Runtime)).map(|server| server.identity.clone());
+        Some(Self { instance: instance.clone().into(), share: share.native_name.clone(), content, has_certificate: state.services.has_certificate(instance), hosted })
     }
 }
 
 // --- [SUPPLIES]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", rename_all_fields = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum Supply {
-    Service { kind: ServiceKind, name: String, writer: Server<String, EnvironmentAddress>, standbys: Vec<Server<String, EnvironmentAddress>>, is_hosted: bool },
+    Service(LentService),
     PublicUrl(Url),
     Host(Host<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct LentService {
+    pub kind: ServiceKind,
+    pub name: String,
+    pub writer: Server<String, EnvironmentAddress>,
+    pub standbys: Vec<Server<String, EnvironmentAddress>>,
+    pub is_hosted: bool,
 }
 
 impl Supply {
     fn fingerprint(&self) -> Result<Fingerprint, serde_json::Error> {
         match self {
-            Self::Service { name, writer, .. } => Fingerprint::of(&(name, &writer.host, writer.listeners.iter().map(Listener::endpoints).collect::<Vec<_>>())),
+            Self::Service(LentService { name, writer, .. }) => Fingerprint::of(&(name, &writer.host, writer.listeners.iter().map(Listener::endpoints).collect::<Vec<_>>())),
             Self::PublicUrl(_) | Self::Host(_) => Fingerprint::of(self),
         }
     }
+}
 
-    // --- [TRANSITIONS]
-
+impl LentService {
     fn written_by(self, writing: Option<&str>) -> Option<Self> {
-        let is_writing = |server: &Server<String, EnvironmentAddress>| server.host.as_deref() == writing;
-        match self {
-            Self::Service { kind, name, writer, standbys, is_hosted } => {
-                let (next, standbys): (Vec<_>, Vec<_>) = iter::once(writer).chain(standbys).partition(is_writing);
-                let [writer] = <[_; 1]>::try_from(next).ok()?;
-                Some(Self::Service { kind, name, writer, standbys, is_hosted })
-            }
-            Self::PublicUrl(_) | Self::Host(_) => Some(self),
-        }
+        let (next, standbys): (Vec<_>, Vec<_>) = iter::once(self.writer).chain(self.standbys).partition(|server| server.host.as_deref() == writing);
+        let [writer] = <[_; 1]>::try_from(next).ok()?;
+        Some(Self { writer, standbys, ..self })
     }
 
     fn trusting(self, authority: &Trust) -> Self {
@@ -102,11 +102,7 @@ impl Supply {
         };
         let listener = |listener: Listener<EnvironmentAddress>| Listener { ports: listener.ports.into_nonempty_iter().map(|(name, port)| (name, trusted(port))).collect(), ..listener };
         let server = |Server { host, listeners }: Server<String, EnvironmentAddress>| Server { host, listeners: listeners.into_iter().map(listener).collect() };
-        match self {
-            Self::Service { kind, name, writer, standbys, is_hosted: false } =>
-                Self::Service { kind, name, writer: server(writer), standbys: standbys.into_iter().map(server).collect(), is_hosted: false },
-            Self::Service { .. } | Self::PublicUrl(_) | Self::Host(_) => self,
-        }
+        Self { writer: server(self.writer), standbys: self.standbys.into_iter().map(server).collect(), ..self }
     }
 }
 
@@ -129,17 +125,17 @@ impl Sum for Demand {
 }
 
 impl From<Demand> for zirbana_postgres::Demand {
-    fn from(Demand { copies, reserved_connections }: Demand) -> Self { Self { replicas: copies, surge: copies, reserved_connections, poolers: 1, direct_readers: true } }
+    fn from(Demand { copies, reserved_connections }: Demand) -> Self { Self { replicas: copies, surge: copies, reserved_connections, poolers: 1 } }
 }
 
 // --- [CREDENTIALS]
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) enum Credential {
-    Database { login: Login, reader: Option<Login>, pool: Option<NamedPool> },
-    KeyValue(Login),
-    Bucket { user: String, key: BucketKey },
+    Database { login: PasswordLogin, reader: Option<PasswordLogin>, pool: Option<NamedPool> },
+    KeyValue(PasswordLogin),
+    Bucket { user: String, key: AccessKey },
 }
 
 impl Credential {
@@ -161,27 +157,6 @@ impl Credential {
             Self::KeyValue(_) | Self::Bucket { .. } => self,
         }
     }
-}
-
-impl PartialEq for Credential {
-    fn eq(&self, other: &Self) -> bool { is_stored_alike(self, other) }
-}
-
-#[serde_as]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Login {
-    pub user: String,
-    #[serde_as(serialize_as = "Exposed")]
-    pub password: SecretString,
-}
-
-impl Login {
-    fn draw(user: String) -> Self { Self { user, password: draw(Generated::Password, &mut UnwrapErr(SysRng)) } }
-}
-
-impl<'login> From<&'login Login> for zirbana_postgres::roles::Login<'login> {
-    fn from(login: &'login Login) -> Self { Self { user: &login.user, password: &login.password } }
 }
 
 // --- [KEPT_PROGRAMS]
@@ -211,10 +186,10 @@ impl Exchange for Backends {
     fn draw(server: &Option<ServedObject>, terms: &Terms, generation: Uuid) -> Option<Credential> {
         let user = format!("login_{}", generation.simple());
         server.as_ref().map(|ServedObject { content, .. }| match (content, terms.access) {
-            (Content::Database(_), Access::Read) => Credential::Database { login: Login::draw(user), reader: None, pool: None },
-            (Content::Database(_), Access::Write) => Credential::Database { reader: Some(Login::draw(format!("{user}_read"))), login: Login::draw(user), pool: None },
-            (Content::KeyValue, Access::Read | Access::Write) => Credential::KeyValue(Login::draw(user)),
-            (Content::Bucket(_), Access::Read | Access::Write) => Credential::Bucket { user, key: BucketKey::generate(&mut UnwrapErr(SysRng)) },
+            (Content::Database(_), Access::Read) => Credential::Database { login: PasswordLogin::generate(user), reader: None, pool: None },
+            (Content::Database(_), Access::Write) => Credential::Database { reader: Some(PasswordLogin::generate(format!("{user}_read"))), login: PasswordLogin::generate(user), pool: None },
+            (Content::KeyValue, Access::Read | Access::Write) => Credential::KeyValue(PasswordLogin::generate(user)),
+            (Content::Bucket(_), Access::Read | Access::Write) => Credential::Bucket { user, key: AccessKey::generate() },
         })
     }
 
@@ -231,16 +206,9 @@ pub(crate) fn leases(grants: &BTreeMap<Address, Grant<Backends>>) -> impl Iterat
     grants.iter().flat_map(|(object, grant)| grant.leases().map(move |(consumer, _, lease)| (object, consumer, lease)))
 }
 
-fn program(address: &Address) -> Option<Address> { matches!(address.root(), Segment::App(_) | Segment::Container(_) | Segment::Daemon(_)).then(|| address.root().clone().into()) }
+fn program(address: &Address) -> Option<Address> { matches!(address.root(), Segment::App(_) | Segment::Container(_) | Segment::Daemon(_)).then(|| address.owner()) }
 
 impl Snapshot {
-    // --- [SERVERS]
-
-    pub(crate) fn served(&self, instance: &Name, share: &str, content: Content) -> ServedObject {
-        let hosted = self.object(&self.services.address(instance).child(Segment::Runtime)).map(|server| server.identity.clone());
-        ServedObject { instance: instance.clone().into(), share: share.to_owned(), content, has_certificate: self.services.has_certificate(instance), hosted }
-    }
-
     // --- [LEASES]
 
     pub(crate) fn ledger(&self) -> Ledger<Backends> { Ledger { grants: self.grants.clone() } }
@@ -280,26 +248,22 @@ impl Snapshot {
     }
 
     pub(crate) fn resupplied(&self, object: &Address, published: &Supply) -> Option<Supply> {
-        match published {
-            Supply::PublicUrl(_) | Supply::Host(_) => Some(published.clone()),
-            Supply::Service { .. } => {
-                let (instance, _) = self.services.home(object)?;
-                let writing = self.writer(instance).ok().and_then(|server| self.hosts.get(server.machine?));
-                let supply = published.clone().written_by(writing.map(String::as_str))?;
-                Some(match self.authority() {
-                    Some(authority) => supply.trusting(&authority),
-                    None => supply,
-                })
-            }
-        }
+        let Supply::Service(lent) = published else { return Some(published.clone()) };
+        let (instance, _) = self.services.home(object)?;
+        let writing = self.writing_machine(instance).and_then(|machine| self.hosts.get(machine));
+        let lent = lent.clone().written_by(writing.map(String::as_str))?;
+        Some(Supply::Service(match self.authority().filter(|_| !lent.is_hosted) {
+            Some(authority) => lent.trusting(&authority),
+            None => lent,
+        }))
     }
 
     // --- [KEPT_PROGRAMS]
 
     fn needed_by(&self, owners: BTreeSet<Address>) -> BTreeSet<Address> {
         let needs = |owner: &Address| {
-            let recorded = self.records.iter().filter(|(address, _)| address.root() == owner.root()).flat_map(|(_, record)| record.live());
-            recorded.flat_map(|request| request.dependencies.iter().chain(&request.references)).filter_map(program).collect::<Vec<_>>()
+            let recorded = self.live().filter(|(address, _)| address.root() == owner.root());
+            recorded.flat_map(|(_, request)| request.dependencies.iter().chain(&request.references)).filter_map(program).collect::<Vec<_>>()
         };
         let needed = iter::successors(Some(owners), |held| {
             let next = held.iter().flat_map(&needs).chain(held.iter().cloned()).collect::<BTreeSet<_>>();

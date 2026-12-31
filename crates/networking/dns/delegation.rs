@@ -48,19 +48,19 @@ impl Referral {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct Referrals {
-    apex: Name,
-    parent: Name,
-    by_server: BTreeMap<Name, Result<Referral, String>>,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Referrals {
+    pub apex: Name,
+    pub parent: Name,
+    pub by_server: BTreeMap<Name, Result<Referral, String>>,
 }
 
 impl Referrals {
     pub(crate) async fn read(resolver: &TokioResolver, apex: &Name) -> Result<Self, DnsError> {
         let (parent, servers) = enclosing_zone(resolver, apex.base_name()).await?;
         let by_server = ask_each(resolver, servers, &Query::query(apex.clone(), RecordType::NS), |reply| Referral::parse(&parent, apex, reply)).await;
-        by_server.values().any(Result::is_ok).ok_or_else(|| unanswered(apex, &by_server))?;
-        Ok(Self { apex: apex.clone(), parent, by_server })
+        let referrals = Self { apex: apex.clone(), parent, by_server };
+        if referrals.by_server.values().any(Result::is_ok) { Ok(referrals) } else { Err(referrals.unanswered()) }
     }
 
     pub(crate) async fn servers(&self, resolver: &TokioResolver) -> Result<NameServers, DnsError> {
@@ -69,7 +69,7 @@ impl Referrals {
         let undelegated = || DnsError::protocol(format_args!("read the delegation of {}", self.apex))(format!("some name servers of {} do not delegate it yet", self.parent));
         let is_unknown = referrals.clone().all(|referral| referral.servers.is_empty()) && self.by_server.values().any(Result::is_err);
         (!is_partial).ok_or_else(undelegated)?;
-        (!is_unknown).ok_or_else(|| unanswered(&self.apex, &self.by_server))?;
+        (!is_unknown).ok_or_else(|| self.unanswered())?;
         Ok(self.locate(resolver).await)
     }
 
@@ -78,15 +78,19 @@ impl Referrals {
         let glue = referrals.clone().flat_map(|referral| &referral.glue).flat_map(|(server, addresses)| addresses.iter().map(move |address| (server.clone(), *address)));
         NameServers::locate(resolver, referrals.clone().flat_map(|referral| &referral.servers).cloned().collect(), &grouped(glue)).await
     }
+
+    fn unanswered(&self) -> DnsError {
+        let silent = self.by_server.iter().filter_map(|(server, answer)| Some(format!("{server}: {}", answer.as_ref().err()?)));
+        DnsError::protocol(format_args!("read the delegation of {}", self.apex))(silent.format("; ").to_string())
+    }
 }
 
 // --- [DELEGATIONS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Delegation {
-    pub apex: Name,
-    pub parent: Name,
-    pub referrals: BTreeMap<Name, Result<Referral, String>>,
+    #[serde(flatten)]
+    pub referrals: Referrals,
     pub servers: NameServers,
     pub apex_ttl: Result<Option<u32>, String>,
     pub ds_ttl: Result<Option<u32>, String>,
@@ -113,7 +117,7 @@ impl Delegation {
             Some(ttl) => Ok(Some(*ttl)),
             None => signer_answers.iter().find_map(|(server, answer)| Some(format!("{server}: {}", answer.as_ref().err()?))).map_or(Ok(None), Err),
         };
-        Ok(Self { apex, parent: referrals.parent, referrals: referrals.by_server, servers, apex_ttl, ds_ttl })
+        Ok(Self { referrals, servers, apex_ttl, ds_ttl })
     }
 
     pub fn lifetime(&self) -> Result<Duration, DnsError> { Ok(self.referral_lifetime()? + self.apex_lifetime()?) }
@@ -124,26 +128,26 @@ impl Delegation {
     }
 
     pub(crate) fn apex_lifetime(&self) -> Result<Duration, DnsError> {
-        let ttl = self.apex_ttl.as_ref().map_err(|reason| DnsError::protocol(format_args!("read how long resolvers hold the delegation of {}", self.apex))(reason.clone()))?;
+        let ttl = self.apex_ttl.as_ref().map_err(|reason| DnsError::protocol(format_args!("read how long resolvers hold the delegation of {}", self.referrals.apex))(reason.clone()))?;
         Ok(Duration::from_secs(ttl.unwrap_or_default().into()))
     }
 
     pub(crate) fn referring(self) -> Self {
-        let referrals = self.referrals.into_iter().filter(|(_, referral)| !referral.as_ref().is_ok_and(|referral| referral.serves_zone)).collect();
-        Self { referrals, ..self }
+        let by_server = self.referrals.by_server.into_iter().filter(|(_, referral)| !referral.as_ref().is_ok_and(|referral| referral.serves_zone)).collect();
+        Self { referrals: Referrals { by_server, ..self.referrals }, ..self }
     }
 
     pub async fn share(&self, resolver: &TokioResolver, zone: &Zone) -> Result<Share, DnsError> {
         let own = NameServers::locate(resolver, zone.servers()?, &BTreeMap::new()).await;
-        let named = self.referrals.values().flatten().flat_map(|referral| &referral.servers).collect::<BTreeSet<_>>();
+        let named = self.referrals.by_server.values().flatten().flat_map(|referral| &referral.servers).collect::<BTreeSet<_>>();
         let comparisons = self.servers.0.iter().filter(|(server, _)| named.contains(server)).map(|(server, addresses)| own.includes(server, addresses)).collect_vec();
-        let is_everywhere = self.referrals.values().all(|referral| referral.as_ref().is_ok_and(|referral| !referral.servers.is_empty()));
+        let is_everywhere = self.referrals.by_server.values().all(|referral| referral.as_ref().is_ok_and(|referral| !referral.servers.is_empty()));
         match (comparisons.contains(&Ok(true)), is_everywhere && comparisons.iter().all(|comparison| *comparison == Ok(true))) {
             (true, true) => Ok(Share::Whole),
             (true, false) => Ok(Share::Part),
             (false, _) => {
                 self.answered()?;
-                let unread = DnsError::protocol(format!("compare the delegation of {} with {zone}", self.apex));
+                let unread = DnsError::protocol(format!("compare the delegation of {} with {zone}", self.referrals.apex));
                 let is_comparable = comparisons.is_empty() || !own.0.is_empty();
                 is_comparable.ok_or_else(|| unread("its provider lists no name servers for it".to_owned()))?;
                 comparisons.into_iter().collect::<Result<Vec<_>, _>>().map(|_| Share::None).map_err(unread)
@@ -151,14 +155,14 @@ impl Delegation {
         }
     }
 
-    fn answered(&self) -> Result<Vec<&Referral>, DnsError> { self.referrals.values().map(Result::as_ref).collect::<Result<_, _>>().map_err(|_| unanswered(&self.apex, &self.referrals)) }
+    fn answered(&self) -> Result<Vec<&Referral>, DnsError> { self.referrals.by_server.values().map(Result::as_ref).collect::<Result<_, _>>().map_err(|_| self.referrals.unanswered()) }
 }
 
 impl fmt::Display for Delegation {
     fn fmt(&self, line: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { apex, parent, referrals, ds_ttl, .. } = self;
+        let Self { referrals: Referrals { apex, parent, by_server }, ds_ttl, .. } = self;
         write!(line, "{parent} delegates {apex}")?;
-        referrals.iter().try_for_each(|(server, referral)| match referral {
+        by_server.iter().try_for_each(|(server, referral)| match referral {
             Ok(Referral { servers, ttl: Some(ttl), .. }) => write!(line, "\n{server} names {} (TTL {ttl})", servers.iter().format(", ")),
             Ok(_) => write!(line, "\n{server} names no server"),
             Err(reason) => write!(line, "\n{server} gives no answer ({reason})"),
@@ -212,8 +216,3 @@ async fn ask_server<T>(resolver: &TokioResolver, server: &Name, query: &Query, r
 }
 
 fn grouped(addresses: impl Iterator<Item = (Name, IpAddr)>) -> BTreeMap<Name, BTreeSet<IpAddr>> { addresses.into_grouping_map().collect::<BTreeSet<_>>().into_iter().collect() }
-
-fn unanswered<T>(apex: &Name, by_server: &BTreeMap<Name, Result<T, String>>) -> DnsError {
-    let silent = by_server.iter().filter_map(|(server, answer)| Some(format!("{server}: {}", answer.as_ref().err()?)));
-    DnsError::protocol(format_args!("read the delegation of {apex}"))(silent.format("; ").to_string())
-}

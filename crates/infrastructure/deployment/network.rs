@@ -5,15 +5,13 @@ use futures::future::join_all;
 use ipnet::IpNet;
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana::machine::{self, MachineReference, Retirement};
+use zirbana::machine::{self, Retirement};
 use zirbana::network::{INTERNET, Mesh, Subnet, Vpc, Wireguard};
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
-use zirbana::route::Ingress;
 use zirbana::{environment::Environment, names::Name};
 use zirbana_accounts::ObjectReference;
-use zirbana_compute::machines::{AddressScope, NetworkAttachment};
-use zirbana_machine::sysctl::{self, forwarding_key};
-use zirbana_machine::{MachineError, docker};
+use zirbana_compute::machines::AddressScope;
+use zirbana_machine::forwarding;
 use zirbana_provisioning::execution::Step;
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::outputs::Outputs;
@@ -21,20 +19,19 @@ use zirbana_provisioning::record::{Record, Request};
 use zirbana_virtual_networks::networks::Networks;
 use zirbana_virtual_networks::parts::Provenance;
 use zirbana_virtual_networks::resources::{IngressRule, Ipv6Access, Machine, Occupant, Protocol};
-use zirbana_virtual_networks::topology::{self, NatSpec, NetworkSpec, Part, ResourceKey, Source, SubnetSpec};
+use zirbana_virtual_networks::topology::{self, Goal, NatSpec, NetworkSpec, Part, ResourceKey, SubnetSpec};
 
 use crate::DeploymentError;
-use crate::accounts::compute::provider;
-use crate::accounts::credentials::supplier;
+use crate::accounts::compute::{SubnetAttachment, provider};
 use crate::accounts::providers::network_capabilities;
-use crate::errors::{refused, unsupported_by};
+use crate::changes::objects::native_origin;
+use crate::errors::refused;
 use crate::host::ownership;
 use crate::operator::Operator;
-use crate::state::Identities;
-use crate::state::Snapshot;
 use crate::state::work::networks::{NetworkDetails, NetworkPart};
 use crate::state::work::steps::StepKind;
 use crate::state::work::{Infrastructure, Supplied};
+use crate::state::{Identities, Snapshot};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -52,15 +49,15 @@ impl Operator<'_> {
     pub(crate) fn network_owner(&self, network: &Name) -> Uuid { Uuid::new_v5(&ownership::owner(&self.project), network.as_ref().as_bytes()) }
 
     fn operator_rules(&self, network: &Vpc) -> BTreeSet<IngressRule> {
-        let ports = self.environment.public_ssh(network).map(|(_, port)| Protocol::Tcp(port.get().into())).unique();
-        admitted(ports, self.environment.operator_ranges(Some(network)).iter().map(IpNet::trunc))
+        let ports = self.environment.public_ssh(network).map(|(_, port)| Protocol::Tcp(port.into())).unique();
+        admitted(ports, self.environment.operator_ranges(network).iter().map(IpNet::trunc))
     }
 
     fn mesh_rules(&self, network: &Vpc) -> BTreeSet<IngressRule> {
-        let port = self.mesh().and_then(|mesh| if let Mesh::Wireguard(Wireguard { port, .. }) = mesh { Some(Protocol::Udp(port.get().into())) } else { None });
+        let port = self.mesh().and_then(|mesh| if let Mesh::Wireguard(Wireguard { port, .. }) = mesh { Some(Protocol::Udp((*port).into())) } else { None });
         let beside = self.environment.networks.iter().filter(|other| other.id == network.id || network.is_peered_with(other));
-        let beside = beside.flat_map(|network| self.environment.members(network)).map(|machine| &machine.id).collect::<BTreeSet<_>>();
-        let is_guarded = self.environment.members(network).any(|machine| machine.capacity.security_groups().is_empty());
+        let beside = beside.flat_map(|network| self.environment.members(network, None)).map(|machine| &machine.id).collect::<BTreeSet<_>>();
+        let is_guarded = self.environment.members(network, None).any(|machine| machine.capacity.security_groups().is_empty());
         let is_dialed = is_guarded && self.environment.hosts().any(|machine| !beside.contains(&machine.id));
         admitted(port.filter(|_| is_dialed), INTERNET)
     }
@@ -78,16 +75,16 @@ pub(crate) struct Topology<'run> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Operator<'_> {
-    pub(crate) fn topology<'run>(&'run self, state: &'run Snapshot, ingress: Option<&Ingress>) -> Topology<'run> {
+    pub(crate) fn topology<'run>(&'run self, state: &'run Snapshot) -> Topology<'run> {
+        let ingress = self.public_ingress();
         let specifications = self.provided_networks().filter_map(|network| {
             let public = || admitted(self.environment.ingress_ports(network, ingress).map(|port| Protocol::Tcp(port.into())), INTERNET);
             let rules = (network.origin == Origin::Create).then(|| [self.operator_rules(network), public(), self.mesh_rules(network)].into_iter().flatten().collect());
-            let spec = NetworkSpec { owner: self.network_owner(network.id.name()), ingress: rules, ..specification(network, state) };
+            let members = |subnet: &Subnet| self.environment.members(network, Some(subnet.cidr)).map(|machine| machine.id.name().to_string()).collect::<BTreeSet<_>>();
+            let spec = NetworkSpec { owner: self.network_owner(network.id.name()), ingress: rules, ..specification(network, state, members) };
             Some((network.id.name().to_string(), network_capabilities(network.provider.as_ref()?), spec))
         });
         let outline = topology::Topology::outline(specifications);
-
-        // --- [PARTS]
 
         let networks = self.provided_networks().flat_map(|network| {
             let name = network.id.name();
@@ -112,7 +109,9 @@ impl Operator<'_> {
 
     fn subnets(&self) -> impl Iterator<Item = (&Vpc, &Subnet)> { self.provided_networks().flat_map(|network| network.subnets.iter().map(move |subnet| (network, subnet))) }
 
-    fn subnets_of(&self, machine: &Name) -> impl Iterator<Item = (&Vpc, &Subnet)> { self.subnets().filter(move |(_, subnet)| subnet.members().any(|member| member.name() == machine)) }
+    fn subnets_of(&self, machine: &Name) -> impl Iterator<Item = (&Vpc, &Subnet)> {
+        self.find::<machine::Machine>(machine).into_iter().flat_map(|machine| self.environment.subnets_for(machine)).filter(|(network, _)| network.provider.is_some())
+    }
 
     fn network_keys(&self, address: &Address) -> Vec<ResourceKey> {
         let key = |network: &Name, part| ResourceKey { part, network: network.to_string() };
@@ -135,14 +134,10 @@ impl<'run> Topology<'run> {
 
     pub(crate) fn joined(&self, machine: &Name) -> impl Iterator<Item = &'run Name> { self.operator.subnets_of(machine).map(|(network, _)| network.id.name()) }
 
-    fn subnet(&self, network: &Name, range: &IpNet) -> Option<&'run Subnet> { self.operator.subnets().find(|(of, subnet)| of.id.name() == network && subnet.cidr == *range).map(|(_, subnet)| subnet) }
-
-    pub(crate) fn uplink(&self, network: &Name, range: &IpNet) -> Option<&'run IpNet> { self.subnet(network, range)?.nat.as_ref()?.uplink.as_ref() }
-
-    pub(crate) fn is_member(&self, network: &Name, range: &IpNet, machine: &Name) -> bool { self.subnet(network, range).is_some_and(|subnet| subnet.members().any(|member| member.name() == machine)) }
+    pub(crate) fn is_member(&self, network: &Name, range: &IpNet, machine: &Name) -> bool { self.operator.subnets_of(machine).any(|(of, subnet)| of.id.name() == network && subnet.cidr == *range) }
 
     pub(crate) fn routes_through(&self, network: &Name, range: &IpNet, machine: &Name) -> bool {
-        self.subnet(network, range).is_some_and(|subnet| subnet.routes.iter().any(|route| route.via.name() == machine))
+        self.operator.subnets().any(|(of, subnet)| of.id.name() == network && subnet.cidr == *range && subnet.routes.iter().any(|route| route.via.name() == machine))
     }
 
     fn next_hops(&self) -> impl Iterator<Item = (&'run Name, IpNet)> { self.operator.subnets().flat_map(|(_, subnet)| &subnet.routes).map(|route| (route.via.name(), route.to)) }
@@ -152,14 +147,19 @@ impl<'run> Topology<'run> {
     pub(crate) fn unattachable(&self) -> impl Iterator<Item = (Address, DeploymentError)> {
         self.operator.environment.machines.iter().map(|machine| (&machine.id, self.joined(machine.id.name()).collect_vec())).filter(|(_, networks)| networks.len() > 1).map(|(member, networks)| {
             let reason = format!("subnets of {} require multiple network interfaces", networks.iter().format(" and "));
-            (member.into(), unsupported_by(member.name(), reason))
+            (member.into(), DeploymentError::refused(member.name(), reason))
         })
+    }
+
+    pub(crate) fn needed(&self, address: &Address) -> impl Iterator<Item = Address> {
+        let needed = self.operator.network_keys(address).iter().flat_map(|key| self.outline.dependencies(key)).collect::<BTreeSet<_>>();
+        self.parts.keys().filter(move |part| *part != address && self.operator.network_keys(part).iter().any(|key| needed.contains(key))).cloned()
     }
 
     // --- [ACCOUNTS]
 
     async fn client(&self, network: &Vpc) -> Result<Arc<dyn Networks>, DeploymentError> {
-        let provider = network.provider.as_ref().ok_or_else(|| unsupported_by(network.id.name(), "subnet-scoped routes need a provider"))?;
+        let provider = network.provider.as_ref().ok_or_else(|| DeploymentError::refused(network.id.name(), "subnet-scoped routes need a provider"))?;
         let networks = self.operator.accounts.networks(provider, network.id.name()).await?;
         if let Some(Supplied { object, .. }) = self.state.outputs::<NetworkPart>(&(&network.id).into()) {
             networks.verify_scope(&object.identity.id, object.account.as_deref(), object.scope.as_ref()).await?;
@@ -169,10 +169,10 @@ impl<'run> Topology<'run> {
 
     pub(crate) async fn open(&self, identities: Identities<'_>) -> Result<topology::Topology, DeploymentError> {
         let opened = join_all(self.operator.provided_networks().map(async |network| Ok::<_, DeploymentError>((network, self.client(network).await?)))).await;
-        self.native(&opened.into_iter().collect::<Result<Vec<_>, DeploymentError>>()?, identities)
+        self.native(&opened.into_iter().collect::<Result<Vec<_>, DeploymentError>>()?, |host| identities.object(&(&host.id).into()).cloned())
     }
 
-    fn native(&self, opened: &[(&Vpc, Arc<dyn Networks>)], identities: Identities<'_>) -> Result<topology::Topology, DeploymentError> {
+    fn native(&self, opened: &[(&Vpc, Arc<dyn Networks>)], server: impl Fn(&machine::Machine) -> Option<ObjectReference>) -> Result<topology::Topology, DeploymentError> {
         let networks = opened.iter().filter_map(|(network, client)| {
             let name = network.id.name();
             let spec = self.outline.spec(name.as_ref())?.clone();
@@ -188,9 +188,9 @@ impl<'run> Topology<'run> {
             Some((name.to_string(), Arc::clone(client), NetworkSpec { subnets, peers, ..spec }))
         });
         let machines = self.operator.environment.machines.iter().filter_map(|host| {
-            let ObjectReference { identity, owner, .. } = identities.object(&(&host.id).into())?;
-            let zone = host.capacity.provider_scope().and_then(|scope| scope.location.zone()).map(str::to_owned);
-            Some((host.id.name().to_string(), Machine { identity: identity.clone(), owner: *owner, zone }))
+            let ObjectReference { identity, owner, .. } = server(host)?;
+            let zone = host.capacity.provider_scope().and_then(|scope| scope.zone).map(str::to_owned);
+            Some((host.id.name().to_string(), Machine { identity, owner, zone }))
         });
         Ok(topology::Topology::new(networks, machines.collect())?)
     }
@@ -248,17 +248,16 @@ impl<'run> Topology<'run> {
 
     // --- [RECONCILIATION]
 
-    pub(crate) fn attachment(&self, member: &Id<{ Kind::Machine }>, identities: Identities<'_>) -> Result<Option<NetworkAttachment>, DeploymentError> {
-        let joined =
-            self.operator.environment.subnets_for(member).find_map(|(network, subnet)| Some((Address::from(&network.id), subnet, supplier(network.provider.as_ref()?.provider_scope().location).0)));
-        let Some((whole, Subnet { cidr, ipv6, .. }, provider)) = joined else { return Ok(None) };
+    pub(crate) fn attachment(&self, member: &Id<{ Kind::Machine }>, identities: Identities<'_>) -> Result<SubnetAttachment, DeploymentError> {
+        let joined = self.operator.subnets_of(member.name()).next();
+        let Some((whole, Subnet { cidr, ipv6, .. })) = joined.map(|(network, subnet)| (Address::from(&network.id), subnet)) else { return Ok(SubnetAttachment { .. }) };
         let ends = [whole.child(Segment::Subnet(*cidr)), whole];
-        let [subnet, network] = ends.try_map(|end| identities.object(&end).ok_or_else(|| refused(&end, format!("has no native identity that {member} could join"))))?;
+        let [subnet, network] = ends.try_map(|end| identities.id(&end).map(Some).ok_or_else(|| refused(&end, format!("has no native identity that {member} could join"))))?;
         let ipv6 = ipv6.map(|access| match access {
             zirbana::network::Ipv6Access::Internal => AddressScope::Private,
             zirbana::network::Ipv6Access::External => AddressScope::Public,
         });
-        Ok(Some(NetworkAttachment { provider, network: network.identity.id.clone(), subnet: subnet.identity.id.clone(), ip_forwarding: self.forwards(member.name()), ipv6 }))
+        Ok(SubnetAttachment { network, subnet, ipv6, forwards: self.forwards(member.name()), .. })
     }
 
     pub(crate) async fn converge(&self, login: Option<&zirbana_ssh::Client>, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
@@ -266,12 +265,14 @@ impl<'run> Topology<'run> {
         let native = self.open(Identities::of(state, step)).await?;
         let keys = self.components(&native, address)?;
         let Some(client) = keys.first().and_then(|key| native.supplier(&key.network)) else { return Ok(Outputs::default()) };
-        if let Some(StepKind::Forwarding(host)) = StepKind::of(address) {
-            self.forward(host, login, &native, &keys, step).await?;
-        }
         let declared = self.parts.get(address).and_then(|part| part.origin.as_ref()).unwrap_or(&Origin::Create);
         let acquired = state.acquired(address, declared, Some(client.provider()))?;
-        let Some((object, provenance)) = native.settle(step, &keys, acquired.as_ref()).await? else { return Ok(Outputs::default()) };
+        let Some((object, provenance)) = native.settle(step, Goal::Declared, &keys, acquired.as_ref()).await? else { return Ok(Outputs::default()) };
+        if let Some(StepKind::Forwarding(host)) = StepKind::of(address)
+            && let Some((login, (profile, destinations))) = login.zip(self.forwarding(host))
+        {
+            step.perform(forwarding::reconcile(&login.clone().into(), &profile, &destinations)).await??;
+        }
         let recovered = (provenance == Provenance::Recovered).then(|| Origin::Adopt { id: object.identity.id.clone(), mark: None });
         let origin = state.origin(address, recovered.as_ref().unwrap_or(declared));
         Ok(Outputs::of::<NetworkPart>(Supplied { object, origin, details: NetworkDetails { default: provenance == Provenance::Default } }))
@@ -281,28 +282,6 @@ impl<'run> Topology<'run> {
         let declared = self.next_hops().filter(|(gateway, _)| *gateway == host).map(|(_, to)| to);
         let former = self.left_behind(StepKind::Forwarding(host).into()).flat_map(destinations);
         self.joined(host).next().map(|_| (ownership::forwarding(&self.operator.project), declared.chain(former).collect()))
-    }
-
-    async fn forward(
-        &self,
-        host: &Name,
-        login: Option<&zirbana_ssh::Client>,
-        native: &topology::Topology,
-        keys: &[ResourceKey],
-        step: &Step<'_, Infrastructure, DeploymentError>,
-    ) -> Result<(), DeploymentError> {
-        if let Some((client, (profile, destinations))) = login.zip(self.forwarding(host)) {
-            step.admit().await?;
-            let machine = zirbana_machine::Machine::from(client.clone());
-            sysctl::reconcile(&machine, &profile, &kernel_settings(&destinations)).await?;
-            docker::accept_forwarding(&machine, destinations).await?;
-        }
-        let is_ours = Identities::of(self.state, step).object(&StepKind::Machine(host).into()).is_some_and(|server| server.owner.is_some())
-            && self.operator.find::<machine::Machine>(host).is_some_and(|machine| machine.origin == Origin::Create);
-        let observed = native.observe(keys.iter().cloned()).await?;
-        let mut compared = native.compare(keys.iter().cloned(), &observed);
-        let is_reached = keys.iter().any(|key| observed.contains_key(key)) && compared.all(|(_, action, comparison)| action.is_none() && comparison.refusal.is_none());
-        (is_reached || is_ours).ok_or_else(|| unsupported_by(host, "the engine cannot change forwarding on a borrowed interface"))
     }
 
     // --- [REMOVAL]
@@ -315,12 +294,12 @@ impl<'run> Topology<'run> {
             Some(StepKind::Subnet(name, range) | StepKind::Gateway(name, range) | StepKind::RouteTable(name, range)) => self.outline.spec(name.as_ref()).is_some_and(|spec| spec.takes_over(range)),
             _ => false,
         };
-        self.state.records.iter().filter(|(address, record)| !record.is_vacant() && is_obsolete(address)).map(|(address, _)| address.clone()).collect()
+        self.state.occupied().filter(|address| is_obsolete(address)).cloned().collect()
     }
 
     fn left_behind(&self, forwarding: Address) -> impl Iterator<Item = &'run Request<Infrastructure>> {
         let is_left = |address: &Address| matches!(StepKind::of(address), Some(StepKind::RouteTable(..))) && !self.parts.contains_key(address);
-        self.state.records.iter().filter(move |(address, _)| is_left(address)).flat_map(|(_, record)| record.live()).filter(move |request| request.dependencies.contains(&forwarding))
+        self.state.live().filter(move |(address, request)| is_left(address) && request.dependencies.contains(&forwarding)).map(|(_, request)| request)
     }
 
     async fn replaced(&self, network: &Vpc) -> Result<BTreeSet<Address>, DeploymentError> {
@@ -355,25 +334,21 @@ impl<'run> Topology<'run> {
     pub(crate) async fn withdraw(&self, step: &mut Step<'_, Infrastructure, DeploymentError>, address: &Address, object: Option<&ObjectReference>, is_adopted: bool) -> Result<(), DeploymentError> {
         let native = self.open(Identities::of(self.state, step)).await?;
         let keys = self.components(&native, address)?;
-        let withdrawn = match object.filter(|_| is_adopted) {
-            Some(object) => native.release(step, &keys, object).await,
-            None => native.remove(step, &keys, object).await,
-        };
-        Ok(withdrawn?)
+        let goal = if is_adopted && object.is_some() { Goal::Released } else { Goal::Absent };
+        native.settle(step, goal, &keys, object).await.map(drop)
     }
 
     pub(crate) async fn retire(&self, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let (state, address) = (self.state, &step.change.address);
         let gateway = if let Some(StepKind::Forwarding(host)) = StepKind::of(address) { self.operator.find::<machine::Machine>(host) } else { None };
-        if let Some(machine) = gateway.filter(|machine| state.hosts.contains_key(&machine.id) && state.availability(machine).retains_work()) {
+        if let Some(machine) = gateway.filter(|machine| state.hosts.contains_key(&machine.id) && state.target(*machine).retains_work()) {
             let machine = zirbana_machine::Machine::from(self.operator.client(machine, state).await?);
-            step.admit().await?;
-            step.bounded(self.operator.stop_forwarding(&machine)).await??;
+            step.perform(forwarding::reconcile(&machine, &ownership::forwarding(&self.operator.project), [])).await??;
         }
         let recorded = state.declaration(self.operator.environment);
         let networks = recorded.networks.into_iter().filter(|network| self.outline.spec(network.id.name().as_ref()).is_some()).collect();
         let environment = Environment { networks, ..recorded };
-        self.operator.with_environment(&environment).topology(state, None).withdraw(step, address, state.object(address), false).await?;
+        self.operator.with_environment(&environment).topology(state).withdraw(step, address, state.object(address), false).await?;
         Ok(Outputs::default())
     }
 }
@@ -384,37 +359,29 @@ fn admitted(protocols: impl IntoIterator<Item = Protocol>, sources: impl IntoIte
     protocols.into_iter().cartesian_product(sources).map(|(protocol, source)| IngressRule { protocol, source }).collect()
 }
 
-pub(crate) const fn ipv6_access(access: zirbana::network::Ipv6Access) -> Ipv6Access {
+const fn ipv6_access(access: zirbana::network::Ipv6Access) -> Ipv6Access {
     match access {
         zirbana::network::Ipv6Access::Internal => Ipv6Access::Internal,
         zirbana::network::Ipv6Access::External => Ipv6Access::External,
     }
 }
 
-fn specification(network: &Vpc, state: &Snapshot) -> NetworkSpec {
+fn specification(network: &Vpc, state: &Snapshot, members: impl Fn(&Subnet) -> BTreeSet<String>) -> NetworkSpec {
     let name = network.id.name();
-    let source = |kind: StepKind<'_>, declared: &Origin| match state.origin(&kind.into(), declared) {
-        Origin::Create => Source::Create,
-        Origin::Existing(id) => Source::Read(id),
-        Origin::Adopt { id, mark } => Source::Adopt { id, mark },
-    };
+    let origin = |kind: StepKind<'_>, declared: &Origin| native_origin(&state.origin(&kind.into(), declared));
     let subnets = network.subnets.iter().map(|subnet| {
         let nat = subnet.nat.as_ref().map(|nat| NatSpec {
-            source: source(StepKind::Gateway(name, &subnet.cidr), &nat.origin),
+            origin: origin(StepKind::Gateway(name, &subnet.cidr), &nat.origin),
             uplink: nat.uplink,
             size: nat.size,
             addresses: nat.addresses.iter().copied().collect(),
             ..NatSpec::default()
         });
-        let members = subnet.machines.iter().map(|member| match member {
-            MachineReference::Machine(machine) => machine.name().to_string(),
-            MachineReference::Pool(pool) => pool.to_string(),
-        });
         let spec = SubnetSpec {
-            source: source(StepKind::Subnet(name, &subnet.cidr), &subnet.origin),
+            origin: origin(StepKind::Subnet(name, &subnet.cidr), &subnet.origin),
             location: subnet.location.as_ref().map(ToString::to_string),
             ipv6: subnet.ipv6.map(ipv6_access),
-            machines: members.collect(),
+            machines: members(subnet),
             routes: subnet.routes.iter().map(|route| (route.to, Some(route.via.name().to_string()))).collect(),
             nat,
         };
@@ -422,7 +389,7 @@ fn specification(network: &Vpc, state: &Snapshot) -> NetworkSpec {
     });
     NetworkSpec {
         owner: Uuid::nil(),
-        source: source(StepKind::Network(name), &network.origin),
+        origin: origin(StepKind::Network(name), &network.origin),
         prefixes: network.blocks.iter().copied().collect(),
         ipv6: network.ipv6,
         subnets: subnets.collect(),
@@ -431,21 +398,6 @@ fn specification(network: &Vpc, state: &Snapshot) -> NetworkSpec {
     }
 }
 
-// --- [HOSTS]
-
-impl Operator<'_> {
-    pub(crate) async fn stop_forwarding(&self, machine: &zirbana_machine::Machine) -> Result<(), MachineError> {
-        let profile = ownership::forwarding(&self.project);
-        let kernel = sysctl::observe(machine, &profile, []).await?;
-        let Some(installed) = kernel.profile.as_deref().map(String::from_utf8_lossy) else { return Ok(()) };
-        let ended = INTERNET.into_iter().filter(|family| installed.contains(forwarding_key(*family)) && !kernel.is_kept(forwarding_key(*family), "1"));
-        docker::drop_forwarding(machine, ended).await?;
-        sysctl::reconcile(machine, &profile, &BTreeMap::new()).await.map(drop)
-    }
-}
-
 // --- [WORK]
-
-fn kernel_settings(destinations: &BTreeSet<IpNet>) -> BTreeMap<&'static str, String> { destinations.iter().map(|to| (forwarding_key(*to), "1".to_owned())).collect() }
 
 fn destinations(request: &Request<Infrastructure>) -> impl Iterator<Item = IpNet> { request.work_of::<NetworkPart>().into_iter().flat_map(NetworkPart::destinations) }

@@ -30,6 +30,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["macros"] }
 uuid = { workspace = true, features = ["serde", "std"] }
 zirbana-machine.workspace = true
+zirbana-reachability.workspace = true
 zirbana-service-manager = { workspace = true, features = ["manager"] }
 
 [dev-dependencies]

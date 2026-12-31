@@ -1,28 +1,26 @@
 use core::num::NonZero;
+use core::pin::pin;
 use core::time::Duration;
-use core::{iter, slice};
-use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
+use std::collections::{BTreeMap, HashMap};
 
 use futures::StreamExt;
-use futures::future::OptionFuture;
-use futures::stream::{self, BoxStream, LocalBoxStream};
+use futures::stream::{self, BoxStream};
+use itertools::Itertools;
 use jiff::Timestamp;
 use strum::VariantArray;
-use tokio::sync::watch;
-use tokio::time::{Instant, sleep, sleep_until};
+use tokio::time::{Instant, sleep};
 use zirbana::quantities;
 use zirbana_state::Scope;
 
 use super::leadership::Leader;
 use crate::DeploymentError;
-use crate::errors::both;
-use crate::host::{Host, Run};
+use crate::host::{Host, Run, boxed, take_turns};
+use crate::observation::ticks;
 use crate::operator::Context;
 use crate::releases::machines;
 use crate::releases::runs;
 use crate::releases::runs::source::Deployed;
-use crate::state::controllers::{Duty, Failure};
+use crate::state::controllers::{Duty, Failure, Leadership};
 use crate::state::environment_address;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -38,50 +36,57 @@ pub enum Turn {
     Failed(String),
 }
 
-impl From<Result<Self, DeploymentError>> for Turn {
-    fn from(outcome: Result<Self, DeploymentError>) -> Self { outcome.unwrap_or_else(|error| if error.is_postponed() { Self::Waiting } else { Self::Failed(Report::new(&error).to_string()) }) }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Entry {
-    due: Instant,
-    failure: Option<Failure>,
+impl From<Result<(), DeploymentError>> for Turn {
+    fn from(outcome: Result<(), DeploymentError>) -> Self {
+        match outcome {
+            Ok(()) => Self::Complete,
+            Err(error) if error.is_postponed() => Self::Waiting,
+            Err(error) => Self::Failed(error.to_string()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Schedule {
     lease: Duration,
-    entries: BTreeMap<Duty, Entry>,
+    due: BTreeMap<Duty, Instant>,
+    pub(super) leadership: Leadership,
 }
 
 impl Schedule {
-    pub fn new(lease: Duration, now: Instant) -> Self { Self { lease, entries: Duty::VARIANTS.iter().map(|duty| (*duty, Entry { due: now, failure: None })).collect() } }
+    pub fn new(lease: Duration, now: Instant) -> Self { Self { lease, due: Duty::VARIANTS.iter().map(|duty| (*duty, now)).collect(), leadership: Leadership::default() } }
 
-    pub fn next(&self, lane: &[Duty]) -> Option<(Instant, Duty)> { lane.iter().filter_map(|duty| Some((self.entries.get(duty)?.due, *duty))).min() }
+    pub fn next(&self) -> HashMap<Duty, (Instant, Duty)> { self.due.iter().map(|(duty, due)| (duty.lane(), (*due, *duty))).into_grouping_map().min() }
+
+    pub fn begin(mut self, duty: Duty) -> Self {
+        self.due.remove(&duty);
+        self
+    }
 
     pub fn after(mut self, duty: Duty, turn: Turn, now: Instant, at: Timestamp) -> Self {
-        let former = self.entries.remove(&duty).and_then(|entry| entry.failure);
+        let former = self.leadership.failures.remove(&duty);
         let failure = match turn {
             Turn::Complete => None,
             Turn::Waiting => former,
             Turn::Failed(reason) => Some(Failure { since: former.map_or(at, |failure| failure.since), reason }),
         };
-        let pause = if failure.is_some() { duty.period(self.lease).min(self.lease / 6) } else { duty.period(self.lease) };
-        self.entries.insert(duty, Entry { due: now + pause, failure });
+        let pause = duty.period(self.lease).min(failure.as_ref().map_or(Duration::MAX, |_| self.lease / 6));
+        self.due.entry(duty).or_insert(now + pause);
+        self.leadership.failures.extend(failure.map(|failure| (duty, failure)));
         self
     }
 
-    pub fn failures(&self) -> BTreeMap<Duty, Failure> { self.entries.iter().filter_map(|(duty, entry)| Some((*duty, entry.failure.clone()?))).collect() }
-
-    pub fn overdue(&self, at: Timestamp) -> BTreeMap<Duty, Failure> {
-        self.failures().into_iter().filter(|(_, failure)| Duration::try_from(at.duration_since(failure.since)).is_ok_and(|age| age >= self.lease)).collect()
+    pub fn overdue(&self, at: Timestamp) -> Leadership {
+        let Leadership { failures, unmet } = self.leadership.clone();
+        Leadership {
+            failures: failures.into_iter().filter(|(_, failure)| failure.since + self.lease <= at).collect(),
+            unmet: unmet.into_iter().filter(|(_, unmet)| unmet.since + self.lease / 6 <= at).collect(),
+        }
     }
 }
 
 impl Duty {
-    const TURNS: &'static [Self] = &[Self::Runs, Self::Restores, Self::Rollouts, Self::Grants, Self::Drift, Self::Repair];
-
-    pub fn lanes() -> impl Iterator<Item = &'static [Self]> { iter::once(Self::TURNS).chain(Self::VARIANTS.iter().filter(|duty| !Self::TURNS.contains(duty)).map(slice::from_ref)) }
+    const fn lane(self) -> Self { if let Self::Restores | Self::Rollouts | Self::Grants | Self::Drift | Self::Repair = self { Self::Runs } else { self } }
 
     fn period(self, lease: Duration) -> Duration {
         match self {
@@ -91,153 +96,122 @@ impl Duty {
             Self::Drift | Self::Repair | Self::Queues | Self::Backups | Self::SanitizedArchives | Self::Rehearsals | Self::Partitions | Self::Databases | Self::Addresses => lease,
         }
     }
-
-    fn limit(self, declared: Option<quantities::Duration>) -> Option<quantities::Duration> {
-        const REVIEW: quantities::Duration = quantities::Duration::from_secs(const { NonZero::new(15 * 60).unwrap() });
-        match self {
-            Self::Machines => None,
-            Self::Controllers | Self::Drift | Self::Queues | Self::Backups | Self::Rehearsals | Self::Partitions | Self::Databases | Self::Addresses => declared.into_iter().chain([REVIEW]).min(),
-            Self::Runs
-            | Self::Restores
-            | Self::Rollouts
-            | Self::Clusters
-            | Self::Failovers
-            | Self::Entrances
-            | Self::Grants
-            | Self::Repair
-            | Self::Scaling
-            | Self::Commands
-            | Self::SanitizedArchives => declared,
-        }
-    }
-}
-
-struct Granted {
-    releases: BoxStream<'static, ()>,
-    changes: Option<BoxStream<'static, ()>>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [TURNS]
+
 impl Leader<'_> {
-    pub(super) async fn take_turns(&self, lifetime: &Run, lane: &[Duty]) {
-        let (wanted, mut wanting) = watch::channel(BTreeSet::<Duty>::new());
-        let changes = stream::select_all(lane.iter().filter_map(|duty| self.changes(lifetime, *duty))).chain(stream::pending());
-        let following = changes.for_each(async |duty| {
-            wanted.send_modify(|duties| {
-                duties.insert(duty);
-            });
-        });
+    pub(super) async fn perform_duties(&self, lifetime: &Run) {
+        let mut looks = pin!(ticks(POLL / 4).take_until(lifetime.interrupted()).map(|now| Ok(self.due_turns(lifetime, now))));
         let performing = async {
-            while let Some((due, next)) = self.next(lane) {
-                let duty = tokio::select! {
-                    biased;
-                    _ = lifetime.interrupted() => break,
-                    () = sleep_until(due) => next,
-                    Some(duty) = async { wanting.wait_for(|duties| !duties.is_empty()).await.ok()?.first().copied() } => duty,
-                };
-                wanted.send_if_modified(|duties| {
-                    duties.remove(&duty);
-                    false
-                });
-                let performed = lifetime.renewed().without_waiting().connected(async |run| self.perform(duty, run).await).await;
-                performed.as_ref().err().filter(|error| !error.is_postponed()).into_iter().for_each(|error| {
-                    tracing::warn!(environment = %self.controller.configuration.environment, %duty, error = %Report::new(error), "a duty of the leader failed");
-                });
-                self.controller.leading.send_if_modified(|schedule| {
-                    *schedule = schedule.take().map(|schedule| schedule.after(duty, performed.into(), Instant::now(), Timestamp::now()));
-                    false
-                });
+            while !lifetime.is_interrupted() {
+                self.controller.report("take the turns of the leader", take_turns(looks.as_mut()).await);
             }
         };
         tokio::select! {
             () = performing => (),
-            () = following => (),
+            () = self.follow_changes(lifetime) => (),
         }
     }
 
-    fn next(&self, lane: &[Duty]) -> Option<(Instant, Duty)> { self.controller.leading.borrow().as_ref()?.next(lane) }
-
-    fn changes<'leader>(&'leader self, lifetime: &'leader Run, duty: Duty) -> Option<LocalBoxStream<'leader, Duty>> {
-        let main = &self.controller.fleet.main;
-        let machines = self.controller.operator(lifetime).ok().filter(|_| duty == Duty::Machines).map(|operator| &operator.environment.machines);
-        let submitted = (duty == Duty::Runs).then(|| runs::changes(main, POLL).map(drop).boxed_local());
-        let granted = (duty == Duty::Grants).then(|| {
-            let releases = main.changes(&Scope::write([environment_address()]), POLL).map(drop).boxed();
-            stream::unfold(Granted { releases, changes: None }, move |held| self.granted(lifetime, held)).boxed_local()
+    fn reschedule(&self, change: impl FnOnce(Schedule) -> Schedule) {
+        self.controller.leading.send_if_modified(|schedule| {
+            *schedule = schedule.take().map(change);
+            false
         });
-        let changes = submitted.or(granted).or_else(|| machines.map(|machines| machines::requests(main, machines).boxed_local()));
-        changes.map(|changes| changes.map(move |()| duty).boxed_local())
     }
 
-    async fn granted(&self, lifetime: &Run, mut held: Granted) -> Option<((), Granted)> {
-        loop {
-            match &mut held.changes {
-                None => held.changes = self.follow(lifetime).await,
-                Some(changes) => tokio::select! {
-                    biased;
-                    Some(()) = held.releases.next() => held.changes = None,
-                    Some(()) = changes.next() => break Some(((), held)),
-                    else => break None,
-                },
+    fn due_turns(&self, lifetime: &Run, now: Instant) -> Vec<(Duty, impl Future<Output = Result<(), DeploymentError>>)> {
+        let next = self.controller.leading.borrow().as_ref().map_or_default(Schedule::next);
+        let due = next.into_iter().filter(|(_, (due, _))| *due <= now);
+        due.map(|(lane, (_, duty))| (lane, boxed(|| self.take_turn(lifetime, duty)))).collect()
+    }
+
+    async fn take_turn(&self, lifetime: &Run, duty: Duty) -> Result<(), DeploymentError> {
+        self.reschedule(|schedule| schedule.begin(duty));
+        let performed = lifetime.renewed().without_waiting().connected(async |run| self.perform(duty, run).await).await;
+        performed.as_ref().err().filter(|error| !error.is_postponed()).into_iter().for_each(|error| {
+            tracing::warn!(environment = %self.controller.configuration.environment, %duty, %error, "a duty of the leader failed");
+        });
+        self.reschedule(|schedule| schedule.after(duty, performed.into(), Instant::now(), Timestamp::now()));
+        Ok(())
+    }
+
+    async fn perform(&self, duty: Duty, run: &Run) -> Result<(), DeploymentError> {
+        const REVIEW: quantities::Duration = quantities::Duration::from_secs(const { NonZero::new(15 * 60).unwrap() });
+        let (controller, started) = (self.controller, Timestamp::now());
+        let (environment, fleet) = (&controller.configuration.environment, &controller.fleet);
+        if duty == Duty::Runs {
+            let host = Host { started, ..controller.host.clone() };
+            return Box::pin(Context::new(run, &host, &controller.document).operator(environment)?.drive_pending_runs(&fleet.main)).await;
+        }
+        let Some((deployed, state)) = self.deployed(run).await? else { return Ok(()) };
+        let Deployed { document, revision, .. } = &*deployed;
+        let (host, limited) = (Host { started, ..deployed.host.clone() }, run.within(document.timeout));
+        let (operator, reviewing) = (Context::new(&limited, &host, document).operator(environment)?, limited.within(Some(REVIEW)));
+        let reviewer = operator.with_run(&reviewing);
+        match duty {
+            Duty::Runs => Ok(()),
+            Duty::Restores => operator.continue_restores().await,
+            Duty::Rollouts => operator.advance_rollouts(|_| true).await,
+            Duty::Machines => operator.with_run(run).advance_machines().await,
+            Duty::Clusters => operator.maintain_clusters().await,
+            Duty::Failovers => operator.advance_failovers().await,
+            Duty::Entrances => operator.attend_entrances().await,
+            Duty::Addresses => reviewer.follow_addresses().await,
+            Duty::Controllers => controller.attend(&reviewer, &state).await,
+            Duty::Grants => operator.settle_grants().await,
+            Duty::Drift => reviewer.follow_drift().await,
+            Duty::Repair => operator.repair(*revision).await,
+            Duty::Scaling => {
+                let mut scaler = self.scaler.lock().await;
+                let advanced = Box::pin(scaler.advance(&operator, state, fleet.main.lease)).await;
+                self.reschedule(|schedule| Schedule { leadership: Leadership { unmet: scaler.unmet.clone(), ..schedule.leadership }, ..schedule });
+                advanced
             }
+            Duty::Commands => operator.dispatch_workloads().await,
+            Duty::Queues => reviewer.review_dead_letters().await,
+            Duty::Backups => {
+                Box::pin(reviewer.expire_versions(&state, false)).await;
+                DeploymentError::collected([reviewer.settle_server_copies().await, Box::pin(reviewer.archive_shared_files()).await, reviewer.review_backups().await])
+            }
+            Duty::SanitizedArchives => Box::pin(operator.sanitize_archives()).await,
+            Duty::Rehearsals => reviewer.review_rehearsals().await,
+            Duty::Partitions => reviewer.advance_partitions().await,
+            Duty::Databases => reviewer.maintain_databases().await,
         }
     }
+}
 
-    async fn follow(&self, lifetime: &Run) -> Option<BoxStream<'static, ()>> {
+// --- [CHANGES]
+
+impl Leader<'_> {
+    async fn follow_changes(&self, lifetime: &Run) {
+        let main = &self.controller.fleet.main;
+        let wake = |duty| self.reschedule(|schedule| Schedule { due: schedule.due.into_iter().chain([(duty, Instant::now())]).collect(), ..schedule });
+        let runs = runs::changes(main, POLL).for_each(async |_| wake(Duty::Runs));
+        let requests = self.controller.operator(lifetime).ok().map(|operator| machines::requests(main, &operator.environment.machines));
+        let machines = stream::iter(requests).flatten().for_each(async |()| wake(Duty::Machines));
+        let grants = async {
+            let mut releases = pin!(main.changes(&Scope::write([environment_address()]), POLL));
+            while !lifetime.is_interrupted() {
+                match self.grant_changes(lifetime).await {
+                    Some(changes) => changes.chain(stream::pending()).take_until(releases.next()).for_each(async |()| wake(Duty::Grants)).await,
+                    None => sleep(self.controller.period()).await,
+                }
+            }
+        };
+        tokio::join!(runs, machines, grants);
+    }
+
+    async fn grant_changes(&self, lifetime: &Run) -> Option<BoxStream<'static, ()>> {
         let renewed = lifetime.renewed();
         let following = renewed.connected(async |run| match self.deployed(run).await? {
             Some((deployed, _)) => Context::new(run, &deployed.host, &deployed.document).operator(&self.controller.configuration.environment)?.grant_changes(POLL).await,
-            None => Ok(stream::empty().boxed()),
+            None => Ok(stream::pending().boxed()),
         });
-        let followed = self.controller.report("follow the grants of other backends", following.await);
-        OptionFuture::from(followed.is_none().then(|| sleep(self.controller.period()))).await;
-        followed
-    }
-
-    async fn perform(&self, duty: Duty, run: &Run) -> Result<Turn, DeploymentError> {
-        let environment = &self.controller.configuration.environment;
-        if duty == Duty::Runs {
-            let host = Host { started: Timestamp::now(), ..self.controller.host.clone() };
-            let operator = Context::new(run, &host, &self.controller.document).operator(environment)?;
-            return Box::pin(operator.drive_pending_runs(&self.controller.fleet.main)).await.map(|_| Turn::Complete);
-        }
-        let Some((deployed, state)) = self.deployed(run).await? else { return Ok(Turn::Complete) };
-        let Deployed { document, revision, .. } = &*deployed;
-        let (host, run) = (&Host { started: Timestamp::now(), ..deployed.host.clone() }, &run.within(duty.limit(document.timeout)));
-        let operator = Context::new(run, host, document).operator(environment)?;
-        match duty {
-            Duty::Runs => (),
-            Duty::Restores => operator.continue_restores().await?,
-            Duty::Rollouts => operator.advance_rollouts().await?,
-            Duty::Machines => operator.advance_machines().await?,
-            Duty::Clusters => operator.maintain_clusters().await?,
-            Duty::Failovers => operator.advance_failovers().await?,
-            Duty::Entrances => operator.attend_entrances().await?,
-            Duty::Addresses => operator.follow_addresses().await?,
-            Duty::Controllers => self.controller.attend(&operator, &state).await?,
-            Duty::Grants => operator.settle_grants().await?,
-            Duty::Drift => operator.follow_drift().await?,
-            Duty::Repair => operator.repair(*revision).await?,
-            Duty::Scaling => {
-                let mut scaler = self.scaler.lock().await;
-                let turn = Box::pin(scaler.advance(&operator, &state, self.controller.fleet.main.lease)).await;
-                self.controller.unmet.send_replace(scaler.unmet.clone());
-                turn?;
-            }
-            Duty::Commands => operator.dispatch_workloads().await?,
-            Duty::Queues => operator.review_dead_letters().await?,
-            Duty::Backups => {
-                let settled = operator.settle_server_copies().await;
-                let archived = Box::pin(operator.archive_shared_files()).await;
-                let discarded = Box::pin(operator.discard_versions()).await;
-                both(both(settled, archived), both(discarded, operator.review_backups().await))?;
-            }
-            Duty::SanitizedArchives => Box::pin(operator.sanitize_archives()).await?,
-            Duty::Rehearsals => operator.review_rehearsals().await?,
-            Duty::Partitions => operator.advance_partitions().await?,
-            Duty::Databases => operator.maintain_databases().await?,
-        }
-        Ok(Turn::Complete)
+        self.controller.report("follow the grants of other backends", following.await)
     }
 }

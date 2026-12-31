@@ -3,6 +3,7 @@ use std::io::{self, ErrorKind};
 use std::{env, ffi::OsString, path::Path};
 
 use gix::ObjectId;
+use schemars::JsonSchema;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_with::{As, DisplayFromStr};
@@ -13,11 +14,12 @@ use zirbana_terminal::process::{CommandError, Process, line};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Commit {
     pub repository: NonZero<u64>,
     #[serde(rename = "commit", with = "As::<DisplayFromStr>")]
+    #[schemars(with = "String")]
     pub id: ObjectId,
 }
 

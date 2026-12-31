@@ -8,11 +8,11 @@ use bollard_buildkit_proto::google::{protobuf::Timestamp, rpc};
 use bollard_buildkit_proto::moby::buildkit::v1::{SolveResponse, StatusResponse, Vertex, VertexLog, VertexStatus, VertexWarning};
 use itertools::Itertools;
 use prost::Message;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::Deserialize;
 use serde_json::Deserializer;
 use tonic::{Code, Status};
-use zirbana_docker::output::Stream;
 use zirbana_docker::progress::{Event, Observer, Reporter, Step};
+use zirbana_terminal::console::OutputStream;
 
 use crate::errors::BuildError;
 use crate::secrets::Mask;
@@ -21,7 +21,7 @@ use crate::secrets::Mask;
 
 struct Operation {
     step: Step,
-    unprinted: BTreeMap<Stream, Vec<u8>>,
+    unprinted: BTreeMap<OutputStream, Vec<u8>>,
     printed: VecDeque<u8>,
     ending: Option<Event>,
     error: Option<String>,
@@ -31,7 +31,7 @@ struct Operation {
 impl Operation {
     const fn new(step: Step) -> Self { Self { step, unprinted: BTreeMap::new(), printed: VecDeque::new(), ending: None, error: None, has_inputs: false } }
 
-    fn print(&mut self, reporter: &Reporter, stream: Stream, shown: &[u8]) {
+    fn print(&mut self, reporter: &Reporter, stream: OutputStream, shown: &[u8]) {
         const LIMIT: usize = 64 * 1024;
         let (_, end) = shown.split_at(shown.len().saturating_sub(LIMIT));
         self.printed.retain_back(LIMIT - end.len());
@@ -97,8 +97,8 @@ impl Progress {
     fn print(&mut self, VertexLog { vertex, stream, mut msg, .. }: VertexLog) {
         const STDOUT: i64 = 1;
         let stream = match stream {
-            STDOUT => Stream::Stdout,
-            _ => Stream::Stderr,
+            STDOUT => OutputStream::Stdout,
+            _ => OutputStream::Stderr,
         };
         let (operation, reporter, mask) = self.operation(&vertex);
         let unprinted = operation.unprinted.entry(stream).or_default();
@@ -130,13 +130,16 @@ impl Progress {
         const UNKNOWN_EXIT: u32 = 255;
         let (name, reason) = (self.build.name.clone(), Box::<str>::from(self.mask.text(&reason(status))));
         let details = rpc::Status::decode(status.details()).unwrap_or_default().details;
-        let detail = |kind: &str| details.iter().rfind(|detail| detail.type_url.rsplit('/').next() == Some(kind)).map(|detail| detail.value.as_slice());
-        let exit = detail("gatewayapi.ExitMessage+json").and_then(read::<Exit>).map(|exit| exit.code);
+        let detail = |kind: &str| {
+            let stated = details.iter().rfind(|detail| detail.type_url.rsplit('/').next() == Some(kind))?;
+            serde_path_to_error::deserialize::<_, Detail>(&mut Deserializer::from_slice(&stated.value)).ok()
+        };
+        let exit = detail("gatewayapi.ExitMessage+json").map(|exit| exit.code);
         let is_cause = |operation: &&Operation| operation.error.as_ref().is_some_and(|error| reason.contains(error.as_str()));
         let unread = self.operations.values().filter(is_cause).find_map(|operation| operation.step.name.split_once(" load metadata for ")?.1.parse().ok());
         let image = unread.map(Box::new);
-        let failed = detail("errdefs.Vertex+json").and_then(read::<Failed>).and_then(|vertex| self.operations.remove(&vertex.digest));
-        let located = detail("errdefs.Source+json").and_then(read::<Located>);
+        let failed = detail("errdefs.Vertex+json").and_then(|vertex| self.operations.remove(&vertex.digest));
+        let located = detail("errdefs.Source+json");
         let failed = failed.map(|Operation { step, mut printed, has_inputs, .. }| (step.name, String::from_utf8_lossy(printed.make_contiguous()).trim().into(), has_inputs));
         let line = located.as_ref().and_then(|located| Some(located.ranges.first()?.start.line));
         match (status.code(), failed, exit, located) {
@@ -154,36 +157,27 @@ impl Progress {
 // --- [FAILURES]
 
 #[derive(Default, Deserialize)]
-#[serde(rename_all = "PascalCase", default)]
-struct Exit {
+#[serde(default)]
+struct Detail {
+    #[serde(rename = "Code")]
     code: u32,
-}
-
-#[derive(Deserialize)]
-struct Failed {
     digest: String,
-}
-
-#[derive(Deserialize)]
-struct Located {
-    #[serde(default)]
     ranges: Vec<Range>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct Range {
     start: Position,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct Position {
-    #[serde(default)]
     line: usize,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn read<T: DeserializeOwned>(detail: &[u8]) -> Option<T> { serde_path_to_error::deserialize(&mut Deserializer::from_slice(detail)).ok() }
 
 pub(super) fn reason(status: &Status) -> String {
     match (status.source(), status.message()) {

@@ -1,5 +1,5 @@
 use core::{net::SocketAddr, num::NonZero, pin::pin, time::Duration};
-use std::{collections::BTreeMap, error::Report, io};
+use std::{error::Report, io};
 
 use axum::extract::State;
 use axum::http::{StatusCode, header::CONTENT_TYPE};
@@ -10,31 +10,22 @@ use futures::future::{Either, join, join_all, select};
 use jiff::Timestamp;
 use prometheus_client::encoding::prometheus_text;
 use prometheus_client::metrics::{counter::Counter, family::Family, gauge::Gauge};
-use prometheus_client::registry::{Registry, Unit};
+use prometheus_client::registry::Unit;
 use reqwest::Url;
+use strum::VariantArray;
 use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::{net::TcpListener, time::timeout};
 
 use crate::protocol::is_loopback;
-use crate::receive::{self, Arrival, Limits, OtlpReceiver, Refusal, Sink};
-use crate::storage::{Query, QueueFilter, Receipt, StoreError};
-use crate::{Acceptance, OtlpExporter, Payload, Protocol, Provenance, TelemetryStore};
+use crate::receive::{self, Limits, OtlpReceiver, Refusal, Sink};
+use crate::storage::{Forwarding, Query, QueueFilter, StoreError};
+use crate::{Acceptance, Batch, OtlpExporter, Payload, Protocol, Signal, TelemetryStore};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod queries;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Default)]
-pub struct Forwarding {
-    pub destinations: BTreeMap<String, OtlpExporter>,
-    pub interval: Duration = Self::INTERVAL,
-}
-
-impl Forwarding {
-    pub const INTERVAL: Duration = Duration::from_secs(5);
-}
 
 #[derive(Debug, Clone)]
 pub struct TelemetryServer(OtlpReceiver<Service>);
@@ -48,22 +39,16 @@ struct Service {
 }
 
 impl Service {
-    fn owed(&self, Provenance { identity, history }: Provenance) -> Vec<&str> {
-        let is_owed = |exporter: &OtlpExporter| history.is_none() && (identity.is_none() || !exporter.identifies_batches());
+    fn owed(&self, &Payload { signal, provenance, .. }: &Payload) -> Vec<&str> {
+        let is_owed = |exporter: &OtlpExporter| provenance.is_none_or(|stated| stated.received.is_none() && !exporter.route(signal).identify_batches);
         self.forwarding.destinations.iter().filter(|(_, exporter)| is_owed(exporter)).map(|(destination, _)| destination.as_str()).collect()
     }
 }
 
 impl Sink for Service {
-    async fn accept(&self, Arrival { batch, payload: Payload { protobuf, provenance, .. } }: Arrival) -> Result<Acceptance, Refusal> {
-        let (now, Provenance { identity, history }) = (Timestamp::now(), provenance);
-        let receipt = Receipt {
-            identity: identity.map(|identity| identity.id),
-            received: history.map_or(now, |received| received.min(now)),
-            origin: identity.map(|identity| identity.recorded).or(history).unwrap_or(now),
-            ..
-        };
-        self.store.record_encoded(&batch, protobuf, now, receipt, &self.owed(provenance)).await.map_err(|error| match error {
+    async fn accept(&self, batch: Batch, payload: Payload) -> Result<Acceptance, Refusal> {
+        let owed = self.owed(&payload);
+        self.store.write(&batch, payload, Timestamp::now(), None, &owed).await.map_err(|error| match error {
             StoreError::Oversized { limit, .. } => Refusal::Size { limit },
             error => Refusal::Storage(error.into()),
         })?;
@@ -102,7 +87,7 @@ impl TelemetryServer {
     pub async fn forward(&self, shutdown: impl Future<Output = ()> + Send) {
         let OtlpReceiver { sink: service, limits, .. } = &self.0;
         let (running, mut stopped) = watch::channel(());
-        let deliveries = join_all(service.forwarding.destinations.iter().map(|(destination, exporter)| service.forward(destination, exporter, stopped.clone())));
+        let deliveries = join_all(service.forwarding.exporters().map(|(destination, exporter)| service.forward(destination, exporter, stopped.clone())));
         let expiry = async {
             let delay = service.forwarding.interval.max(Duration::from_secs(1));
             while stopped.has_changed().is_ok() {
@@ -126,7 +111,7 @@ impl Forwarding {
         let (is_near, address) = (own.ip().is_loopback() || own.ip().is_unspecified(), own.ip().to_string());
         let is_named = |endpoint: &Url| endpoint.host_str().is_some_and(|host| host.trim_matches(['[', ']']) == address);
         let is_own = |endpoint: &Url| endpoint.port_or_known_default() == Some(own.port()) && (is_near && is_loopback(endpoint) || is_named(endpoint));
-        let looped = self.destinations.iter().find(|(_, exporter)| exporter.endpoints().any(is_own));
+        let looped = self.exporters().find(|(_, exporter)| Signal::VARIANTS.iter().any(|signal| is_own(&exporter.route(*signal).endpoint)));
         looped.map_or(Ok(()), |(destination, _)| Err(io::Error::new(io::ErrorKind::InvalidInput, format!("the endpoint of {destination} is this receiver itself, at {own}"))))
     }
 }
@@ -162,12 +147,12 @@ async fn exposition(State(TelemetryServer(receiver)): State<TelemetryServer>) ->
         dropped.get_or_create(&labels).inc_by(queue.dropped);
         refused.get_or_create(&labels).inc_by(queue.refused);
     }
-    let mut registry = Registry::with_prefix("otlp_receiver");
+    let mut registry = receiver.registry();
     registry.register("pending_batches", "Batches waiting for export", pending);
     registry.register_with_unit("pending", "Compressed payload awaiting export", Unit::Bytes, bytes);
     registry.register("dropped_batches", "Batches dropped before export by retention or backlog limits", dropped);
     registry.register("export_refused_batches", "Batches a destination refused in full or in part", refused);
-    let mut body = receiver.metrics();
+    let mut body = String::new();
     prometheus_text::encode(&mut body, &registry).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(([(CONTENT_TYPE, prometheus_text::CONTENT_TYPE)], body))
 }

@@ -16,10 +16,10 @@ use nonempty_collections::{NEBTreeSet, NEVec};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use uuid::Uuid;
 use zirbana_accounts::{Deadline, Identity, ObjectReference, Pending};
-use zirbana_firewall::{Admission, Protocol};
 use zirbana_machine::Machine;
 use zirbana_machine::facts::network::Interface;
 use zirbana_reachability::networks::Host;
+use zirbana_reachability::rules::{IngressRule, Protocol, overlap};
 
 use self::device::{Device, Registration};
 use self::routing::Routing;
@@ -339,10 +339,10 @@ fn identity(key: PublicKey) -> Identity { Identity { id: key.to_string(), immuta
 
 fn by_name(members: impl IntoIterator<Item = Member>) -> BTreeMap<String, Member> { members.into_iter().map(|member| (member.host.id.clone(), member)).collect() }
 
-pub fn admissions(members: impl IntoIterator<Item = Member>, port: NonZero<u16>) -> BTreeMap<String, BTreeSet<Admission>> {
-    let (members, port) = (by_name(members), port.get());
+pub fn admissions(members: impl IntoIterator<Item = Member>, port: NonZero<u16>) -> BTreeMap<String, BTreeSet<IngressRule>> {
+    let members = by_name(members);
     let routing = Routing::new(&members);
-    let admitted = |name: &str| routing.callers(name).into_iter().map(|source| Admission { source, protocol: Protocol::Udp, first_port: port, last_port: port }).collect();
+    let admitted = |name: &str| routing.callers(name).into_iter().map(|source| IngressRule { protocol: Protocol::Udp(port.into()), source }).collect();
     members.keys().map(|name| (name.clone(), admitted(name))).collect()
 }
 
@@ -351,7 +351,7 @@ pub fn free_range(network: Uuid, occupied: &BTreeSet<IpNet>) -> Option<Ipv4Net> 
     let ranges = PRIVATE.subnets(24).ok()?;
     let [.., high, low] = network.into_bytes();
     let first = usize::from(u16::from_be_bytes([high, low]));
-    let is_free = |range: &Ipv4Net| occupied.iter().all(|other| !other.contains(&IpNet::from(*range)) && !IpNet::from(*range).contains(other));
+    let is_free = |range: &Ipv4Net| !occupied.iter().any(|other| overlap(other, &IpNet::from(*range)));
     ranges.skip(first).chain(ranges.take(first)).find(is_free)
 }
 

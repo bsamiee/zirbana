@@ -10,30 +10,30 @@ use crate::client::Client;
 use crate::connection::repeated;
 use crate::content::{Content, all, walk, waves};
 use crate::errors::RegistryError;
-use crate::manifest::Manifest;
+use crate::manifest::Document;
 use crate::reference::{digest, referrers_tag, tagged};
 use crate::repository::Repository;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StoredManifest {
     pub digest: Digest,
     pub tags: Vec<String> = Vec::new(),
     pub annotations: BTreeMap<String, String> = BTreeMap::new(),
+    children: Vec<Digest> = Vec::new(),
+    subject: Option<Digest> = None,
     version: Option<String> = None,
 }
 
-#[derive(Debug, Clone)]
-struct Node {
-    children: Vec<Digest>,
-    subject: Option<Digest>,
-    annotations: BTreeMap<String, String>,
+impl StoredManifest {
+    fn named(&self) -> impl Iterator<Item = &Digest> { self.children.iter().chain(&self.subject) }
 }
 
-impl From<&Manifest> for Node {
-    fn from(manifest: &Manifest) -> Self {
-        Self { children: manifest.children().iter().map(Descriptor::digest).cloned().collect(), subject: manifest.subject().cloned(), annotations: manifest.annotations() }
+impl From<Document> for StoredManifest {
+    fn from(Document { digest, manifest, .. }: Document) -> Self {
+        let children = manifest.contents.children().iter().map(Descriptor::digest).cloned().collect();
+        Self { digest, annotations: manifest.annotations(), children, subject: manifest.subject.as_ref().map(Descriptor::digest).cloned(), .. }
     }
 }
 
@@ -45,50 +45,54 @@ pub struct Removal {
     pub mut(self) lists_untagged: bool,
     repository: Reference,
     keep: Vec<Digest>,
-    nodes: HashMap<Digest, Node>,
+    known: HashMap<Digest, StoredManifest>,
 }
 
 impl Removal {
-    async fn plan(target: &Repository, keep: Vec<Digest>, known: HashMap<Digest, Node>, may_leave: impl Fn(&StoredManifest) -> bool) -> Result<Self, RegistryError> {
-        let mut stored = target.stored().await?;
-        let walking = walk(stored.keys().chain(&keep).cloned().collect(), async |id: Digest| {
-            let node = match known.get(&id) {
-                Some(node) => node.clone(),
-                None => Node::from(&target.manifest(&id).await?.manifest),
+    async fn plan(target: &Repository, keep: Vec<Digest>, known: HashMap<Digest, StoredManifest>, may_leave: impl Fn(&StoredManifest) -> bool) -> Result<Self, RegistryError> {
+        let listed = target.listed().await?;
+        let walking = walk(listed.keys().chain(&keep).cloned().collect(), async |id: Digest| {
+            let read = match known.get(&id) {
+                Some(known) => Ok(known.clone()),
+                None => target.manifest(&id).await.map(StoredManifest::from),
             };
-            let next = node.children.iter().chain(&node.subject).cloned().collect();
-            Ok((node, next))
+            match read {
+                Err(absent) if absent.kind() == ErrorKind::NotFound => Ok((Err(absent), Vec::new())),
+                read => {
+                    let (manifest, (tags, version)) = (read?, listed.get(&id).cloned().unwrap_or_default());
+                    let next = manifest.named().cloned().collect();
+                    Ok((Ok(StoredManifest { tags, version, ..manifest }), next))
+                }
+            }
         });
-        let (nodes, absent) = walking.await?;
+        let (known, absent): (HashMap<_, _>, HashMap<_, _>) = walking.await?.into_iter().partition_map(|(id, manifest)| match manifest {
+            Ok(manifest) => Either::Left((id, manifest)),
+            Err(absent) => Either::Right((id, absent)),
+        });
 
-        let children = nodes.values().flat_map(|node| &node.children).collect::<HashSet<_>>();
-        let subjects = nodes.keys().map(|id| (referrers_tag(id), id)).collect::<HashMap<_, _>>();
-        let manifests = nodes.iter().map(|(id, node)| {
-            let manifest = StoredManifest { annotations: node.annotations.clone(), ..stored.remove(id).unwrap_or_else(|| StoredManifest { digest: id.clone(), .. }) };
+        let subjects = known.keys().map(|id| (referrers_tag(id), id)).collect::<HashMap<_, _>>();
+        let subject = |manifest: &StoredManifest| {
             let by_tag = || manifest.tags.iter().find_map(|tag| subjects.get(tag.split('.').next()?).copied());
-            let subject = node.subject.as_ref().filter(|&subject| nodes.contains_key(subject)).or_else(by_tag);
-            (id, manifest, subject)
-        });
-        let manifests = manifests.collect::<Vec<_>>();
-        let artifacts = manifests.iter().filter_map(|(id, _, subject)| Some(((*subject)?, *id))).into_group_map();
-        let is_foreign = |id: &Digest, manifest: &StoredManifest| (!manifest.tags.is_empty() || !children.contains(id)) && !may_leave(manifest);
-        let foreign = manifests.iter().filter(|(id, manifest, subject)| subject.is_none() && is_foreign(id, manifest)).map(|(id, ..)| *id).collect::<HashSet<_>>();
+            manifest.subject.as_ref().and_then(|subject| known.get_key_value(subject)).map(|(subject, _)| subject).or_else(by_tag)
+        };
+        let children = known.values().flat_map(|manifest| &manifest.children).collect::<HashSet<_>>();
+        let artifacts = known.values().filter_map(|manifest| Some((subject(manifest)?, &manifest.digest))).into_group_map();
+        let is_foreign = |manifest: &&StoredManifest| subject(manifest).is_none() && (!manifest.tags.is_empty() || !children.contains(&manifest.digest)) && !may_leave(manifest);
+        let foreign = known.values().filter(is_foreign).map(|manifest| &manifest.digest).collect::<HashSet<_>>();
 
         let mut needed = foreign.iter().copied().chain(&keep).collect::<HashSet<_>>();
         let mut pending = needed.iter().copied().collect::<Vec<_>>();
         while let Some(id) = pending.pop() {
-            let next = nodes.get(id).into_iter().flat_map(|node| &node.children).chain(artifacts.get(id).into_iter().flatten().copied());
+            let next = known.get(id).into_iter().flat_map(|manifest| &manifest.children).chain(artifacts.get(id).into_iter().flatten().copied());
             pending.extend(next.filter(|&next| needed.insert(next)));
         }
-        if let Some((_, unread)) = absent.into_iter().find(|(id, _)| needed.contains(id) || stored.contains_key(id)) {
+        if let Some((_, unread)) = absent.into_iter().find(|(id, _)| needed.contains(id) || listed.contains_key(id)) {
             return Err(unread);
         }
-        let (manifests, refused) = manifests
-            .into_iter()
-            .sorted_by_cached_key(|(id, ..)| id.to_string())
-            .filter(|(id, ..)| foreign.contains(id) || !needed.contains(id))
-            .partition_map(|(id, manifest, _)| if needed.contains(id) { Either::Right(manifest) } else { Either::Left(manifest) });
-        Ok(Self { manifests, refused, lists_untagged: target.registry.has_packages(), repository: target.reference.clone(), keep, nodes })
+        let ordered = known.values().sorted_by_cached_key(|manifest| manifest.digest.to_string());
+        let (refused, manifests) =
+            ordered.filter(|manifest| foreign.contains(&manifest.digest) || !needed.contains(&manifest.digest)).cloned().partition(|manifest| foreign.contains(&manifest.digest));
+        Ok(Self { manifests, refused, lists_untagged: target.registry.has_packages(), repository: target.reference.clone(), keep, known })
     }
 }
 
@@ -101,36 +105,33 @@ impl Client {
 
     pub async fn remove(&self, removal: Removal) -> Result<Vec<StoredManifest>, RegistryError> {
         let target = self.open(&removal.repository)?;
-        let planned = removal.manifests.into_iter().map(|manifest| (manifest.digest.clone(), manifest)).collect::<HashMap<_, _>>();
-        let is_planned = |manifest: &StoredManifest| planned.get(&manifest.digest) == Some(manifest);
-        let Removal { manifests, nodes, .. } = Removal::plan(&target, removal.keep, removal.nodes, is_planned).await?;
-        let leaving = manifests.into_iter().filter(is_planned).filter_map(|manifest| Some((manifest.digest.clone(), (nodes.get(&manifest.digest)?, manifest)))).collect::<HashMap<_, _>>();
-        let mut left = leaving.keys().collect::<HashSet<_>>();
-        for wave in waves(&leaving, |(node, _)| node.children.iter().chain(&node.subject)) {
-            let deleting = wave.into_iter().map(async |(_, manifest)| target.delete(manifest).await.map(|()| &manifest.digest));
+        let planned = removal.manifests.into_iter().collect::<HashSet<_>>();
+        let is_planned = |manifest: &StoredManifest| planned.contains(manifest);
+        let Removal { manifests, .. } = Removal::plan(&target, removal.keep, removal.known, is_planned).await?;
+        let leaving = manifests.into_iter().filter(is_planned).map(|manifest| (manifest.digest.clone(), manifest)).collect::<HashMap<_, _>>();
+        let mut removed = Vec::new();
+        for wave in waves(&leaving, StoredManifest::named) {
+            let deleting = wave.into_iter().map(async |manifest| target.delete(manifest).await.map(|()| manifest.clone()));
             let (deleted, failed): (Vec<_>, Vec<_>) = future::join_all(deleting).await.into_iter().partition_result();
-            left = &left - &deleted.into_iter().collect();
+            removed.extend(deleted);
             if let Some(source) = failed.into_iter().next() {
-                return Err(RegistryError::Removal { left: left.into_iter().cloned().collect(), source: Box::new(source) });
+                let left = leaving.keys().filter(|id| removed.iter().all(|manifest: &StoredManifest| manifest.digest != **id)).cloned().collect();
+                return Err(RegistryError::Removal { removed, left, source: Box::new(source) });
             }
         }
-        Ok(leaving.into_values().map(|(_, manifest)| manifest).collect())
+        Ok(removed)
     }
 }
 
 impl Repository {
-    async fn stored(&self) -> Result<HashMap<Digest, StoredManifest>, RegistryError> {
+    async fn listed(&self) -> Result<HashMap<Digest, (Vec<String>, Option<String>)>, RegistryError> {
         let repository = self.reference.repository();
-        let manifests = if self.registry.has_packages() {
+        if self.registry.has_packages() {
             let versions = self.registry.versions(repository).await?.into_iter();
-            versions
-                .map(|version| Ok(StoredManifest { digest: digest(repository, &version.name)?, tags: version.metadata.container.tags, version: Some(version.url), .. }))
-                .collect::<Result<Vec<_>, RegistryError>>()?
-        } else {
-            let named = all(self.tags().await?.into_iter().map(async |tag| Ok(self.find(&tagged(&self.reference, &tag)).await?.map(|digest| (digest, tag))))).await?;
-            named.into_iter().flatten().into_group_map().into_iter().map(|(digest, tags)| StoredManifest { digest, tags, .. }).collect()
-        };
-        Ok(manifests.into_iter().map(|manifest| (manifest.digest.clone(), StoredManifest { tags: manifest.tags.iter().sorted().cloned().collect(), ..manifest })).collect())
+            return versions.map(|version| Ok((digest(repository, &version.name)?, (version.metadata.container.tags.into_iter().sorted().collect(), Some(version.url))))).collect();
+        }
+        let named = all(self.tags().await?.into_iter().map(async |tag| Ok(self.find(&tagged(&self.reference, &tag)).await?.map(|image| (image.digest, tag))))).await?;
+        Ok(named.into_iter().flatten().into_group_map().into_iter().map(|(digest, tags)| (digest, (tags.into_iter().sorted().collect(), None))).collect())
     }
 
     async fn delete(&self, manifest: &StoredManifest) -> Result<(), RegistryError> {

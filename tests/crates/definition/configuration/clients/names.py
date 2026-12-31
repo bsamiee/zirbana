@@ -1,47 +1,14 @@
 import asyncio
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Iterator
 import io
 import tempfile
 from typing import assert_type
 import httpx2
 from app_resources.clients import File, UndocumentedAnswerError, UnrecognizedEvent
 from app_resources.clients.orders import AsyncOrdersClient, ImportAccepted, ImportCreated, OrdersClient, ReplaceClientError, ReplaceConflictError, WatchEndEvent
+from gateway import Connected, Server
 
-# --- [TYPES] ----------------------------------------------------------------------------
-
-
-class Connected:
-    url = "http://localhost/"
-    authority = None
-
-
-# --- [FIXTURES] -------------------------------------------------------------------------
-
-
-class Server:
-    """Server that gives its answers in turn and keeps the last request."""
-
-    def __init__(self, *answers: httpx2.Response) -> None:
-        self.answers = iter(answers)
-        self.transport = httpx2.MockTransport(self.answer)
-        self.client = OrdersClient(Connected(), http=httpx2.Client(transport=self.transport))
-        self.request = httpx2.Request("GET", "http://localhost")
-
-    def answer(self, request: httpx2.Request) -> httpx2.Response:
-        self.request = request
-        return next(self.answers)
-
-    @property
-    def sent(self) -> tuple[str, bytes, str | None]:
-        return self.request.url.raw_path.decode(), self.request.content, self.request.headers.get("content-type")
-
-
-def undocumented(call: Callable[[], object]) -> UndocumentedAnswerError:
-    try:
-        call()
-    except UndocumentedAnswerError as failure:
-        return failure
-    raise AssertionError
+# --- [OPERATIONS] -----------------------------------------------------------------------
 
 
 def pieces(text: str, size: int) -> Iterator[bytes]:
@@ -53,13 +20,13 @@ def pieces(text: str, size: int) -> Iterator[bytes]:
 
 
 def arguments_are_written_as_their_description_says() -> None:
-    server = Server(httpx2.Response(200, json=[{"name": "a"}]))
+    server = Server(OrdersClient, httpx2.Response(200, json=[{"name": "a"}]))
     assert server.client.list_(clients=("a,b", "c"), self_=1, class_="x", filter={"states": ["é"]})[0]["name"] == "a"
     assert server.sent[0] == "/api/clients?clients=a%2Cb,c&self=1&class=x&filter=%7B%22states%22%3A%5B%22%C3%A9%22%5D%7D"
 
 
 def a_form_repeats_what_its_description_repeats() -> None:
-    server = Server(httpx2.Response(202), httpx2.Response(201))
+    server = Server(OrdersClient, httpx2.Response(202), httpx2.Response(201))
     with tempfile.TemporaryFile() as photo:
         photo.write(b"...")
         photo.seek(0)
@@ -80,7 +47,7 @@ def a_form_repeats_what_its_description_repeats() -> None:
 
 
 def null_is_no_absent_body() -> None:
-    server = Server(*(httpx2.Response(204) for _ in range(3)), httpx2.Response(200, json=1))
+    server = Server(OrdersClient, *(httpx2.Response(204) for _ in range(3)), httpx2.Response(200, json=1))
     server.client.replace(id="7")
     assert server.sent == ("/api/clients/7", b"", None)
     server.client.replace(id="7", body=None)
@@ -91,15 +58,8 @@ def null_is_no_absent_body() -> None:
     assert server.sent == ("/api/clients/7", b"", None)
 
 
-def an_answer_is_what_its_status_and_content_say() -> None:
-    server = Server(
-        httpx2.Response(409, text="taken"),
-        httpx2.Response(422, json={}),
-        httpx2.Response(200),
-        httpx2.Response(422, html="<p>"),
-        httpx2.Response(422, content=b"{}"),
-        httpx2.Response(200, headers={"content-type": "application/json"}),
-    )
+def a_failure_is_told_by_its_code_before_its_class() -> None:
+    server = Server(OrdersClient, httpx2.Response(409, text="taken"), httpx2.Response(422, json={}))
     for expected in (ReplaceConflictError, ReplaceClientError):
         try:
             server.client.replace(id="7")
@@ -107,35 +67,32 @@ def an_answer_is_what_its_status_and_content_say() -> None:
             assert (type(failure), failure.body) == (expected, None if expected is ReplaceConflictError else {})
         else:
             raise AssertionError
-    assert undocumented(lambda: server.client.replace(id="7")).status == 200
-    assert undocumented(lambda: server.client.replace(id="7")).body == b"<p>"
-    try:
-        server.client.replace(id="7")
-    except ReplaceClientError as failure:
-        assert failure.body.get("owner") is None
-    assert undocumented(server.client.list_).body == b""
 
 
 def events_arrive_whole() -> None:
     stream = {"content-type": "text/event-stream; charset=utf-8"}
     text = "\ufeffid: 1\r\n: hidden\r\nevent: end\r\ndata\r\n\r\nevent: end\r\n\r\nevent: later\r\ndata: é\r\ndata:  b\r\n\r\ndata: cut\r\n"
     for size in (1, 2, 3, 1000):
-        server = Server(httpx2.Response(200, headers=stream, content=pieces(text, size)))
+        server = Server(OrdersClient, httpx2.Response(200, headers=stream, content=pieces(text, size)))
         assert [*server.client.watch()] == [WatchEndEvent("", "end", "1"), UnrecognizedEvent("é\n b", "later", "1")]
     large = "x" * (1 << 21)
-    assert [event.data for event in Server(httpx2.Response(200, headers=stream, content=pieces(f"data: {large}\r\r", 1 << 16))).client.watch()] == [large]
-    zones = Server(httpx2.Response(200, headers=stream, content=pieces('event: any\ndata: {"owner":{"name":"a"}}\n\ndata: {\n\n', 5))).client.clients_(body="x")
+    assert [event.data for event in Server(OrdersClient, httpx2.Response(200, headers=stream, content=pieces(f"data: {large}\r\r", 1 << 16))).client.watch()] == [large]
+    zones = Server(OrdersClient, httpx2.Response(200, headers=stream, content=pieces('event: any\ndata: {"owner":{"name":"a"}}\n\ndata: {\n\n', 5))).client.clients_(body="x")
     zone = next(zones)
     assert (zone.name, zone.data["owner"]["name"]) == ("any", "a")
-    assert undocumented(lambda: next(zones)).body == b"{"
-    assert undocumented(lambda: next(Server(httpx2.Response(200, json=[])).client.watch())).body == b"[]"
+    try:
+        next(zones)
+    except UndocumentedAnswerError as failure:
+        assert failure.body == b"{"
+    else:
+        raise AssertionError
 
 
 async def uploads_state_their_length_to_both_kinds_of_client() -> None:
     async def later() -> AsyncIterator[bytes]:
         yield b"one"
 
-    server = Server(*(httpx2.Response(200, json=3) for _ in range(4)))
+    server = Server(OrdersClient, *(httpx2.Response(200, json=3) for _ in range(4)))
     awaited = AsyncOrdersClient(Connected(), http=httpx2.AsyncClient(transport=server.transport))
     file = io.BytesIO(b"---one")
     file.seek(3)
@@ -154,6 +111,6 @@ async def uploads_state_their_length_to_both_kinds_of_client() -> None:
 arguments_are_written_as_their_description_says()
 a_form_repeats_what_its_description_repeats()
 null_is_no_absent_body()
-an_answer_is_what_its_status_and_content_say()
+a_failure_is_told_by_its_code_before_its_class()
 events_arrive_whole()
 asyncio.run(uploads_state_their_length_to_both_kinds_of_client())

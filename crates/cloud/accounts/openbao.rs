@@ -5,7 +5,7 @@ use reqwest::{Method, StatusCode, Url};
 use secrecy::SecretString;
 use serde::Deserialize;
 
-use crate::errors::ProviderError;
+use crate::errors::{ProviderError, Status};
 use crate::http::{self, Protocol, Response};
 use crate::{provider::Provider, resource::SecretVersion};
 
@@ -74,7 +74,7 @@ impl Client {
                 value.map(|value| Some(SecretVersion { value, version: found.map(|number| number.to_string()) })).map_err(|defect| unusable(defect, version.or(found)))
             }
             Entry { data: None, errors } if is_missing && errors.is_empty() => Ok(None),
-            Entry { data: None, .. } if is_missing => Err(response.refused()),
+            Entry { data: None, .. } if is_missing => Err(response.refused(Status::Absent.into())),
             Entry { data: None, .. } => Err(unusable("no secret value", version)),
         }
     }

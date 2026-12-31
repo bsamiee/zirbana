@@ -7,41 +7,44 @@ mod schedule;
 
 cfg_select! {
     feature = "runtime" => {
-        #[cfg(feature = "bindings")]
-        pub mod bindings;
-        #[cfg(feature = "postgres")]
-        pub mod postgres;
-        #[cfg(feature = "resources")]
-        pub mod resources;
-
         mod configuration;
         mod errors;
         mod job;
         mod memory;
         mod message;
-        #[cfg_attr(not(feature = "bindings"), expect(unreachable_pub, reason = "Only `bindings` makes the calls of a worker in another language public"))]
+        #[cfg_attr(not(feature = "postgres"), expect(unreachable_pub, reason = "Only `bindings` makes the calls of a worker in another language public"))]
         mod operation;
         mod store;
         mod worker;
 
         pub use configuration::{RetryPolicy, WorkerConfig, WorkerOrigin};
-        pub use errors::{ErrorCode, JobsError, Pause, StepError};
+        pub use errors::{ErrorCode, JobsError, StepError};
         pub use job::{
-            CancellationReason, DeadLetter, DeadLetterCause, DeadLetterFilter, Envelope, GroupChange, InitialPosition, IntoOutcome, JobStatus, Jobs, Lease, NewJob, NewRecord, Occurrence,
-            OccurrenceError, Outcome, PendingEffect, PositionError, Records, Replay, StreamOrigin,
+            CancellationReason, DeadLetter, DeadLetterCause, DeadLetterFilter, Envelope, GroupChange, InitialPosition, IntoOutcome, JobStatus, Jobs, Lease, NewJob, NewRecord, Occurrence, Outcome,
+            ParseError, PendingEffect, Records, Replay, StreamOrigin,
         };
         pub use memory::MemoryQueue;
         pub use message::{MessageSchema, MessageSchemaError, Mismatch};
         pub use operation::{Operation, SignalResult};
-        #[cfg(feature = "postgres")]
-        pub use postgres::Postgres;
         pub use store::{Draining, WorkerActivity};
         pub use worker::Worker;
-        pub use worker::delivery::{Cancellation, Delivery, EffectOutcome, Settlement, Steps};
+        pub use worker::delivery::{Cancellation, Delivery, EffectOutcome, Steps};
+    }
+    _ => {}
+}
+
+cfg_select! {
+    feature = "postgres" => {
+        pub mod bindings;
+        pub mod postgres;
+        pub mod resources;
+
+        pub use postgres::Postgres;
     }
     _ => {}
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use schedule::{Cron, DstRule, DurationError, MissedTimes, PositiveDuration, Schedule, ScheduleError};
+pub use croner::parser::FixedTimeRule;
+pub use schedule::{Cron, DurationError, MissedTimes, PositiveDuration, Schedule, ScheduleError};

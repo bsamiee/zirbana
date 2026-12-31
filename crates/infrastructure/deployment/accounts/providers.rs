@@ -7,7 +7,7 @@ use serde_json::json;
 use url::Host;
 use uuid::Uuid;
 use zirbana::filesystem::Source;
-use zirbana::provider::{self, DnsZone, ProviderLocation, ProviderScope};
+use zirbana::provider::{self, DnsZone, ProviderAccount, ProviderScope};
 use zirbana::{hosting::HostedService, machine::Capacity, network};
 use zirbana_accounts::{Location, Observation, Provider, Refusal, Resource, Supplier, aws, azure, cloudflare, digitalocean, google, incus, neon};
 use zirbana_compute::addresses::Address;
@@ -120,45 +120,41 @@ pub(crate) fn network_capabilities(provider: &network::Provider) -> zirbana_virt
     }
 }
 
-fn database_location<'declared>(host: &Host<String>, name: Option<&'declared ServerName>, declared: &'declared str) -> Option<ProviderLocation<'declared>> {
-    let google = |project| ProviderLocation::Google { project, region: None, zone: None };
-    let is_project = declared.starts_with(|first: char| first.is_ascii_lowercase()) && Uuid::try_parse(declared).is_err();
-    match (host, name) {
-        (Host::Ipv4(_), _) if is_project => Some(google(declared)),
-        (Host::Domain(_), Some(ServerName { provider: Provider::Aws, region: Some(region), .. })) => Some(ProviderLocation::Aws { region, zone: None }),
-        (Host::Domain(_), Some(ServerName { provider: Provider::Azure, .. })) => Some(ProviderLocation::Azure { subscription: declared, region: None, zone: None }),
-        (Host::Domain(_), Some(ServerName { provider: Provider::Digitalocean, .. })) => Some(ProviderLocation::Digitalocean { region: None }),
-        (Host::Domain(_), Some(ServerName { provider: Provider::Neon, region: Some(region), .. })) => Some(ProviderLocation::Neon { organization: Some(declared), region }),
-        (Host::Domain(_), Some(ServerName { provider: Provider::Google, account, .. })) => Some(google(account.as_deref().unwrap_or(declared))),
-        _ => None,
+fn declared_account<'declared>(host: &Host<String>, name: Option<&'declared ServerName>, declared: &'declared str) -> Option<ProviderAccount<'declared>> {
+    match name {
+        Some(ServerName { provider: Provider::Aws, region: Some(_), .. }) => Some(ProviderAccount::Aws),
+        Some(ServerName { provider: Provider::Azure, .. }) => Some(ProviderAccount::Azure { subscription: declared }),
+        Some(ServerName { provider: Provider::Digitalocean, .. }) => Some(ProviderAccount::Digitalocean),
+        Some(ServerName { provider: Provider::Neon, region: Some(_), .. }) => Some(ProviderAccount::Neon { organization: Some(declared) }),
+        Some(ServerName { provider: Provider::Google, account, .. }) => Some(ProviderAccount::Google { project: account.as_deref().unwrap_or(declared) }),
+        Some(_) => None,
+        None => {
+            let is_project = declared.starts_with(|first: char| first.is_ascii_lowercase()) && Uuid::try_parse(declared).is_err();
+            (matches!(host, Host::Ipv4(_)) && is_project).then_some(ProviderAccount::Google { project: declared })
+        }
     }
 }
 
 impl Accounts {
     async fn open<T: Capability + ?Sized>(&self, scope: ProviderScope<'_>, target: impl fmt::Display) -> Result<Arc<T>, AccountError> {
         let account = self.scope(scope.credential).capabilities(scope, target).await?;
-        T::among(account).ok_or_else(|| AccountError::Unavailable { target: supplier(scope.location).0.to_string(), missing: T::NAME })
+        T::among(account).ok_or_else(|| AccountError::Unavailable { target: supplier(scope.account).0.to_string(), missing: T::NAME })
     }
 
-    async fn capabilities(&self, ProviderScope { location, placement, .. }: ProviderScope<'_>, target: impl fmt::Display) -> Result<Capabilities, AccountError> {
+    async fn capabilities(&self, ProviderScope { account, region, zone, placement, .. }: ProviderScope<'_>, target: impl fmt::Display) -> Result<Capabilities, AccountError> {
         let text = |name: Option<&str>| name.map(str::to_owned);
-        let place = |region, zone| Location { region: text(region), zone: text(zone) };
-        Ok(match location {
-            ProviderLocation::Aws { region, zone } => supplying!(self.aws(Some(region), target).await?.in_zone(zone) => compute, databases, filesystems, networks, zones),
-            ProviderLocation::Azure { subscription, region, zone } => {
-                let client = self.client(Azure, target).await?;
-                supplying!(azure::Subscription::new(client, subscription, placement, place(region, zone)) => compute, databases, filesystems, networks, zones)
-            }
-            ProviderLocation::Cloudflare { account } => supplying!(cloudflare::Account { client: self.client(Cloudflare, target).await?, id: text(account) } => zones),
-            ProviderLocation::Digitalocean { region } => supplying!(digitalocean::Team::new(self.client(Digitalocean, target).await?, text(region)) => compute, databases, networks, zones),
-            ProviderLocation::Google { project, region, zone } => {
-                let client = self.client(Google, target).await?;
-                supplying!(google::Project::new(client, project, place(region, zone)) => compute, databases, filesystems, networks, zones)
-            }
-            ProviderLocation::Hostinger { data_center } => supplying!(hostinger::Account::new(self.client(Hostinger, target).await?, data_center) => compute),
-            ProviderLocation::Incus { endpoint, project } => supplying!(incus::Project::new(self.incus(endpoint, project).await?, text(placement)) => compute),
-            ProviderLocation::Neon { organization, region } => supplying!(neon::Account::new(self.client(Neon, target).await?, text(organization), Some(region.to_owned())) => databases),
-            ProviderLocation::Netbird { .. } | ProviderLocation::Tailscale { .. } => Capabilities { .. },
+        let location = Location { region: text(region), zone: text(zone) };
+        Ok(match account {
+            ProviderAccount::Aws => supplying!(self.aws(region, target).await?.in_zone(zone) => compute, databases, filesystems, networks, zones),
+            ProviderAccount::Azure { subscription } =>
+                supplying!(azure::Subscription::new(self.client(Azure, target).await?, subscription, placement, location) => compute, databases, filesystems, networks, zones),
+            ProviderAccount::Cloudflare { account } => supplying!(cloudflare::Account { id: text(account), ..self.client(Cloudflare, target).await? } => zones),
+            ProviderAccount::Digitalocean => supplying!(digitalocean::Team { location, ..self.client(Digitalocean, target).await? } => compute, databases, networks, zones),
+            ProviderAccount::Google { project } => supplying!(google::Project::new(self.client(Google, target).await?, project, location) => compute, databases, filesystems, networks, zones),
+            ProviderAccount::Hostinger { data_center } => supplying!(hostinger::Account::new(self.client(Hostinger, target).await?, data_center) => compute),
+            ProviderAccount::Incus { endpoint, project } => supplying!(incus::Project { pool: text(placement), ..self.incus(endpoint, project).await? } => compute),
+            ProviderAccount::Neon { organization } => supplying!(neon::Account { id: text(organization), location, ..self.client(Neon, target).await? } => databases),
+            ProviderAccount::Netbird { .. } | ProviderAccount::Tailscale { .. } => Capabilities { .. },
         })
     }
 
@@ -183,8 +179,9 @@ impl Accounts {
     pub(crate) async fn holder(&self, host: &Host<String>, declared: &str) -> Result<Option<String>, DeploymentError> {
         let name = host.to_string();
         let server = ServerName::parse(&name);
-        let Some(location) = database_location(host, server.as_ref(), declared) else { return Ok(None) };
-        let account = match self.open::<dyn DatabaseService>(ProviderScope { credential: self.prefix.as_ref(), location, .. }, &name).await {
+        let Some(account) = declared_account(host, server.as_ref(), declared) else { return Ok(None) };
+        let region = server.as_ref().and_then(|server| server.region.as_deref());
+        let account = match self.open::<dyn DatabaseService>(ProviderScope { credential: self.prefix.as_ref(), account, region, .. }, &name).await {
             Err(AccountError::MissingCredential { .. }) => return Ok(None),
             account => account?,
         };
@@ -263,15 +260,13 @@ impl Accounts {
 
     pub(crate) async fn edge(&self, zone: &DnsZone, tunnel: &provider::cloudflare::Tunnel) -> Result<Tunnels, DeploymentError> {
         let id = self.zone_client(zone).await?.zone().observed.account.clone();
-        let client = self.scope(tunnel.credential.as_ref()).cloudflare(zone.id()).await?;
-        Ok(Tunnels::open(cloudflare::Account { client, id }).await?)
+        let account = self.scope(tunnel.credential.as_ref()).client(Cloudflare, zone.id()).await?;
+        Ok(Tunnels::open(cloudflare::Account { id, ..account }).await?)
     }
-
-    pub(crate) async fn cloudflare(&self, target: impl fmt::Display) -> Result<cloudflare::Client, AccountError> { self.client(Cloudflare, target).await }
 
     pub(crate) async fn edge_zone(&self, zone: &DnsZone, authority: &Observation<Zone>) -> Result<Option<zirbana_edge::Zone>, AccountError> {
         let DnsZone::Cloudflare(provider::Zone { credential, .. }) = zone else { return Ok(None) };
-        let client = self.scope(credential.as_ref()).cloudflare(zone.id()).await?;
-        Ok(Some(zirbana_edge::Zone { client, id: authority.identity.id.clone(), apex: zone.id().domain().to_string() }))
+        let account = self.scope(credential.as_ref()).client(Cloudflare, zone.id()).await?;
+        Ok(Some(zirbana_edge::Zone { account, id: authority.identity.id.clone(), apex: zone.id().domain().to_string() }))
     }
 }

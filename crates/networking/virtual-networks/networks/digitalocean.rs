@@ -7,15 +7,15 @@ use reqwest::Method;
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::digitalocean::{Endpoint, Team, network_tag};
+use zirbana_accounts::digitalocean::{Endpoint, PROVIDER, Team, network_tag};
 use zirbana_accounts::{
-    Condition, Discovery, Guarantees, Idempotency, Identity, Kind, Location, Mutations, Natives, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Scope, Submission,
-    Supplier, present, uncontended,
+    Condition, Discovery, Guarantees, Idempotency, Identity, Kind, Location, Mutations, Natives, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Scope, Submission, Supplier,
+    present, uncontended,
 };
 
 use super::{NAME, Networks, named};
 use crate::resources::{ExplicitRoutes, FirewallEffects, Integrity, Network, NetworkCapabilities, NetworkRanges, NextHop, Occupant, Peering, PeeringRequest, Reach, Subnet, SubnetRequest};
-use crate::topology::{NetworkSpec, Source};
+use crate::topology::{NetworkSpec, Origin};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -24,8 +24,6 @@ mod nat_gateway;
 mod routes;
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-const PROVIDER: Provider = Provider::Digitalocean;
 
 const UNPLACED: Refusal = Refusal::Unsupported("a new network or subnet needs a private IPv4 range between /16 and /28");
 
@@ -93,22 +91,25 @@ impl Networks for Team {
 
 // --- [NETWORKS]
 
-#[async_trait]
 impl Kind<Team> for Network {
     type Native = Vpc;
 
-    const ENDPOINT: Endpoint = Endpoint { collection: |_| "vpcs", listings: &[("vpcs", &[])], tagged_as: None };
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name };
+    const ENDPOINT: Endpoint = Endpoint { collections: &["vpcs"], .. };
+
+    fn guarantees() -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name } }
 
     fn capabilities() -> NetworkCapabilities {
         let firewall = FirewallEffects { denies_unlisted: true, .. };
-        NetworkCapabilities { ranges: NetworkRanges::Single, explicit_routes: ExplicitRoutes::NatGateways, exempts_next_hops: true, admits: Reach::Nothing, firewall, .. }
+        NetworkCapabilities { ranges: NetworkRanges::Single, explicit_routes: ExplicitRoutes::NatGateways, exempts_next_hops: true, admits: Reach::Nothing, firewall, separates_parts: true, .. }
     }
 
     fn check(_: &Team, spec: &&NetworkSpec) -> Result<(), ProviderError> {
-        let mut gateways = spec.subnets.values().filter_map(|subnet| subnet.nat.as_ref()).filter(|nat| nat.source == Source::Create);
+        let mut gateways = spec.subnets.values().filter_map(|subnet| subnet.nat.as_ref()).filter(|nat| nat.origin == Origin::Create);
+        let first = default_range(spec);
+        let has_small_subnet = spec.subnets.iter().any(|(range, subnet)| subnet.origin == Origin::Create && range.prefix_len() > 24 && Some(*range) != first);
         let refusal = match spec.subnets.values().flat_map(|subnet| subnet.routes.keys()).find(|range| range.addr().is_ipv6()) {
-            _ if spec.source == Source::Create && default_range(spec).is_none() => UNPLACED,
+            _ if spec.origin == Origin::Create && first.is_none() => UNPLACED,
+            _ if spec.origin == Origin::Create && has_small_subnet => Refusal::Unsupported("each subnet beside the first one of a new network needs a range between /16 and /24"),
             Some(_) => Refusal::Unsupported("a route leads to an IPv4 range"),
             None if gateways.any(|nat| nat.size.is_none() || nat.addresses.len() > 1) => Refusal::Invalid("a new NAT gateway needs a size and takes one fixed address"),
             None => return Ok(()),
@@ -120,21 +121,14 @@ impl Kind<Team> for Network {
         Ok(observed(&id, name, Some(region.clone()), Condition::Ready, Self { prefixes: [ip_range].into(), region: Some(region), default, ..Self::default() }))
     }
 
-    async fn create(team: &Team, spec: &NetworkSpec, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(team: &Team, spec: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         team.post(&["vpcs"], json!({ "name": named(owner), "region": team.region()?, "ip_range": default_range(spec) })).await
     }
 
     async fn delete(team: &Team, found: &Observation<Self>, request: Uuid) -> Result<Operation, ProviderError> {
         let tag = network_tag(&found.identity.id);
-        let erase = uncontended(team.limits(), is_occupied, || Natives::<Vpc>::erase(team, <Self as Kind<Team>>::ENDPOINT, found, request));
+        let erase = uncontended(team.limits(), zirbana_accounts::Status::Conflict, || Natives::<Vpc>::erase(team, <Self as Kind<Team>>::ENDPOINT, found, request));
         Mutations::new().then([erase]).then([team.client.delete(["tags", &tag])]).await
-    }
-}
-
-fn is_occupied(error: &ProviderError) -> bool {
-    match error.status().map(|status| status.as_u16()) {
-        Some(403) => error.to_string().contains("with members"),
-        status => status == Some(409),
     }
 }
 
@@ -173,25 +167,25 @@ async fn subnets(team: &Team, network: &str) -> Result<Vec<Observation<Subnet>>,
 
 // --- [PEERINGS]
 
-#[async_trait]
 impl Kind<Team> for Peering {
     type Native = NativePeering;
 
-    const ENDPOINT: Endpoint = Endpoint { collection: |_| "vpc_peerings", listings: &[("vpc_peerings", &[])], tagged_as: None };
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name };
+    const ENDPOINT: Endpoint = Endpoint { collections: &["vpc_peerings"], .. };
+
+    fn guarantees() -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name } }
 
     fn observe(_: &Team, NativePeering { id, name, vpc_ids: (network, remote), status }: NativePeering, (): &()) -> Result<Observation<Self>, ProviderError> {
         Ok(observed(&id, name, None, status.into(), Self { network, remote, integrity: Integrity::Intact }))
     }
 
-    async fn find_order(team: &Team, &PeeringRequest { network, remote, .. }: &PeeringRequest<'_>, _: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn find_order(team: &Team, &PeeringRequest { network, remote, .. }: &Self::Request<'_>, _: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
         let connects = |found: &Observation<Self>| ready([(network, remote), (remote, network)].contains(&(&found.observed.network, &found.observed.remote)));
         let found = Supplier::<Self>::list(team).try_filter(connects).try_collect::<Vec<_>>().await?;
         let seen = |held: Self| Self { network: network.to_owned(), remote: remote.to_owned(), ..held };
         Ok(PROVIDER.unique(format_args!("the peering of {network} and {remote}"), found)?.map(|found| found.map(seen)))
     }
 
-    async fn create(team: &Team, PeeringRequest { network, remote, .. }: PeeringRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(team: &Team, PeeringRequest { network, remote, .. }: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         team.post(&["vpc_peerings"], json!({ "name": named(owner), "vpc_ids": [network, remote] })).await
     }
 }
@@ -212,7 +206,7 @@ fn next_hop_from_urn(urn: &str) -> Option<NextHop> {
 }
 
 fn default_range(spec: &NetworkSpec) -> Option<IpNet> {
-    let made = spec.subnets.iter().filter(|(_, subnet)| subnet.source == Source::Create).map(|(range, _)| range);
+    let made = spec.subnets.iter().filter(|(_, subnet)| subnet.origin == Origin::Create).map(|(range, _)| range);
     made.chain(&spec.prefixes).copied().find(is_private)
 }
 

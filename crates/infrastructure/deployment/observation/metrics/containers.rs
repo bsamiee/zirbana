@@ -21,8 +21,6 @@ use crate::DeploymentError;
 use crate::host::each;
 use crate::host::ownership::{Component, ServiceRole, WorkloadLabel, labelled, service_engine};
 use crate::observation::{container_name, workload};
-use crate::services::ServiceTarget;
-use crate::services::routers::Routing;
 use crate::state::record::{Engine, Record};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -49,11 +47,11 @@ impl Sampler<'_> {
             let component = Component::Service { instance: instance.0.clone(), role: ServiceRole::Server };
             Some(self.server(workload(&self.identity, Some(&component), Some(&name), None), None, Some(&Engine::Postgres(None))).online(false))
         });
-        let sampled = each(&listed, self.parallel, async |container| self.container(docker, servers, container).await).await;
+        let sampled = each(&listed, self.parallel, async |container| self.container(docker, container).await).await;
         chain!([listing], absent, sampled.into_iter().flatten()).collect()
     }
 
-    async fn container(&self, docker: &ProjectClient, servers: &Record, container: &ContainerSummary) -> Vec<Reading> {
+    async fn container(&self, docker: &ProjectClient, container: &ContainerSummary) -> Vec<Reading> {
         let (id, labels) = (container.id.as_deref().unwrap_or_default(), container.labels.as_ref());
         let (component, engine) = (Component::read(labels), service_engine(labels).and_then(Engine::of));
         let name = container_name(component.as_ref(), labelled(labels, Label::Name), names(container).next());
@@ -64,11 +62,9 @@ impl Sampler<'_> {
                 _ if container.state != Some(ContainerSummaryStateEnum::RUNNING) => Vec::new(),
                 Some(Engine::Postgres(_)) => {
                     let archived = async { Ok::<_, PostgresError>(sample::<RecoveryPoint>(docker, id).await?.metrics().collect::<Vec<_>>()) };
-                    let (activity, sizes, archived) = tokio::join!(
-                        self.attempt(Source::Postgres, sample::<ServerSample>(docker, id)),
-                        self.attempt(Source::PostgresSizes, sample::<DatabaseSizes>(docker, id)),
-                        self.attempt(Source::PostgresArchive, archived),
-                    );
+                    let sizes = async { Ok::<_, PostgresError>(sample::<DatabaseSizes>(docker, id).await?.metrics().collect::<Vec<_>>()) };
+                    let (activity, sizes, archived) =
+                        tokio::join!(self.attempt(Source::Postgres, sample::<ServerSample>(docker, id)), self.attempt(Source::PostgresSizes, sizes), self.attempt(Source::PostgresArchive, archived),);
                     vec![activity, sizes, archived]
                 }
                 Some(Engine::KeyValue(engine)) => {
@@ -76,7 +72,7 @@ impl Sampler<'_> {
                     vec![self.attempt(Source::KeyValue, server.statistics()).await]
                 }
                 Some(Engine::ObjectStorage(_) | Engine::ReverseProxy) | None => {
-                    let pools = self.within(Source::Pgbouncer, self.pools(docker, servers, component.as_ref())).await.transpose();
+                    let pools = self.within(Source::Pgbouncer, pools(docker, component.as_ref())).await.transpose();
                     pools.map(|pools| (Source::Pgbouncer, pools.map(Sample::from))).into_iter().collect()
                 }
             }
@@ -93,20 +89,13 @@ impl Sampler<'_> {
         let used = Reading { failure: unread, ..subject.measured(Source::Container, usage) };
         chain!([used], online.flatten().map(|is_online| subject.online(is_online)), served.into_iter().map(|(source, answer)| subject.reading(source, answer))).collect()
     }
+}
 
-    async fn pools(&self, docker: &ProjectClient, servers: &Record, component: Option<&Component>) -> Result<Option<PoolerSample>, DeploymentError> {
-        match component {
-            Some(Component::Service { instance, role: ServiceRole::Pooler }) => {
-                let target = ServiceTarget { docker, stored: servers.only(instance)? };
-                Ok(OptionFuture::from(target.postgres()?.pooler().map(async |pooler| pooler.sample().await)).await.transpose()?)
-            }
-            Some(Component::Service { instance, role: ServiceRole::Router }) => {
-                let routing = Routing::read(&self.machine, self.project, instance).await?;
-                OptionFuture::from(routing.as_ref().map(|routing| routing.sample(docker))).await.transpose()
-            }
-            Some(Component::Service { role: ServiceRole::Server, .. } | Component::Process { .. } | Component::Container(_) | Component::Ingress | Component::Tunnel(_)) | None => Ok(None),
-        }
-    }
+async fn pools(docker: &ProjectClient, component: Option<&Component>) -> Result<Option<PoolerSample>, PostgresError> {
+    let Some(Component::Service { instance, role: ServiceRole::Pooler }) = component else { return Ok(None) };
+    let container = zirbana_postgres::docker::Container { docker, name: instance.as_ref(), .. };
+    let sampling = container.console().await?.map(async |(port, password)| container.pooler(port, &password).sample().await);
+    OptionFuture::from(sampling).await.transpose()
 }
 
 pub(super) fn system(engine: &Engine) -> Option<KeyValue> {
@@ -120,6 +109,6 @@ pub(super) fn system(engine: &Engine) -> Option<KeyValue> {
 
 fn is_refused(error: &DeploymentError) -> bool {
     const BAD_CONNECTION: u32 = 2;
-    let DeploymentError::Postgres(PostgresError::Docker(failure)) = error else { return false };
+    let Some(PostgresError::Docker(failure)) = error.only() else { return false };
     matches!(**failure, DockerError::Exited { source: CommandError { status: ExitStatus::Exited(BAD_CONNECTION), .. }, .. })
 }

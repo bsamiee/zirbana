@@ -82,6 +82,11 @@ impl RoleNames {
         Self { writer: database.to_owned(), reader: named("read"), owner: named("owner"), editor: named("write"), viewer: named("view"), additional: Vec::new() }
     }
 
+    pub fn single(login: &str) -> Self {
+        let [writer, reader, owner, editor, viewer] = [login; 5].map(str::to_owned);
+        Self { writer, reader, owner, editor, viewer, additional: Vec::new() }
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &str> { self.runtime().into_iter().chain([self.owner.as_str()]).chain(self.groups()).chain(self.additional.iter().map(String::as_str)) }
 
     pub fn runtime(&self) -> [&str; 2] { [&self.writer, &self.reader] }
@@ -155,8 +160,6 @@ impl Installation {
     }
 
     pub const fn is_spatial(&self) -> bool { self.spatial }
-
-    pub const fn is_dedicated(&self) -> bool { !self.databases.is_empty() }
 
     pub fn preserving(mut self, previous: Option<&Self>) -> Result<Self, InvalidSettings> {
         self.spatial |= previous.is_none_or(|installed| installed.spatial);

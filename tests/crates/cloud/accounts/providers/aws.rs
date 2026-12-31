@@ -7,7 +7,7 @@ use hyper::body::Bytes;
 use itertools::Itertools;
 use serde_json::{Value, json};
 
-use super::{Call, Objects, array, at, json_reply, merged, page, text};
+use super::{Answered, Call, Objects, array, at, found, json_reply, merged, page, text};
 use crate::proxy::{Cloud, Outcome, Reply, is_read, reply};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -100,22 +100,22 @@ impl Objects {
         });
         let terms = json!({ "OnDemand": { "term": { "priceDimensions": dimensions.collect::<Value>(), "termAttributes": {} } } });
         let sku = format!("{:08}", self.next_id());
-        self.insert(format!("products/{service}/{sku}"), json!({ "product": { "sku": sku, "attributes": attributes }, "terms": terms }));
+        self.insert(&format!("products/{service}/{sku}"), json!({ "product": { "sku": sku, "attributes": attributes }, "terms": terms }));
     }
 
     pub fn publish_limit(&mut self, service: &str, name: &str, value: f64) {
         let number = self.next_id();
-        self.insert(format!("quotas/{service}/{number:08}"), json!({ "ServiceCode": service, "QuotaCode": name, "QuotaName": name, "Value": value }));
+        self.insert(&format!("quotas/{service}/{number:08}"), json!({ "ServiceCode": service, "QuotaCode": name, "QuotaName": name, "Value": value }));
     }
 }
 
-pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
+pub(super) fn answer(objects: &mut Objects, call: &Call) -> Answered {
     let (method, path) = call.route();
     let target = call.headers.get("x-amz-target").and_then(|target| target.to_str().ok()?.split_once('.'));
     match (method, path.as_slice(), target) {
         (_, _, Some((_, operation))) => read_document(objects, &call.body, operation),
         (_, ["2015-02-01", path @ ..], None) => manage_files(objects, call, path),
-        ("GET", [""], None) => reply(StatusCode::OK, format!("{}\n", objects.template("checkip").and_then(Value::as_str).unwrap_or_default())),
+        ("GET", [""], None) => Ok(reply(StatusCode::OK, format!("{}\n", objects.template("checkip").and_then(Value::as_str).unwrap_or_default()))),
         _ => {
             let protocol = if call.parameter("Version") == Some("2016-11-15") { AwsProtocol::Ec2 } else { AwsProtocol::Query };
             let (action, form) = (call.parameter("Action").unwrap_or_default(), nested(&call.query));
@@ -124,14 +124,14 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
                 None if action == "GetCallerIdentity" => Ok(objects.template(action).cloned().unwrap_or_default()),
                 None => manage_database(objects, action, &form),
             };
-            done.map_or_else(|code| protocol.failure(StatusCode::BAD_REQUEST, &code), |content| protocol.answer(action, &content))
+            Ok(done.map_or_else(|code| protocol.failure(StatusCode::BAD_REQUEST, &code), |content| protocol.answer(action, &content)))
         }
     }
 }
 
 // --- [DOCUMENTS]
 
-fn read_document(objects: &Objects, body: &Value, operation: &str) -> Reply {
+fn read_document(objects: &Objects, body: &Value, operation: &str) -> Answered {
     let service = text(body, "/ServiceCode");
     match operation {
         "GetProducts" => {
@@ -139,10 +139,10 @@ fn read_document(objects: &Objects, body: &Value, operation: &str) -> Reply {
             let is_asked = |product: &&Value| filters.iter().all(|filter| at(product, "/product/attributes").get(text(filter, "/Field")) == filter.get("Value"));
             let (products, next) = page(at(body, "/NextToken").as_str(), objects.page_size(100), objects.values(&format!("products/{service}")).filter(is_asked));
             let listed = products.into_iter().map(ToString::to_string).collect_vec();
-            json_reply(StatusCode::OK, &json!({ "FormatVersion": "aws_v1", "PriceList": listed, "NextToken": next.map(|next| next.to_string()) }))
+            Ok(found(&json!({ "FormatVersion": "aws_v1", "PriceList": listed, "NextToken": next })))
         }
-        "ListServiceQuotas" | "ListAWSDefaultServiceQuotas" => json_reply(StatusCode::OK, &json!({ "Quotas": objects.values(&format!("quotas/{service}")).collect_vec() })),
-        _ => json_reply(StatusCode::BAD_REQUEST, &json!({ "__type": "UnknownOperationException" })),
+        "ListServiceQuotas" | "ListAWSDefaultServiceQuotas" => Ok(found(&json!({ "Quotas": objects.values(&format!("quotas/{service}")).collect_vec() }))),
+        _ => Err(StatusCode::BAD_REQUEST),
     }
 }
 
@@ -210,9 +210,12 @@ fn manage_database(objects: &mut Objects, action: &str, form: &Value) -> Result<
     let place = format!("DBInstances/{id}");
     match action {
         "CreateDBInstance" | "RestoreDBInstanceFromDBSnapshot" | "RestoreDBInstanceToPointInTime" => {
-            (!objects.resources.contains_key(&place)).ok_or("DBInstanceAlreadyExists")?;
+            objects.get(&place).is_none().ok_or("DBInstanceAlreadyExists")?;
             let (resource, arn) = (format!("db-{}", objects.next_id()), format!("arn:aws:rds:us-east-1:123456789012:db:{id}"));
-            objects.stock("DBInstances", &place, &merged(database_settings(form), &json!({ "DBInstanceIdentifier": id, "DbiResourceId": resource, "DBInstanceArn": arn })));
+            objects.stock(&place, &merged(database_settings(form), &json!({ "DBInstanceIdentifier": id, "DbiResourceId": resource, "DBInstanceArn": arn })));
+        }
+        "ModifyDBInstance" if form["ApplyImmediately"] != "true" => {
+            objects.edit(&place, &json!({ "PendingModifiedValues": form })).ok_or(MISSING)?;
         }
         "ModifyDBInstance" => {
             objects.edit(&place, &database_settings(form)).ok_or(MISSING)?;
@@ -226,12 +229,11 @@ fn manage_database(objects: &mut Objects, action: &str, form: &Value) -> Result<
             let takes_snapshot = held["DBInstanceStatus"] == "available" && text(&held, "/ReadReplicaSourceDBInstanceIdentifier").is_empty();
             match (form["SkipFinalSnapshot"] == "true", at(form, "/FinalDBSnapshotIdentifier").as_str()) {
                 (true, None) => (),
-                (false, Some(copy)) if takes_snapshot => objects.stock("DBSnapshots", &format!("DBSnapshots/{copy}"), &json!({ "DBSnapshotIdentifier": copy, "DBInstanceIdentifier": id })),
+                (false, Some(copy)) if takes_snapshot => objects.stock(&format!("DBSnapshots/{copy}"), &json!({ "DBInstanceIdentifier": id })),
                 _ => return Err("InvalidParameterCombination".to_owned()),
             }
             if form["DeleteAutomatedBackups"] == "false" {
-                let retained = json!({ "DBInstanceIdentifier": id, "DbiResourceId": held["DbiResourceId"], "Status": "retained" });
-                objects.stock("DBInstanceAutomatedBackups", &format!("DBInstanceAutomatedBackups/{id}"), &retained);
+                objects.stock(&format!("DBInstanceAutomatedBackups/{id}"), &json!({ "DbiResourceId": held["DbiResourceId"], "Status": "retained" }));
             }
             objects.remove(&place);
             return Ok(json!({ "DBInstance": held }));
@@ -262,80 +264,74 @@ fn database_settings(form: &Value) -> Value {
 
 // --- [FILES]
 
-fn manage_files(objects: &mut Objects, call: &Call, path: &[&str]) -> Reply {
+fn manage_files(objects: &mut Objects, call: &Call, path: &[&str]) -> Answered {
     let place = path.join("/");
-    let refused = |status, code: &str| json_reply(status, &json!({ "__type": code }));
     let has = |objects: &Objects, kind: &str, fields: &[&str]| objects.values(kind).any(|held| fields.iter().all(|field| held[*field] == call.body[*field]));
     match (call.method.as_str(), path) {
         ("GET", [kind @ ("file-systems" | "mount-targets")]) => {
-            let (list, id, missing) = match *kind {
-                "file-systems" => ("FileSystems", "FileSystemId", "FileSystemNotFound"),
-                _ => ("MountTargets", "MountTargetId", "MountTargetNotFound"),
-            };
+            let (list, id) = if *kind == "file-systems" { ("FileSystems", "FileSystemId") } else { ("MountTargets", "MountTargetId") };
             let is_asked = |held: &&Value| ["CreationToken", "FileSystemId", "MountTargetId"].iter().all(|field| call.parameter(field).is_none_or(|stated| held[*field] == stated));
             let counted = |held: &Value| {
                 let targets = objects.values("mount-targets").filter(|target| target["FileSystemId"] == held["FileSystemId"]).count();
                 merged(held.clone(), &json!({ "NumberOfMountTargets": targets }))
             };
             let rows = objects.values(kind).filter(is_asked).map(counted).collect_vec();
-            if rows.is_empty() && call.parameter(id).is_some() { refused(StatusCode::NOT_FOUND, missing) } else { json_reply(StatusCode::OK, &json!({ (list): rows })) }
+            (!rows.is_empty() || call.parameter(id).is_none()).ok_or(StatusCode::NOT_FOUND)?;
+            Ok(found(&json!({ (list): rows })))
         }
-        ("GET", _) => match objects.get(&place) {
-            None => refused(StatusCode::NOT_FOUND, "PolicyNotFound"),
+        ("GET", _) => Ok(match objects.get(&place) {
+            None => json_reply(StatusCode::NOT_FOUND, &json!({ "__type": "PolicyNotFound" })),
             Some(held) => json_reply(if held["__type"].is_null() { StatusCode::OK } else { StatusCode::BAD_REQUEST }, held),
-        },
-        ("POST", ["file-systems"]) if has(objects, "file-systems", &["CreationToken"]) => refused(StatusCode::CONFLICT, "FileSystemAlreadyExists"),
+        }),
+        ("POST", ["file-systems"]) if has(objects, "file-systems", &["CreationToken"]) => Err(StatusCode::CONFLICT),
         ("POST", ["file-systems"]) => {
             let id = format!("fs-{:017x}", objects.next_id());
-            let made = objects.instantiate("file-systems", &merged(call.body.clone(), &json!({ "FileSystemId": id })));
             if call.body["Backup"].as_bool().unwrap_or(call.body["AvailabilityZoneName"].is_string()) {
-                objects.insert(format!("file-systems/{id}/backup-policy"), json!({ "BackupPolicy": { "Status": "ENABLED" } }));
+                objects.insert(&format!("file-systems/{id}/backup-policy"), json!({ "BackupPolicy": { "Status": "ENABLED" } }));
             }
-            objects.insert(format!("file-systems/{id}"), made.clone());
-            json_reply(StatusCode::CREATED, &made)
+            Ok(json_reply(StatusCode::CREATED, &objects.create(&format!("file-systems/{id}"), &call.body)))
         }
-        ("POST", ["mount-targets"]) if has(objects, "mount-targets", &["FileSystemId", "SubnetId"]) => refused(StatusCode::CONFLICT, "MountTargetConflict"),
+        ("POST", ["mount-targets"]) if has(objects, "mount-targets", &["FileSystemId", "SubnetId"]) => Err(StatusCode::CONFLICT),
         ("POST", ["mount-targets"]) => {
-            let Some(subnet) = objects.get(&format!("Subnets/{}", text(&call.body, "/SubnetId"))).cloned() else { return refused(StatusCode::BAD_REQUEST, "SubnetNotFound") };
+            let subnet = objects.get(&format!("Subnets/{}", text(&call.body, "/SubnetId"))).cloned().ok_or(StatusCode::NOT_FOUND)?;
             let number = objects.next_id();
             let (id, location) = (
                 format!("fsmt-{number:017x}"),
                 json!({ "AvailabilityZoneName": subnet["availabilityZone"], "AvailabilityZoneId": subnet["availabilityZoneId"], "VpcId": subnet["vpcId"], "IpAddress": format!("10.0.{number}.5") }),
             );
-            let target = objects.instantiate("mount-targets", &merged(merged(call.body.clone(), &location), &json!({ "MountTargetId": id })));
             let groups = call.body.get("SecurityGroups").cloned().unwrap_or_else(|| json!(["sg-default"]));
-            objects.insert(format!("mount-targets/{id}/security-groups"), json!({ "SecurityGroups": groups }));
-            objects.insert(format!("mount-targets/{id}"), target.clone());
-            json_reply(StatusCode::OK, &target)
+            objects.insert(&format!("mount-targets/{id}/security-groups"), json!({ "SecurityGroups": groups }));
+            Ok(found(&objects.create(&format!("mount-targets/{id}"), &merged(call.body.clone(), &location))))
         }
         ("POST", ["resource-tags", id]) => {
             let filesystem = format!("file-systems/{id}");
-            let tags = objects.get(&filesystem).map(|held| tagged(array(held, "/Tags"), array(&call.body, "/Tags")));
-            let is_tagged = tags.is_some_and(|tags| objects.edit(&filesystem, &json!({ "Tags": tags })).is_some());
-            if is_tagged { reply(StatusCode::OK, "") } else { refused(StatusCode::NOT_FOUND, "FileSystemNotFound") }
+            let tags = tagged(array(objects.get(&filesystem).ok_or(StatusCode::NOT_FOUND)?, "/Tags"), array(&call.body, "/Tags"));
+            objects.edit(&filesystem, &json!({ "Tags": tags }));
+            Ok(reply(StatusCode::OK, ""))
         }
         ("PUT", ["file-systems", _]) => {
             let throughput = json!({ "ThroughputMode": call.body["ThroughputMode"], "ProvisionedThroughputInMibps": call.body["ProvisionedThroughputInMibps"] });
-            objects.edit(&place, &throughput).map_or_else(|| refused(StatusCode::NOT_FOUND, "FileSystemNotFound"), |held| json_reply(StatusCode::ACCEPTED, held))
+            objects.edit(&place, &throughput).map(|held| json_reply(StatusCode::ACCEPTED, held)).ok_or(StatusCode::NOT_FOUND)
         }
+        ("PUT", [kind, id, _]) if objects.get(&format!("{kind}/{id}")).is_none() => Err(StatusCode::NOT_FOUND),
         ("PUT", ["file-systems", id, "policy"]) => {
             let policy = json!({ "FileSystemId": id, "Policy": call.body["Policy"] });
-            objects.insert(place, policy.clone());
-            json_reply(StatusCode::OK, &policy)
+            objects.insert(&place, policy.clone());
+            Ok(found(&policy))
         }
         ("PUT", ["file-systems", _, "backup-policy"]) => {
             let status = if at(&call.body, "/BackupPolicy/Status") == "ENABLED" { "ENABLING" } else { "DISABLING" };
             let policy = json!({ "BackupPolicy": { "Status": status } });
-            objects.insert(place, policy.clone());
-            json_reply(StatusCode::OK, &policy)
+            objects.insert(&place, policy.clone());
+            Ok(found(&policy))
         }
         ("PUT", ["mount-targets", _, "security-groups"]) => {
-            objects.insert(place, call.body.clone());
-            reply(StatusCode::NO_CONTENT, "")
+            objects.insert(&place, call.body.clone());
+            Ok(reply(StatusCode::NO_CONTENT, ""))
         }
-        ("DELETE", ["file-systems", id]) if objects.values("mount-targets").any(|target| target["FileSystemId"] == **id) => refused(StatusCode::CONFLICT, "FileSystemInUse"),
-        ("DELETE", _) if objects.remove(&place).is_some() => reply(StatusCode::NO_CONTENT, ""),
-        _ => refused(StatusCode::NOT_FOUND, "FileSystemNotFound"),
+        ("DELETE", ["file-systems", id]) if objects.values("mount-targets").any(|target| target["FileSystemId"] == **id) => Err(StatusCode::CONFLICT),
+        ("DELETE", _) => objects.remove(&place).map(|_| reply(StatusCode::NO_CONTENT, "")).ok_or(StatusCode::NOT_FOUND),
+        _ => Err(StatusCode::NOT_FOUND),
     }
 }
 

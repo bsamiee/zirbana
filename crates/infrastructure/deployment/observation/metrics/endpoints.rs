@@ -29,7 +29,7 @@ impl Sampler<'_> {
                 Ok(exposed) => Reading { failure: failures(&exposed.errors), ..subject.measured(Source::Prometheus, exposed.batch) },
                 Err(error) => {
                     let operation = format!("scrape {}", Withheld::from(scrape.endpoint.clone()));
-                    subject.failed(Source::Prometheus, DeploymentError::foreign(FailureClass::Unavailable, error).during(operation))
+                    subject.failed(Source::Prometheus, DeploymentError::reported(FailureClass::Unavailable, error).during(operation))
                 }
             }
         });

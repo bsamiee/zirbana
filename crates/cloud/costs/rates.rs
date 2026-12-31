@@ -1,15 +1,10 @@
-use core::cmp::Ordering;
-use core::fmt;
-use core::num::NonZero;
 use core::str::FromStr;
 
 use itertools::Itertools;
 use rust_decimal::prelude::ToPrimitive;
-use rust_decimal::{Decimal, serde::float, serde::float_option};
-use serde::{Deserialize, Serialize};
+use rust_decimal::{Decimal, serde::float};
+use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
-
-use crate::Gap;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -48,7 +43,7 @@ pub enum Period {
 }
 
 impl Period {
-    pub const fn seconds(self) -> u64 {
+    const fn seconds(self) -> u64 {
         match self {
             Self::Second => 1,
             Self::Hour => 3_600,
@@ -60,154 +55,70 @@ impl Period {
     }
 }
 
-// --- [RATES]
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(try_from = "Stated")]
-#[schemars(!try_from, deny_unknown_fields, description = "What something costs over time.")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(description = "What something costs over time.")]
 pub struct Rate {
-    #[serde(serialize_with = "float::serialize")]
+    #[serde(serialize_with = "float::serialize", deserialize_with = "unsigned")]
     #[schemars(with = "f64", extend("minimum" = 0), description = "Amount in `currency`.")]
-    amount: Decimal,
+    pub amount: Decimal,
     #[schemars(description = "Currency in which the supplier states its prices, such as `USD`.")]
-    currency: Currency,
-    per: Period,
-    #[serde(serialize_with = "float_option::serialize", skip_serializing_if = "Option::is_none")]
-    #[schemars(skip_deserializing, with = "Option<f64>", description = "Amount for a whole month, where a cap makes it less than the hours add up to.")]
-    monthly: Option<Decimal>,
+    pub currency: Currency,
+    pub per: Period,
 }
 
 impl Rate {
-    const DIGITS: u32 = 9;
+    fn over(self, period: Period) -> Decimal { self.amount.saturating_mul(period.seconds().into()) / Decimal::from(self.per.seconds()) }
+}
 
-    pub fn new(amount: Decimal, currency: Currency, per: Period) -> Result<Self, InvalidAmount> {
-        (amount >= Decimal::ZERO).then_some(Self { amount, currency, per, monthly: None }).ok_or(InvalidAmount { amount })
+fn unsigned<'wire, D: Deserializer<'wire>>(deserializer: D) -> Result<Decimal, D::Error> {
+    let amount = <Decimal as Deserialize>::deserialize(deserializer)?;
+    (amount >= Decimal::ZERO).then_some(amount).ok_or_else(|| D::Error::custom(format_args!("{amount} is below zero")))
+}
+
+// --- [COSTS]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
+#[display("{} {currency} per hour, {} {currency} per month", hourly.round_dp(9).normalize(), monthly.round_dp(9).normalize())]
+#[schemars(description = "What something costs. A month has 730 hours, and costs less than they add up to where its supplier caps it.")]
+pub struct Cost {
+    pub currency: Currency,
+    #[serde(serialize_with = "float::serialize")]
+    #[schemars(with = "f64")]
+    pub hourly: Decimal,
+    #[serde(serialize_with = "float::serialize")]
+    #[schemars(with = "f64")]
+    pub monthly: Decimal,
+}
+
+impl From<Rate> for Cost {
+    fn from(rate: Rate) -> Self { Self::new(rate.currency, [Period::Hour, Period::Month].map(|period| rate.over(period))) }
+}
+
+impl Cost {
+    fn new(currency: Currency, amounts: [Decimal; 2]) -> Self {
+        let [hourly, monthly] = amounts.map(|amount| amount.round_sf(15).unwrap_or(amount));
+        Self { currency, hourly, monthly }
     }
 
-    pub fn capped(self, monthly: Decimal) -> Result<Self, InvalidAmount> {
-        let Self { amount: cap, .. } = Self::new(monthly, self.currency, Period::Month)?;
-        Ok(if cap < self.over(Period::Month) { Self { monthly: Some(cap), ..self } } else { self })
-    }
+    pub fn capped(self, monthly: Decimal) -> Self { Self { monthly: self.monthly.min(monthly), ..self } }
 
-    pub const fn free(currency: Currency) -> Self { Self { amount: Decimal::ZERO, currency, per: Period::Hour, monthly: None } }
-
-    pub const fn currency(self) -> Currency { self.currency }
-
-    pub const fn is_capped(self) -> bool { self.monthly.is_some() }
-
-    pub const fn per(self) -> Period { self.per }
+    pub fn times(self, count: Decimal) -> Self { Self::new(self.currency, [self.hourly, self.monthly].map(|amount| amount.saturating_mul(count))) }
 
     pub fn over(self, period: Period) -> Decimal {
-        match (self.monthly, period) {
-            (Some(monthly), Period::Month | Period::Year) => spread(monthly, Period::Month, period),
-            (Some(_) | None, _) => spread(self.amount, self.per, period),
-        }
+        let (amount, per) = if period < Period::Month { (self.hourly, Period::Hour) } else { (self.monthly, Period::Month) };
+        Rate { amount, currency: self.currency, per }.over(period)
     }
 
-    pub fn hourly(self) -> Decimal { self.over(Period::Hour).round_dp(Self::DIGITS).normalize() }
-
-    pub fn sum(rates: impl IntoIterator<Item = Result<Self, Unrated>>) -> Result<Self, Unrated> {
-        rates.into_iter().reduce(|total, rate| total?.plus(rate?)).unwrap_or_else(|| Err(Unrated::Unknown(Vec::new())))
-    }
-
-    pub fn plus(self, other: Self) -> Result<Self, Unrated> {
-        match [self, other] {
-            [rate, free] | [free, rate] if free.amount.is_zero() => Ok(rate),
-            _ if self.currency == other.currency => Ok(self.joined(other)),
-            _ => Err(Unrated::Currencies(self.currency, other.currency)),
-        }
-    }
-
-    pub fn by_currency(rates: impl IntoIterator<Item = Self>) -> Vec<Self> {
-        let totals = rates.into_iter().into_grouping_map_by(|rate| rate.currency).reduce(|total, _, rate| total.joined(rate));
-        totals.into_values().sorted_by_key(|total| total.currency).collect()
-    }
-
-    fn joined(self, other: Self) -> Self {
-        let per = if self.per == other.per { self.per } else { Period::Hour };
-        let monthly = (self.is_capped() || other.is_capped()).then(|| self.over(Period::Month).saturating_add(other.over(Period::Month)));
-        Self { amount: spread(self.amount, self.per, per).saturating_add(spread(other.amount, other.per, per)), per, monthly, ..self }
-    }
-
-    pub fn times(self, count: Decimal) -> Self { self.each(|amount| amount.saturating_mul(count.max(Decimal::ZERO))) }
-
-    pub fn split(self, parts: NonZero<u32>) -> Self { self.each(|amount| amount / Decimal::from(parts.get())) }
-
-    pub fn rounded(self) -> Self { self.each(|amount| amount.round_dp(Self::DIGITS).normalize()) }
-
-    fn each(self, change: impl Fn(Decimal) -> Decimal) -> Self { Self { amount: change(self.amount), monthly: self.monthly.map(&change), ..self } }
-
-    pub fn count_within(self, limit: Self) -> Option<u64> {
-        let [each, limited] = [self, limit].map(|rate| rate.over(limit.per));
-        let count = || limited.checked_div(each).and_then(|count| count.round_dp(Self::DIGITS).to_u64()).unwrap_or(u64::MAX);
+    pub fn count_within(self, limit: Rate) -> Option<u64> {
+        let count = || limit.amount.checked_div(self.over(limit.per)).map_or(u64::MAX, |count| count.round_dp(9).max(Decimal::ZERO).to_u64().unwrap_or(u64::MAX));
         (self.currency == limit.currency).then(count)
     }
-}
 
-impl PartialEq for Rate {
-    fn eq(&self, other: &Self) -> bool { self.partial_cmp(other) == Some(Ordering::Equal) }
-}
-
-impl Eq for Rate {}
-
-impl PartialOrd for Rate {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        const EXACT: u32 = 15;
-        match [Period::Hour, Period::Month].map(|period| self.over(period).round_dp(EXACT).cmp(&other.over(period).round_dp(EXACT))) {
-            _ if self.currency != other.currency => None,
-            [running, monthly] if running == monthly => Some(running),
-            [Ordering::Equal, order] | [order, Ordering::Equal] => Some(order),
-            [Ordering::Less | Ordering::Greater, _] => None,
-        }
+    pub fn totals(costs: impl IntoIterator<Item = Self>) -> Vec<Self> {
+        let plus = |total: Self, _: &Currency, cost: Self| Self::new(total.currency, [total.hourly.saturating_add(cost.hourly), total.monthly.saturating_add(cost.monthly)]);
+        let totals = costs.into_iter().into_grouping_map_by(|cost| cost.currency).reduce(plus).into_values().sorted_by_key(|total| total.currency);
+        let (free, due): (Vec<_>, Vec<_>) = totals.partition(|total| total.hourly.is_zero() && total.monthly.is_zero());
+        if due.is_empty() { free.into_iter().take(1).collect() } else { due }
     }
 }
-
-impl fmt::Display for Rate {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { amount, currency, per, monthly } = self.rounded();
-        write!(out, "{amount} {currency} per {per}")?;
-        monthly.iter().try_for_each(|cap| write!(out, ", {cap} {currency} for a whole month"))
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Stated {
-    amount: Decimal,
-    currency: Currency,
-    per: Period,
-    monthly: Option<Decimal>,
-}
-
-impl TryFrom<Stated> for Rate {
-    type Error = InvalidAmount;
-
-    fn try_from(Stated { amount, currency, per, monthly }: Stated) -> Result<Self, InvalidAmount> {
-        let rate = Self::new(amount, currency, per)?;
-        monthly.map_or(Ok(rate), |cap| rate.capped(cap))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("{amount} is no price, as it is below zero")]
-pub struct InvalidAmount {
-    pub amount: Decimal,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum Unrated {
-    #[error("no price is known{}", fmt::from_fn(|out| if _0.is_empty() { Ok(()) } else { write!(out, ". {}", _0.iter().format(". ")) }))]
-    Unknown(Vec<Gap>),
-    #[error(transparent)]
-    Invalid(#[from] InvalidAmount),
-    #[error("it is charged by a size nobody stated, or by what is read, written or sent")]
-    Metered,
-    #[error("it is paid ahead for one of {_0} terms, and the order names none")]
-    Terms(usize),
-    #[error("its parts are charged in {_0} and in {_1}")]
-    Currencies(Currency, Currency),
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn spread(amount: Decimal, from: Period, to: Period) -> Decimal { amount.saturating_mul(to.seconds().into()) / Decimal::from(from.seconds()) }

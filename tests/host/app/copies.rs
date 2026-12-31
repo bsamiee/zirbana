@@ -1,53 +1,42 @@
-use core::{assert_matches, future::pending, pin::pin};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use bollard::models::VolumeCreateRequest;
-use bollard::query_parameters::{EventsOptions, RemoveVolumeOptions};
-use futures::TryStreamExt;
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use redis::aio::MultiplexedConnection;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection, PgConnection, PgPool};
 use sysexits::ExitCode;
-use tokio::io::AsyncReadExt;
-use tokio::process::Child;
-use tokio::time::timeout;
 use uuid::Uuid;
 use zirbana::literal;
 use zirbana::reference::{Address, LOCAL};
 use zirbana_accounts_tests::Outcome;
-use zirbana_backup::{Capture, Expiry, Repository, Store, Subject};
-use zirbana_backup_tests::file;
+use zirbana_backup::{Capture, Expiry, Subject};
+use zirbana_backup_tests::{ArchiveStore, file};
 use zirbana_declarations::{App, Process, ProcessRun, Schedule, Unnamed, Volume, app, backups, environment, image, kv, local, postgres, queue, volume};
 use zirbana_deployment::development::cleanup::Removed;
-use zirbana_deployment::host::progress::Current;
-use zirbana_deployment::requests::workloads::{WorkloadHistory, WorkloadRun};
+use zirbana_deployment::requests::programs::{WorkloadHistory, WorkloadRun};
 use zirbana_deployment::state::Snapshot;
-use zirbana_deployment::state::copies::{DataCopy, PublishedCopy};
+use zirbana_deployment::state::copies::DataCopy;
 use zirbana_deployment::state::record::Instance;
 use zirbana_deployment::state::work::Secrets;
 use zirbana_deployment::state::work::continuity::LoadStage;
 use zirbana_docker::containers::State;
-use zirbana_docker::{Docker, Host};
-use zirbana_faults::{Pause, wire};
 use zirbana_jobs::postgres::schema::Schema;
 use zirbana_jobs::{NewJob, Postgres, WorkerConfig};
 use zirbana_jobs_tests::work;
-use zirbana_placement::catalog::Generated;
+use zirbana_object_storage::servers::Engine;
 use zirbana_postgres::installation::PORT;
 use zirbana_postgres_tests::options;
 use zirbana_provisioning::record::Record;
-use zirbana_state::{Holder, Scope};
 use zirbana_valkey::ADMINISTRATOR;
 
-use crate::support::checkout::{Checkout, Up, container, serving};
-use crate::support::fixtures::{settles, until};
+use crate::support::checkout::{Checkout, Up, container, revise, serving};
+use crate::support::fixtures::{eventually, settles};
 use crate::support::programs::{kill_on_stop, site};
-use crate::support::services::{credential, recorded_port, secret};
-use crate::support::stores::{archive_store, call, login};
-use crate::support::{BUSYBOX, Invocation, WITHIN, session_on, unique};
+use crate::support::services::{administrator, credential, recorded_port};
+use crate::support::stores::{WRITER, bucket_of, call, login};
+use crate::support::{BUSYBOX, Invocation};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -75,13 +64,7 @@ async fn visited(up: &Up, app: &App) -> Outcome<(String, String)> {
 
 async fn server(checkout: &Checkout, share: &str) -> Outcome<Instance> {
     let servers = checkout.state().await?.services.instances;
-    servers.into_values().find(|held| held.share_secret(share, Generated::Password).is_some()).ok_or_else(|| format!("no server of the checkout holds {share}").into())
-}
-
-async fn rows(checkout: &Checkout) -> Outcome<PgPool> {
-    let held = server(checkout, ROWS).await?;
-    let database = options(recorded_port(&held, PORT)?, ROWS, credential(&held, ROWS, Generated::Password)?, ROWS);
-    Ok(PgPoolOptions::new().max_connections(2).connect_lazy_with(database))
+    servers.into_values().find(|held| held.logins.contains_key(share)).ok_or_else(|| format!("no server of the checkout holds {share}").into())
 }
 
 struct Shop {
@@ -91,9 +74,16 @@ struct Shop {
 
 impl Shop {
     async fn of(checkout: &Checkout) -> Outcome<Self> {
-        let keys = server(checkout, KEYS).await?;
-        let carts = login(recorded_port(&keys, zirbana_valkey::PORT)?, KEYS, credential(&keys, KEYS, Generated::Password)?).await?;
-        Ok(Self { rows: rows(checkout).await?, carts })
+        let (held, keys) = (server(checkout, ROWS).await?, server(checkout, KEYS).await?);
+        let rows = options(recorded_port(&held, PORT)?, ROWS, credential(&held, ROWS)?, ROWS);
+        let carts = login(recorded_port(&keys, zirbana_valkey::PORT)?, KEYS, credential(&keys, KEYS)?).await?;
+        Ok(Self { rows: PgPoolOptions::new().max_connections(2).connect_lazy_with(rows), carts })
+    }
+
+    async fn filled(checkout: &Checkout, word: &str) -> Outcome<Self> {
+        let shop = Self::of(checkout).await?;
+        sqlx::raw_sql("CREATE TABLE invoice AS SELECT '' AS state").execute(&shop.rows).await?;
+        shop.write(word).await.map(|()| shop)
     }
 
     async fn write(&self, word: &str) -> Outcome {
@@ -115,19 +105,12 @@ impl Shop {
     }
 }
 
-async fn administrator(checkout: &Checkout) -> Outcome<PgConnection> {
+async fn superuser(checkout: &Checkout) -> Outcome<PgConnection> {
     let held = server(checkout, ROWS).await?;
-    Ok(zirbana_postgres_tests::login(recorded_port(&held, PORT)?, "postgres", secret(&held, Generated::Password)?, ROWS).await?)
+    Ok(zirbana_postgres_tests::login(recorded_port(&held, PORT)?, "postgres", administrator(&held)?, ROWS).await?)
 }
 
 async fn load(checkout: &Checkout) -> Outcome<Option<LoadStage>> { Ok(checkout.state().await?.records.values().find_map(Record::stage)) }
-
-async fn under_way(copying: &mut Child) -> Outcome {
-    let Some(ended) = copying.try_wait()? else { return Ok(()) };
-    let mut told = String::new();
-    copying.stderr.take().ok_or("the copy has no diagnostics")?.read_to_string(&mut told).await?;
-    Err(format!("the copy ended before the case saw it at work: {ended}\n{told}").into())
-}
 
 // --- [SCHEDULES]
 
@@ -135,14 +118,6 @@ fn journal(serve: &str, pages: &Volume) -> App {
     app("journal", image(BUSYBOX))
         .processes("web", Process::new().entry(["sh", "-c", serve]).port(8080).mounts("/srv", pages).keep(kill_on_stop()))
         .processes("tick", Process::new().entry(["true"]).run(ProcessRun::schedule(Schedule::new("* * * * *"))))
-}
-
-async fn revise(checkout: &Checkout, change: impl FnOnce(&mut Snapshot) -> Outcome) -> Outcome {
-    let (store, environment) = (&checkout.store, literal!(Name, LOCAL));
-    let holder = Holder { user: "1000".to_owned(), host: "laptop".to_owned(), program: "zirbana".to_owned(), command: "tests".to_owned(), started: Timestamp::now() };
-    let claim = until(async || Ok(store.open(&environment, Scope::everything(), &holder).await.ok()), Option::is_some).await?.ok_or("the checkout stays claimed")?;
-    let revised = claim.update(change).await;
-    revised.and(claim.release().await.map_err(Into::into))
 }
 
 fn register(state: &mut Snapshot, tick: &str, at: Timestamp) -> Outcome {
@@ -154,8 +129,9 @@ fn register(state: &mut Snapshot, tick: &str, at: Timestamp) -> Outcome {
 
 async fn ticks(checkout: &Checkout, tick: &str) -> Outcome<Vec<WorkloadRun>> { Ok(checkout.answer::<WorkloadHistory>(&["workload", "runs", tick]).await?.runs) }
 
-async fn has_ticked(checkout: &Checkout, tick: &str) -> Outcome<bool> {
-    until(async || Ok(ticks(checkout, tick).await?.iter().any(|run| run.due.is_some() && !run.status.is_pending())), |has_ended| *has_ended).await
+async fn ticked(checkout: &Checkout, tick: &str) -> Outcome {
+    let has_ticked = async || -> Outcome<_> { Ok(ticks(checkout, tick).await?.iter().any(|run| run.due.is_some() && !run.status.is_pending())) };
+    settles(has_ticked, true, &format!("whether scheduled work of {} has run", checkout.project)).await
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -170,9 +146,7 @@ async fn a_copy_changes_its_own_data_beside_its_original_leaves_the_open_payment
     copy.declare(&copy.backend().apps(&app))?;
     let _session = original.session_process().await?;
     let first = original.up().await?;
-    let main = Shop::of(&original).await?;
-    sqlx::raw_sql("CREATE TABLE invoice AS SELECT '' AS state").execute(&main.rows).await?;
-    main.write("open").await?;
+    let main = Shop::filled(&original, "open").await?;
     main.charge("original").await?;
 
     copy.engine(&["copy", source]).text().await?;
@@ -212,67 +186,57 @@ async fn a_copy_that_is_refused_or_killed_costs_its_checkout_only_what_it_had_be
     let (first, installed) = tokio::join!(original.up(), copy.converge());
     installed?;
     let first = first?;
-    let (main, own) = (Shop::of(&original).await?, Shop::of(&copy).await?);
-    for (shop, word) in [(&main, "open"), (&own, "own")] {
-        sqlx::raw_sql("CREATE TABLE invoice AS SELECT '' AS state").execute(&shop.rows).await?;
-        shop.write(word).await?;
-    }
+    let (main, own) = (Shop::filled(&original, "open").await?, Shop::filled(&copy, "own").await?);
     let [open, kept] = ["open", "own"].map(|word| [Some(word.to_owned()), Some(word.to_owned())]);
 
     let [carts, database] = ["kv:carts", "database:db"].map(|resource| format!("{}/{resource}", app.address()));
-    let stored = archive_store("archives", false).await?;
-    let production = environment("production").backup(backups(stored.store()));
+    let stored = ArchiveStore::start(Engine::Seaweedfs).await?;
+    let production = environment("production").backup(backups(bucket_of(&stored)));
     copy.declare(&copy.backend().apps([&app, &site]).environments(production))?;
-    let archives = Repository::new(Store::s3(stored.storage, "archives".to_owned()), &format!("{}/production/sanitized/", copy.backend));
+    let archives = copy.repository(&stored, "sanitized");
     let (subject, keys) = (Subject { service: carts.clone(), name: "kv".to_owned() }, file(b"keys")?);
     archives.save(Capture { subject: &subject, id: Uuid::now_v7(), captured: Timestamp::now(), expiry: Expiry::Never, description: "keys", file: keys.path(), .. }).await?;
     let expiring = ["copy", source, "--replace", "--resource", &carts, "--expire", "7d"];
     for arguments in [&["copy", source][..], &expiring, &["copy", "production", "--replace", "--expire", "7d"]] {
-        let told = copy.engine(arguments).envs(stored.writer).refused(ExitCode::DataErr).await?;
+        let told = copy.engine(arguments).envs(WRITER).refused(ExitCode::DataErr).await?;
         assert!(told.contains(&database), "{arguments:?} beside a database of its own: {told}");
     }
 
     let web = container(&first.session, &app)?;
     let state = async || -> Outcome<Option<State>> { Ok(docker.container(web).await?.map(|held| held.state)) };
-    let copying = || copy.engine(&["copy", source, "--replace"]).spawn();
-    let mut blocker = administrator(&original).await?;
+    let copying = || copy.engine(&["copy", source, "--replace"]).start();
+    let mut blocker = superuser(&original).await?;
     sqlx::raw_sql("BEGIN; LOCK TABLE jobs.inbox_position IN ROW EXCLUSIVE MODE").execute(&mut blocker).await?;
     let mut waiting = copying()?;
-    let pausing = async || {
-        under_way(&mut waiting).await?;
-        state().await
-    };
-    settles(pausing, Some(State::Paused), "a process of the original while the copy waits for an open transaction there").await?;
-    waiting.kill().await?;
+    waiting.until(settles(state, Some(State::Paused), "a process of the original while the copy waits for an open transaction there")).await??;
+    waiting.killed().await?;
     settles(state, Some(State::Running), "that process once the copy was killed").await?;
     assert_eq!(visited(&first, &app).await?.1, "original");
     blocker.close().await?;
     assert_eq!(own.read().await?, kept, "row and key while the original was read");
 
-    let (mut template, mut observer) = (administrator(&copy).await?, administrator(&copy).await?);
+    let (mut template, mut observer) = (superuser(&copy).await?, superuser(&copy).await?);
     sqlx::raw_sql("BEGIN; COMMENT ON DATABASE template0 IS 'held'").execute(&mut template).await?;
     let mut staging = copying()?;
-    let creating = async || -> Outcome<Option<i32>> {
-        under_way(&mut staging).await?;
-        Ok(sqlx::query_scalar(BLOCKED).fetch_optional(&mut observer).await?)
-    };
-    let creator = until(creating, Option::is_some).await?.ok_or("the copy never created a database")?;
-    staging.kill().await?;
+    let creating = async || -> Outcome<_> { Ok(sqlx::query_scalar::<_, i32>(BLOCKED).fetch_optional(&mut observer).await?.ok_or("the copy creates no database")?) };
+    let creator = staging.until(eventually(creating)).await??;
+    staging.killed().await?;
     template.close().await?;
     let is_creating = async || -> Outcome<bool> { Ok(sqlx::query_scalar(RUNNING).bind(creator).fetch_one(&mut observer).await?) };
     settles(is_creating, false, "the session of the killed copy goes on").await?;
 
     let held = server(&copy, KEYS).await?;
-    let keys = login(recorded_port(&held, zirbana_valkey::PORT)?, ADMINISTRATOR, secret(&held, Generated::Password)?).await?;
+    let keys = login(recorded_port(&held, zirbana_valkey::PORT)?, ADMINISTRATOR, administrator(&held)?).await?;
     call::<()>(&keys, &["CLIENT", "PAUSE", "600000", "WRITE"]).await?;
     let mut replacing = copying()?;
-    let begun = async || {
-        under_way(&mut replacing).await?;
-        load(&copy).await
+    let begun = async || -> Outcome<_> {
+        let stage = load(&copy).await?;
+        matches!(stage, Some(LoadStage::Loading { overwritten: 1.. })).ok_or_else(|| format!("the copy replaces nothing yet: {stage:?}"))?;
+        Ok(stage)
     };
-    let stage = until(begun, |stage| matches!(stage, Some(LoadStage::Loading { overwritten: 1.. }))).await?;
+    let stage = replacing.until(eventually(begun)).await??;
     assert_eq!(own.read().await?, kept, "row and key once the copy that was killed at its database was given up, at {stage:?} of the next");
-    replacing.kill().await?;
+    replacing.killed().await?;
     call::<()>(&keys, &["CLIENT", "UNPAUSE"]).await?;
     assert_eq!(load(&copy).await?, stage, "the stage at which the copy was killed");
 
@@ -286,48 +250,6 @@ async fn a_copy_that_is_refused_or_killed_costs_its_checkout_only_what_it_had_be
     assert_eq!(main.read().await?, open, "row and key of the original");
     second.interrupted().await?;
     first.interrupted().await
-}
-
-#[tokio::test]
-async fn an_app_that_is_paused_while_docker_drops_its_events_serves_on_in_its_container() -> Outcome {
-    let (trial, app) = (Checkout::new("paused").await?, site("shop", "served"));
-    trial.declare(&trial.backend().apps(&app))?;
-    let (socket, docker) = (trial.path("docker.sock"), trial.docker.api());
-    let relay = wire::relay(&socket, trial.socket()?)?;
-    let _session = session_on(trial.home.path(), &Docker::connect(Host::socket(&socket))?, false).await?;
-    let mut up = Up::start(trial.engine(&["up"]).through(&socket)).await?;
-    let web = container(&up.session, &app)?.to_owned();
-    docker.pause_container(&web).await?;
-    drop(relay);
-
-    let (volume, pauses) = (unique("events"), HashMap::from([("container".to_owned(), vec![web.clone()]), ("event".to_owned(), vec!["pause".to_owned()])]));
-    let is_kept = async || -> Outcome<bool> {
-        let now = Timestamp::now();
-        let until = Some(format!("{}.{:09}", now.as_second(), now.subsec_nanosecond()));
-        Ok(pin!(docker.events(Some(EventsOptions { until, filters: Some(pauses.clone()), ..EventsOptions::default() }))).try_next().await?.is_some())
-    };
-    let dropping = async || -> Outcome {
-        while is_kept().await? {
-            docker.create_volume(VolumeCreateRequest { name: Some(volume.clone()), ..VolumeCreateRequest::default() }).await?;
-            docker.remove_volume(&volume, None::<RemoveVolumeOptions>).await?;
-        }
-        Ok(())
-    };
-    timeout(WITHIN, dropping()).await??;
-
-    let listing = Pause::after(1);
-    fs_err::remove_file(&socket)?;
-    let _relay = wire::http(&socket, trial.socket()?, &listing.point, |_, uri| uri.path().ends_with("/containers/json"))?;
-    let listed = timeout(WITHIN, listing.during(pending::<()>())).await.map_err(|_| "the session and `up` never listed the containers again")??;
-    docker.unpause_container(&web).await?;
-    listed.resume();
-    assert_eq!(visited(&up, &app).await?.1, "served");
-    docker.kill_container(&web, None).await?;
-    let left = up.until(|session| container(session, &app).ok() != Some(web.as_str())).await?;
-    let process = app.select("web").address().parse::<Address>()?;
-    let current = left.components.get(&process).map(|component| &component.current);
-    assert_matches!(current, Some(Current::Exited { status: Some(137), .. }), "`up` said that the app had left its container before anybody ended it");
-    up.interrupted().await
 }
 
 #[tokio::test]
@@ -348,7 +270,7 @@ while :; do round=$((round + 1)); for file in a-round c-round; do echo $round > 
         let [first, last] = read.lines().map(str::parse::<u64>).collect_array().ok_or_else(|| format!("two rounds, not {read:?}"))?;
         Ok([first?, last?])
     };
-    until(async || Ok(rounds(&first).await.ok()), Option::is_some).await?.ok_or("the original writes nothing")?;
+    eventually(async || rounds(&first).await).await?;
 
     let told = copy.engine(&["copy", source]).refused(ExitCode::DataErr).await?;
     assert!(told.contains(&pages), "a copy that names no volume of an original without other data: {told}");
@@ -360,24 +282,25 @@ while :; do round=$((round + 1)); for file in a-round c-round; do echo $round > 
 
     let an_hour_ago = Timestamp::now() - SignedDuration::from_hours(1);
     for checkout in [&original, &copy] {
-        revise(checkout, |state| register(state, &tick, an_hour_ago)).await?;
+        revise(&checkout.store, &literal!(Name, LOCAL), |state| register(state, &tick, an_hour_ago)).await?;
     }
-    assert!(has_ticked(&original, &tick).await?, "scheduled work of the original");
+    ticked(&original, &tick).await?;
     let early = ticks(&copy, &tick).await?;
     assert!(early.is_empty(), "scheduled work of the copy before anybody let it run: {early:?}");
     assert_eq!(rounds(&second).await?, copied, "the volume of the copy while the original writes on");
     second.interrupted().await?;
 
     let third = Up::start(&mut copy.engine(&["up", "--schedules"])).await?;
-    let earlier = revise(&copy, |state| match &mut state.copy {
-        Some(DataCopy::Published(PublishedCopy { schedules: Some(from), .. })) => {
+    let earlier = revise(&copy.store, &literal!(Name, LOCAL), |state| match &mut state.copy {
+        Some(DataCopy { schedules: Some(from), .. }) => {
             *from -= SignedDuration::from_mins(2);
             Ok(())
         }
         other => Err(format!("no time from which scheduled work runs in {other:?}").into()),
-    });
-    earlier.await?;
-    assert!(has_ticked(&copy, &tick).await?, "scheduled work of the copy once somebody let it run");
+    })
+    .await;
+    earlier?;
+    ticked(&copy, &tick).await?;
     third.interrupted().await?;
     first.interrupted().await
 }

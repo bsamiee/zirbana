@@ -18,7 +18,7 @@ pub fn azure(group: Option<&str>, region: Option<&str>) -> Result<azure::Subscri
     Ok(azure::Subscription::new(client, "prod", group, Location { region: region.map(str::to_owned), zone: None }))
 }
 
-pub fn digitalocean(region: Option<&str>) -> Result<digitalocean::Team, ProviderError> { Ok(digitalocean::Team::new(digitalocean::Client::connect("token")?, region.map(str::to_owned))) }
+pub fn digitalocean(region: Option<&str>) -> Result<digitalocean::Team, ProviderError> { digitalocean::Team::connect("token", region) }
 
 pub fn google(project: &str, location: Location) -> Outcome<google::Project> {
     let client = google::Client::connect(google::Credential::ServiceAccount(&google_key(project)?))?;
@@ -26,11 +26,11 @@ pub fn google(project: &str, location: Location) -> Outcome<google::Project> {
 }
 
 pub fn incus(internet: &Internet) -> Outcome<incus::Project> {
-    let client = incus::Client::new(reqwest::Client::new(), Url::parse(&internet.address)?, "default")?;
-    Ok(incus::Project::new(client, Some("default".to_owned())))
+    let project = incus::Project::new(reqwest::Client::new(), Url::parse(&internet.address)?, "default")?;
+    Ok(incus::Project { pool: Some("default".to_owned()), ..project })
 }
 
-pub fn neon(region: Option<&str>) -> Result<neon::Account, ProviderError> { Ok(neon::Account::new(neon::Client::connect("token")?, None, region.map(str::to_owned))) }
+pub fn neon(region: Option<&str>) -> Result<neon::Account, ProviderError> { neon::Account::connect("token", region) }
 
 pub fn google_key(project: &str) -> Outcome<String> {
     let key = KeyPair::generate_for(&PKCS_RSA_SHA256)?.serialize_pem();

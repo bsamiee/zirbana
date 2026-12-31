@@ -2,19 +2,19 @@ use core::{mem::DropGuard, pin::Pin, sync::SyncView};
 use std::error::Report;
 use std::{path::Path, sync::LazyLock};
 
-use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig, Mount, MountType};
+use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType};
 use bollard::query_parameters::CreateContainerOptions;
 use futures::FutureExt;
 use oci_spec::image::Platform;
 use serde::Deserialize;
 use serde_with::{As, DisplayFromStr};
-use tokio::{io::AsyncWrite, runtime::Handle};
+use tokio::io::AsyncWrite;
 use zirbana_registry::{PinnedImage, platforms};
-use zirbana_terminal::process::CommandOutput;
+use zirbana_terminal::process::{CommandError, ExitStatus};
 
-use super::{attachment::Attached, exec::Limits, specification::ContainerSpec};
+use super::{attachment::Attached, commands::Commands, specification::ContainerSpec};
 use crate::client::{Docker, ProjectClient, hosts::SYSTEM_SOCKET};
-use crate::errors::DockerError;
+use crate::errors::{DockerError, NotReady};
 use crate::ownership::Project;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -35,7 +35,7 @@ pub struct Images {
 #[derive(Debug)]
 #[must_use]
 pub struct Container {
-    docker: Docker,
+    client: ProjectClient,
     id: String,
     _input: SyncView<Pin<Box<dyn AsyncWrite + Send>>>,
 }
@@ -45,7 +45,7 @@ impl Container {
         let body = ContainerCreateBody { entrypoint: Some(vec!["cat".to_owned()]), cmd: None, tty: Some(false), labels: Some(Project::helper(client.project.namespace.clone()).labels()), ..body };
         let options = CreateContainerOptions { platform: platform.map_or_default(|platform| platforms::display(platform).to_string()), ..CreateContainerOptions::default() };
         let Attached { id, input, .. } = client.start_attached(options, body, Vec::new()).boxed().await?;
-        Ok(Self { docker: client.docker.clone(), id, _input: SyncView::new(input) })
+        Ok(Self { client: client.clone(), id, _input: SyncView::new(input) })
     }
 
     pub async fn with_curl(client: &ProjectClient, host: HostConfig) -> Result<Self, DockerError> {
@@ -56,18 +56,18 @@ impl Container {
 
     pub async fn in_network(client: &ProjectClient, network: String) -> Result<Self, DockerError> { Self::with_curl(client, HostConfig { network_mode: Some(network), ..HostConfig::default() }).await }
 
+    pub async fn beside(client: &ProjectClient, container: &str) -> Result<Self, DockerError> { Self::in_network(client, format!("container:{container}")).await }
+
     pub fn id(&self) -> &str { &self.id }
 
-    pub async fn run(&self, command: Vec<String>, limits: Limits) -> Result<CommandOutput, DockerError> {
-        self.docker.capture(self.id(), ExecConfig { cmd: Some(command), ..ExecConfig::default() }, None, limits).await
-    }
+    pub fn commands(&self) -> Commands<'_> { self.client.commands(&self.id) }
 
     pub async fn scoped<T>(self, work: impl AsyncFnOnce(&Self) -> Result<T, DockerError>) -> Result<T, DockerError> {
         let done = work(&self).await;
         DockerError::cleaned(done, self.close().await)
     }
 
-    pub async fn close(self) -> Result<(), DockerError> { self.docker.unfenced().remove_by_force(self.id()).await }
+    pub async fn close(self) -> Result<(), DockerError> { self.client.unfenced().remove(self.id()).await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -76,18 +76,13 @@ impl Container {
 
 impl ProjectClient {
     pub async fn isolated<T, E: From<DockerError>>(&self, spec: &ContainerSpec, work: impl AsyncFnOnce(&super::Container) -> Result<T, E>) -> Result<T, E> {
-        let (docker, stated, runtime) = (self.clone(), spec.clone(), Handle::current());
+        let (docker, stated) = (self.clone(), spec.clone());
         let creating = async move {
             docker.acquire(&stated.image, None).await?;
             docker.require_idle_volumes(&stated).await?;
             let id = docker.create(&stated).await?;
-            let release = move |id: String| {
-                docker.release_later(&runtime, async move |docker: Self| {
-                    let removed = docker.stop_and_remove(&id).await;
-                    removed.unwrap_or_else(|error| tracing::warn!(id, error = %Report::new(error), "an isolated container stays until somebody removes it"));
-                });
-            };
-            Ok::<_, DockerError>(DropGuard::new(id, release))
+            let remove = async move |docker: Docker, id: String| docker.stop_and_remove(&id).await;
+            Ok::<_, DockerError>(docker.guard(id, "an isolated container stays until somebody removes it", remove))
         };
         let id = self.finishing(Box::pin(creating)).await?;
         let running = async {
@@ -141,9 +136,15 @@ impl Docker {
         let host = HostConfig { network_mode: Some("none".to_owned()), mounts: Some(vec![mount]), security_opt: Some(unconfined), ..HostConfig::default() };
         let attached = self.start_attached(options, ContainerCreateBody { host_config: Some(host), ..program }, Vec::new()).await?;
         let id = attached.id.clone();
-        match answered(attached).await {
-            Ok(answer) => Ok((id, answer)),
-            Err(failure) => DockerError::cleaned(Err(failure), self.unfenced().remove_by_force(&id).await),
-        }
+        DockerError::undone(answered(attached).await, self.unfenced().remove(&id)).await.map(|answer| (id, answer))
     }
+}
+
+pub(crate) fn reached(container: &str, printed: Option<&str>) -> Result<(), DockerError> {
+    let reason = match printed.map(str::parse::<u32>) {
+        Some(Ok(0)) => return Ok(()),
+        Some(Ok(status)) => NotReady::Failed(CommandError { command: "curl".to_owned(), status: ExitStatus::Exited(status), diagnostic: String::new() }),
+        Some(Err(_)) | None => NotReady::Exited { exit: None, output: printed.map(str::to_owned) },
+    };
+    Err(DockerError::NotReady { name: container.to_owned(), reason })
 }

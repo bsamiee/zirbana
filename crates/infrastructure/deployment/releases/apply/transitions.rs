@@ -1,7 +1,5 @@
-use core::mem::take;
 use std::collections::btree_map::Entry;
 
-use zirbana::declaration::Lookup;
 use zirbana::environment::Environment;
 use zirbana::reference::{Address, Kind};
 use zirbana_placement::placement::Placement;
@@ -23,14 +21,9 @@ impl Review<'_> {
 impl Snapshot {
     // --- [BEGINNING]
 
-    pub(super) fn begin_declaration(&mut self, current: &Environment, is_whole: bool) -> Result<(), StateFailure> {
+    pub(super) fn declare(&mut self, current: &Environment, is_whole: bool) -> Result<(), StateFailure> {
         self.leave_store(current)?;
         let mut declared = self.declaration(current);
-        for machine in &mut declared.machines {
-            machine.upkeep.firewall |= self.managed(machine.id.name()).firewall;
-            let former = self.declared.as_ref().filter(|_| machine.upkeep.sysctls.is_empty()).and_then(|former| former.machines.find(&machine.id));
-            former.into_iter().for_each(|former| machine.upkeep.sysctls.clone_from(&former.upkeep.sysctls));
-        }
         if !is_whole {
             (declared.containers, declared.daemons) = self.declared.take().map_or_default(|former| (former.containers, former.daemons));
         }
@@ -49,7 +42,7 @@ impl Snapshot {
 
     pub(super) fn place_servers(&mut self, placement: &Placement, is_taken: impl Fn(&Address) -> bool) {
         let instances = placement.resources.instances.iter().filter(|instance| is_taken(&instance.address()));
-        self.services = take(&mut self.services).place(instances.clone()).0;
+        self.services.place(instances.clone());
         instances.for_each(|instance| self.services.leave(instance));
     }
 
@@ -72,8 +65,6 @@ impl Snapshot {
         self.records.retain(|address, record| !has_left(address) || !record.abandoned.is_empty() || address.kind() == Kind::Order);
         let departed = self.hosts.keys().filter(|machine| has_left(&Address::from(*machine))).cloned().collect::<Vec<_>>();
         departed.iter().for_each(|machine| self.forget_machine(machine.name()));
-        self.leave_store(current)?;
-        self.declared = Some(Box::new(self.declaration(current)));
-        Ok(())
+        self.declare(current, true)
     }
 }

@@ -44,7 +44,7 @@ impl Host {
         let memory = read(&self.memory).flat_map(|&Memory { total, available, swap }| {
             let memory = available.map(|available| capacity_metrics([SYSTEM_MEMORY_USAGE, SYSTEM_MEMORY_UTILIZATION, SYSTEM_MEMORY_STATE], total.get(), "available", available));
             let paging = swap.map(|swap| capacity_metrics([SYSTEM_PAGING_USAGE, SYSTEM_PAGING_UTILIZATION, SYSTEM_PAGING_STATE], swap.total.get(), "free", swap.free));
-            let linux = available.filter(|_| self.operating_system == Os::Linux).map(|bytes| (SYSTEM_MEMORY_LINUX_AVAILABLE, "By", UpDownCounter, number(bytes), Vec::new()));
+            let linux = available.filter(|_| self.platform.operating_system == Os::Linux).map(|bytes| (SYSTEM_MEMORY_LINUX_AVAILABLE, "By", UpDownCounter, number(bytes), Vec::new()));
             iter::once((SYSTEM_MEMORY_LIMIT, "By", UpDownCounter, number(total.get()), Vec::new())).chain([memory, paging].into_iter().flatten().flatten()).chain(linux)
         });
         let disks = read(&self.disks).flatten().flat_map(|(device, disk)| {

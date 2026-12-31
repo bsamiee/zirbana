@@ -17,8 +17,7 @@ use crate::DeploymentError;
 use crate::network::meshes::Peers;
 use crate::operator::{Claimed, Operator};
 use crate::state::Snapshot;
-use crate::state::work::Outputs;
-use crate::state::work::meshes::MembershipRequest;
+use crate::state::work::meshes::{JoinedMesh, MembershipRequest};
 use crate::state::work::steps::StepKind;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -35,7 +34,7 @@ impl Audience {
         let connected = state.mesh(mesh).wireguard().into_iter().flat_map(|peers| peers.declared.members.into_keys());
         let members = connected.filter(|member| state.mesh(mesh).member(member.name()).is_some()).collect::<BTreeSet<_>>();
         let machines = operator.reach(&members, state).await;
-        let down = members.iter().filter(|member| state.is_down(member.name())).filter_map(|member| operator.declared_machine(member, state));
+        let down = members.iter().filter(|member| state.target(member.name()).is_down()).filter_map(|member| operator.declared_machine(member, state));
         let returning = join_all(down.map(async |machine| operator.answers_outside_meshes(machine, state).await.then(|| machine.id.clone()))).await;
         Self { mesh, members, machines, reachable_later: returning.into_iter().flatten().collect() }
     }
@@ -43,7 +42,7 @@ impl Audience {
     fn address(&self, member: &Id<{ Kind::Machine }>) -> Address { membership(member.name(), self.mesh) }
 
     fn network(&self, state: &Snapshot) -> Result<Network, DeploymentError> {
-        let peers = state.mesh(self.mesh).wireguard().ok_or(DeploymentError::Unresolved("the WireGuard network is absent from the deployment record"))?;
+        let peers = state.mesh(self.mesh).wireguard().ok_or(DeploymentError::unresolved("the WireGuard network is absent from the deployment record"))?;
         Peers { machines: self.machines.clone(), ..peers.among(|member| self.members.contains(member)) }.network()
     }
 
@@ -84,13 +83,7 @@ impl Audience {
         }
         let changed = change.complete().await;
         let KeyChange { membership, .. } = changed.map_err(|error| DeploymentError::from(error).during("put the next key of its mesh into use").at(machine))?;
-        let address = self.address(machine);
-        let recording = claimed.claim.record(&address, |record| {
-            if let Some(Outputs::Membership(joined)) = record.outputs_mut().map(|outputs| &mut outputs.values) {
-                joined.membership = membership;
-            }
-        });
-        recording.await?;
+        claimed.claim.record(&self.address(machine), |record| record.revise_outputs::<MembershipRequest>(|joined| JoinedMesh { membership, ..joined })).await?;
         Ok(None)
     }
 
@@ -105,7 +98,7 @@ impl Audience {
             Some((self.address(member), format!("it does not know the new keys of its mesh yet, and hears them from the next `apply` that reaches it: {error}")))
         });
         let kept = outcomes.into_iter().filter_map(|(address, reason)| Some((address, reason?))).collect::<BTreeMap<_, _>>();
-        let revising = OpenRotation::revise(claimed.claim, |rotation| {
+        let revising = OpenRotation::revise(claimed.claim, |_, rotation| {
             rotation.credentials.meshes.remove(&self.mesh);
             rotation.progress.addresses.retain(|address| !kept.contains_key(address));
             rotation.progress.unsupported.extend(untold.chain(kept));
@@ -118,7 +111,7 @@ impl Audience {
 
 impl Selection<'_> {
     pub(super) async fn memberships(&self) -> (BTreeMap<Uuid, BTreeMap<Id<{ Kind::Machine }>, Membership>>, BTreeMap<Address, String>) {
-        let joined = self.state.joined_meshes().filter(|(.., request, _)| matches!(request, MembershipRequest::Wireguard { .. }));
+        let joined = self.state.joined_meshes().filter(|(.., request, _)| request.address.is_some());
         let selected = joined.filter_map(|(name, mesh, _, joined)| {
             let machine = self.operator.find::<Machine>(name)?;
             self.includes(&membership(name, mesh)).then_some((mesh, (&machine.id, &joined.membership)))
@@ -137,10 +130,8 @@ impl Selection<'_> {
     }
 
     pub(super) fn supplied(&self) -> impl Iterator<Item = (Address, String)> {
-        let joined = self.state.joined_meshes().filter_map(|(machine, mesh, request, _)| match request {
-            MembershipRequest::Account(account) => Some((membership(machine, mesh), format!("the client of {account} changes this key itself"))),
-            MembershipRequest::Wireguard { .. } => None,
-        });
+        let joined = self.state.joined_meshes().filter(|(.., request, _)| request.address.is_none());
+        let joined = joined.map(|(machine, mesh, request, _)| (membership(machine, mesh), format!("the client of {} changes this key itself", request.mesh)));
         joined.filter(|(address, _)| self.includes(address))
     }
 }

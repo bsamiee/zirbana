@@ -115,8 +115,6 @@ text! {
     ReleaseVersion(named "an exact engine version such as `1.2.3` or `1.2.3-alpha.1`") where |version: &str| semver::Version::parse(version).is_ok();
 }
 
-crate::Rewrite! { Branch, Runner, ReleaseVersion }
-
 // --- [SCHEDULES]
 
 #[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::AsRef, derive_more::Display, crate::Rewrite)]

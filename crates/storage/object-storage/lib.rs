@@ -23,6 +23,7 @@ cfg_select! {
         #[cfg(feature = "transfers")]
         pub use archives::{BucketArchive, BucketCapture, BucketChanges, BucketError, BucketRestore, BucketSnapshot, RestoreConditions};
         pub use capabilities::{Capabilities, Enforcement, ObjectProperty, Versioning};
+        pub use objects::Object;
         pub use s3::ObjectStorage;
     }
     _ => {}

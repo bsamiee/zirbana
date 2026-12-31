@@ -62,7 +62,7 @@ impl Host {
 
     async fn program(&self, path: &str, script: &str) -> Result<(), Box<dyn Error>> { Ok(self.machine.root().place([(Path::new(path), Content::file(script, 0o755))]).await.map(drop)?) }
 
-    async fn text(&self, path: &str) -> Result<String, Box<dyn Error>> { Ok(String::from_utf8(self.machine.root().read(Path::new(path)).await?.unwrap_or_default())?) }
+    async fn text(&self, path: &str) -> Result<String, Box<dyn Error>> { Ok(String::from_utf8(self.machine.root().read(path).await?.unwrap_or_default())?) }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -95,7 +95,8 @@ async fn a_killed_upgrade_brings_docker_back_and_the_next_one_leaves_held_packag
             *' upgrade '*) printf . >>/srv/upgrades; test -e /srv/repaired || { systemctl stop docker.service; kill -KILL "$$"; };;
             *' --only-upgrade install '*) printf '%s\n' "${arguments##* -- }" >>/srv/packages;;
         esac"#;
-    const INSTALLED: &str = "#!/bin/sh\nprintf 'install half-configured\\tdocker-ce\\tamd64\\t5:29\\nhold installed\\tcontainerd.io\\tamd64\\t2.2\\n'\n";
+    const INSTALLED: &str = "Package: docker-ce\nStatus: install ok half-configured\nVersion: 5:29\nArchitecture: amd64\nMaintainer: Docker\nDescription: engine\n\n\
+        Package: containerd.io\nStatus: hold ok installed\nVersion: 2.2\nArchitecture: amd64\nMaintainer: Docker\nDescription: runtime\n";
     let docker = || Updates { packages: ["docker-ce", "containerd.io", "runc"].map(str::to_owned).into(), services: ["docker", "containerd"].map(str::to_owned).into(), ..Updates::default() };
     let mut host = Host::start("debian").await?;
     let service = "[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\n";
@@ -103,7 +104,9 @@ async fn a_killed_upgrade_brings_docker_back_and_the_next_one_leaves_held_packag
     host.machine.root().exec(["systemctl", "start", "docker.service"]).await?;
     host.program("/usr/bin/apt-get", APT).await?;
     host.program("/usr/bin/apt-mark", "#!/bin/sh\necho containerd.io\n").await?;
-    host.program("/usr/bin/dpkg-query", INSTALLED).await?;
+    host.machine.root().exec(["mv", "/usr/bin/dpkg-query", "/srv/dpkg-query"]).await?;
+    host.machine.root().place([("/srv/dpkg/status", Content::file(INSTALLED, 0o644))]).await?;
+    host.program("/usr/bin/dpkg-query", "#!/bin/sh\nexec /srv/dpkg-query --admindir=/srv/dpkg \"$@\"\n").await?;
     let Next::Stopped(Stop::Failed(Failure::Command { command, exit })) = host.maintain(docker()).await? else { return Err("the killed upgrade passed".into()) };
     assert_eq!((command.last().map(String::as_str), exit), (Some("upgrade"), ExitStatus::Signalled(9)));
     host.machine.exec(["systemctl", "is-active", "--quiet", "docker.service"]).await?;

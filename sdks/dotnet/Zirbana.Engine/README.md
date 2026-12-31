@@ -264,7 +264,7 @@ using Zirbana;
 using Zirbana.Operations;
 
 Engine engine = new() { Directory = "/srv/studio" };
-var started = await engine.InvokeAsync(Requests.Apply, new() { Environment = "production", Detach = true });
+var started = await engine.InvokeAsync(Requests.Apply, new() { Environment = "production", Submission = Submission.Detach });
 switch (started)
 {
     case OperationResultFailed<ApplyReport> failed:

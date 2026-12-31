@@ -1,4 +1,4 @@
-use core::{fmt::Display, num::NonZero};
+use core::{fmt::Display, iter};
 use std::collections::VecDeque;
 use std::os::fd::BorrowedFd;
 use std::sync::{Arc, nonpoison::Mutex};
@@ -6,11 +6,10 @@ use std::{env, io};
 
 use jiff::Timestamp;
 use rustix::termios::isatty;
+use tokio::sync::SemaphorePermit;
 
-use self::screen::Screen;
+use self::screen::{Screen, claim_lines};
 use self::writer::Format;
-use crate::capture::Capture;
-use crate::raw_mode::Terminal;
 use crate::{TerminalError, during};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -40,13 +39,17 @@ impl<Subject: Display, Step: Display, Amount: Display> Status<Subject, Step, Amo
 pub struct StatusLines {
     screen: Option<Arc<Screen>>,
     written: Mutex<Vec<Arc<Screen>>>,
+    _lines: Option<SemaphorePermit<'static>>,
 }
 
 impl StatusLines {
     pub fn open(stream: BorrowedFd<'_>) -> Result<Self, TerminalError> {
-        let terminal = Terminal::open(stream, stream)?.filter(|_| !is_dumb());
-        let screen = terminal.map(|terminal| Screen::open_with_lines(stream, terminal)).transpose().map_err(during("open the status lines"))?;
-        Ok(Self { screen, written: Mutex::default() })
+        let opening = || {
+            let lines = claim_lines()?;
+            Screen::open(stream).map(|screen| (screen, lines))
+        };
+        let (screen, lines) = can_draw(stream).then(opening).transpose().map_err(during("open the status lines"))?.unzip();
+        Ok(Self { screen, written: Mutex::default(), _lines: lines })
     }
 
     pub fn show<Subject: Display, Step: Display, Amount: Display>(&self, lines: impl IntoIterator<Item = Status<Subject, Step, Amount>>) {
@@ -55,13 +58,13 @@ impl StatusLines {
     }
 
     pub fn writer(&self, stream: BorrowedFd<'_>, prefix: impl Display) -> io::Result<LineWriter> {
-        let is_colorless = is_dumb() || env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+        let is_colored = can_draw(stream) && env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
         let format = match isatty(stream) {
-            true if is_colorless => Format::Plain,
-            true => Format::Styled(VecDeque::new()),
+            true if is_colored => Format::Styled(VecDeque::new()),
+            true => Format::Plain,
             false => Format::Raw,
         };
-        let screen = Screen::open(stream, Capture::new(NonZero::<usize>::MAX))?;
+        let screen = Screen::open(stream)?;
         self.written.lock().push(screen.clone());
         Ok(LineWriter::new(screen, format, prefix.to_string()))
     }
@@ -71,8 +74,9 @@ impl StatusLines {
 
 impl Drop for StatusLines {
     fn drop(&mut self) {
-        self.written.get_mut().iter().for_each(|screen| screen.close());
-        self.screen.iter().for_each(|screen| screen.close_with_lines());
+        self.show(iter::empty::<Status<&str, &str>>());
+        self.screen.iter().for_each(|screen| drop(screen.paint()));
+        self.written.get_mut().iter().chain(&self.screen).for_each(|screen| screen.close());
     }
 }
 
@@ -86,7 +90,7 @@ impl Drop for PauseGuard {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn is_dumb() -> bool { env::var_os("TERM").is_some_and(|name| name == "dumb") }
+fn can_draw(stream: BorrowedFd<'_>) -> bool { isatty(stream) && env::var_os("TERM").is_none_or(|name| name != "dumb") }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 

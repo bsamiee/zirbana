@@ -27,7 +27,7 @@ fn a_new_connection_alone_moves_a_deadline_and_never_to_an_earlier_time(
     #[strategy = option::of(0_u64..4)] accepted: Option<u64>,
 ) {
     let time = SignedDuration::from_secs(seconds);
-    let lifetime = Lifetime::new(time, true)?;
+    let lifetime = Lifetime { time, renews_on_activity: true };
     let next = lifetime.renewed(Some(&held), None, accepted, NOW);
     let connected = accepted.is_some_and(|accepted| accepted > 0 && accepted != held.accepted);
     prop_assert_eq!((next.at >= held.at, next.at > held.at), (true, connected && NOW + time > held.at), "{:?}", next);
@@ -55,14 +55,14 @@ async fn a_new_version_inherits_the_deadline(
     let (project, folder, time) = (Project::new(Namespace::new("expiry"), "shop"), TempDir::new()?, SignedDuration::from_hours(48));
     let at = |hours| NOW + SignedDuration::from_hours(hours);
     let service = |name| ContainerSpec::service(&project, name, IMAGES.curl.clone(), &[], ContainerCreateBody::default());
-    let created = service(former).expiring(&project.namespace, Lifetime::new(time, false)?, at(18));
+    let created = service(former).expiring(&project.namespace, Lifetime { time, renews_on_activity: false }, at(18));
     let key = project.namespace.key(Label::Deadline);
     let mut labels = created.labels(&project)?;
     labels.extend(label.map(|text| (key.clone(), text.to_owned())));
     let held = json!({ "Id": "held", "Name": created.name, "State": { "Status": "running" }, "Config": { "Labels": labels } });
     let observed = Observation { containers: vec![serde_path_to_error::deserialize::<_, ContainerInspectResponse>(held)?.try_into()?], project: project.clone(), .. };
     recorded.map_or(Ok(()), |hours| fs_err::write(folder.path().join("held"), json!({ "at": at(hours), "accepted": 0 }).to_string()))?;
-    let deadlines = Deadlines::read(&Machine::LOCAL, folder.path(), &observed, [("web".to_owned(), Lifetime::new(time, renews)?)].into()).await?;
+    let deadlines = Deadlines::read(&Machine::LOCAL, folder.path(), &observed, [("web".to_owned(), Lifetime { time, renews_on_activity: renews })].into()).await?;
     let next = ContainerSpec { replaces: replaces.map(|name| project.container_name(name)), ..service("web") };
     let deadline = deadlines.limit(next, NOW).labels(&project)?.get(&key).map(|deadline| deadline.parse::<Timestamp>()).transpose()?;
     assert_eq!(deadline, Some(at(want)));

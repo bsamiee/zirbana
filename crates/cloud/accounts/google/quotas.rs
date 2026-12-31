@@ -20,7 +20,7 @@ impl Project {
     }
 }
 
-pub fn applicable_limit<'quota>(quota: &'quota QuotaInfo, places: &[&str], covers: impl Fn(&str) -> bool) -> Option<&'quota DimensionsInfo> {
+pub fn applicable_limit(quota: &QuotaInfo, places: &[&str], covers: impl Fn(&str) -> bool) -> Option<i64> {
     let is_ours = |info: &&DimensionsInfo| {
         let is_covered = info.dimensions.iter().all(|(dimension, value)| match dimension.as_str() {
             "region" | "zone" => places.contains(&value.as_str()),
@@ -29,5 +29,5 @@ pub fn applicable_limit<'quota>(quota: &'quota QuotaInfo, places: &[&str], cover
         is_covered && (info.applicable_locations.is_empty() || info.applicable_locations.iter().any(|location| places.contains(&location.as_str())))
     };
     let precedence = |info: &&DimensionsInfo| (["region", "zone"].iter().any(|place| info.dimensions.contains_key(*place)), info.dimensions.len());
-    quota.dimensions_infos.iter().filter(is_ours).max_by_key(precedence)
+    quota.dimensions_infos.iter().filter(is_ours).max_by_key(precedence)?.details.as_ref().map(|details| details.value)
 }

@@ -20,7 +20,7 @@ Use an existing bucket or container separate from [deployment state](definition.
 
 ## [01]-[COVERAGE]
 
-`plan` names resources without an archive destination and data outside coverage, including retained storage that has lost its declaration. It also names data that is lost together with its archives, as an S3-compatible `store` on one of your machines stands in the same `site` or zone.
+`plan` names resources without an archive destination or schedule and data outside coverage with the reason, such as retained storage that has lost its declaration, a volume without a published version or data of a lost machine until it is restored. In JSON, `backupCoverage` lists both, also in an environment without `backup`. It also names data that is lost together with its archives, as an S3-compatible `store` on one of your machines stands in the same `site` or zone.
 
 | [INDEX] | [SOURCE]                   | [RECOVERY_COPY]                                                        |
 | :-----: | :------------------------- | :--------------------------------------------------------------------- |
@@ -51,7 +51,7 @@ Every `backup` command names data in one word, and an archive of it in the next:
 |  [07]   | `main/0`                    | Whole key-value server                                                               |
 |  [08]   | `main`                      | Whole PostgreSQL server, for `backup restore` alone                                  |
 
-With `--sanitized`, the same words select the archives for previews and checkouts. SDK calls and tools take them as `data`, and the archive as `archive`.
+With `--sanitized`, the same words select the archives for previews and checkouts. SDK calls and tools take them as `data`, and the archive as `archive`. For `backup-test`, both stand in `source.archived`.
 
 ## [02]-[RUNS]
 
@@ -102,7 +102,7 @@ pgBackRest removes a marker with each base backup, so the login of the writer ha
 main  any moment from 2026-12-15T02:10:44Z until 2026-12-29T20:41:07Z, and it goes on  timeline 1  14 base backups
 ```
 
-One server has more than one line when something lies between them, such as a gap in the log, or a failover that began another timeline. In JSON, `continuous` lists the `intervals` and `problems` of each server. When the server itself is silent, the command reads the store from your computer, which needs Docker for it. No interval is current then.
+One server has more than one line when something lies between them, such as a gap in the log, or a failover that began another timeline. In JSON, `servers` of the declared store lists the `intervals` and `problems` of each. When the server itself is silent, the command reads the store from your computer, which needs Docker for it. No interval is current then.
 
 Controllers review the same archives. Alert `backup-late` opens for a server when a review finds one of these and the next review still does:
 - No base backup completed for one and a half times `baseBackups.every`, or none at all once `every` has passed since the first review
@@ -128,7 +128,7 @@ zirbana connect machine:web production -- sudo journalctl --unit zirbana.shop.pr
 
 `backup list` includes former sources, scheduled and on-demand copies, holds and unreadable entries. Add `--versions` to include older copies, even those hidden by delete markers. A refused metadata read can leave intact bytes.
 
-Copy a listed identifier into `ARCHIVE` for `backup test`, `backup remove` or self-hosted `backup restore`. Stores that report versions give `UUID@VERSION`. Keep that suffix to select an exact version. A UUID alone selects the current version. Restores that match a [machine recovery](#054-machine_loss) or an unfinished restore reuse the selected version.
+Copy a listed identifier, which is `id` in JSON, into `ARCHIVE` for `backup test`, `backup remove` or self-hosted `backup restore`. Stores that report versions give `UUID@VERSION`. Keep that suffix to select an exact version. A UUID alone selects the current version. Restores that match a [machine recovery](#054-machine_loss) or an unfinished restore reuse the selected version.
 
 `latest` compares capture times of eligible current copies and breaks ties by archive ID. Upload order can differ from capture order. Rehearsals, restores and machine replacement skip former bucket and volume contents saved during recovery when selecting `latest`.
 
@@ -154,16 +154,16 @@ Pruning needs `schedule`, `sanitized` or `continuous`. It considers current vers
 - Reports of such a run say once why, and name what was deleted and each copy and source left for the next run
 - Each run also finishes deletions of an earlier one that was killed
 
-Preview with `backup prune production` and add `--apply` to delete. Both name every copy past `keep` that stays, with the reason. Pruning skips sources that an unfinished restore or a machine recovery still needs, with every database of their server. With a recorded deployment, manual `--apply` releases the reservations of restores that have ended. The next run can then expire those copies.
+Preview with `backup prune production` and add `--apply` to delete. Both name every copy past `keep` that stays, with the reason. Pruning skips sources that an unfinished restore or a machine recovery still needs, with every database of their server. With a recorded deployment, both count a restore that has ended as gone, and `--apply` releases its reservations and expires what they alone kept.
 
-In JSON, `subjects` lists `expired` and `remaining` copies of each source, with the `need` that keeps one. `restorableSince` is the capture time of the oldest copy left, and `findings` holds what could not be read, deleted or reached. Each source names its `store` and `folder`, and one that a stopped run did not begin has that in `findings`. Sources that could not be examined at all are in `failures`, so an unreachable store never looks like an empty one.
+In JSON, `subjects` lists `expired` and `remaining` copies of each source, archives and base backups alike, with the `need` that keeps one, or `overdue` for a copy whose deletion failed or was not reached. `restorableSince` is the capture time of the oldest copy left, or the first moment a continuous archive still reaches, and `findings` holds what could not be read, deleted or reached. Each source names its `store` and `folder`. Sources that could not be examined, or that a stopped run did not begin, are in `failures`, so an unreachable store never looks like an empty one.
 
 From a [continuous archive](#021-continuous_archives), pgBackRest deletes base backups and log that no moment within `keep` needs. The newest whole base backup before that window stays, so the store holds up to `baseBackups.full` more than `keep`.
 - `backup prune` runs it from your computer, which needs Docker for that. With `deletion.on`, the timer runs it on that machine
 - It takes turns with base backups and restores of the same server, waits up to ten minutes for them, and leaves the server for its next run then
-- `servers` in JSON lists the `expired` and `remaining` base backups of each, and with `recoverableSince` the first moment that is left
+- `subjects` in JSON has each server with the `folder` `continuous`, and its base backups as copies
 - Archives of a server the definition no longer has, or in a store the environment left, get no new log
-- Such archives go as a whole, with `isRemoved`, once their last moment is past `keep`
+- Such archives go as a whole, so that no copy is `remaining`, once their last moment is past `keep`
 - Below `continuous/`, the deletion login also reads, writes and deletes
 - Plans refuse a deletion login that pgBackRest cannot use, as [for the writer](#021-continuous_archives)
 - At Azure that is every login with a credential, so omit `deletion` there
@@ -195,11 +195,12 @@ zirbana backup remove production volume:uploads "$ARCHIVE"
 
 When you drop `backup` or name another bucket, the archives stay where they are. `plan` names that store and the prefix, and `apply` keeps the store with its last policy in the deployment state.
 
-- `backup list` shows each store the environment left under a heading of its own, and in JSON under `former`
+- `backup list` shows each store the environment left under a heading of its own. In JSON, `stores` has one record for each, with `isFormer` for these
 - Stores that cannot be read are named there and hold up no other
 - `backup prune --apply` deletes there what is past the `keep` it had, and so does the timer on `deletion.on`, with the login that policy names
 - Without a declared `backup`, that timer stays on the machine of the policy left last, as long as the environment has that machine
-- `backup test`, `backup restore` and `backup remove` look in the declared store first, and then in the others from the one left last
+- `backup test`, `backup restore`, `backup remove` and `volume publish` with an archive look in the declared store first
+- After the declared store, they look in the others, from the one left last
 - State the ID of an archive to choose a copy, as `latest` takes the first store that holds the source
 - When you restore from a former store, the contents that the restore replaces are archived there as well
 - Commands read credentials under the prefixes of that policy, so keep them until you are done
@@ -248,7 +249,7 @@ zirbana apply --plan restore.json
 
 Without a selection, a new `backup restore production` plan uses pending [machine recovery](#054-machine_loss) selections first. When none remain, it selects the latest copies of all covered self-hosted PostgreSQL and key-value databases. A missing archive can block the whole plan.
 
-Plans have a `kind`. One plan of `data` holds databases, key-value stores, buckets and volumes alike. Each of its `entries` names the `data`, the `source` with its `archive` and `machine`, the `owners` that stop, and the `change`. A plan of a `server` returns [all of it](#051-databases) to an instant, and a `hosted` one orders [a replacement](#052-hosted_databases) at the supplier. An environment has one unfinished restore of data or of a server at a time.
+Plans have a `kind`. One plan of `data` holds databases, key-value stores, buckets and volumes alike, or [a whole server](#051-databases) alone. Each of its `entries` names the `data`, the machine or cluster it is `on`, the `archive`, the `owners` that stop, and the `change`. Data from a continuous archive has no `archive`, and its `change` names the recovery. A `hosted` plan orders [a replacement](#052-hosted_databases) at the supplier. An environment has one unfinished restore of data at a time.
 
 To select an archive, name [its data](#011-names_of_data) and then its ID. Adopt an `existing` database before replacing it. Plans name affected resources and compare PostgreSQL inventories or loaded key counts at review time.
 
@@ -262,7 +263,7 @@ Stop independent writers and relays before recovery. For self-hosted data, recov
 
 Recovery refuses to start if a declared container that writes is already paused. Stop the container or resume it before retrying the restore.
 
-Databases and key-value stores load while programs go on, and other commands run beside that. From the stop of the writers until they run again, the restore holds the environment, and `apply`, `rotate` and `backup create` wait or are refused. Programs of a replaced machine that wait for their release hold nothing, so an `apply` can start them too. A machine that is lost meanwhile is left out, with the data on it. When it returns, its server [says how far the restore came](#055-giving_up).
+Databases, key-value stores and volumes on a disk or in a cluster load while programs go on, and other commands run beside that. From the stop of the writers until they run again, the restore holds the environment, and `apply`, `rotate` and `backup create` wait or are refused. Programs of a replaced machine that wait for their release hold nothing, so an `apply` can start them too. A machine that is lost meanwhile is left out, with the data on it. When it returns, its server or disk [says how far the restore came](#055-giving_up). Until then `backup create` refuses that data.
 
 ### [05.1]-[DATABASES]
 
@@ -270,7 +271,7 @@ If deployment state was lost but data survived, [locate the original machine and
 
 `apply` reads administrator credentials from an access file on each service volume. A different service or engine in that file blocks reuse. If the file is absent, `apply` looks for a matching project container that mounts that volume.
 
-- PostgreSQL uses PgBouncer's login file when present or the server's password file for `postgres` otherwise
+- PostgreSQL uses the files of its container that name the administrator and the password
 - Valkey and Redis use their administrator login file and can start with new credentials if it is missing
 - SeaweedFS and RustFS need the encryption key in the container environment and a readable root file
 
@@ -286,7 +287,7 @@ PostgreSQL restricts new connections and ends existing sessions. Prepared transa
 
 PostgreSQL recovery reads relay progress from declared and previously recorded databases. Relays send a restored receiver again what it lost. An unread peer, messages that nobody has any more, receipts that are gone or a queue that lives elsewhere now can stop exchange. Every conflict is reported at once. One of them is yours to accept: jobs of a queue in another database that were sent after the archive was taken. `--unsent <queue>` keeps them without the rows they were sent with. Even matching positions cannot recover application writes after capture or undo [outside effects](jobs-and-streams.md#08-retention_and_removal).
 
-Refusals before the exchange remove what was loaded and start the paused writers again. A canceled command leaves the restore as it is, so repeating the same request or saved plan goes on from there. PostgreSQL exchanges names in one transaction per database. A key-value restore restarts its server and replaces all prefixes. Clients reconnect.
+Refusals before the exchange start the paused writers again, and then remove what was loaded. A canceled command leaves the restore as it is, so repeating the same request or saved plan goes on from there. PostgreSQL exchanges names in one transaction per database. A key-value restore restarts its server and replaces all prefixes. Clients reconnect.
 
 Previews say what a key-value server does with the restored keys: it takes writes, refuses them, or drops keys until the others fit its limit. They also name each other backend that borrows the data to write. Nothing here stops the programs of that backend, so stop them there first.
 
@@ -340,31 +341,30 @@ Without `--database`, the whole server returns with all its databases, roles and
 zirbana backup restore production main --at 2026-12-29T20:39:00Z
 ```
 
-| [INDEX] | [STAGE]      | [WHAT_HAPPENS]                                                                         | [WITHDRAW]              |
-| :-----: | :----------- | :------------------------------------------------------------------------------------- | :---------------------- |
-|  [01]   | `staging`    | Successor replays the log on the volume of the server, which goes on serving           | Removes the successor   |
-|  [02]   | `pausing`    | Programs of the server stop, and its queues are compared with those of other databases | Starts them again       |
-|  [03]   | `sealing`    | Successor gets the present logins, and the server ends with all its log in the archive | Starts the server again |
-|  [04]   | `installing` | Successor takes over address, settings and certificate of the server                   | Refused                 |
-|  [05]   | `resuming`   | Programs start on the returned data                                                    | Leaves out who fails    |
-|  [06]   | `archiving`  | Archive gets a full base backup of the new timeline, while programs and `apply` go on  | Leaves it to the timer  |
+| [INDEX] | [STAGE]      | [WHAT_HAPPENS]                                                                         | [WITHDRAW]                  |
+| :-----: | :----------- | :------------------------------------------------------------------------------------- | :-------------------------- |
+|  [01]   | `loading`    | Successor replays the log on the volume of the server, which goes on serving           | Removes the successor       |
+|  [02]   | `pausing`    | Programs of the server stop, and its queues are compared with those of other databases | Starts them again           |
+|  [03]   | `sealing`    | Successor gets the present logins, and the server ends with all its log in the archive | Starts the server again     |
+|  [04]   | `resuming`   | Successor takes over address, settings and certificate, and programs start on its data | Ends with the returned data |
+|  [05]   | `activating` | Programs that hold a replaced login start again with the new one                       | Leaves out who fails        |
+|  [06]   | `ending`     | Archive gets a full base backup of the new timeline, while programs and `apply` go on  | Leaves it to the timer      |
 
 - What was written since is gone for every database of the server. Return one of them to keep the others
 - From `pausing` to `resuming`, its machine takes no base backup, as that would sign in at a server that is about to end
 - Restores of single databases let a base backup go on, since it copies the running server as a whole and the log follows
 - `--unsent <queue>` keeps jobs that were sent after that instant, as for one database
-- Former data stays on the volume until `backup forget`, in the directory the result names
+- Former data stays on the volume until `backup forget`, in the directory that `retained` names
 - To go back, restore again, to the instant before this restore
-- From `installing` on it goes on by itself. The controller finishes it, or until `archiving` the next command that would wait for it
-- If somebody starts the former server in `installing`, it ends once more with its log in the archive. Writes to it there are no part of the return
-- Programs on a machine that is out of service keep their logins, unlike after the restore of single databases
-- Docker starts these programs at the next boot of the machine, so they can write to the returned data before the engine reaches it
-- To rule that out, return the server once that machine is back or [replaced](machines.md#071-replacement), or restore its databases one by one
-- `apply` goes on beside the replay in `staging` and the base backup in `archiving`
-- If an `apply` gives the server other databases during the replay, the recovery ends and has to be planned again
+- From `resuming` on it goes on by itself. The controller finishes it, or until `ending` the next command that would wait for it
+- If somebody starts the former server in `resuming`, it ends once more with its log in the archive. Writes to it there are no part of the return
+- If its machine is lost in `resuming`, a [replacement](#054-machine_loss) goes back to the same instant
+- When that machine comes back instead, it finishes the exchange first
+- `apply` goes on beside the replay in `loading` and the base backup in `ending`
+- If an `apply` gives the server other databases during the replay, the restore is undone and has to be planned again
 
 Servers with [standbys](postgresql.md#044-standbys) keep running, and the same command returns the databases that apps declare on them, all in one restore as [above](#051-databases):
-- Beside the server that writes, the log is replayed once for each database, and each needs the space of its copy
+- Beside the server that writes, the log is replayed once with the contents of all its databases, and the copy of each is loaded from there
 - All programs of the server stop for one exchange, after which every database holds that instant. Standbys follow it like any other write
 - Former contents stay as databases beside them until `backup forget`
 - Roles, settings and databases that no app declares stay as they are
@@ -415,13 +415,15 @@ Backups can hold databases that were deleted since. The answer names them, and n
 
 `backup restore production volume:uploads "$ARCHIVE"` previews replacement. For volumes and buckets, the plan names the bytes of the archive and the room beside the present contents, and refuses an archive that its whole filesystem could not hold. For a volume it also refuses one that would not fit once the present files are gone.
 
-On apply, recovery stops the containers using that volume, archives its present files and measures the room again, for all volumes of the restore together. Where they do not fit, it ends there: nothing was cleared, and the programs start again. On a disk, it unpacks the archive beside the present files and exchanges both at the end, so the disk needs room for both and an interruption leaves the present files whole. In Docker storage and on a shared filesystem, it clears the volume and extracts the files into the recorded mount.
+On a disk, recovery unpacks the archive beside the present files while programs go on, so the disk needs room for both. A restore is refused before it stops anything if a program that it does not stop has these files mounted. Then it stops the containers using that volume, archives its present files and puts the unpacked ones in their place. Once the containers run again, it deletes the former files, as their archive has them. An interruption leaves both whole.
+
+In Docker storage and on a shared filesystem, it stops the containers first, archives the present files and measures the room again, for all these volumes of the restore together. Where they do not fit, it ends there: nothing was cleared, and the programs start again. Otherwise it clears the volume and extracts the files into the recorded mount.
 
 For `bucket:media`, review additions, replacements and removals with the [destination server's conditions](object-storage.md#022-restore_conditions). Adopt an `existing` bucket before replacing its contents. Recovery writes missing and changed objects before removing keys absent from the archive.
 
 Saved plans keep the reviewed operations and conditions. Before queuing a restore, `backup restore --apply` and `apply --plan` report each bucket's conditions on standard error by default. Use `--progress json` for [`bucketRestore` events](../../cli/README.md#03-results) with `address` and `conditions`. Execution proceeds without a prompt. Read the completed report on standard output for the outcome.
 
-Recovery archives former contents before changing the volume or bucket and reserves that copy against pruning during replacement. An interruption can leave partial contents and stopped containers. Repeat the same restore to finish, or [give it up](#055-giving_up) to choose another archive.
+Recovery archives former contents before changing the volume or bucket and reserves that copy against pruning during replacement. An interruption can leave stopped containers, and partial contents in a bucket or in a volume that was cleared. Repeat the same restore to finish, or [give it up](#055-giving_up) to choose another archive.
 
 If a restore cannot save the former contents and starts the writers again, recovery refuses the old saved plan. Review a fresh `backup restore` plan. Its new archive ID lets recovery save any writes made since the earlier upload.
 
@@ -452,7 +454,7 @@ main/shop_db goes back to 2026-12-29T20:41:07Z, on timeline 1 of the continuous 
 - Archives of one database count from the end of such a return on
 - Selections keep the base backup, the timeline and the end of the log
 - New servers archive a cluster of their own beside them, which changes nothing about the selection
-- `backup restore production` replays the log beside the new server, once for each database, and loads the database from there
+- `backup restore production` replays the log once beside the new server and loads all its databases from there
 - Restore within `continuous.keep`. After that, expiry can remove the base backup of the selection
 
 Repeat an interrupted `machine replace` with the same archive store, or leave it to the controller. A retry can choose newer copies until state records the selections. A second loss preserves outstanding selections and adds any newly lost sources. Replacement reads archive metadata. Restore reads the bytes and refuses a copy whose version, digest or capture metadata differs from the selection.
@@ -461,7 +463,7 @@ Machine replacement can succeed while workloads wait for their data. `machine st
 
 While machine recovery selections remain, a new `backup restore production` targets those selections alone. To restore one source, name [its data](#011-names_of_data). Omitting the archive ID, giving `latest` or naming the reserved UUID uses the reserved version. Choose another archive or version explicitly before starting the restore to override that selection. An unfinished restore requires the same selection.
 
-Review `scope` in the CLI's JSON preview before applying the saved file. A new plan without a selection uses `machineRecovery` for pending selections and `databases` otherwise. A restore of one source has it under `selected`, and one of all databases of a server with standbys has the server under `server`. Each lost source under `entries` names the recovery of its machine in `recovery`. After a separate restore or another machine replacement, review a new plan for the remaining selections.
+Review `scope` in the CLI's JSON preview before applying the saved file. A new plan without a selection uses `machineRecovery` for pending selections and `databases` otherwise. A restore of one source has it under `selected`, and one of all databases of a server with standbys has the server under `server`. Each lost source under `entries` names the replacement of its machine in `reservation`. After a separate restore or another machine replacement, review a new plan for the remaining selections.
 
 Before pausing writers, a new combined restore compares the reviewed selections, destinations and bucket changes with current observations. These reads do not lock the buckets. Recovery exchanges databases first. A later bucket conflict can leave databases restored while volumes or buckets still need work. Resume the combined restore before starting a different one.
 
@@ -473,17 +475,18 @@ If deployment fails, resume the unfinished restore. After a lost reply, apply th
 
 ### [05.5]-[GIVING_UP]
 
-`backup restore production --withdraw` previews giving up the open restore and says in `remains` what stays of each source, or which data the server goes on with. Name the instance for a restore [at a supplier](#052-hosted_databases). Add `--apply` to do it. It works without the archives and after `backup` names another store or none. If the store does not answer, the next `backup prune` releases what it holds for the restore.
+`backup restore production --withdraw` previews giving up the open restore and says in `remains` what becomes of each source. Name the instance for a restore [at a supplier](#052-hosted_databases). Add `--apply` to do it. It works without the archives and after `backup` names another store or none. If the store does not answer, the next `backup prune` releases what it holds for the restore.
 
-| [INDEX] | [OUTCOME]   | [SOURCE_WHEN_YOU_GIVE_UP]               | [AFTERWARDS]                                                                    |
-| :-----: | :---------- | :-------------------------------------- | :------------------------------------------------------------------------------ |
-|  [01]   | `undone`    | Nothing written to it                   | Serves as before, and its loaded copy is gone                                   |
-|  [02]   | `restored`  | Exchanged                               | Serves the archive, with its former data beside it                              |
-|  [03]   | `undecided` | Database or key-value store in exchange | Server decides: former data serves again, or the exchange is finished           |
-|  [04]   | `lost`      | Bucket or volume partly overwritten     | Programs stay stopped until a `backup restore`, as for data of a lost machine   |
-|  [05]   | `unreached` | On a machine that was lost              | Machine settles it on return, or a [replacement](#054-machine_loss) restores it |
+| [INDEX] | [OUTCOME]   | [SOURCE_WHEN_YOU_GIVE_UP]              | [AFTERWARDS]                                                                    |
+| :-----: | :---------- | :------------------------------------- | :------------------------------------------------------------------------------ |
+|  [01]   | `undone`    | Nothing written to it                  | Serves as before, and its loaded copy is gone                                   |
+|  [02]   | `restored`  | Exchanged                              | Serves the archive, with its former data beside it or in an archive             |
+|  [03]   | `undecided` | In exchange beside its present data    | Server or disk decides: former data serves again, or the exchange is finished   |
+|  [04]   | `lost`      | Bucket or cleared volume, half written | Programs stay stopped until a `backup restore`, as for data of a lost machine   |
+|  [05]   | `unreached` | On a machine that was lost             | Machine settles it on return, or a [replacement](#054-machine_loss) restores it |
 
 - Programs that need nothing `lost` run again
+- Files on a disk that a new machine took over stay `unreached`. The next `apply` makes them whole, and restoring them again gives their archive
 - Relays stay stopped where restored and untouched databases disagree about messages, and `unrelayed` names those databases
 - Repeat `--withdraw` where a restore cannot end because a program does not start again. It ends without that program, and `apply` starts it
 - Commands that still follow the restore end with the reason, and do not begin it again
@@ -500,7 +503,7 @@ Placement refuses changes that strand data on another machine, instance or suppl
 
 After an [applied rename](definition.md#021-aliases), use the bucket or volume's current address. State keeps its original archive address for new captures, pruning and machine recovery. Review a fresh plan after a rename.
 
-While a resource owns its original archive address, a new resource that reuses the name stays outside coverage. After [state loss](machines.md#073-lost_state), the disk's `.volumes` catalog preserves that exclusion even if you recover the new volume first. Use the renamed volume to rehearse, restore or remove those archives.
+While a resource owns its original archive address, a new resource that reuses the name stays outside coverage. After [state loss](machines.md#073-lost_state), the records in `.volumes` on the disk preserve that exclusion even if you recover the new volume first. Use the renamed volume to rehearse, restore or remove those archives.
 
 Keep the original instance and native database name to locate database archives. A different database identity needs an explicit transfer through the [PostgreSQL](../../crates/databases/postgres/README.md#02-recovery) or [Valkey](../../crates/databases/valkey/README.md#04-copies) library.
 
@@ -653,7 +656,7 @@ State `data` in the preview policy of [delivery](releases.md#061-previews) to st
 preview: { environment: staging, lifetime: '7d', data: production },
 ```
 
-Previews load them once, before their schema is compared and their release tasks run. The plan names each archive with the time of its data. Later pushes keep the data, and a resource they add starts with its schema and seeds. When a load is interrupted, the next delivery discards what it began and loads the archives that are newest then.
+Previews load them once, before their schema is compared and their release tasks run. The plan names each archive with the time of its data. While nobody can read the archives, a new preview releases nothing, and the next delivery looks for them again. Later pushes keep the data, and a resource they add starts with its schema and seeds. When a load is interrupted, the next delivery discards what it began and loads the archives that are newest then.
 
 Schema changes of a pull request are compared once the tables are loaded, so the plan cannot list them. One that needs `allow` ends the deployment there.
 

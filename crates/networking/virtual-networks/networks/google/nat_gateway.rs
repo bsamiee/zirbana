@@ -1,7 +1,6 @@
 use core::{future::ready, net::Ipv4Addr, num::NonZero};
 use std::collections::BTreeMap;
 
-use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, future::join_all, stream::BoxStream};
 use google_cloud_compute_v1::model::router_nat::{NatIpAllocateOption, SourceSubnetworkIpRangesToNat};
 use google_cloud_compute_v1::model::{self, Router, RouterNat, RouterNatSubnetworkToNat, Subnetwork};
@@ -9,22 +8,18 @@ use google_cloud_compute_v1::{model::router_nat_subnetwork_to_nat::SourceIpRange
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::google::compute_engine::{Native, last};
-use zirbana_accounts::google::{Mutation, Project};
-use zirbana_accounts::{Condition, Guarantees, Idempotency, Kind, Lookup, Observation, Operation, Ownership, ProviderError, Refusal, Submission};
+use zirbana_accounts::google::{Mutation, PROVIDER, Project};
+use zirbana_accounts::{Condition, Kind, Lookup, Observation, Operation, ProviderError, Refusal, Submission};
 
-use super::{PROVIDER, linked, regional_resource_path};
-use crate::networks::{NAME, named};
+use super::{linked, regional_resource_path};
+use crate::networks::named;
 use crate::resources::{Integrity, NatGateway, NatGatewayCapabilities, NatGatewayRequest, Placement, TimeoutSeconds};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait]
 impl Kind<Project> for NatGateway {
     type Native = Router;
     type Related = BTreeMap<String, Ipv4Addr>;
-
-    const ENDPOINT: &'static str = NAME;
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name };
 
     fn capabilities() -> NatGatewayCapabilities { NatGatewayCapabilities { replaces_addresses: true, ..NatGatewayCapabilities::default() } }
 
@@ -63,7 +58,7 @@ impl Kind<Project> for NatGateway {
         native.observation(Condition::Ready, Self { integrity: Integrity::Intact, size: None, placements: placements.collect(), uplink: None, addresses, timeouts })
     }
 
-    async fn create(project: &Project, wanted: NatGatewayRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(project: &Project, wanted: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let served = RouterNatSubnetworkToNat::new().set_name(wanted.subnet).set_source_ip_ranges_to_nat([SourceIpRangesToNat::AllIpRanges]);
         let nat = RouterNat::new().set_name(named(owner)).set_nat_ip_allocate_option(NatIpAllocateOption::AutoOnly);
         let nat = nat.set_source_subnetwork_ip_ranges_to_nat(SourceSubnetworkIpRangesToNat::ListOfSubnetworks).set_subnetworks([served]);
@@ -71,7 +66,7 @@ impl Kind<Project> for NatGateway {
         project.insert::<Self, _>(&wanted, owner, Router::new().set_description(owner).set_network(wanted.network).set_nats([nat])).await
     }
 
-    async fn apply(project: &Project, found: &Observation<Self>, wanted: &NatGatewayRequest<'_>, _: Uuid) -> Result<Operation, ProviderError> {
+    async fn apply(project: &Project, found: &Observation<Self>, wanted: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
         let (path, addresses) = (Router::at(project, found)?, reserved(project, wanted).await?);
         let serves = |nat: &RouterNat| nat.subnetworks.is_empty() || nat.subnetworks.iter().any(|subnet| linked(subnet.name.as_deref()) == wanted.subnet);
         let nats = Self::current(project, found).await?.nats.into_iter().map(|nat| if serves(&nat) { configure_nat(nat, wanted, &addresses) } else { nat });

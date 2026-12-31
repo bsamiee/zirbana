@@ -156,17 +156,16 @@ async fn a_proxy_orders_certificates_beside_those_installed_for_other_names() ->
 
     let account = proxy.account().await?.ok_or("the resolver keeps no account")?;
     let elsewhere = start_proxy(&engine, &network, &trusted, startup.arguments()).await?;
-    let container = Proxy { host: elsewhere.host.container.clone(), administration: elsewhere.administration, directory: elsewhere.directory.clone() };
-    container.import_account(&account).await?;
+    elsewhere.import_account(&account).await?;
     elsewhere.answering(WITHIN).await?;
     assert_eq!(elsewhere.certify(&host, WITHIN).await?, issued, "the names lead to the former proxy, so an order of its own could not succeed");
-    container.move_certificates(&[(wild, &covering)], &[], WITHIN).await?;
+    elsewhere.move_certificates(&[(wild, &covering)], &[], WITHIN).await?;
     let taken = BTreeMap::from([HOST, NEXT].map(|host| (host.to_owned(), covering.fingerprint())));
     assert_eq!((served(&elsewhere, &[HOST, NEXT]).await?, elsewhere.certificates().await?.ordered().next()), (taken, None), "one stop takes the names over from the resolver");
 
     let ending = issue_until(HOST, Some(Timestamp::now().to_zoned_datetime(TimeZone::UTC).date().checked_add(2.days())?))?;
     elsewhere.install_certificates([(shop, Some(&ending))], WITHIN).await?;
-    container.move_certificates(&[], &[(shop, &ending)], WITHIN).await?;
+    elsewhere.move_certificates(&[], &[(shop, &ending)], WITHIN).await?;
     assert_eq!(served(&elsewhere, &[HOST]).await?, BTreeMap::from([(HOST.to_owned(), ending.fingerprint())]), "it serves on from the resolver, which cannot prove the name yet");
     assert_eq!(elsewhere.certificates().await?.ordered().collect::<Vec<_>>(), [HOST.parse::<SubjectName>()?]);
     let endpoint = Endpoint::Name { host: elsewhere.host.container.id.clone(), port: WEB.port.try_into()? };
@@ -183,11 +182,11 @@ async fn a_proxy_orders_certificates_beside_those_installed_for_other_names() ->
         }
     };
     timeout(WITHIN, renewing).await.map_err(|_| "Traefik renews a certificate that it did not order, before it ends")?;
-    container.forget_certificates(&held, WITHIN).await?;
+    elsewhere.forget_certificates(&held, WITHIN).await?;
     assert_eq!(elsewhere.certificates().await?.ordered().next(), None, "names that leave take their certificates out of the resolver");
 
+    proxy.forget_certificates(&BTreeSet::from([HOST.parse::<SubjectName>()?]), WITHIN).await?;
     docker(&["stop", &proxy.host.container.id], "")?;
-    proxy.discard_ordered(&BTreeSet::from([HOST.parse::<SubjectName>()?])).await?;
     let replacing = Startup { certificates: &[(shop, &own)], ..startup };
     for (path, contents) in replacing.files() {
         let write = format!("umask 077 && cat > {path}");

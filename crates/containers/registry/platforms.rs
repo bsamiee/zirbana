@@ -1,7 +1,6 @@
 use core::{cmp::Ordering, fmt};
 
 use itertools::Itertools;
-use oci_client::manifest;
 use oci_spec::image::{Arch, Os, Platform};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -9,13 +8,6 @@ use oci_spec::image::{Arch, Os, Platform};
 pub fn new(os: Os, architecture: Arch, variant: Option<String>) -> Platform {
     let mut platform = Platform::default();
     platform.set_os(os).set_architecture(architecture).set_variant(variant.filter(|variant| !variant.is_empty()));
-    platform
-}
-
-pub(crate) fn of_entry(entry: manifest::Platform) -> Platform {
-    let manifest::Platform { architecture, os, os_version, os_features, variant, features } = entry;
-    let mut platform = new(os, architecture, variant);
-    platform.set_os_version(os_version).set_os_features(os_features).set_features(features);
     platform
 }
 

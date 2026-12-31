@@ -4,17 +4,17 @@ use aws_sdk_ec2::Client;
 use aws_sdk_ec2::types::{ArchitectureType, GpuInfo, Image, InstanceType, InstanceTypeInfo, MemoryInfo, ProcessorInfo, UsageClassType, VCpuInfo};
 use bytesize::GIB;
 use futures::future::join_all;
-use zirbana_accounts::aws::{Account, read_error};
-use zirbana_accounts::{Location, Provider, ProviderError, Refusal};
+use zirbana_accounts::aws::{Account, PROVIDER, read_error};
+use zirbana_accounts::{Location, ProviderError, Refusal};
 
-use super::{Hardware, architecture};
+use super::{Hardware, architecture, unlisted};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn instance_type(account: &Account, region: &str, name: &str) -> Result<Option<InstanceTypeInfo>, ProviderError> {
+pub(crate) async fn instance_type(account: &Account, region: &str, name: &str) -> Result<InstanceTypeInfo, ProviderError> {
     let read = async || {
         let client = Client::new(&account.at(&Location { region: Some(region.to_owned()), zone: None }));
-        Ok(instance_types(&client, vec![name.into()]).await?.into_values().next())
+        instance_types(&client, vec![name.into()]).await?.into_values().next().ok_or_else(|| unlisted(PROVIDER, name))
     };
     account.cache.get(&format!("{region}/{name}"), read).await
 }
@@ -43,7 +43,7 @@ pub(crate) fn hardware(spec: &InstanceTypeInfo) -> Hardware {
 pub(crate) async fn boot_image(account: &Account, id: &str) -> Result<Image, ProviderError> {
     let read = async || {
         let images = Client::new(account.config()).describe_images().image_ids(id).send().await.map_err(read_error)?;
-        images.images.unwrap_or_default().into_iter().next().ok_or_else(|| Provider::Aws.refuse(id, Refusal::Absent))
+        images.images.unwrap_or_default().into_iter().next().ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))
     };
     account.cache.get(id, read).await
 }

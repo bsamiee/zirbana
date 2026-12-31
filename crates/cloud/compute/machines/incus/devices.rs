@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zirbana_accounts::incus::PROVIDER;
 use zirbana_accounts::{Owner, ProviderError, Refusal};
 
-use super::PROVIDER;
+use super::Launch;
 use crate::machines::Request;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -62,31 +63,30 @@ impl fmt::Display for Volume<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn launched(inherited: &BTreeMap<String, Properties>, pool: Option<&str>, network: Option<&str>, request: &Request<'_>, owner: Uuid) -> Result<BTreeMap<String, Properties>, ProviderError> {
+pub(super) fn launched(inherited: &BTreeMap<String, Properties>, pool: Option<&str>, request: &Request<'_>, owner: Uuid) -> Result<BTreeMap<String, Properties>, ProviderError> {
     let is_seeded = inherited.values().any(|device| device.text("source") == Some("cloud-init:config"));
     let seed = (!is_seeded).then(|| (Owner::name("cloud-init", owner), Properties::default().with([("type", "disk"), ("source", "cloud-init:config")])));
-    let devices = [Some(root(inherited, pool, request, owner)?), card(inherited, network, request, owner)?, seed];
+    let devices = [Some(root(inherited, pool, request, owner)?), card(inherited, request, owner)?, seed];
     Ok(devices.into_iter().flatten().filter(|(label, device)| inherited.get(label) != Some(device)).collect())
 }
 
 fn root(inherited: &BTreeMap<String, Properties>, pool: Option<&str>, request: &Request<'_>, owner: Uuid) -> Result<(String, Properties), ProviderError> {
     let present = inherited.iter().find(|(_, device)| device.is_root()).map(|(label, device)| (label.clone(), device.clone()));
     let (label, root) = present.unwrap_or_else(|| (Owner::name("root", owner), Properties::default().with([("type", "disk"), ("path", "/")])));
-    let ordered = [("pool", pool.map(str::to_owned)), ("size", request.boot.bytes.map(|bytes| format!("{bytes}B")))];
+    let ordered = [("pool", pool.map(str::to_owned)), ("size", request.order.boot.bytes.map(|bytes| format!("{bytes}B")))];
     let root = root.with(ordered.into_iter().filter_map(|(key, value)| Some((key, value?))));
     root.text("pool").ok_or_else(|| PROVIDER.refuse("the root disk", "no profile names its storage pool. Select one"))?;
     Ok((label, root))
 }
 
-fn card(inherited: &BTreeMap<String, Properties>, network: Option<&str>, request: &Request<'_>, owner: Uuid) -> Result<Option<(String, Properties)>, ProviderError> {
-    let Some(network) = network else { return Ok(None) };
+fn card(inherited: &BTreeMap<String, Properties>, request: &Request<'_>, owner: Uuid) -> Result<Option<(String, Properties)>, ProviderError> {
+    const FILTERED: Refusal = Refusal::State("its profile filters the addresses of the network device, which stops forwarding. Launch it with another profile");
+    let Launch { network, ip_forwarding, .. } = request.launch::<Launch>(PROVIDER)?;
     let cards = inherited.iter().filter(|(_, device)| device.is_card()).collect::<Vec<_>>();
-    if let Some((_, card)) = cards.iter().find(|(_, card)| card.text("network") == Some(network)) {
-        let is_filtered = ["security.ipv4_filtering", "security.ipv6_filtering"].into_iter().any(|filter| card.is_on(filter));
-        let stops_forwarding = is_filtered && request.network.is_some_and(|attachment| attachment.ip_forwarding);
-        let refused = || PROVIDER.refuse(request.name, Refusal::State("its profile filters the addresses of the network device, which stops forwarding. Launch it with another profile"));
-        return (!stops_forwarding).then_some(None).ok_or_else(refused);
-    }
+    let joined = cards.iter().filter(|(_, card)| network.is_none() || card.text("network") == network.as_deref()).collect::<Vec<_>>();
+    let is_filtered = joined.iter().any(|(_, card)| card.is_on("security.ipv4_filtering") || card.is_on("security.ipv6_filtering"));
+    (!(is_filtered && *ip_forwarding)).ok_or_else(|| PROVIDER.refuse(request.name, FILTERED))?;
+    let Some(network) = network.as_deref().filter(|_| joined.is_empty()) else { return Ok(None) };
     let replaced = cards.iter().at_most_one().map_err(|_| PROVIDER.refuse(network, "the profiles hold more than one network device and none joins it"))?;
     let label = replaced.map_or_else(|| Owner::name("network", owner), |(label, _)| (*label).clone());
     Ok(Some((label, Properties::default().with([("type", "nic"), ("network", network)]))))

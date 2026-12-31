@@ -1,9 +1,12 @@
 use core::cell::RefCell;
-use core::{assert_matches, error::Error, future::pending, num::NonZero};
+use core::{assert_matches, error::Error, future::pending, num::NonZero, time::Duration};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
+use sqlx::postgres::PgPoolOptions;
+use zirbana_jobs::resources::Sender;
 use zirbana_jobs::{Cron, DeadLetterCause, JobStatus, JobsError, MemoryQueue, MessageSchema, Mismatch, NewJob, Outcome, PositiveDuration, WorkerConfig};
+use zirbana_resources::{Channel, Message, QueueSender, Resource};
 
 use crate::{ONE_SLOT, decode, settle, worker_config};
 
@@ -24,6 +27,17 @@ struct Refused<'text> {
     payload: &'text RawValue,
     path: &'text str,
 }
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct Receipt {
+    total: f64,
+}
+
+impl Message for Receipt {
+    const SCHEMA: &'static str = r#"{ "type": "object", "properties": { "total": { "type": "number" } }, "required": ["total"] }"#;
+}
+
+const RECEIPTS: Resource<Channel<QueueSender, Receipt>> = Resource::new("shop", "ZIRBANA_RECEIPTS");
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -59,5 +73,16 @@ async fn a_worker_starts_no_schedule_whose_time_its_schema_refuses() -> Result<(
     let worker = MemoryQueue::new(PositiveDuration::week()).worker(WorkerConfig { message: Some(schema), schedules: vec![cron.clone().into()], ..worker_config() });
     let refused = worker.run(ONE_SLOT, pending(), async |_| Outcome::Completed).await;
     assert_matches!(refused, Err(JobsError::RefusedSchedule { schedule, source: Mismatch { path, .. } }) if schedule.cron == cron && path.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_channel_refuses_what_a_type_lets_through_before_its_database_is_asked() -> Result<(), Box<dyn Error>> {
+    let receipts = RECEIPTS.read_from(|name| Some(if name.ends_with("_TLS") { "false" } else { "receipts" }))?;
+    let unreachable = PgPoolOptions::new().acquire_timeout(Duration::from_millis(100)).connect_lazy("postgres://127.0.0.1:1/shop")?;
+    let refused = receipts.send(&unreachable, &NewJob::new(&Receipt { total: f64::NAN })?).await;
+    assert_matches!(refused, Err(JobsError::Mismatch(Mismatch { path, .. })) if path == "/total", "`serde_json` writes a number that is none as `null`");
+    let asked = receipts.send(&unreachable, &NewJob::new(&Receipt { total: 0.5 })?).await;
+    assert_matches!(asked, Err(JobsError::Store { .. }));
     Ok(())
 }

@@ -11,7 +11,7 @@ use hyper::client::conn::{http1, http2};
 use hyper::{Method, Request, Response, Uri, Version, body::Incoming, service::service_fn, upgrade::OnUpgrade};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::{server::conn::auto, service::TowerToHyperService};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, copy, copy_bidirectional};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::{Mutex, OnceCell};
 use tokio::task::JoinSet;
@@ -41,7 +41,7 @@ impl HttpConnector for FaultConnector {
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-async fn serve<L, F>(mut listener: L, accept: impl Fn(L::Io) -> F) -> io::Result<()>
+pub async fn serve<L, F>(mut listener: L, accept: impl Fn(L::Io) -> F) -> io::Result<()>
 where
     L: Listener,
     F: Future<Output: Send + 'static> + Send + 'static,
@@ -187,6 +187,7 @@ async fn tunnel((client, upstream): (OnUpgrade, OnUpgrade)) -> io::Result<()> {
 // --- [POSTGRESQL]
 
 pub async fn postgres(upstream: String, point: &Arc<Failpoint>) -> io::Result<(u16, AbortOnDropHandle<io::Result<()>>)> {
+    const TLS_REQUEST: u64 = (0x8 << 32) | 0x4D2_162F;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let port = listener.local_addr()?.port();
     let answers = Arc::clone(point);
@@ -196,6 +197,11 @@ pub async fn postgres(upstream: String, point: &Arc<Failpoint>) -> io::Result<(u
             let mut server = TcpStream::connect(upstream).await?;
             client.set_nodelay(true)?;
             server.set_nodelay(true)?;
+            let opening = client.read_u64().await?;
+            server.write_u64(opening).await?;
+            if opening == TLS_REQUEST {
+                client.write_u8(server.read_u8().await?).await?;
+            }
             let ((mut client_read, client_write), (server_read, mut server_write)) = (client.split(), server.split());
             let mut responses = pin!(forward_responses(server_read, client_write, &answers));
             tokio::select! {

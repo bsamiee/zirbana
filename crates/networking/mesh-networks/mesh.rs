@@ -8,11 +8,11 @@ use ipnet::IpNet;
 use nonempty_collections::NEBTreeSet;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana_accounts::{Deadline, ObjectReference, ProviderError, Supplier};
+use zirbana_accounts::{Deadline, Limits, Mutations, ObjectReference, ProviderError, Status, Supplier, uncontended};
 use zirbana_firewall::FirewallError;
 use zirbana_machine::{Machine, MachineError};
 
-use crate::access::{Caller, Connection, Rules};
+use crate::access::{Connection, Rules};
 use crate::isolation::Isolation;
 use crate::peers::Peer;
 
@@ -34,12 +34,15 @@ pub(crate) trait Driver: Debug + Send + Sync {
         Isolation { interface: interface.clone(), addresses: addresses.iter().copied().map(IpNet::from).collect(), ranges: ranges.clone() }
     }
 
-    fn policies(&self) -> Option<&dyn Policies> { None }
+    fn supplier(&self) -> Option<&dyn Supplier<Peer>> { None }
+
+    async fn revise(&self, _: Uuid, _: &BTreeSet<Connection>) -> Result<Revision<'_>, ProviderError> { Ok(Revision::default()) }
 }
 
-#[async_trait]
-pub(crate) trait Policies: Supplier<Peer> {
-    async fn rules(&self, owner: Uuid, connections: &BTreeSet<Connection<Caller>>, is_applied: bool) -> Result<Rules, ProviderError>;
+#[derive(Debug, Default)]
+pub(crate) struct Revision<'network> {
+    pub(crate) rules: Rules,
+    pub(crate) write: Option<Mutations<'network>>,
 }
 
 #[derive(Debug, Clone)]
@@ -79,17 +82,18 @@ impl Mesh {
 
     // --- [ACCESS]
 
-    pub fn peers(&self) -> Option<&dyn Supplier<Peer>> { Some(self.0.policies()?) }
+    pub fn peers(&self) -> Option<&dyn Supplier<Peer>> { self.0.supplier() }
 
-    pub async fn compare(&self, owner: Uuid, connections: &BTreeSet<Connection<Caller>>) -> Result<Rules, ProviderError> { self.rules(owner, connections, false).await }
+    pub async fn compare(&self, owner: Uuid, connections: &BTreeSet<Connection>) -> Result<Rules, ProviderError> { Ok(self.0.revise(owner, connections).await?.rules) }
 
-    pub async fn reconcile(&self, owner: Uuid, connections: &BTreeSet<Connection<Caller>>) -> Result<Rules, ProviderError> { self.rules(owner, connections, true).await }
-
-    async fn rules(&self, owner: Uuid, connections: &BTreeSet<Connection<Caller>>, is_applied: bool) -> Result<Rules, ProviderError> {
-        match self.0.policies() {
-            Some(policies) => policies.rules(owner, connections, is_applied).await,
-            None => Ok(Rules::default()),
-        }
+    pub async fn reconcile(&self, owner: Uuid, connections: &BTreeSet<Connection>) -> Result<Rules, ProviderError> {
+        let revise = async || -> Result<Rules, ProviderError> {
+            let Revision { rules, write } = self.0.revise(owner, connections).await?;
+            let Some(write) = write else { return Ok(rules) };
+            write.await?;
+            Ok(Rules { missing: BTreeSet::new(), obsolete: BTreeSet::new(), ..rules })
+        };
+        uncontended(Limits::default(), Status::Changed, revise).await
     }
 }
 

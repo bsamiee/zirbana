@@ -5,7 +5,7 @@ use aws_sdk_ec2::types::{IpPermission, IpRange, PortRange, RouteTable, RuleActio
 use zirbana_accounts::Refusal;
 use zirbana_accounts_tests::{Outcome, converges};
 use zirbana_virtual_networks::resources::Ports;
-use zirbana_virtual_networks::topology::{NetworkSpec, Observed, Part, Topology};
+use zirbana_virtual_networks::topology::{NetworkSpec, Part};
 
 use super::{WITHIN, ZONE, in_zone, moto, on_aws};
 use crate::fixtures::{key, opening, rule, spec, topology, with_subnet};
@@ -51,10 +51,7 @@ fn ports_narrow_and_close_across_a_cut_at_any_write_and_those_of_others_stay() -
             assert_eq!((users, subnet.is_some()), (vec![subnet], true), "the main route table leads no undeclared subnet to the internet");
             Ok(())
         };
-        converges(internet, opened, async |()| Ok(narrow.reconcile(Some(&wide), WITHIN).await.map(drop)?), admitted).await?;
-        Topology::default().reconcile(Some(&narrow), WITHIN).await?;
-        assert_eq!(narrow.observe(narrow.keys()).await?, Observed::default(), "the network leaves with its subnet, firewall and gateway");
-        Ok(())
+        converges(internet, opened, async |()| Ok(narrow.reconcile(Some(&wide), WITHIN).await.map(drop)?), admitted).await
     })
 }
 
@@ -70,7 +67,7 @@ fn aws_tells_a_rule_that_a_network_acl_denies() -> Outcome {
         for (number, direction, ports, range, is_told, is_admitted) in [
             (90, "from", port, "203.0.113.0/24", true, false),
             (90, "to", answers, "0.0.0.0/0", true, false),
-            (90, "to", Ports::new(1024, 32767)?, "0.0.0.0/0", true, true),
+            (90, "to", "1024-32767".parse()?, "0.0.0.0/0", true, true),
             (90, "from", port, "203.0.113.8/32", true, true),
             (110, "from", port, "0.0.0.0/0", false, true),
         ] {

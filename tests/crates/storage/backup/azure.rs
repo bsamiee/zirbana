@@ -1,25 +1,25 @@
-use core::{assert_matches, error::Error, fmt};
+use core::{assert_matches, fmt};
 use std::collections::BTreeMap;
 use std::sync::{Arc, nonpoison::Mutex};
 
 use async_trait::async_trait;
+use futures::future::LocalBoxFuture;
 use http::header::{CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_MATCH, IF_NONE_MATCH, RANGE};
 use http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode, response};
 use jiff::Timestamp;
 use jiff::fmt::rfc2822::{DateTimeParser, DateTimePrinter};
 use zirbana_accounts::azure;
 use zirbana_accounts_tests::{Bytes, Cloud, Internet, Loss, Outcome, Reply, Request, online, reply, swept};
-use zirbana_backup::{ArchiveId, Hold, Need, RepositoryError, Store, Versions};
-use zirbana_backup_tests::{Archives, a_lock_starts_with_the_upload_and_never_gets_shorter, a_store_keeps_what_a_backup_reports, contents};
+use zirbana_backup::{Hold, Need, RepositoryError, Store, Versions};
+use zirbana_backup_tests::{Archives, a_cut_backup_keeps_what_it_reports, contents, keeps_the_contract};
 use zirbana_faults::{Failpoint, Fault};
 
-use crate::{object_name, query};
+use crate::{object_name, query, remaining};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const MISSING: (StatusCode, &str) = (StatusCode::NOT_FOUND, "BlobNotFound");
 const LOCKED_UNTIL: &str = "x-ms-immutability-policy-until-date";
-const SEVERAL_BLOCKS: usize = 9 << 20;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -187,27 +187,15 @@ fn at_azure(run: impl AsyncFnOnce(&Internet, Container, Store) -> Outcome) -> Ou
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[test]
-fn azure_keeps_the_first_contents_and_the_lock_of_an_archive() -> Outcome {
-    at_azure(async |_, _, store| {
-        a_store_keeps_what_a_backup_reports(store.clone(), &contents(SEVERAL_BLOCKS)).await?;
-        for contents in [contents(9), contents(SEVERAL_BLOCKS)] {
-            a_lock_starts_with_the_upload_and_never_gets_shorter(store.clone(), &contents).await?;
-        }
-        Ok(())
-    })
-}
+fn azure_keeps_the_contract() -> Outcome { at_azure(async |_, _, store| keeps_the_contract(store, &contents(9 << 20)).await) }
 
 #[test]
-fn a_deletion_at_azure_killed_after_any_request_is_finished_by_the_next_run() -> Outcome {
+fn a_backup_to_azure_killed_after_any_request_is_finished_by_the_next_one() -> Outcome {
     at_azure(async |internet, _, store| {
         let killed = async |point: &Arc<Failpoint>| {
             internet.reset().await?;
-            let orders = Archives::new(store.clone())?;
-            let [_, newest] = orders.saved([1, 2]).await?;
-            let ended = internet.losing(point, Loss::Closed, point.run(orders.expire())).await;
-            assert_matches!(orders.expire().await?.findings.as_slice(), [], "the run after {point}, which left {ended:?}");
-            assert_eq!(orders.list(Some(&orders.subject), Versions::All).await?.archives, [newest], "versions after {point}");
-            Ok::<_, Box<dyn Error>>(())
+            let cut = async |backup: LocalBoxFuture<'_, _>| internet.losing(point, Loss::Closed, point.run(backup)).await;
+            Ok(a_cut_backup_keeps_what_it_reports(store.clone(), store.clone(), "production", b"archive", cut).await?)
         };
         swept(Fault::CrashAfter, killed).await
     })
@@ -220,7 +208,8 @@ fn a_login_that_may_delete_no_versions_at_azure_hides_no_archive() -> Outcome {
         let [older, newest] = orders.saved([1, 2]).await?;
         container.0.lock().can_delete_versions = false;
         let refused = orders.expire().await?;
-        assert_matches!(refused.findings.as_slice(), [RepositoryError::Overdue { archive, .. }] if *archive == ArchiveId::from(&older));
+        assert_matches!(refused.findings.as_slice(), [RepositoryError::Storage(_)]);
+        assert_eq!(refused.remaining, [remaining(&newest, Need::Recent), remaining(&older, Need::Overdue)]);
         assert_eq!(orders.list(Some(&orders.subject), Versions::Current).await?.archives, [newest.clone(), older]);
         container.0.lock().can_delete_versions = true;
         assert_matches!(orders.expire().await?.findings.as_slice(), []);
@@ -236,12 +225,12 @@ fn an_archive_locked_while_azure_deletes_it_is_reported_as_held_until_its_lock_e
         let [older, newest] = orders.saved([1, 2]).await?;
         let end = Timestamp::from_second(Timestamp::now().as_second() + 3_600)?;
         container.0.lock().late_lock = Some(DateTimePrinter::new().timestamp_to_rfc9110_string(&end)?.try_into()?);
-        let needed = [(newest.id, Need::Recent), (older.id, Need::Held(Hold::Until(end)))];
+        let needed = [(&newest.id, Need::Recent), (&older.id, Need::Held(Hold::Until(end)))];
         for run in ["the run it came into", "the next run"] {
             let pruned = orders.expire().await?;
             assert_matches!((pruned.expired.as_slice(), pruned.findings.as_slice()), ([], []), "{run}");
-            let needs = pruned.remaining.iter().map(|remaining| (remaining.archive.id, remaining.need)).collect::<Vec<_>>();
-            assert_eq!((needs.as_slice(), pruned.restorable_since), (needed.as_slice(), Some(older.captured)), "{run}");
+            let needs = pruned.remaining.iter().map(|remaining| (&remaining.archive.id, remaining.need)).collect::<Vec<_>>();
+            assert_eq!((needs.as_slice(), pruned.restorable_since()), (needed.as_slice(), Some(older.captured)), "{run}");
         }
         container.0.lock().blobs.values_mut().flat_map(|blob| blob.versions.values_mut()).for_each(|version| drop(version.headers.remove(LOCKED_UNTIL)));
         assert_eq!(orders.expire().await?.expired, [older]);

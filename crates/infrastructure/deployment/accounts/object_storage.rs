@@ -22,10 +22,10 @@ impl Accounts {
         let storage: Arc<dyn Supplier<buckets::Bucket>> = match offering {
             HostedService::AwsObjectStorage(spec) => Arc::new(ObjectStorage::open(Provider::Aws, accounts.aws(Some(&spec.region), offering).await?.config())),
             HostedService::CloudflareR2 {} => {
-                let (client, endpoint, key) = accounts.login(R2Buckets, offering).await?;
-                Arc::new(buckets::cloudflare::Buckets::at(client, endpoint, key).await?)
+                let (account, endpoint, key) = accounts.login(R2Buckets, offering).await?;
+                Arc::new(buckets::cloudflare::Buckets::at(account, endpoint, key).await?)
             }
-            HostedService::DigitaloceanSpaces(spec) => Arc::new(Endpoint::digitalocean(&spec.region).open(accounts.login(Spaces, offering).await?)),
+            HostedService::DigitaloceanSpaces(spec) => Arc::new(Endpoint::digitalocean(&spec.region).open(accounts.login(Spaces, offering).await?)?),
             HostedService::AwsRds(_) | HostedService::AzurePostgres(_) | HostedService::DigitaloceanPostgres(_) | HostedService::GoogleCloudSql(_) | HostedService::NeonPostgres(_) => return Ok(None),
         };
         Ok(Some(storage))

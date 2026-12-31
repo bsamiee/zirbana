@@ -1,43 +1,46 @@
 use core::{cell::RefCell, iter, net::Ipv4Addr, time::Duration};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
+use std::{net::TcpListener, sync::Arc};
 
-use bollard::models::{RestartPolicy, RestartPolicyNameEnum};
-use futures::future::OptionFuture;
+use bollard::models::{EndpointSettings, HostConfig, NetworkingConfig, RestartPolicyNameEnum};
+use nonempty_collections::nev;
 use rstest::rstest;
-use serde_json::{Value, json};
-use tokio::net::TcpListener;
 use tokio::time::timeout;
-use zirbana_docker::{ContainerSpec, Label, containers::health::Returned};
+use zirbana_docker::containers::health::Returned;
+use zirbana_docker::projects::plan::Desired;
+use zirbana_docker::{ContainerSpec, Label, Project, SharedNetwork};
+use zirbana_docker_tests::{Call, Object, docker, own};
 use zirbana_faults::{Failpoint, Fault};
 
-use super::{ENDING, Outcome, PORT, at_each_write, client, cut, echoing, port, printing, project, published, run_program, shell, with_settings};
+use super::{ENDING, Outcome, PORT, Shop, at_each_write, on, published, refusal, restarting, shell};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
+// --- [CLIENTS]
+
 #[tokio::test]
 async fn a_drain_ends_with_the_last_client_from_outside_and_a_stop_outwaits_nobody_past_its_limit() -> Outcome<()> {
-    let engine = project("connections")?;
-    let web = with_settings(ContainerSpec { drain: 20 * ENDING, ..echoing(&engine.project, "web") }, json!({ "HostConfig": { "PortBindings": published() } }))?;
-    let id = engine.install(&web).await?;
-    assert_eq!(engine.tcp_peers(&id).await?, BTreeSet::new(), "nobody is connected");
+    let shop = Shop::open("connections")?;
+    let web = on(shop.echoing("web"), HostConfig { port_bindings: Some(published(None)), ..HostConfig::default() });
+    let id = shop.install(&ContainerSpec { drain: 20 * ENDING, ..web }).await?;
+    assert_eq!(shop.tcp_peers(&id).await?, BTreeSet::new(), "nobody is connected");
 
-    let _own = printing(&engine, &id, &format!("(echo; sleep 600) | nc 127.0.0.1 {PORT}")).await?;
-    let peers = engine.tcp_peers(&id).await?;
+    let _own = shop.printing(&id, &format!("(echo; sleep 600) | nc 127.0.0.1 {PORT}")).await?;
+    let peers = shop.tcp_peers(&id).await?;
     assert!(peers.len() == 2 && peers.iter().all(|peer| peer.ip().is_loopback()) && peers.iter().any(|peer| peer.port() == PORT.get()), "both ends inside the container: {peers:?}");
-    assert_eq!(engine.connections(&id).await?, BTreeSet::new(), "a program of the container is no client");
+    assert_eq!(shop.connections(&id).await?, BTreeSet::new(), "a program of the container is no client");
 
-    let leaving = client(&engine, &id).await?;
-    let connected = engine.connections(&id).await?;
+    let leaving = shop.client(&id).await?;
+    let connected = shop.connections(&id).await?;
     assert_eq!(connected.iter().map(|connection| (connection.port, connection.peer.ip().is_loopback())).collect::<Vec<_>>(), [(PORT, false)], "{connected:?}");
-    assert_eq!(engine.drain(&id, Duration::from_secs(1)).await?, connected, "a client that outlasts the drain");
+    assert_eq!(shop.drain(&id, Duration::from_secs(1)).await?, connected, "a client that outlasts the drain");
     drop(leaving);
-    assert_eq!(timeout(ENDING, engine.drain(&id, 4 * ENDING)).await??, BTreeSet::new(), "the last client left");
+    assert_eq!(timeout(ENDING, shop.drain(&id, 4 * ENDING)).await??, BTreeSet::new(), "the last client left");
 
-    let _staying = client(&engine, &id).await?;
-    timeout(ENDING, engine.drain_and_stop(&id, Duration::from_secs(1))).await??;
-    assert_eq!(engine.container(&id).await?.map(|web| web.is_running()), Some(false));
-    assert_eq!(timeout(ENDING, engine.drain(&id, 4 * ENDING)).await??, BTreeSet::new(), "a stopped container has no clients");
+    let _staying = shop.client(&id).await?;
+    timeout(ENDING, shop.drain_and_stop(&id, Duration::from_secs(1))).await??;
+    assert_eq!(shop.container(&id).await?.map(|web| web.is_running()), Some(false));
+    assert_eq!(timeout(ENDING, shop.drain(&id, 4 * ENDING)).await??, BTreeSet::new(), "a stopped container has no clients");
     Ok(())
 }
 
@@ -48,40 +51,85 @@ async fn a_drain_ends_with_the_last_client_from_outside_and_a_stop_outwaits_nobo
 #[tokio::test]
 async fn a_container_that_leaves_and_returns_answers_to_its_name_wherever_that_was_interrupted(#[case] beside: Option<&str>, #[case] loses_port: bool) -> Outcome<()> {
     at_each_write(Fault::CrashAfter, async |point: &Arc<Failpoint>| {
-        let engine = project("connections")?;
-        let network = engine.project.network().name;
-        let named = |name: &str, aliases: &[&str], beside: Option<&str>| {
-            let others = beside.map(|other| (format!("{network}.{other}"), json!({})));
-            let endpoints = iter::once((network.clone(), json!({ "Aliases": aliases }))).chain(others).collect::<Value>();
-            with_settings(echoing(&engine.project, name), json!({ "NetworkingConfig": { "EndpointsConfig": endpoints }, "HostConfig": { "PortBindings": published() } }))
+        let shop = Shop::open("connections")?;
+        let network = shop.project.network().name;
+        let named = |name: &str, alias: Option<&str>, beside: Option<&str>| {
+            let endpoint = EndpointSettings { aliases: alias.map(|alias| vec![alias.to_owned()]), ..EndpointSettings::default() };
+            let others = beside.map(|other| (format!("{network}.{other}"), EndpointSettings::default()));
+            let mut spec = on(shop.echoing(name), HostConfig { port_bindings: Some(published(None)), ..HostConfig::default() });
+            spec.body.networking_config = Some(NetworkingConfig { endpoints_config: Some(iter::once((network.clone(), endpoint)).chain(others).collect()) });
+            spec
         };
-        let neighbor = engine.install(&named("neighbor", &[], None)?).await?;
-        let web = engine.install(&named("web", &["shop"], beside)?).await?;
-        let (drawn, taken) = (port(&engine, &web).await?, RefCell::new(None));
-        let restart = RestartPolicy { name: Some(RestartPolicyNameEnum::UNLESS_STOPPED), ..RestartPolicy::default() };
+        let neighbor = shop.install(&named("neighbor", None, None)).await?;
+        let web = shop.install(&named("web", Some("shop"), beside)).await?;
+        let (drawn, taken, restart) = (shop.port(&web).await?, RefCell::new(None), Some(restarting(RestartPolicyNameEnum::UNLESS_STOPPED)));
 
-        let (docker, _wire) = cut(&engine, point)?;
+        let cut = shop.cut(point, Call::is_write)?;
         let returning = async {
-            docker.drain_and_stop(&web, ENDING).await?;
-            let program = OptionFuture::from(loses_port.then(|| TcpListener::bind((Ipv4Addr::LOCALHOST, drawn)))).await.transpose()?;
-            taken.replace(program);
-            Outcome::Ok(docker.start_again(&web, Some(&restart), ENDING).await?)
+            cut.drain_and_stop(&web, ENDING).await?;
+            taken.replace(loses_port.then(|| TcpListener::bind((Ipv4Addr::LOCALHOST, drawn))).transpose()?);
+            Outcome::Ok(cut.start_again(&web, restart.as_ref(), ENDING).await?)
         };
-        drop(run_program(point, returning).await?);
+        drop(cut.run(returning).await?);
         let is_taken = taken.borrow().is_some();
-        let Returned { container, refusal } = engine.start_again(&web, Some(&restart), ENDING).await.map_err(|failure| format!("after {point}: {failure:?}"))?;
-        assert_eq!((refusal, container.id == web, port(&engine, &container.id).await? == drawn), (None, !is_taken, !is_taken), "the container and its port after {point}");
-        timeout(ENDING, engine.output(&neighbor, shell(&format!("until nc -z -w 1 shop {PORT}; do sleep 0.1; done")))).await.map_err(|_| format!("no answer by name after {point}"))??;
-        let policy = engine.container(&container.id).await?.and_then(|web| web.inspection.host_config?.restart_policy?.name);
-        assert_eq!(policy, restart.name, "its restart policy after {point}");
+        let Returned { container, refusal } = shop.start_again(&web, restart.as_ref(), ENDING).await.map_err(|failure| format!("after {point}: {failure:?}"))?;
+        assert_eq!((refusal, container.id == web, shop.port(&container.id).await? == drawn), (None, !is_taken, !is_taken), "the container and its port after {point}");
+        timeout(ENDING, shop.commands(&neighbor).exec(shell(&format!("until nc -z -w 1 shop {PORT}; do sleep 0.1; done")))).await.map_err(|_| format!("no answer by name after {point}"))??;
+        let policy = shop.container(&container.id).await?.and_then(|web| web.inspection.host_config?.restart_policy?.name);
+        assert_eq!(policy, Some(RestartPolicyNameEnum::UNLESS_STOPPED), "its restart policy after {point}");
 
-        let current = engine.current(&web).await?.map(|current| current.id);
+        let current = shop.current(&web).await?.map(|current| current.id);
         assert_eq!(current.as_ref(), Some(&container.id), "who learns the container that runs in place of {web}");
-        let held = engine.summaries().await?.into_iter().filter_map(|held| held.id).collect::<BTreeSet<_>>();
+        let held = shop.summaries().await?.into_iter().filter_map(|held| held.id).collect::<BTreeSet<_>>();
         assert_eq!(held, BTreeSet::from([neighbor, container.id]), "containers after {point}");
-        let begun = HashMap::from([("label".to_owned(), vec![engine.project.namespace.key(Label::Endpoint)])]);
-        assert_eq!(engine.volume_inventory(begun).await?.0, [], "changes of networks that nobody finished after {point}");
+        let begun = HashMap::from([("label".to_owned(), vec![shop.project.namespace.key(Label::Endpoint)])]);
+        assert_eq!(shop.volume_inventory(begun).await?.0, [], "changes of networks that nobody finished after {point}");
         Ok(())
     })
     .await
+}
+
+// --- [NETWORKS_AND_PORTS]
+
+#[tokio::test]
+async fn running_containers_of_two_projects_join_and_leave_the_network_one_shares_with_the_other() -> Outcome<()> {
+    let shop = Shop::open("sharing")?;
+    let reports = shop.of(&Project { name: "reports".to_owned(), ..shop.project.clone() });
+    own(None, &[Object::Labelled(&reports.project.namespace.key(Label::Project), &reports.project.name)])?;
+    let shared = SharedNetwork { owner: shop.project.name.clone(), peer: reports.project.name.clone() };
+    let serving = |shop: &Shop, name| shop.service(name, None, HostConfig::default());
+    let (server, private, reader) = (serving(&shop, "server"), serving(&shop, "private"), serving(&reports, "reader"));
+    shop.install(&private).await?;
+    let ids = [shop.install(&server).await?, reports.install(&reader).await?];
+    let reached = || [&server, &private].map(|spec| docker(&["exec", &ids[1], "nc", "-z", "-w", "2", &spec.name, &PORT.to_string()], "").is_ok());
+    let sharing = [(&server, &shop), (&reader, &reports)].map(|(spec, shop)| spec.clone().sharing(&shop.project, [shared.clone()]));
+    for ([served, reading], want) in [(&sharing, [true, false]), (&sharing, [true, false]), (&[server.clone(), reader.clone()], [false, false])] {
+        assert_eq!([shop.install(served).await?, reports.install(reading).await?], ids);
+        assert_eq!(reached(), want, "{:?}", served.shared);
+    }
+    shop.converge(&Desired { containers: vec![nev![server], nev![private]], .. }).await?;
+    assert_eq!(shop.network(&shared.name(&shop.project.namespace)).await?, None, "the shared network after both left it");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_taken_port_is_named_and_one_that_nobody_chose_stays_until_somebody_takes_it() -> Outcome<()> {
+    let (shop, listener) = (Shop::open("ports")?, TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?);
+    let publishing = |name: &str, port| on(shop.echoing(name), HostConfig { port_bindings: Some(published(port)), ..HostConfig::default() });
+    let holding = publishing("holder", None);
+    let holder = shop.install(&holding).await?;
+    let taken = shop.port(&holder).await?;
+    for (name, taken) in [("beside-container", taken), ("beside-process", listener.local_addr()?.port())] {
+        let refused = refusal(shop.install(&publishing(name, Some(taken))).await)?;
+        assert_eq!(refused.allocated_port().map(u16::from), Some(taken), "{name}");
+    }
+
+    shop.stop(&holder).await?;
+    assert!(shop.occupied_ports().await?.iter().any(|port| port.get() == taken), "port {taken} of the stopped container is free for others");
+    assert_eq!((shop.install(&holding).await?, shop.port(&holder).await?), (holder.clone(), taken), "the container keeps the port nobody chose");
+    shop.stop(&holder).await?;
+    let _program = TcpListener::bind((Ipv4Addr::LOCALHOST, taken))?;
+    let moved = shop.install(&holding).await?;
+    assert_ne!(shop.port(&moved).await?, taken, "a container that chose no port starts again on another one");
+    Ok(())
 }

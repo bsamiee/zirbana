@@ -92,7 +92,9 @@ fn sending(bytes: &[u8], end: impl Future<Output = io::Result<()>> + Send) -> im
     StreamReader::new(stream::iter([Ok(bytes)]).chain(stream::once(end).map_ok(|()| <&[u8]>::default())))
 }
 
-async fn open(shared: &SharedCluster, namespace: &Namespace, claim: &Claim, uid: &str) -> Result<OpenClaim, KubernetesError> { namespace.open_claim(claim, uid, &shared.tools(), deadline()).await }
+async fn open(shared: &SharedCluster, namespace: &Namespace, claim: &Claim, uid: &str) -> Result<OpenClaim, KubernetesError> {
+    namespace.open_claim(&claim.name, uid, &shared.tools(), deadline()).await
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -117,7 +119,7 @@ async fn a_folder_holds_what_its_archive_held_and_stays_with_its_claim_while_a_p
     assert_eq!(files.folders().await?, BTreeSet::new());
     files.close(deadline()).await?;
 
-    let delete = async |uid: &str| namespace.delete_claim(&claim(), uid, deadline()).await;
+    let delete = async |uid: &str| namespace.delete_claim(&claim().name, uid, deadline()).await;
     assert_matches!(delete(&uid).await, Err(KubernetesError::InUse { pods, .. }) if pods.iter().eq([TASK]), "Kubernetes keeps a claim for as long as an ended pod names it");
     remove(&namespace, reader).await?;
     assert_matches!(delete("the one before").await, Err(KubernetesError::Replaced { .. }));
@@ -141,7 +143,7 @@ async fn a_folder_has_its_name_once_all_of_its_archive_is_there_and_its_sender_h
 
     let files = open(&shared, &namespace, &claim(), &uid).await?;
     assert_matches!(files.write(&folder, cut).await, Err(failure @ KubernetesError::Failed { .. }) if !failure.is_transient());
-    assert_matches!(files.write(&folder, sending(&archive, late(Err(io::Error::other("the checksum differs"))))).await, Err(KubernetesError::Archive(_)));
+    assert_matches!(files.write(&folder, sending(&archive, late(Err(io::Error::other("the checksum differs"))))).await, Err(KubernetesError::Input(_)));
     assert_matches!(timeout(LATE, files.write(&folder, sending(cut, pending()))).await, Err(_), "the caller gives up between two files");
     drop(files);
 

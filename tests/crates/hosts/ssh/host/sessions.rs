@@ -26,10 +26,10 @@ use crate::authentication::start_agent;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const FIND_SLEEP: &[&str] = &["pgrep", "--exact", "--full", "sleep 60"];
+fn is_running(container: &Container, command: &str) -> bool { container.exec(&["pgrep", "--exact", "--full", command]).is_ok() }
 
-async fn wait_for_sleep(container: &Container) {
-    while container.exec(FIND_SLEEP).is_err() {
+async fn wait_until_running(container: &Container, command: &str) {
+    while !is_running(container, command) {
         sleep(Duration::from_millis(100)).await;
     }
 }
@@ -112,19 +112,6 @@ async fn commands_preserve_arguments_streams_and_exit_status() -> Result<(), Box
 }
 
 #[tokio::test]
-async fn closing_the_output_reader_stops_an_attached_command_with_sigpipe() -> Result<(), Box<dyn Error>> {
-    let (container, client) = Container::start().await?;
-    let (reader, output) = duplex(64);
-    let words = [OsString::from("yes")];
-    let attaching = client.attach(Some(&words), Console::new(output, sink()), "dumb");
-    let (ended, printed) = timeout(DEADLINE, async { tokio::join!(attaching, read::<2>(reader)) }).await?;
-    assert_eq!((ended?, printed?), (ExitStatus::Signalled(Signal::PIPE.as_raw()), *b"y\n"));
-    client.disconnect().await;
-    assert!(container.exec(&["pgrep", "--exact", "yes"]).is_err(), "nothing of the command runs");
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_login_shell_gets_the_type_and_each_size_of_the_terminal() -> Result<(), Box<dyn Error>> {
     let ((container, client), (controller, peer)) = (Container::start().await?, open_terminal()?);
     let attach = async |client: &Client, input: &[u8]| {
@@ -157,30 +144,39 @@ async fn a_login_shell_gets_the_type_and_each_size_of_the_terminal() -> Result<(
 }
 
 #[tokio::test]
-async fn disconnecting_a_pool_stops_commands_on_extra_connections() -> Result<(), Box<dyn Error>> {
-    let (container, _) = Container::start().await?;
+async fn a_command_ends_with_its_connection_its_reader_and_its_pool_and_no_part_of_its_output_counts_as_all() -> Result<(), Box<dyn Error>> {
+    let (container, client) = Container::start().await?;
+    let cutting = async {
+        wait_until_running(&container, "sleep 70").await;
+        sleep(Duration::from_secs(1)).await;
+        container.exec(&["pkill", "--oldest", "--full", "^sshd-session: trial"])
+    };
+    let command = client.exec(["sh", "-c", "echo part; sleep 70 & exit 0"], empty());
+    let (ended, cut) = timeout(DEADLINE, async { tokio::join!(command, cutting) }).await?;
+    cut?;
+    assert_matches!(ended, Err(SshError::NoExitStatus { .. }));
+
+    let (client, words) = (container.connect().await?, [OsString::from("yes")]);
+    let (reader, output) = duplex(64);
+    let attached = async { tokio::join!(client.attach(Some(&words), Console::new(output, sink()), "dumb"), read::<2>(reader)) };
+    let piped = async {
+        let mut process = client.process(&words).await?;
+        let printed = read::<2>(&mut process.stdout).await?;
+        process.stdout = client.process(["true"]).await?.stdout;
+        Ok::<_, SshError>((process.output(empty()).await?.status, printed))
+    };
+    let ((ended, printed), left) = timeout(DEADLINE, async { tokio::join!(attached, piped) }).await?;
+    assert_eq!([(ended?, printed?), left?], [(ExitStatus::Signalled(Signal::PIPE.as_raw()), *b"y\n"); 2], "a console and a process whose reader left");
+    client.disconnect().await;
+    assert!(!is_running(&container, "yes"));
+
     let pool = Pool::default();
     let config = ClientConfig { max_sessions: NonZero::<usize>::MIN, ..container.options.clone() };
     let client = pool.open("trial", async { Ok::<_, Arc<SshError>>(config) }).await?;
     let held = client.hold(["sleep", "60"]).await?;
-    timeout(DEADLINE, wait_for_sleep(&container)).await?;
+    timeout(DEADLINE, wait_until_running(&container, "sleep 60")).await?;
     drop((held, client));
     pool.disconnect().await;
-    assert!(container.exec(FIND_SLEEP).is_err(), "the command outlived its pool");
-    Ok(())
-}
-
-#[tokio::test]
-async fn losing_the_connection_before_eof_reports_a_missing_exit_status() -> Result<(), Box<dyn Error>> {
-    let (container, client) = Container::start().await?;
-    let cutting = async {
-        wait_for_sleep(&container).await;
-        sleep(Duration::from_secs(1)).await;
-        container.exec(&["pkill", "--oldest", "--full", "^sshd-session: trial"])
-    };
-    let command = client.exec(["sh", "-c", "echo part; sleep 60 & exit 0"], empty());
-    let (ended, cut) = timeout(DEADLINE, async { tokio::join!(command, cutting) }).await?;
-    cut?;
-    assert_matches!(ended, Err(SshError::NoExitStatus { .. }));
+    assert!(!is_running(&container, "sleep 60"), "the command outlived its pool on a connection of its own");
     Ok(())
 }

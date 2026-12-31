@@ -1,20 +1,20 @@
+use core::{fmt, iter};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::{self, BufRead, BufReader, Lines, PipeReader, PipeWriter, Write};
+use std::io::{self, BufRead, BufReader, PipeReader, PipeWriter, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 
 use jsonrpsee_types::{Response, ResponsePayload, TwoPointZero};
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
-use serde_json::json;
 use serde_json::value::RawValue;
 use tokio::sync::oneshot;
 
-use crate::FixtureError;
-use crate::protocol::{Action, Answer, Detail, FailureClass, Isolation, Message, Request, Subject, Values};
+use crate::protocol::{Action, Answer, Detail, Isolation, Message, Operation, Part, Request, Subject, Values};
+use crate::{FailureClass, FixtureError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -32,89 +32,104 @@ impl Default for Engine {
 }
 
 impl Engine {
-    pub(crate) async fn acquire(&self, subject: Subject, instance: Isolation) -> Result<(Lease, Values), FixtureError> {
-        let process = Process::start(self).map_err(|source| FixtureError::Start { executable: self.executable.clone(), source })?;
-        let process = Arc::new(Mutex::new(process));
-        let Answer { handle, values } = call(&process, Request::Acquire { subject, instance }).await?;
-        Ok((Lease { process, handle }, values))
+    pub(crate) async fn acquire(&self, subject: Subject, instance: Isolation) -> Result<Lease, FixtureError> {
+        let unstarted = |source: io::Error| FixtureError::new(FailureClass::Refused, format_args!("could not start `{}`: {source}", self.executable.display()));
+        let app = if let Subject::App(name) = subject { Some(name) } else { None };
+        let calls = self.start().map_err(unstarted)?;
+        let Answer { handle, values } = call(&calls, Request::Acquire { subject, instance }).await?;
+        Ok(Lease { calls, handle, app, values: Arc::new(values) })
+    }
+
+    fn start(&self) -> io::Result<mpsc::Sender<Call>> {
+        static INHERITABLE_PIPES: Mutex<()> = Mutex::new(());
+        let Self { executable, directory, environment } = self;
+        let _starting = INHERITABLE_PIPES.lock().unwrap_or_else(PoisonError::into_inner);
+        let ((stdin, requests), (answers, stdout), (mut errors, stderr)) = (io::pipe()?, io::pipe()?, io::pipe()?);
+        let mut engine = Command::new(executable).args(["internal", "hold"]).current_dir(directory).envs(environment).stdin(stdin).stdout(stdout).stderr(stderr).spawn()?;
+        let ending = thread::spawn(move || {
+            drop(io::copy(&mut errors, &mut io::stderr()));
+            engine.wait().ok()
+        });
+        let (calls, called) = mpsc::channel::<Call>();
+        thread::spawn(move || {
+            let Some((call, line)) = exchange(requests, answers, &called) else { return };
+            let failure = line.map_or_else(|| ended(ending.join().ok().flatten()), |line| unreadable(&line));
+            iter::once(call).chain(called).for_each(|call| drop(call.reply.send(Err(failure.clone()))));
+        });
+        Ok(calls)
     }
 }
 
 // --- [LEASES]
 
-#[derive(Debug, Clone)]
-pub(crate) struct Lease {
-    process: Arc<Mutex<Process>>,
+#[derive(Clone)]
+#[expect(unnameable_types, reason = "closes `Selection`, as restricting a trait needs nightly Rust")]
+pub struct Lease {
+    calls: mpsc::Sender<Call>,
     handle: u64,
+    pub(crate) app: Option<&'static str>,
+    pub(crate) values: Arc<Values>,
+}
+
+impl fmt::Debug for Lease {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.debug_set().entries(self.values.resources.keys().chain(self.values.processes.keys())).finish() }
 }
 
 impl Lease {
-    pub(crate) async fn perform(&self, action: Action) -> Result<(), FixtureError> { call(&self.process, Request::Perform { handle: self.handle, action }).await.map(|IgnoredAny| ()) }
-
-    pub(crate) async fn release(self) -> Result<(), FixtureError> { call(&self.process, Request::Release { handle: self.handle }).await.map(|IgnoredAny| ()) }
-}
-
-// --- [PROCESSES]
-
-#[derive(Debug)]
-struct Process {
-    pipes: Option<(PipeWriter, Lines<BufReader<PipeReader>>)>,
-    unreadable: Option<String>,
-    status: Arc<OnceLock<Option<ExitStatus>>>,
-}
-
-impl Process {
-    fn start(Engine { executable, directory, environment }: &Engine) -> io::Result<Self> {
-        static INHERITABLE_PIPES: Mutex<()> = Mutex::new(());
-        let _starting = INHERITABLE_PIPES.lock().unwrap_or_else(PoisonError::into_inner);
-        let ((stdin, requests), (answers, stdout), (mut errors, stderr)) = (io::pipe()?, io::pipe()?, io::pipe()?);
-        let mut engine = Command::new(executable).args(["internal", "hold"]).current_dir(directory).envs(environment).stdin(stdin).stdout(stdout).stderr(stderr).spawn()?;
-        let status = Arc::new(OnceLock::new());
-        let ended = Arc::clone(&status);
-        thread::spawn(move || {
-            drop(io::copy(&mut errors, &mut io::stderr()));
-            _ = ended.set(engine.wait().ok());
-        });
-        Ok(Self { pipes: Some((requests, BufReader::new(answers).lines())), unreadable: None, status })
+    pub(crate) async fn perform(&self, part: Part, operation: Operation) -> Result<(), FixtureError> {
+        call(&self.calls, Request::Perform { handle: self.handle, action: Action { part, operation } }).await.map(|IgnoredAny| ())
     }
 
-    fn call<T: DeserializeOwned>(&mut self, request: Request) -> Result<T, FixtureError> {
-        let message = json!(Message { jsonrpc: TwoPointZero, id: 1, request });
-        let line = self.pipes.as_mut().and_then(|(requests, answers)| {
-            requests.write_all(format!("{message}\n").as_bytes()).ok()?;
-            answers.next()?.ok()
-        });
-        line.as_deref().and_then(decode).unwrap_or_else(|| {
-            self.pipes = None;
-            self.unreadable = self.unreadable.take().or(line);
-            Err(match &self.unreadable {
-                Some(line) => FixtureError::Unreadable { line: line.clone() },
-                None => FixtureError::Ended { status: *self.status.wait() },
-            })
-        })
-    }
+    pub(crate) async fn release(self) -> Result<(), FixtureError> { call(&self.calls, Request::Release { handle: self.handle }).await.map(|IgnoredAny| ()) }
+}
+
+struct Call {
+    line: String,
+    reply: oneshot::Sender<Result<Box<RawValue>, FixtureError>>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn call<T: DeserializeOwned + Send + 'static>(process: &Arc<Mutex<Process>>, request: Request) -> Result<T, FixtureError> {
-    let (process, (caller, answer)) = (Arc::clone(process), oneshot::channel());
-    thread::spawn(move || drop(caller.send(process.lock().unwrap_or_else(PoisonError::into_inner).call(request))));
-    answer.await.unwrap_or(Err(FixtureError::Ended { status: None }))
+async fn call<T: DeserializeOwned>(calls: &mpsc::Sender<Call>, request: Request) -> Result<T, FixtureError> {
+    let (reply, answer) = oneshot::channel();
+    let message = serde_json::to_string(&Message { jsonrpc: TwoPointZero, id: 1, request }).map_err(|error| FixtureError::new(FailureClass::Refused, error))?;
+    drop(calls.send(Call { line: format!("{message}\n"), reply }));
+    let answer = answer.await.unwrap_or_else(|_| Err(ended(None)))?;
+    read(answer.get()).ok_or_else(|| unreadable(answer.get()))
 }
 
-fn decode<T: DeserializeOwned>(line: &str) -> Option<Result<T, FixtureError>> {
-    match read::<Response<'_, &RawValue>>(line)?.payload {
-        ResponsePayload::Success(answer) => read(answer.get()).map(Ok),
-        ResponsePayload::Error(error) => {
-            let message = error.message().to_owned();
-            Some(Err(match error.data().and_then(|data| read(data.get())) {
-                Some(Detail::Field(field)) => FixtureError::Invalid { field, message },
-                Some(Detail::Failure { class }) => FixtureError::Refused { class, message },
-                None => FixtureError::Refused { class: FailureClass::Defect, message },
-            }))
+fn exchange(mut requests: PipeWriter, answers: PipeReader, calls: &mpsc::Receiver<Call>) -> Option<(Call, Option<String>)> {
+    let mut answers = BufReader::new(answers).lines();
+    calls.iter().find_map(|call| {
+        let line = requests.write_all(call.line.as_bytes()).ok().and_then(|()| answers.next()?.ok());
+        match line.as_deref().and_then(decode) {
+            Some(answer) => {
+                drop(call.reply.send(answer));
+                None
+            }
+            None => Some((call, line)),
         }
-    }
+    })
+}
+
+// --- [ANSWERS]
+
+fn decode(line: &str) -> Option<Result<Box<RawValue>, FixtureError>> {
+    Some(match read::<Response<'_, &RawValue>>(line)?.payload {
+        ResponsePayload::Success(answer) => Ok((**answer).to_owned()),
+        ResponsePayload::Error(error) => Err(match error.data().and_then(|data| read(data.get())) {
+            Some(Detail::Field(field)) => FixtureError::new(FailureClass::Refused, format_args!("{} ({field})", error.message())),
+            Some(Detail::Failure { class }) => FixtureError::new(class, error.message()),
+            None => FixtureError::new(FailureClass::Defect, error.message()),
+        }),
+    })
 }
 
 fn read<'json, T: Deserialize<'json>>(json: &'json str) -> Option<T> { serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(json)).ok() }
+
+fn unreadable(line: &str) -> FixtureError { FixtureError::new(FailureClass::Defect, format_args!("the engine wrote a line that this version of the crate cannot read: {line}")) }
+
+fn ended(status: Option<ExitStatus>) -> FixtureError {
+    let status = status.map_or_else(String::new, |status| format!(" with {status}"));
+    FixtureError::new(FailureClass::Unavailable, format_args!("the engine ended{status}. It wrote the cause to standard error"))
+}

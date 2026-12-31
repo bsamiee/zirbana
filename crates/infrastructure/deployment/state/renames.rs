@@ -3,10 +3,11 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 use zirbana::reference::{Address, Collision, FormerAddress, Kind, Renaming, Rewrite, Rewriter};
 use zirbana_provisioning::outputs::Outputs;
-use zirbana_provisioning::record::{Outcome, Record, Request};
+use zirbana_provisioning::record::{Open, Record, Request, State};
 use zirbana_state::{Scope, StateFailure};
 
 use super::Snapshot;
+use super::volumes::VolumeEntry;
 use super::work::Infrastructure;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -17,8 +18,14 @@ impl Rewrite<Infrastructure> for Outputs<Infrastructure> {
     fn rewritten(self, rewriter: &mut impl Rewriter) -> Self { Self { values: self.values.rewritten(rewriter), secrets: self.secrets.rewritten(rewriter) } }
 }
 
-impl Rewrite<Infrastructure> for Outcome<Infrastructure> {
-    fn rewritten(self, rewriter: &mut impl Rewriter) -> Self { Self { result: self.result.map(|outputs| outputs.rewritten(rewriter)), ..self } }
+impl Rewrite<Infrastructure> for State<Infrastructure> {
+    fn rewritten(self, rewriter: &mut impl Rewriter) -> Self {
+        match self {
+            Self::Open(open) => Self::Open(Open { secrets: open.secrets.rewritten(rewriter), ..open }),
+            Self::Completed { at, outputs } => Self::Completed { at, outputs: outputs.rewritten(rewriter) },
+            rejected @ Self::Rejected { .. } => rejected,
+        }
+    }
 }
 
 impl Rewrite<Infrastructure> for Request<Infrastructure> {
@@ -30,8 +37,7 @@ impl Rewrite<Infrastructure> for Request<Infrastructure> {
             references: Rewrite::<Infrastructure>::rewritten(self.references, rewriter),
             scope: Rewrite::<Infrastructure>::rewritten(self.scope, rewriter),
             receipt: self.receipt.rewritten(rewriter),
-            secrets: self.secrets.rewritten(rewriter),
-            outcome: self.outcome.rewritten(rewriter),
+            state: self.state.rewritten(rewriter),
             ..self
         }
     }
@@ -75,11 +81,11 @@ pub(crate) fn conflict(Collision { key }: Collision) -> StateFailure { StateFail
 
 impl Snapshot {
     pub(super) fn relocated(self, renaming: &mut Renaming<'_>, stored: &zirbana_state::Snapshot<Address, Self>) -> Self {
-        let volumes = self.volumes.named.keys().map(Address::from).collect::<Vec<_>>();
+        let volumes = self.volumes.iter().filter_map(VolumeEntry::id).map(Address::from).collect::<Vec<_>>();
         let retained = self.services.owners().filter(|owner| stored.get(owner).is_none());
         let owners = self.records.keys().chain(&volumes).chain(retained);
         let archive_owners = archive_owners(owners, self.archive_owners.clone(), renaming, |owner| {
-            let is_excluded = stored.get(owner).and_then(|part| part.volumes.named_at(owner)).is_some_and(|(_, volume)| volume.archive.is_none());
+            let is_excluded = stored.get(owner).and_then(|part| part.volumes.at(owner)).is_some_and(|volume| volume.archive.is_none());
             is_excluded || stored.iter().any(|(_, part)| part.archive_owners.values().any(|original| **original == *owner))
         });
         Self { archive_owners, ..Self { archive_owners: BTreeMap::new(), ..self }.rewritten(renaming) }

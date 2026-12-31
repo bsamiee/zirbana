@@ -6,8 +6,8 @@ use itertools::Itertools;
 use jiff::fmt::friendly::{Direction, SpanPrinter};
 use jiff::{SignedDuration, Timestamp};
 use opentelemetry_proto::tonic::logs::v1::SeverityNumber;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_with::{DisplayFromStr, PickFirst, serde_as};
 use sqlx::types::Json;
 use sqlx::{FromRow, Row, Transaction};
 use sqlx_sqlite::{Sqlite, SqliteExecutor, SqliteRow};
@@ -15,7 +15,7 @@ use tokio::time::timeout;
 
 use super::database::UnixNanos;
 use super::{StoreError, TelemetryStore};
-use crate::ServiceIdentity;
+use crate::{ServiceIdentity, protocol::encoding::read_json};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -29,23 +29,19 @@ mod traces;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub impl(crate) trait Filter: Serialize + DeserializeOwned + Send + Sync + 'static {
-    type Record: Serialize + DeserializeOwned + Send + 'static;
+pub impl(crate) trait Filter: Clone + Serialize + Send + Sync + 'static {
+    type Record: Serialize + Send + 'static;
 
-    const KIND: QueryKind;
+    fn kind(&self) -> QueryKind;
 
-    fn report(page: Page<Self::Record>) -> QueryReport;
+    #[doc(hidden)]
+    fn decode(&self, page: &[u8]) -> Result<Page<Self::Record>, serde_path_to_error::Error<serde_json::Error>>;
 
     #[doc(hidden)]
     fn read(query: &Query<Self>, store: &TelemetryStore, now: Timestamp) -> impl Future<Output = Result<Page<Self::Record>, StoreError>> + Send;
 }
 
-pub trait FilterVisitor {
-    type Output;
-
-    fn visit<F: Filter>(self) -> Self::Output;
-}
-
+#[serde_as]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Query<F> {
@@ -54,7 +50,9 @@ pub struct Query<F> {
     pub route: Option<String>,
     pub since: Option<Timestamp>,
     pub until: Option<Timestamp>,
+    #[serde_as(as = "Option<PickFirst<(_, DisplayFromStr)>>")]
     pub after: Option<i64>,
+    #[serde_as(as = "Option<PickFirst<(_, DisplayFromStr)>>")]
     pub limit: Option<NonZero<u32>>,
     #[serde(flatten)]
     pub filter: F,
@@ -62,15 +60,6 @@ pub struct Query<F> {
 
 impl<F> From<F> for Query<F> {
     fn from(filter: F) -> Self { Self { origin: ServiceIdentity::default(), route: None, since: None, until: None, after: None, limit: None, filter } }
-}
-
-impl<F> Query<F> {
-    fn period(&self, now: Timestamp, is_unbounded: bool) -> Result<[Timestamp; 2], StoreError> {
-        let recent = self.until.unwrap_or(now).min(now).saturating_sub(SignedDuration::from_hours(1)).unwrap_or(Timestamp::MIN);
-        let [first, last] = if is_unbounded { [Timestamp::UNIX_EPOCH, Timestamp::MAX] } else { [recent, now] };
-        let (since, until) = (self.since.unwrap_or(first), self.until.unwrap_or(last));
-        (since <= until).then_some([since, until]).ok_or_else(|| StoreError::Query(format!("start {since} is later than end {until}")))
-    }
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -85,6 +74,10 @@ pub struct Page<T> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub omitted: Option<Omitted>,
     pub records: Vec<T>,
+}
+
+impl<T> Page<T> {
+    fn map<U>(self, convert: impl FnMut(T) -> U) -> Page<U> { Page { records: self.records.into_iter().map(convert).collect(), ..self } }
 }
 
 impl<T: fmt::Display> fmt::Display for Page<T> {
@@ -110,34 +103,53 @@ pub enum Omitted {
 // --- [KINDS]
 
 macro_rules! queries {
-    ($($(#[$first:meta])? $kind:ident: $filter:ident => $record:ident),+ $(,)?) => {
-        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, strum::Display, strum::EnumString, strum::IntoStaticStr, strum::VariantArray)]
-        #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-        #[serde(rename_all = "lowercase")]
-        #[strum(serialize_all = "lowercase")]
-        pub enum QueryKind {
-            $($(#[$first])? $kind,)+
+    ($($(#[$first:ident])? $kind:ident: $filter:ident => $record:ident),+ $(,)?) => {
+        #[derive(Debug, Clone, Serialize, strum::EnumDiscriminants)]
+        #[serde(untagged)]
+        #[strum_discriminants(name(QueryKind), derive(Default, Deserialize, Serialize, strum::Display, strum::EnumString, strum::IntoStaticStr, strum::VariantArray))]
+        #[strum_discriminants(cfg_attr(feature = "schema", derive(schemars::JsonSchema)), serde(rename_all = "lowercase"), strum(serialize_all = "lowercase"))]
+        pub enum AnyFilter {
+            $($(#[strum_discriminants($first)])? $kind($filter),)+
         }
 
         impl QueryKind {
-            pub fn visit<V: FilterVisitor>(self, visitor: V) -> V::Output {
+            pub fn query(self, fields: serde_json::Value) -> Result<Query<AnyFilter>, StoreError> {
+                let read = match self {
+                    $(Self::$kind => serde_path_to_error::deserialize::<_, Query<$filter>>(fields).map(|query| Query { filter: AnyFilter::$kind(query.filter), ..query }),)+
+                };
+                read.map_err(|error| StoreError::Query(format!("{self}: {error}")))
+            }
+        }
+
+        #[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "TelemetryRecord"))]
+        #[derive(Debug, Serialize)]
+        #[serde(untagged)]
+        pub enum AnyRecord {
+            $($kind($record),)+
+        }
+
+        impl fmt::Display for AnyRecord {
+            fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
                 match self {
-                    $(Self::$kind => visitor.visit::<$filter>(),)+
+                    $(Self::$kind(record) => record.fmt(out),)+
                 }
             }
         }
 
-        #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-        #[derive(Debug, Serialize)]
-        #[serde(untagged)]
-        pub enum QueryReport {
-            $($kind(Page<$record>),)+
-        }
+        impl Filter for AnyFilter {
+            type Record = AnyRecord;
 
-        impl fmt::Display for QueryReport {
-            fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fn kind(&self) -> QueryKind { self.into() }
+
+            fn decode(&self, page: &[u8]) -> Result<Page<AnyRecord>, serde_path_to_error::Error<serde_json::Error>> {
                 match self {
-                    $(Self::$kind(page) => page.fmt(out),)+
+                    $(Self::$kind(filter) => Ok(filter.decode(page)?.map(AnyRecord::$kind)),)+
+                }
+            }
+
+            async fn read(query: &Query<Self>, store: &TelemetryStore, now: Timestamp) -> Result<Page<AnyRecord>, StoreError> {
+                match &query.filter {
+                    $(Self::$kind(filter) => Ok(store.read(&Query { filter: filter.clone(), ..query.clone() }, now).await?.map(AnyRecord::$kind)),)+
                 }
             }
         }
@@ -145,9 +157,9 @@ macro_rules! queries {
         $(impl Filter for $filter {
             type Record = $record;
 
-            const KIND: QueryKind = QueryKind::$kind;
+            fn kind(&self) -> QueryKind { QueryKind::$kind }
 
-            fn report(page: Page<$record>) -> QueryReport { QueryReport::$kind(page) }
+            fn decode(&self, page: &[u8]) -> Result<Page<$record>, serde_path_to_error::Error<serde_json::Error>> { read_json(page) }
 
             async fn read(query: &Query<Self>, store: &TelemetryStore, now: Timestamp) -> Result<Page<$record>, StoreError> { Self::page(query, store, now).await }
         })+
@@ -260,7 +272,11 @@ impl TelemetryStore {
         let matching = sqlx::query_as::<_, (Json<Vec<i64>>, bool, bool)>(include_str!("queries/resources.sql"));
         let (Json(resources), is_traced, is_comparable) = matching.bind(Json(query)).fetch_one(&mut *snapshot).await?;
         is_comparable.ok_or_else(|| StoreError::Query("a comparison names both deployments".to_owned()))?;
-        let [since, until] = query.period(now, is_traced || after.is_some())?.map(UnixNanos::from);
+        let recent = query.until.unwrap_or(now).min(now).saturating_sub(SignedDuration::from_hours(1)).unwrap_or(Timestamp::MIN);
+        let [first, last] = if is_traced || after.is_some() { [Timestamp::UNIX_EPOCH, Timestamp::MAX] } else { [recent, now] };
+        let (since, until) = (query.since.unwrap_or(first), query.until.unwrap_or(last));
+        (since <= until).ok_or_else(|| StoreError::Query(format!("start {since} is later than end {until}")))?;
+        let [since, until] = [since, until].map(UnixNanos::from);
         let latest = latest_sequence(&mut *snapshot).await?.max(query.after.unwrap_or_default());
         let (filter, route, deployment) = (&query.filter, query.route.as_deref(), query.origin.deployment.as_deref());
         Ok((snapshot, Selection { since, until, after: after.unwrap_or_default(), limit: query.limit.unwrap_or(NonZero::<u32>::MAX), route, deployment, resources, filter, latest, now }))

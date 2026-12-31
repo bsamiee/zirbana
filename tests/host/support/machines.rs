@@ -1,33 +1,42 @@
+use core::fmt::Display;
 use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::io;
-use std::path::Path;
-use std::sync::{Arc, OnceLock, nonpoison};
+use std::process::Output;
+use std::sync::{Arc, nonpoison};
 
-use hyper::{Method, Uri};
+use futures::{StreamExt, TryStreamExt, stream};
 use russh::keys::PrivateKey;
-use serde_json::{Value, json};
+use rustix::process::Signal;
 use tokio::process::Command;
-use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Mutex;
 use tokio::task::spawn_blocking;
-use tokio_util::task::AbortOnDropHandle;
+use zirbana::reference::Address;
 use zirbana::route::Ingress;
 use zirbana_accounts_tests::Outcome;
-use zirbana_declarations::{BuilderMachineMachine, HostIdentity, IngressEntrancesItem, MachineConnection, PlaceOnItem, SubnetMachinesItem, machine, ssh};
+use zirbana_declarations::{Capacity, Entrance, HostIdentity, IngressEntrancesItem, MachineConnection, MachineReference, NfsExport, PlaceOnItem, entrance, machine, nfs_export, ssh};
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_docker::{Docker, Host, Project};
-use zirbana_docker_tests::{Interruption, Outage, SystemContainer, docker, machine_image};
-use zirbana_faults::{Failpoint, Fault, wire};
-use zirbana_filesystem::existing;
+use zirbana_docker_tests::{Call, Interception, Interruption, Outage, Proxy, SystemContainer, docker, machine_image};
+use zirbana_faults::{Failpoint, Pause, Paused};
 use zirbana_machine::Forward;
 use zirbana_postgres::installation::{ADMINISTRATOR, PORT};
 use zirbana_ssh::authentication::public_key;
 use zirbana_ssh::{Client, ClientConfig, host_keys::HostKeys};
 
 use crate::support::containers::Containers;
+use crate::support::fixtures::eventually;
+use crate::support::{Invocation, Report, Running, WITHIN, interrupt_worker};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const EXPORTS: &str = "/var/lib/rancher/exports";
+
+pub(crate) const DIRECT: &str = "$ZIRBANA_DB_URL";
+
+pub(crate) const POOLED: &str = "$ZIRBANA_DB_POOL_URL";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -38,7 +47,7 @@ pub(crate) struct Machine {
     pub(crate) docker: Containers,
     pub(crate) host_key: String,
     login: Arc<PrivateKey>,
-    relay: Relay,
+    proxy: Proxy,
     forwards: Mutex<BTreeMap<NonZero<u16>, Forward>>,
 }
 
@@ -46,21 +55,25 @@ impl Machine {
     pub(super) fn new(system: SystemContainer, project: &Project, login: Arc<PrivateKey>) -> io::Result<Self> {
         let docker = Containers::of(&Docker::connect(Host::socket(&system.engine_socket())).map_err(io::Error::other)?, project);
         let host_key = system.exec(&["cut", "-d ", "-f1,2", "/etc/ssh/ssh_host_ed25519_key.pub"], "")?;
-        let relay = Relay::start(system.docker_socket().into(), system.engine_socket().into())?;
-        Ok(Self { system, docker, host_key, login, relay, forwards: Mutex::default() })
+        let proxy = Proxy::at(&system.docker_socket(), &system.engine_socket())?;
+        Ok(Self { system, docker, host_key, login, proxy, forwards: Mutex::default() })
     }
 
     pub(crate) fn name(&self) -> &str { &self.system.hostname }
 
     pub(crate) const fn address(&self) -> Ipv4Addr { self.system.address }
 
-    pub(crate) fn handle(&self) -> zirbana_declarations::Machine {
-        machine(self.name(), ssh(self.address().to_string())).connection(MachineConnection::new().host(HostIdentity::host_key(&self.host_key)))
-    }
+    pub(crate) fn handle(&self) -> zirbana_declarations::Machine { self.called(self.name()) }
 
-    pub(crate) fn declaration(&self) -> Value {
-        json!({ "id": format!("machine:{}", self.name()), "capacity": { "ssh": { "host": self.address() } }, "connection": { "host": { "hostKey": self.host_key } } })
-    }
+    pub(crate) fn called(&self, name: &str) -> zirbana_declarations::Machine { machine(name, ssh(self.address().to_string())).connection(self.connection()) }
+
+    pub(crate) fn impatient(&self) -> zirbana_declarations::Machine { self.supplied(ssh(self.address().to_string())) }
+
+    pub(crate) fn supplied(&self, capacity: impl Into<Capacity>) -> zirbana_declarations::Machine { machine(self.name(), capacity).connection(self.connection().timeout("3s")) }
+
+    pub(crate) fn entrance(&self) -> Entrance { entrance(self, self.address().to_string()) }
+
+    fn connection(&self) -> MachineConnection { MachineConnection::new().host(HostIdentity::host_key(&self.host_key)) }
 
     pub(crate) fn exec(&self, command: &[&str]) -> io::Result<String> { self.system.exec(command, "") }
 
@@ -69,15 +82,14 @@ impl Machine {
         unblocked(move || system.exec(&["sh", "-c", r#"umask 077 && cat >"$0""#, path], &content).map(drop)).await
     }
 
-    pub(crate) fn export(&self, folder: &str) -> io::Result<()> {
-        const EXPORT: &str = r#"root=/var/lib/rancher/exports
-            mkdir -p "$0" "$root$0" /etc/nfs.conf.d
-            mount --bind "$root$0" "$0"
+    pub(crate) fn export(&self, folder: &str) -> io::Result<NfsExport> {
+        const EXPORT: &str = r#"mkdir -p "$1$0" /etc/nfs.conf.d
             printf '[nfsd]\nlease-time=10\ngrace-time=10\n' >/etc/nfs.conf.d/lease.conf
-            echo "$root *(rw,fsid=0,no_root_squash,no_subtree_check)" >/etc/exports
+            echo "$1 *(rw,fsid=0,no_root_squash,no_subtree_check)" >/etc/exports
             systemctl start nfs-server"#;
         load_module("nfsv4")?;
-        self.exec(&["sh", "-ec", EXPORT, folder]).map(drop)
+        self.exec(&["sh", "-ec", EXPORT, folder, EXPORTS])?;
+        Ok(nfs_export(format!("{}:{folder}", self.address())))
     }
 
     pub(crate) fn supervises(&self, programs: usize) -> io::Result<()> {
@@ -115,23 +127,36 @@ impl Machine {
 
     // --- [INTERCEPTION]
 
-    pub(crate) fn intercept(&self, point: &Arc<Failpoint>, is_effect: impl Fn(&Method, &Uri) -> bool + Clone + Send + Sync + 'static) -> io::Result<Interception> {
-        self.relay.intercept(point, is_effect)
+    pub(crate) fn intercept(&self, point: &Arc<Failpoint>, is_effect: impl Fn(&Call) -> bool + Clone + Send + Sync + 'static) -> io::Result<Interception> { self.proxy.intercept(point, is_effect) }
+
+    pub(crate) fn record(&self, is_selected: impl Fn(&Call) -> bool + Clone + Send + Sync + 'static) -> io::Result<(Interception, Arc<nonpoison::Mutex<Vec<Call>>>)> {
+        let calls = Arc::<nonpoison::Mutex<Vec<Call>>>::default();
+        let recorded = Arc::clone(&calls);
+        let interception = self.intercept(&Failpoint::off(), move |call| {
+            recorded.lock().extend(is_selected(call).then(|| call.clone()));
+            false
+        })?;
+        Ok((interception, calls))
     }
 
-    pub(crate) async fn killed(&self, mut program: Command, is_effect: impl Fn(&Method, &Uri) -> bool + Clone + Send + Sync + 'static) -> Outcome {
-        let point = Fault::CrashAfter.at(0);
-        let _interception = self.intercept(&point, is_effect)?;
-        match point.run(program.output()).await {
-            None => Ok(()),
-            Some(ended) => Err(format!("the program ended before {point}: {:?}", ended?).into()),
-        }
+    pub(crate) async fn killed(&self, command: &mut Command, point: &Arc<Failpoint>, is_moment: impl Fn(&Call) -> bool + Clone + Send + Sync + 'static) -> Outcome {
+        let _interception = self.intercept(point, is_moment)?;
+        command.start()?.dies_at(point).await
     }
 
-    pub(crate) fn without_docker(&self) -> io::Result<Interception> {
-        self.relay.withdraw()?;
-        Ok(Interception(self.relay.clone()))
+    pub(crate) async fn kill_worker(&self, command: &mut Command, point: &Arc<Failpoint>, is_moment: impl Fn(&Call) -> bool + Clone + Send + Sync + 'static) -> Outcome {
+        let _interception = self.intercept(point, is_moment)?;
+        interrupt_worker(point, command, Signal::KILL).await?.ok_or_else(|| format!("{:?} ended before {point}", command.as_std().get_args().collect::<Vec<_>>()).into())
     }
+
+    pub(crate) async fn hold(&self, command: &mut Command, pause: Pause, is_moment: impl Fn(&Call) -> bool + Clone + Send + Sync + 'static) -> Outcome<Held> {
+        let interception = self.intercept(&pause.point, is_moment)?;
+        let mut command = command.start()?;
+        let paused = command.paused(pause).await?;
+        Ok(Held { command, paused, interception })
+    }
+
+    pub(crate) fn without_docker(&self) -> io::Result<Interception> { self.proxy.withdraw() }
 
     // --- [OBSERVATIONS]
 
@@ -144,9 +169,9 @@ impl Machine {
         browser.get(private_url(host, "/")).send().await?.error_for_status()?.text().await
     }
 
-    pub(crate) async fn visit(&self, port: u16, host: &str) -> reqwest::Result<String> {
+    pub(crate) async fn visit(&self, host: &str) -> reqwest::Result<String> {
         let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build()?;
-        client.get(format!("http://{}:{port}/", self.address())).header(http::header::HOST, host).send().await?.error_for_status()?.text().await
+        client.get(format!("http://{}:{}/", self.address(), Ingress::HTTP_PORT)).header(http::header::HOST, host).send().await?.error_for_status()?.text().await
     }
 
     pub(crate) async fn query(&self, database: &str, statement: &str) -> Outcome<String> {
@@ -155,18 +180,21 @@ impl Machine {
         Ok(self.system.exec(&psql, statement)?)
     }
 
+    pub(crate) async fn holds(&self, database: &str, condition: &str) -> Outcome {
+        let answer = self.query(database, &format!("SELECT {condition}")).await?;
+        Ok((answer == "t").ok_or_else(|| format!("{condition} in {database} on {}: {answer:?}", self.name()))?)
+    }
+
+    pub(crate) async fn until(&self, database: &str, condition: &str) -> Outcome { eventually(async || self.holds(database, condition).await).await }
+
     pub(crate) async fn read(&self, container: &str, path: &str) -> Outcome<String> { self.run(container, &["cat", path]).await }
 
-    pub(crate) async fn copy(&self, process: &str) -> Outcome<String> { self.newest(process).await?.ok_or_else(|| format!("{process} does not run on {}", self.name()).into()) }
-
-    pub(crate) async fn events(&self, since: Duration) -> io::Result<String> {
-        const EVENTS: [&str; 9] = ["create", "start", "update", "extract-to-dir", "kill", "die", "destroy", "connect", "disconnect"];
-        const EVENT: &str = r#"{{.TimeNano}} {{.Action}} {{index .Actor.Attributes "name"}} {{index .Actor.Attributes "container"}}"#;
-        let system = self.system.clone();
-        let (since, chosen) = (format!("--since={}s", since.as_secs()), EVENTS.map(|event| format!("--filter=event={event}")));
-        let command = ["docker", "events", "--until=0s", "--format", EVENT, since.as_str()].into_iter().chain(chosen.iter().map(String::as_str)).map(str::to_owned).collect::<Vec<_>>();
-        unblocked(move || system.exec(&command.iter().map(String::as_str).collect::<Vec<_>>(), "")).await
+    pub(crate) fn reaches(&self, address: impl Display) -> bool {
+        const DIAL: &str = r#"exec 3<>"/dev/tcp/${0%:*}/${0##*:}""#;
+        self.exec(&["timeout", "5", "bash", "-c", DIAL, &address.to_string()]).is_ok()
     }
+
+    pub(crate) fn state_of(&self, unit: &str, property: &str) -> io::Result<String> { self.exec(&["systemctl", "show", &format!("--property={property}"), "--value", unit]) }
 
     // --- [OUTAGES]
 
@@ -189,37 +217,27 @@ macro_rules! places {
     )+};
 }
 
-places!(BuilderMachineMachine, IngressEntrancesItem, PlaceOnItem, SubnetMachinesItem, zirbana_declarations::Machine);
+places!(IngressEntrancesItem, MachineReference, PlaceOnItem, zirbana_declarations::Machine);
 
-#[derive(Clone)]
-pub(super) struct Relay {
-    socket: Arc<Path>,
-    upstream: Arc<Path>,
-    serving: Arc<nonpoison::Mutex<Option<AbortOnDropHandle<io::Result<()>>>>>,
+#[must_use]
+pub(crate) struct Held {
+    pub(crate) command: Running,
+    paused: Paused,
+    interception: Interception,
 }
 
-impl Relay {
-    pub(super) fn start(socket: Arc<Path>, upstream: Arc<Path>) -> io::Result<Self> {
-        let relay = Self { socket, upstream, serving: Arc::default() };
-        relay.serve(wire::relay)?;
-        Ok(relay)
+impl Held {
+    pub(crate) fn resume(self) -> (Running, Interception) {
+        self.paused.resume();
+        (self.command, self.interception)
     }
 
-    pub(super) fn intercept(&self, point: &Arc<Failpoint>, is_effect: impl Fn(&Method, &Uri) -> bool + Clone + Send + Sync + 'static) -> io::Result<Interception> {
-        self.serve(|socket, upstream| wire::http(socket, upstream, point, is_effect))?;
-        Ok(Interception(self.clone()))
+    pub(crate) async fn ended(self, limit: Duration) -> Outcome<Output> {
+        let (command, _passing) = self.resume();
+        command.ended(limit).await
     }
 
-    fn serve(&self, start: impl FnOnce(&Path, &Path) -> io::Result<AbortOnDropHandle<io::Result<()>>>) -> io::Result<()> {
-        self.withdraw()?;
-        *self.serving.lock() = Some(beside(|| start(&self.socket, &self.upstream))?);
-        Ok(())
-    }
-
-    fn withdraw(&self) -> io::Result<()> {
-        drop(self.serving.lock().take());
-        existing(fs_err::remove_file(&self.socket)).map(drop)
-    }
+    pub(crate) async fn report(self) -> Outcome<Report> { Report::read(&self.ended(WITHIN).await?) }
 }
 
 #[must_use]
@@ -229,28 +247,21 @@ impl Interrupted {
     pub(crate) async fn end(self) -> io::Result<()> { unblocked(|| self.0.end()).await }
 }
 
-#[must_use]
-pub(crate) struct Interception(Relay);
-
-impl Drop for Interception {
-    fn drop(&mut self) { drop(self.0.serve(wire::relay)); }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) async fn copies(machines: &[&Machine], process: &str) -> Outcome<Vec<usize>> {
+    let process = process.parse::<Address>()?;
+    let counting = stream::iter(machines).then(async |machine| Ok(machine.components().await?.keys().filter(|component| process.contains(component)).count()));
+    counting.try_collect().await
+}
 
 pub(crate) fn private_url(host: &str, path: &str) -> String { format!("https://{host}:{}{path}", Ingress::PRIVATE_HTTPS_PORT) }
 
 // --- [MOMENTS]
 
-pub(crate) fn names_a_container(uri: &Uri) -> bool { uri.query().is_some_and(|query| query.split('&').any(|field| field.starts_with("name="))) }
+pub(crate) const fn awaits_a_task(call: &Call) -> bool { matches!(call, Call::Wait { is_removal: false, .. }) }
 
-pub(crate) fn creates_a_network(method: &Method, uri: &Uri) -> bool { *method == Method::POST && uri.path().ends_with("/networks/create") }
-
-pub(crate) fn creates_a_component(_: &Method, uri: &Uri) -> bool { uri.path().ends_with("/containers/create") && names_a_container(uri) }
-
-pub(crate) fn starts_a_container(_: &Method, uri: &Uri) -> bool { uri.path().contains("/containers/") && uri.path().ends_with("/start") }
-
-pub(crate) fn writes_the_routes(method: &Method, uri: &Uri) -> bool { *method == Method::PUT && uri.path().ends_with("/archive") }
+pub(crate) const fn creates_a_component(call: &Call) -> bool { matches!(call, Call::Create { name: Some(_) }) }
 
 // --- [KERNEL]
 
@@ -261,10 +272,4 @@ pub(super) fn load_module(name: &str) -> io::Result<()> {
 
 // --- [RELAYS]
 
-pub(super) async fn unblocked<T: Send + 'static>(work: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> { spawn_blocking(work).await.map_err(io::Error::other).flatten() }
-
-pub(super) fn beside<T>(start: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-    static BESIDE: OnceLock<Runtime> = OnceLock::new();
-    let _context = BESIDE.get_or_try_init(|| Builder::new_multi_thread().worker_threads(1).enable_all().build())?.enter();
-    start()
-}
+pub(crate) async fn unblocked<T: Send + 'static>(work: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> { spawn_blocking(work).await.map_err(io::Error::other).flatten() }

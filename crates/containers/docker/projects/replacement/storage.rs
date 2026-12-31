@@ -1,9 +1,11 @@
+use core::num::NonZero;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use bollard::models::{ChangeType, ContainerCreateBody, FilesystemChange, HostConfig, Mount, MountPoint, MountType, MountVolumeOptions, NetworkingConfig};
+use bollard::models::{ChangeType, ContainerCreateBody, FilesystemChange, HostConfig, Mount, MountPoint, MountType, MountVolumeOptions, NetworkingConfig, PortBinding};
+use uuid::Uuid;
 
-use super::records::Receipt;
+use super::records::{Receipt, Role, aside_name};
 use crate::client::ProjectClient;
 use crate::containers::Container;
 use crate::containers::specification::ContainerSpec;
@@ -54,12 +56,12 @@ fn inherited_mounts<'host>(host: &'host mut HostConfig, storage: &[Mount], previ
 
 // --- [COPIES]
 
-pub(super) fn copied(project: &Project, container: &Container, transaction: String) -> Result<ContainerCreateBody, DockerError> {
+fn copied(project: &Project, container: &Container, transaction: Uuid) -> Result<ContainerCreateBody, DockerError> {
     let Container { id, name, inspection, .. } = container;
     let (config, host) = (inspection.config.clone().unwrap_or_default(), inspection.host_config.clone().unwrap_or_default());
     let borrows_network = host.network_mode.as_deref().is_some_and(|mode| mode.starts_with("container:"));
     let defaults = decode(name, &serde_json::to_vec(&config)?)?;
-    let earlier = Receipt::read(project, container.labels()).map_or_default(|receipt| receipt.renews);
+    let earlier = container.labels().and_then(|labels| Receipt::read(project, labels)).map_or_default(|receipt| receipt.renews);
     let receipt = Receipt { transaction, position: 0, keeps_predecessor: false, predecessor: None, renews: earlier.into_iter().chain([id.clone()]).collect() };
     let labels = container.labels().cloned().into_iter().flatten().chain(project.namespace.keyed([(Label::Replacement, serde_json::to_string(&receipt)?)]));
     let previous = inspection.mounts.as_deref().unwrap_or_default();
@@ -80,19 +82,24 @@ pub(super) fn copied(project: &Project, container: &Container, transaction: Stri
 }
 
 impl ProjectClient {
-    pub(super) async fn copy(&self, Container { id, inspection, .. }: &Container, name: &str, body: ContainerCreateBody) -> Result<String, DockerError> {
+    pub(super) async fn copy(&self, id: &str, name: &str, transaction: Uuid, taken: &BTreeSet<NonZero<u16>>) -> Result<String, DockerError> {
+        let (namespace, former) = (&self.project.namespace, self.container(id).await?.ok_or_else(|| DockerError::missing(name))?);
+        let (inspection, mut body) = (&former.inspection, copied(&self.project, &former, transaction)?);
+        let bindings = body.host_config.iter_mut().flat_map(|host| host.port_bindings.iter_mut().flat_map(HashMap::values_mut)).flatten().flatten();
+        let is_taken = |binding: &&mut PortBinding| binding.host_port.as_deref().and_then(|port| port.parse::<NonZero<u16>>().ok()).is_some_and(|port| taken.contains(&port));
+        bindings.filter(is_taken).for_each(|binding| binding.host_port = None);
+        let drawn = self.assign_ports(body.host_config.as_mut()).await?;
+        let kept = former.drawn_ports(namespace).filter(|port| !taken.contains(port));
+        body.labels.get_or_insert_default().extend(namespace.drawn(drawn.into_iter().chain(kept)));
         let is_read_only = inspection.host_config.as_ref().is_some_and(|host| host.readonly_rootfs == Some(true));
         let previous = inspection.mounts.as_deref().unwrap_or_default();
-        let copy = self.create_named(&BTreeSet::new(), name, body).await?;
+        let copy = self.create_named(&BTreeSet::new(), &aside_name(&self.project, transaction, Role::Incoming, 0, name), body).await?;
         let copying = async {
             let changes = if is_read_only { None } else { self.api().container_changes(id).await? };
             let [folders, paths] = changed_paths(changes.as_deref().unwrap_or_default(), previous);
             self.copy_files(id, &copy, &folders, &paths).await
         };
-        match copying.await {
-            Ok(()) => Ok(copy),
-            Err(failure) => DockerError::cleaned(Err(failure), self.stop_and_remove(&copy).await),
-        }
+        DockerError::undone(copying.await, self.stop_and_remove(&copy)).await.map(|()| copy)
     }
 }
 

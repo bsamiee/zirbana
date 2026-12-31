@@ -6,10 +6,10 @@ use bytesize::{GIB, MIB};
 use futures::TryStreamExt;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use serde::Deserialize;
-use zirbana_accounts::azure::{Subscription, location_name};
-use zirbana_accounts::{Provider, ProviderError, Refusal};
+use zirbana_accounts::ProviderError;
+use zirbana_accounts::azure::{PROVIDER, ResourceType, Subscription, VIRTUAL_MACHINES, location_name};
 
-use super::{Hardware, architecture};
+use super::{Hardware, architecture, unlisted};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -36,7 +36,7 @@ impl ResourceSku {
             memory_bytes: memory.filter(|&bytes| bytes > 0),
             gpus: self.optional("GPUs"),
             architectures: self.value("CpuArchitectureType").map(architecture).into_iter().collect(),
-            ..Hardware::default()
+            ..
         }
     }
 
@@ -91,7 +91,7 @@ struct Capability {
 pub(crate) async fn skus(subscription: &Subscription, region: &str) -> Result<Arc<[ResourceSku]>, ProviderError> {
     let region = location_name(region);
     let read = async || {
-        let mut url = subscription.resource_url(["providers", "Microsoft.Compute", "skus"], "2021-07-01")?;
+        let mut url = subscription.provider_url(ResourceType { version: "2021-07-01", ..VIRTUAL_MACHINES }, ["skus"])?;
         url.query_pairs_mut().append_pair("$filter", &format!("location eq '{region}'"));
         let skus = subscription.client.rows::<ResourceSku>(url).try_filter(|sku| ready(sku.resource_type != ResourceKind::Other));
         skus.try_collect::<Vec<_>>().await.map(Arc::<[_]>::from)
@@ -101,8 +101,6 @@ pub(crate) async fn skus(subscription: &Subscription, region: &str) -> Result<Ar
 
 pub(crate) async fn sku(subscription: &Subscription, region: &str, size: &str) -> Result<ResourceSku, ProviderError> {
     let skus = skus(subscription, region).await?;
-    skus.iter()
-        .find(|sku| sku.resource_type == ResourceKind::VirtualMachines && sku.name.eq_ignore_ascii_case(size))
-        .cloned()
-        .ok_or_else(|| Provider::Azure.refuse(size, Refusal::Unsupported("the region lists no such VM size")))
+    let sku = skus.iter().find(|sku| sku.resource_type == ResourceKind::VirtualMachines && sku.name.eq_ignore_ascii_case(size));
+    sku.cloned().ok_or_else(|| unlisted(PROVIDER, size))
 }

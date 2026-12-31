@@ -5,17 +5,18 @@ use std::path::PathBuf;
 
 use itertools::{Either, Itertools};
 use sha2::{Digest, Sha256};
-use zirbana_machine::files::{Entry, assignments};
+use zirbana_machine::files::{Content, assignments};
 
 use crate::collections::grouped;
 use crate::errors::ServiceError;
 use crate::files::{self, FileChange};
+use crate::launchd::{self, PropertyList};
 use crate::manager::ServiceManager;
 use crate::observation::Observation;
 use crate::service::{Activation, FileKind, Service};
 use crate::status::ServiceStatus;
+use crate::supervision::Manager;
 use crate::units::{Directive, UnitFile};
-use crate::{launchd, supervision::Manager};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -99,7 +100,7 @@ pub struct Comparison {
 }
 
 impl Comparison {
-    pub(super) fn new(manager: &ServiceManager, service: &Service, units: &BTreeMap<PathBuf, Entry>, files: &BTreeMap<PathBuf, FileChange>, observation: &Observation) -> Result<Self, ServiceError> {
+    pub(super) fn new(manager: &ServiceManager, service: &Service, units: &BTreeMap<PathBuf, Content>, files: &BTreeMap<PathBuf, FileChange>, observation: &Observation) -> Result<Self, ServiceError> {
         let Service { id, start, upload, .. } = service;
         let (owned, status) = (manager.owned_paths(id), observation.status(id));
         let (installed, source) = manager.upload_paths(service).unzip();
@@ -136,7 +137,7 @@ impl ServiceManager {
     pub fn settings(&self, service: &Service) -> Result<Settings, ServiceError> { read(&self.owned_paths(&service.id), &self.files(service)?).map(|(_, settings)| settings).collect() }
 }
 
-fn enablement(manager: &ServiceManager, Service { id, start, .. }: &Service, owned: &BTreeMap<PathBuf, FileKind>, status: Option<&ServiceStatus>, files: &BTreeMap<PathBuf, Entry>) -> Option<bool> {
+fn enablement(manager: &ServiceManager, Service { id, start, .. }: &Service, owned: &BTreeMap<PathBuf, FileKind>, status: Option<&ServiceStatus>, files: &BTreeMap<PathBuf, Content>) -> Option<bool> {
     let reported = status.and_then(|status| status.enabled);
     let mut links = owned.iter().filter(|(_, kind)| **kind == FileKind::Link).filter_map(|(path, _)| Some((path, files.get(path)?)));
     match (manager.manager, start) {
@@ -146,7 +147,7 @@ fn enablement(manager: &ServiceManager, Service { id, start, .. }: &Service, own
             let unit = manager.unit_path(id, *start);
             let timer = owned.iter().find_map(|(path, kind)| (*kind == FileKind::Timer && files.contains_key(path)).then_some(path));
             let activated = timer.unwrap_or(&unit);
-            let is_linked = matches!(links.exactly_one(), Ok((path, Entry::Link(target))) if target == activated && path.file_name() == activated.file_name());
+            let is_linked = matches!(links.exactly_one(), Ok((path, Content::Link(target))) if target == activated && path.file_name() == activated.file_name());
             Some(reported != Some(false) && is_linked)
         }
     }
@@ -154,8 +155,8 @@ fn enablement(manager: &ServiceManager, Service { id, start, .. }: &Service, own
 
 // --- [READING]
 
-fn read<'units>(owned: &'units BTreeMap<PathBuf, FileKind>, files: &'units BTreeMap<PathBuf, Entry>) -> impl Iterator<Item = (&'units PathBuf, Result<Decoded, ServiceError>)> {
-    owned.iter().filter_map(|(path, kind)| if let Entry::File(bytes) = files.get(path)? { Some((path, decode(*kind, bytes))) } else { None })
+fn read<'units>(owned: &'units BTreeMap<PathBuf, FileKind>, files: &'units BTreeMap<PathBuf, Content>) -> impl Iterator<Item = (&'units PathBuf, Result<Decoded, ServiceError>)> {
+    owned.iter().filter_map(|(path, kind)| Some((path, decode(*kind, files.get(path)?.bytes()?))))
 }
 
 fn decode(kind: FileKind, bytes: &[u8]) -> Result<Decoded, ServiceError> {
@@ -163,7 +164,7 @@ fn decode(kind: FileKind, bytes: &[u8]) -> Result<Decoded, ServiceError> {
         FileKind::Env => Decoded { variables: assignments(bytes)?.into_iter().collect(), ..Decoded::default() },
         FileKind::Logs => Decoded { fields: vec![(LOGS.to_owned(), String::from_utf8_lossy(bytes).into_owned())], ..Decoded::default() },
         FileKind::Plist => {
-            let (variables, keys) = launchd::decode(bytes)?;
+            let PropertyList { variables, keys } = launchd::decode(bytes)?;
             Decoded { fields: keys.into_iter().map(|(key, value)| (key, value.to_string())).collect(), variables: variables.into_iter().collect() }
         }
         FileKind::Record => files::decode(bytes).map(|_| Decoded::default()).map_err(io::Error::from)?,

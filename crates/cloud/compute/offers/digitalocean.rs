@@ -1,33 +1,37 @@
-use core::slice;
+use core::{future::ready, slice};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytesize::GIB;
-use futures::future;
+use futures::future::join;
 use jiff::Timestamp;
 use oci_spec::image::Arch;
 use reqwest::Method;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_with::{DisplayFromStr, PickFirst, serde_as};
-use zirbana_accounts::digitalocean::{Client, Team};
-use zirbana_accounts::quotas::{Quota, QuotaScope};
+use zirbana_accounts::digitalocean::{Account, PROVIDER, Team};
+use zirbana_accounts::quotas::{Quota, QuotaScope, ServiceLimit, ServiceLimits};
 use zirbana_accounts::{Location, ProviderError, Scope};
-use zirbana_costs::prices::{Estimate, Price, PriceList, Query};
-use zirbana_costs::rates::{Currency, Period, Rate};
+use zirbana_costs::prices::{Charge, Price, PriceList, Quantity, Query};
+use zirbana_costs::rates::{Cost, Currency, Period, Rate};
+use zirbana_costs::{Gap, Partial, quotes::Quote};
 
-use super::{Availability, Catalog, MachineOrder, Offer, Order, Place, Storage, notes};
+use super::{Availability, Catalog, DiskOrder, Offer, Order, Place, Storage};
 use crate::addresses::AddressFamily;
 use crate::hardware::Hardware;
-use crate::machines::digitalocean::{DropletSize, PROVIDER, sizes};
+use crate::machines::MachineOrder;
+use crate::machines::digitalocean::{DropletSize, sizes};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 impl DropletSize {
-    fn price(&self) -> Option<Price> {
+    fn price(&self) -> Result<Price, Gap> {
         let [hourly, monthly] = [self.price_hourly, self.price_monthly].map(|amount| Some(amount).filter(|amount| *amount > Decimal::ZERO));
-        let rate = Rate::new(hourly?, Currency::USD, Period::Hour).ok()?;
-        Some(Price { product: self.slug.clone(), charge: monthly.map_or(Ok(rate), |cap| rate.capped(cap)).ok()?.into() })
+        let amount = hourly.ok_or_else(|| Gap::Omitted(format!("DigitalOcean states no price for {}", self.slug)))?;
+        let cost = monthly.into_iter().fold(Cost::from(Rate { amount, currency: Currency::USD, per: Period::Hour }), Cost::capped);
+        Ok(Price { product: self.slug.clone(), charge: Charge::Usage { cost } })
     }
 }
 
@@ -49,11 +53,11 @@ struct Volume {
 
 #[async_trait]
 impl Catalog for Team {
-    async fn offers(&self, machine: Option<&MachineOrder<'_>>, _: Timestamp) -> Result<Vec<Offer>, ProviderError> {
+    async fn offers(&self, machine: Option<&MachineOrder>, _: Timestamp) -> Result<Vec<Offer>, ProviderError> {
         let name = machine.map(|machine| machine.size.name(PROVIDER)).transpose()?;
-        let (sizes, account) = future::join(sizes(&self.client), self.client.account()).await;
+        let (sizes, account) = join(sizes(&self.client), self.client.get::<Account>(["account"], &[])).await;
         let is_locked = account.as_ref().is_ok_and(|account| account.status == "locked");
-        let notes = notes([account.as_ref().err()]);
+        let gaps = account.as_ref().err().map(Gap::from).into_iter().collect::<Vec<_>>();
         let selected = self.location.region.as_ref();
         let sizes = sizes?;
         let offers = sizes.iter().filter(|droplet| name.is_none_or(|name| droplet.slug == name)).map(|droplet| {
@@ -67,58 +71,62 @@ impl Catalog for Team {
                 hardware: Hardware { gpus: droplet.gpu_info.as_ref().map_or(Some(0), |gpu| gpu.count), architectures: vec![Arch::Amd64], ..Hardware::sized(Some(droplet.vcpus), Some(droplet.memory)) },
                 storage: droplet.disk.checked_mul(GIB).filter(|&bytes| bytes > 0).map(Storage::Included),
                 locations: locations.collect(),
-                estimate: droplet.price().map_or_default(Estimate::from),
-                notes: notes.clone(),
+                estimate: droplet.price().into(),
+                gaps: gaps.clone(),
                 ..
             }
         });
         Ok(offers.collect())
     }
 
-    async fn estimate(&self, order: &Order<'_>, at: Timestamp) -> Result<Estimate, ProviderError> {
-        let estimate = async |service: &str| Estimate::new(service, &self.client.products(Query { service, .. }, at).await, |_| true);
-        Ok(match order {
-            Order::Server(machine) => self.offer(machine, at).await?.estimate,
-            Order::Disk(disk) => estimate("volume-volumes").await.of_bytes(disk.bytes),
-            Order::Snapshot => estimate("volume-volume-snapshots").await,
-            Order::Image => estimate("droplet-snapshots").await,
-            Order::Address(AddressFamily::Ipv4) => estimate("reserved-ips").await,
-            Order::PublicAddress | Order::Address(AddressFamily::Ipv6(_)) => Estimate::free(&order.to_string()),
-        })
+    async fn quotas(&self, machine: &MachineOrder, at: Timestamp) -> Result<Partial<Quota>, ProviderError> {
+        let (name, sizes) = (machine.size.name(PROVIDER)?, sizes(&self.client).await?);
+        let has_gpus = sizes.iter().any(|droplet| droplet.slug == name && droplet.gpu_info.is_some());
+        let (resource, kind) = if has_gpus { ("droplet_gpu_count", "gpus") } else { ("droplet_count", "droplets") };
+        counted(self, resource, "droplets", &[("type", kind)], at).await.map(Partial::from)
     }
 
-    async fn quotas(&self, order: &Order<'_>, at: Timestamp) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError> {
-        let (account, limits, demands) = future::join3(self.account(), limits(&self.client), demands(&self.client, order)).await;
-        let (limits, demands) = (limits?, demands?);
-        let scope = QuotaScope { provider: PROVIDER, account: account?.ok_or_else(|| ProviderError::incomplete(PROVIDER, order))?, region: None };
-        let quota = |(resource, used, required): (&str, u64, u64)| {
-            let limit = limits.iter().find(|limit| limit.resource == resource).map(|limit| limit.allowed);
-            scope.quota(resource, Some(used), limit, Some(required), at)
-        };
-        Ok(demands.into_iter().map(quota).collect())
+    async fn quote<'order>(&'order self, order: &'order Order<'_>, at: Timestamp) -> Result<Quote<'order>, ProviderError> {
+        let (free, unlimited) = (ready(Price::free(order)), ready(None::<Quota>));
+        Ok(match order {
+            Order::Disk(disk) => Quote::new(priced(self, "volume-volumes", Quantity::capacity(disk.bytes), at), volume_limits(self, disk, at)),
+            Order::Snapshot => Quote::new(priced(self, "volume-volume-snapshots", Quantity::Metered, at), unlimited),
+            Order::Image => Quote::new(priced(self, "droplet-snapshots", Quantity::Metered, at), unlimited),
+            Order::PublicAddress => Quote::new(free, unlimited),
+            Order::Address(AddressFamily::Ipv4) => Quote::new(priced(self, "reserved-ips", Quantity::ONE, at), counted(self, "floating_ip_count", "reserved_ips", &[], at)),
+            Order::Address(AddressFamily::Ipv6(_)) => Quote::new(free, counted(self, "floating_ip_reserved_ipv6_count", "reserved_ipv6", &[], at)),
+        })
     }
 }
 
-async fn limits(client: &Client) -> Result<Arc<[Limit]>, ProviderError> { client.cache.get("limits", async || client.list::<Limit>(["account", "resource_limits"], []).await.map(Arc::from)).await }
+async fn priced(team: &Team, service: &str, quantity: Quantity, at: Timestamp) -> Result<Partial<Price>, ProviderError> {
+    Ok(Partial::of(service, team.products(Query { service, .. }, at).await?.iter(), quantity))
+}
 
-async fn demands(client: &Client, order: &Order<'_>) -> Result<Vec<(&'static str, u64, u64)>, ProviderError> {
-    let (resource, collection, kind) = match order {
-        Order::Server(machine) => {
-            let (name, sizes) = (machine.size.name(PROVIDER)?, sizes(client).await?);
-            let has_gpus = sizes.iter().any(|droplet| droplet.slug == name && droplet.gpu_info.is_some());
-            if has_gpus { ("droplet_gpu_count", "droplets", Some("gpus")) } else { ("droplet_count", "droplets", Some("droplets")) }
-        }
-        Order::Address(AddressFamily::Ipv4) => ("floating_ip_count", "reserved_ips", None),
-        Order::Address(AddressFamily::Ipv6(_)) => ("floating_ip_reserved_ipv6_count", "reserved_ipv6", None),
-        Order::Disk(disk) => {
-            let volumes = client.list::<Volume>(["volumes"], []).await?;
-            let gibibytes = volumes.iter().map(|volume| volume.size_gigabytes).sum::<u64>();
-            let count = disk.current.is_none().then_some(("volume_count", volumes.len() as u64, 1));
-            return Ok(count.into_iter().chain([("volume_global_capacity_bytes", gibibytes.saturating_mul(GIB), disk.added_gibibytes().saturating_mul(GIB))]).collect());
-        }
-        Order::Snapshot | Order::Image | Order::PublicAddress => return Ok(Vec::new()),
+// --- [LIMITS]
+
+async fn limits(team: &Team, observed: Timestamp) -> Result<ServiceLimits, ProviderError> {
+    let read = async || {
+        let limits = team.client.list::<Limit>(["account", "resource_limits"], []).await?;
+        Ok::<_, ProviderError>(Arc::new(limits.into_iter().map(|Limit { resource, allowed }| (resource, ServiceLimit { value: Some(allowed), .. })).collect::<BTreeMap<_, _>>()))
     };
-    let query = kind.map(|kind| ("type", kind)).into_iter().chain([("per_page", "1")]).collect::<Vec<_>>();
-    let total = client.send(client.request(Method::GET, [collection])?.query(&query)).await?.total;
-    total.map(|total| vec![(resource, total, 1)]).ok_or_else(|| ProviderError::incomplete(PROVIDER, collection))
+    let (account, limits) = join(team.account(), team.client.cache.get("limits", read)).await;
+    let account = account?.ok_or_else(|| ProviderError::incomplete(PROVIDER, "the account"))?;
+    Ok(ServiceLimits { scope: QuotaScope { provider: PROVIDER, account, region: None }, limits: limits?, observed })
+}
+
+async fn counted(team: &Team, resource: &str, collection: &str, kind: &[(&str, &str)], at: Timestamp) -> Result<Quota, ProviderError> {
+    let query = kind.iter().copied().chain([("per_page", "1")]).collect::<Vec<_>>();
+    let counting = async { team.client.send(team.client.request(Method::GET, [collection])?.query(&query)).await?.total.ok_or_else(|| ProviderError::incomplete(PROVIDER, collection)) };
+    let (limits, total) = join(limits(team, at), counting).await;
+    limits?.count(resource, None, Some(total?), Some(1))
+}
+
+async fn volume_limits(team: &Team, disk: &DiskOrder<'_>, at: Timestamp) -> Result<Partial<Quota>, ProviderError> {
+    let (limits, volumes) = join(limits(team, at), team.client.list::<Volume>(["volumes"], [])).await;
+    let (limits, volumes) = (limits?, volumes?);
+    let bytes = |gibibytes: u64| Some(gibibytes.saturating_mul(GIB));
+    let count = disk.current.is_none().then(|| limits.count("volume_count", None, Some(volumes.len() as u64), Some(1)));
+    let capacity = limits.count("volume_global_capacity_bytes", None, bytes(volumes.iter().map(|volume| volume.size_gigabytes).sum()), bytes(disk.added_gibibytes()));
+    Ok(count.into_iter().chain([capacity]).collect())
 }

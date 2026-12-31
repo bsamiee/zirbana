@@ -9,6 +9,7 @@ Cargo refuses crates that depend on each other, dev-dependencies aside. A crate 
 - Define a trait in the crate that owns the types of its methods, and implement it where the implementing type or a type argument is declared
 - Wrap a foreign type in one of ours to implement a foreign trait for it, and keep the wrapper beside the operation that needs it
 - Re-export a type of another crate where callers construct or match it, so that they need no dependency for it
+- Pass on and record a declared type as it is, except where the request of a library begins or a record counts fewer fields as a change
 
 [`Supplier<T>`](../../crates/cloud/accounts/supplier.rs) belongs to `zirbana-accounts`, as does the AWS account. [`Zone`](../../crates/networking/dns/zones.rs) belongs to `zirbana-dns`, so its Route 53 module can implement `Supplier<Zone>` for that account, and the account library knows nothing of DNS. [Coherence](https://doc.rust-lang.org/nightly/reference/items/implementations.html#trait-implementation-coherence)
 
@@ -28,7 +29,7 @@ Each target of a package is a crate of its own, with its own root and module tre
 
 Modules of one crate can import each other in both directions, and neither the compiler nor Clippy reports it. Each such pair can only be read, moved and changed together. Give the modules of a crate an order, and import from below alone. In the engine, `errors`, `host`, `definition` and `state` are at the bottom, `controller` and `requests` at the top.
 
-Inherent `impl` blocks can stand in any module of their type's crate, and read the fields that module can see. Declare a type as low as its lowest reader, and write each operation on it in the module of that operation, as the methods of `Docker` stand with images, containers and networks.
+Inherent `impl` blocks can stand in any module of their type's crate, and read the fields that module can see. Declare a type as low as its lowest reader, with the answers other modules ask of it. Write each operation on it in the module of that operation, as the methods of `Docker` stand with images, containers and networks, and the refusals of a definition in `rules/`.
 
 | [INDEX] | [LOWER_MODULE_IMPORTS]                         | [REBUILD]                                                                |
 | :-----: | :--------------------------------------------- | :----------------------------------------------------------------------- |
@@ -90,8 +91,10 @@ Build scripts and proc macros get their dependencies with features apart from th
 |  [02]   | Resources file of a Rust app               | Its definition, through [configuration][configuration] | `zirbana generate`     |
 |  [03]   | Commands, MCP tools and SDK operations     | `operations!` in each module of [`requests`][requests] | One `Visitor` each     |
 
-- Generate declarations for a macro (`record!`), and keep logic in the hand-written module that defines it
-- Keep `reading.rs` of `definition/resources` to `std` and stable Rust. Apps without the crate get its source, built by their own toolchain
+- Generate the functions a caller reads, each one call into the hand-written module with the logic. Keep macros to tables (`types!`)
+- Write Python and C# as `genco` tokens throughout, and TypeScript and Rust as text throughout
+- Keep `reading.rs` of `definition/resources` to `std` and stable Rust, as apps without the crate build its source themselves
+- Read `reading.rs` and `clients.rs` of that crate in `configuration` through links, so that each has one source
 - Keep `clients.rs` beside it, and the runtimes under `configuration/rust/`, to stable Rust and to the [dependencies of their client][clients]
 
 ## [08]-[SMELLS]

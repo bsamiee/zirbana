@@ -76,12 +76,9 @@ impl<Failure: fmt::Debug> fmt::Display for CallError<Failure> {
 impl<Failure: fmt::Debug> Error for CallError<Failure> {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Documented(..) | Self::Unexpected { source: None, .. } => None,
-            Self::Unexpected {
-                source: Some(source),
-                ..
-            }
-            | Self::Request(source) => Some(&**source),
+            Self::Documented(..) => None,
+            Self::Unexpected { source, .. } => Some(source.as_deref()?),
+            Self::Request(source) => Some(&**source),
             Self::Transport(source) => Some(source),
         }
     }

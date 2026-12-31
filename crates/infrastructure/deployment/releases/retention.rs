@@ -39,17 +39,14 @@ impl Fleet<'_> {
             let (claim, state) = (claimed.claim, claimed.state());
             let jobs = Box::pin(claimed.open_jobs(&state, claim.into())).await;
             let without = state.without_jobs(&jobs);
-            let settling = claim.update(|state| {
-                state.settle_jobs(&without, |app| claim.writes(app));
-                Ok::<_, DeploymentError>(())
-            });
-            let recorded = settling.await;
+            let settling = claim.update(|state| state.settle_jobs(&without, |app| claim.writes(app)));
+            let recorded = settling.await.map_err(DeploymentError::from);
             let discarding = self.engines().map(async |(machine, docker)| {
                 let docker = claim.fenced(docker.clone());
                 let discarded = state.discard_unused((machine.name(), &docker), &jobs, |app| settled.contains(app), convert::identity, iter::empty(), false).await;
                 discarded.map_err(|error| error.at(machine))
             });
-            DeploymentError::all(join_all(discarding).await.into_iter().chain([recorded]).filter_map(Result::err))
+            DeploymentError::collected(join_all(discarding).await.into_iter().chain([recorded]))
         });
         Box::pin(sweeping).await
     }

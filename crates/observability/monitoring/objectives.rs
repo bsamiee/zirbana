@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use itertools::Itertools;
 use jiff::Timestamp;
 use rust_decimal::Decimal;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::InvalidSetting;
 use crate::alerts::{Alert, AlertState, Coverage, Evaluation, Rule, format_duration, parse_duration};
@@ -79,7 +79,7 @@ pub struct BurnRateState {
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Availability {
     pub available: u64,
     pub failed: u64,

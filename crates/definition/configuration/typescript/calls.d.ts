@@ -8,9 +8,9 @@ export interface CallOptions {
 
 type Digit = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
 
-/** Every status of a class, such as 500 to 599 for `StatusCode<5>`. */
-export type StatusCode<Class extends 1 | 2 | 3 | 4 | 5 = 1 | 2 | 3 | 4 | 5> =
-    `${Class}${Digit}${Digit}` extends infer Text ? Text extends `${infer Status extends number}` ? Status : never : never;
+/** Every status of a class but the `Stated` ones, such as 500 to 599 for `StatusCode<5>`. */
+export type StatusCode<Class extends 1 | 2 | 3 | 4 | 5 = 1 | 2 | 3 | 4 | 5, Stated extends number = never> =
+    `${Class}${Digit}${Digit}` extends infer Text ? Text extends `${infer Status extends number}` ? Exclude<Status, Stated> : never : never;
 
 /** Answer to an operation whose description has more than one successful status. */
 export interface Answer<Status extends number = number, Body = unknown> {

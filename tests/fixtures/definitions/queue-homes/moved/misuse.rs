@@ -7,8 +7,8 @@ zirbana-declarations = { path = "../../../../../crates/definition/declarations" 
 ---
 
 use zirbana_declarations::{
-    Container, Extension, Node, Process, ResourceKind, Unnamed, app, aws, backend, base64, cache, container, daemon, disk, environment, grant, granted, instance, join, json, k3s, local_value, machine, node,
-    override_, postgres, queue, receive, route, secret, setting, ssh, tree,
+    Container, Extension, Node, Postgres, Process, ResourceKind, Unnamed, app, aws, backend, base64, cache, container, daemon, disk, environment, grant, granted, instance, join, json, k3s, local_value, machine,
+    node, override_, postgres, queue, receive, route, secret, setting, ssh, tree,
 };
 
 fn main() {
@@ -36,6 +36,7 @@ fn main() {
         crm.select("web").port().len(),
         crm.select(&crm),
         crm.settings("limit", 0.5),
+        json(tree!({ "db": &db })),
         container("search", "busybox:1.37.0").env("URL", &db),
         container("search", "busybox:1.37.0").replicas(2),
         container("search"),
@@ -56,6 +57,8 @@ fn main() {
         Process::new().command(["node"]),
     );
 }
+
+fn refused_change_of_a_granted_object() -> Postgres { granted::database("studio/production/app:books/database:db").queries("./queries") }
 
 fn refused_output() -> Node { node("site").env("URL", postgres().pool_url()) }
 

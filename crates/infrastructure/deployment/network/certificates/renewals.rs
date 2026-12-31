@@ -9,22 +9,21 @@ use jiff::{SignedDuration, Timestamp};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use zirbana::names::Hostname;
-use zirbana::reference::{Address, Id, Kind, Segment};
-use zirbana::route::Addressed;
+use zirbana::reference::{Address, Id, Kind};
 use zirbana_accounts::http;
 use zirbana_certificates::Certificate;
 use zirbana_certificates::acme::Account;
 use zirbana_provisioning::desired::ObservedState;
-use zirbana_provisioning::errors::{Pending, StepError};
+use zirbana_provisioning::errors::StepError;
 use zirbana_provisioning::graph::{Action, Change, Reason};
-use zirbana_provisioning::record::{Outcome, Waiting};
-use zirbana_state::{Scope, StateFailure};
+use zirbana_provisioning::record::Waiting;
+use zirbana_state::Scope;
 
 use super::EndEntity;
 use super::accounts::account_address;
 use crate::changes::execution::Executor;
 use crate::errors::refused;
-use crate::network::ingress::{Entrances, running_proxy};
+use crate::network::ingress::running_proxy;
 use crate::operator::Operator;
 use crate::state::Snapshot;
 use crate::state::work::certificates::{CertificateRequest, OrderProgress, RenewalSchedule};
@@ -78,40 +77,37 @@ impl Snapshot {
         if !self.permits(entity, now) || self.observe_certificate(address, entity, now) == ObservedState::Current {
             return None;
         }
-        let refused = latest.and_then(|request| match &request.outcome {
-            Some(Outcome { at, result: Err(reason) }) => Some((*at + pause, reason)),
-            Some(Outcome { result: Ok(_), .. }) | None => None,
-        });
+        let refused = latest.and_then(|request| Some((request.ended()? + pause, request.rejection()?)));
         Some(match refused.filter(|(until, _)| now < *until) {
-            Some((until, reason)) => Renewal::Refused { reason: reason.clone(), until },
+            Some((until, reason)) => Renewal::Refused { reason: reason.to_owned(), until },
             None => Renewal::Due { requires_action: false },
         })
     }
 
     fn has_issued_since(&self, since: Timestamp) -> bool {
         let mut issued = self.records.values().filter_map(|record| record.current.as_ref()).filter(|request| request.work_of::<CertificateRequest>().is_some());
-        issued.any(|request| request.outcome.as_ref().is_some_and(|outcome| since <= outcome.at))
+        issued.any(|request| request.ended().is_some_and(|ended| since <= ended))
     }
 }
 
 impl Operator<'_> {
-    fn ordered_certificates<'state>(&self, state: &'state Snapshot, routes: &[Addressed]) -> impl Iterator<Item = (Address, &'state Certificate)> + use<'state> {
-        let ordered = self.route_certificates(routes).into_iter().filter(|(_, entity)| entity.issuer.is_public());
+    fn ordered_certificates<'state>(&self, state: &'state Snapshot) -> impl Iterator<Item = (Address, &'state Certificate)> + use<'state> {
+        let ordered = self.route_certificates().into_iter().filter(|(_, entity)| entity.issuer.is_public());
         ordered.filter_map(|(address, _)| state.certificate(&address.parent()?).map(|certificate| (address, certificate)))
     }
 
-    pub(crate) fn renewal_windows(&self, state: &Snapshot, routes: &[Addressed]) -> BTreeMap<Hostname, RenewalWindow> {
-        let ordered = self.ordered_certificates(state, routes).filter_map(|(address, certificate)| {
+    pub(crate) fn renewal_windows(&self, state: &Snapshot) -> BTreeMap<Hostname, RenewalWindow> {
+        let ordered = self.ordered_certificates(state).filter_map(|(address, certificate)| {
             let Some(StepKind::Certificate(subject)) = StepKind::of(&address) else { return None };
             Some((subject.clone(), RenewalWindow { from: state.renews_at(&address, certificate), until: *certificate.validity.end() }))
         });
         ordered.collect()
     }
 
-    async fn schedule_renewals(&self, routes: &[Addressed]) -> Result<(), DeploymentError> {
+    async fn schedule_renewals(&self) -> Result<(), DeploymentError> {
         let (state, now) = (self.state().await?, Timestamp::now());
         let is_due = |(address, certificate): &(Address, &Certificate)| state.schedule(address, certificate).is_none_or(|schedule| schedule.ask_again <= now);
-        let unscheduled = self.ordered_certificates(&state, routes).filter(is_due).collect_vec();
+        let unscheduled = self.ordered_certificates(&state).filter(is_due).collect_vec();
         let Some((_, credentials)) = state.authority_account().filter(|_| !unscheduled.is_empty()) else { return Ok(()) };
         let asking = self.run.bounded(async || {
             let account = Account::open(http::client()?, credentials).await;
@@ -125,13 +121,7 @@ impl Operator<'_> {
         });
         let schedules = asking.await?;
         let scope = Scope::write(schedules.iter().map(|(address, _)| address.operation()));
-        let recording = self.claimed(scope, "record when certificates renew", async |claimed| {
-            let recording = claimed.claim.update(|state| {
-                state.renewals.extend(schedules);
-                Ok::<_, StateFailure>(())
-            });
-            Ok(recording.await?)
-        });
+        let recording = self.claimed(scope, "record when certificates renew", async |claimed| Ok(claimed.claim.update(|state| state.renewals.extend(schedules)).await?));
         recording.await
     }
 
@@ -142,23 +132,21 @@ impl Operator<'_> {
         if state.is_stopped() {
             return Ok(());
         }
-        let routes = self.addressed_routes().0.into_iter().map(|(_, routed)| routed).collect_vec();
-        let renewals = self.route_certificates(&routes).into_iter().filter_map(|(address, entity)| Some((state.renewal(&address, &entity, now)?, address, entity)));
+        let renewals = self.route_certificates().into_iter().filter_map(|(address, entity)| Some((state.renewal(&address, &entity, now)?, address, entity)));
         let renewing = stream::iter(renewals.collect_vec()).map(async |(renewal, address, entity)| match renewal {
             Renewal::Refused { reason, until } => Some(refused(&address, format!("could not be renewed, and is asked for again at {until}: {reason}"))),
-            Renewal::Due { requires_action } => match Box::pin(self.renew_certificate(&routes, &address, &entity)).await {
-                Err(error) if requires_action && matches!(error.pending(), Some(Pending::Awaiting(_))) =>
-                    Some(refused(&address, format!("cannot be renewed before somebody acts: {}", Report::new(error)))),
-                renewed => settled(renewed).map_err(|error| error.at(address)).err(),
+            Renewal::Due { requires_action } => match Box::pin(self.renew_certificate(&address, &entity)).await {
+                Err(error) if requires_action && error.awaited().is_some() => Some(refused(&address, format!("cannot be renewed before somebody acts: {error}"))),
+                renewed => renewed.map_err(|error| error.at(address)).err(),
             },
         });
         let failed = renewing.buffer_unordered(self.run.parallel.get()).collect::<Vec<_>>().await;
-        let installed = Box::pin(self.install_renewed(&routes)).await;
-        let scheduled = settled(Box::pin(self.schedule_renewals(&routes)).await);
-        DeploymentError::all(failed.into_iter().flatten().chain([installed.err(), scheduled.err()].into_iter().flatten()))
+        let installed = Box::pin(self.install_renewed()).await;
+        let scheduled = Box::pin(self.schedule_renewals()).await;
+        DeploymentError::all(failed.into_iter().chain([installed.err(), scheduled.err()]).flatten().filter(|error| !error.is_postponed()))
     }
 
-    async fn renew_certificate(&self, routes: &[Addressed], address: &Address, entity: &EndEntity) -> Result<(), DeploymentError> {
+    async fn renew_certificate(&self, address: &Address, entity: &EndEntity) -> Result<(), DeploymentError> {
         let scope = Scope::write([address]).reading([account_address()]);
         let ordering = self.claimed(scope, format!("renew {address}"), async |claimed| {
             let state = claimed.state();
@@ -167,7 +155,7 @@ impl Operator<'_> {
                 || Change { address: address.clone(), action: Action::Update, reason: Reason::Requested, work: CertificateRequest { issuer: entity.issuer.clone() }.into(), basis: record.basis(), .. },
                 |open| open.resumed(address.clone()),
             );
-            let enrollment = claimed.enrollment(routes);
+            let enrollment = claimed.enrollment();
             Executor { claimed: claimed.context(), patience: Some(Duration::ZERO), .. }.perform(change, async |step| enrollment.issue(Some(entity.clone()), step).await).await.map(drop)
         });
         ordering.await
@@ -175,46 +163,32 @@ impl Operator<'_> {
 
     // --- [INSTALLATION]
 
-    async fn install_renewed(&self, routes: &[Addressed]) -> Result<(), DeploymentError> {
+    async fn install_renewed(&self) -> Result<(), DeploymentError> {
         let state = self.state().await?;
         if !state.has_issued_since(Timestamp::now() - CATCHES_UP_WITHIN) {
             return Ok(());
         }
-        let installing = stream::iter(state.serving().map(|(machine, _)| machine).collect_vec()).map(async |machine| {
-            let installed = settled(Box::pin(self.install_renewed_at(&machine, routes, &state)).await);
-            (machine, installed)
-        });
+        let installing = stream::iter(state.serving_machines().collect_vec()).map(async |machine| Box::pin(self.install_renewed_at(&machine, &state)).await.map_err(|error| error.at(&machine)));
         let installed = installing.buffer_unordered(self.run.parallel.get()).collect::<Vec<_>>().await;
-        let is_served = installed.iter().any(|(_, installed)| installed.is_ok());
-        let failed = installed.into_iter().filter_map(|(machine, installed)| Some((machine, installed.err()?)));
-        let (absent, failed): (Vec<_>, Vec<_>) = failed.partition(|(_, error)| is_served && matches!(error.class(), FailureClass::Unavailable));
-        for (machine, error) in absent {
-            tracing::warn!(%machine, error = %Report::new(error), "its entrance gets the renewed certificates once it answers again");
+        let is_absent = |error: &DeploymentError| error.class() == FailureClass::Unavailable;
+        let is_served = installed.iter().any(|installed| !installed.as_ref().is_err_and(is_absent));
+        let (absent, failed): (Vec<_>, Vec<_>) = installed.into_iter().filter_map(Result::err).partition(|error| is_served && is_absent(error));
+        for error in absent {
+            tracing::warn!(%error, "an entrance gets the renewed certificates once it answers again");
         }
-        DeploymentError::all(failed.into_iter().map(|(machine, error)| error.at(&machine)))
+        DeploymentError::all(failed)
     }
 
-    async fn install_renewed_at(&self, machine: &Id<{ Kind::Machine }>, routes: &[Addressed], state: &Snapshot) -> Result<(), DeploymentError> {
+    async fn install_renewed_at(&self, machine: &Id<{ Kind::Machine }>, state: &Snapshot) -> Result<(), DeploymentError> {
         let asking = self.run.bounded(async || {
-            let declared = self.declared_machine(machine, state).ok_or_else(|| DeploymentError::Unplanned { name: machine.name().clone() })?;
+            let declared = self.declared_machine(machine, state).ok_or_else(|| DeploymentError::unplanned(machine.name()))?;
             let docker = self.docker(declared, state).await?;
-            let Some(proxy) = running_proxy(&docker).await? else { return Ok(true) };
-            Ok::<_, DeploymentError>(self.certificate_files(routes, Some(state)).is_installed(&proxy).await?)
+            let Some(proxy) = running_proxy(&docker, &self.entrance()).await? else { return Ok(true) };
+            Ok::<_, DeploymentError>(self.certificate_files(Some(state)).is_installed(&proxy).await?)
         });
         if asking.await? {
             return Ok(());
         }
-        let address = Address::from(machine).child(Segment::Ingress).operation();
-        let installing =
-            self.claimed(Scope::write([&address]), format!("renew the certificates at the entrance of {machine}"), async |claimed| Entrances::new(claimed).refresh_certificates(machine).await);
-        installing.await
-    }
-}
-
-fn settled(turn: Result<(), DeploymentError>) -> Result<(), DeploymentError> {
-    match turn {
-        Err(DeploymentError::Store(StateFailure::Held { .. })) => Ok(()),
-        Err(error) if matches!(error.pending(), Some(Pending::Awaiting(_) | Pending::Stopped)) => Ok(()),
-        turn => turn,
+        self.attended(machine, async |entrances| entrances.refresh_certificates(machine).await).await
     }
 }

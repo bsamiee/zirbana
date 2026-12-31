@@ -9,7 +9,7 @@ use itertools::{Either, Itertools};
 use secrecy::{ExposeSecret, SecretString};
 use zirbana::hosting::HostedService;
 use zirbana::names::VariableName;
-use zirbana::provider::{ProviderLocation, ProviderScope, Store, incus::Endpoint};
+use zirbana::provider::{ProviderAccount, ProviderScope, Store, incus::Endpoint};
 use zirbana::reference::{Id, Kind};
 use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_accounts::{Provider, ProviderError, aws, azure, cloudflare, digitalocean, github, google, hostinger, neon};
@@ -115,12 +115,12 @@ logins! {
     Backblaze for<'source> AccessKey<'source> {
         [id = "B2_APPLICATION_KEY_ID", secret = "B2_APPLICATION_KEY"] => Ok(AccessKey { id, secret, session_token: None });
     }
-    Cloudflare for<'source> cloudflare::Client {
-        [token = "CLOUDFLARE_API_TOKEN"] => cloudflare::Client::connect(token);
+    Cloudflare for<'source> cloudflare::Account {
+        [token = "CLOUDFLARE_API_TOKEN"] => cloudflare::Account::connect(token);
     }
-    Digitalocean for<'source> digitalocean::Client {
-        [token = "DIGITALOCEAN_TOKEN"] => digitalocean::Client::connect(token);
-        [token = "DIGITALOCEAN_ACCESS_TOKEN"] => digitalocean::Client::connect(token);
+    Digitalocean for<'source> digitalocean::Team {
+        [token = "DIGITALOCEAN_TOKEN"] => digitalocean::Team::connect(token, None);
+        [token = "DIGITALOCEAN_ACCESS_TOKEN"] => digitalocean::Team::connect(token, None);
     }
     Google for<'source> google::Client {
         [key = "GOOGLE_SERVICE_ACCOUNT_JSON"] => google::Client::connect(google::Credential::ServiceAccount(key));
@@ -133,8 +133,8 @@ logins! {
     Incus for<'source> (&'source str, Option<&'source str>) {
         [identity = "INCUS_CLIENT_IDENTITY"; authority = "INCUS_SERVER_CA"] => Ok((identity, authority));
     }
-    Neon for<'source> neon::Client {
-        [key = "NEON_API_KEY"] => neon::Client::connect(key);
+    Neon for<'source> neon::Account {
+        [key = "NEON_API_KEY"] => neon::Account::connect(key, None);
     }
     Netbird for<'source> &'source str {
         [token = "NETBIRD_TOKEN"] => Ok(token);
@@ -146,9 +146,9 @@ logins! {
         [id = "R2_ACCESS_KEY_ID", secret = "R2_SECRET_ACCESS_KEY", endpoint = "R2_ENDPOINT"; session_token = "R2_SESSION_TOKEN"] =>
             Ok((endpoint, AccessKey { id, secret, session_token }));
     }
-    R2Buckets for<'source> (cloudflare::Client, &'source str, AccessKey<'source>) {
+    R2Buckets for<'source> (cloudflare::Account, &'source str, AccessKey<'source>) {
         [token = "CLOUDFLARE_API_TOKEN", id = "R2_ACCESS_KEY_ID", secret = "R2_SECRET_ACCESS_KEY", endpoint = "R2_ENDPOINT"; session_token = "R2_SESSION_TOKEN"] =>
-            cloudflare::Client::connect(token).map(|client| (client, endpoint, AccessKey { id, secret, session_token }));
+            cloudflare::Account::connect(token).map(|account| (account, endpoint, AccessKey { id, secret, session_token }));
     }
     S3 for<'source> AccessKey<'source> {
         [id = "S3_ACCESS_KEY_ID", secret = "S3_SECRET_ACCESS_KEY"; session_token = "S3_SESSION_TOKEN"] => Ok(AccessKey { id, secret, session_token });
@@ -173,7 +173,7 @@ pub enum Secret {
 impl Secret {
     pub(super) fn credential(scope: Option<&VariableName>, sets: CredentialSets) -> Self { Self::Credential { scope: scope.cloned(), sets } }
 
-    pub(crate) fn of(scope: ProviderScope<'_>) -> Option<Self> { supplier(scope.location).1.map(|sets| Self::credential(scope.credential, sets)) }
+    pub(crate) fn of(scope: ProviderScope<'_>) -> Option<Self> { supplier(scope.account).1.map(|sets| Self::credential(scope.credential, sets)) }
 
     pub(crate) fn of_service(service: &HostedService) -> Option<Self> {
         let scope = service.provider_scope();
@@ -265,19 +265,19 @@ impl fmt::Display for Secret {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) const fn supplier(location: ProviderLocation<'_>) -> (Provider, Option<CredentialSets>) {
-    match location {
-        ProviderLocation::Aws { .. } => (Provider::Aws, Some(Aws::SETS)),
-        ProviderLocation::Azure { .. } => (Provider::Azure, Some(Azure::SETS)),
-        ProviderLocation::Cloudflare { .. } => (Provider::Cloudflare, Some(Cloudflare::SETS)),
-        ProviderLocation::Digitalocean { .. } => (Provider::Digitalocean, Some(Digitalocean::SETS)),
-        ProviderLocation::Google { .. } => (Provider::Google, Some(Google::SETS)),
-        ProviderLocation::Hostinger { .. } => (Provider::Hostinger, Some(Hostinger::SETS)),
-        ProviderLocation::Incus { endpoint: Endpoint::Unix(_), .. } => (Provider::Incus, None),
-        ProviderLocation::Incus { endpoint: Endpoint::Https(_), .. } => (Provider::Incus, Some(Incus::SETS)),
-        ProviderLocation::Neon { .. } => (Provider::Neon, Some(Neon::SETS)),
-        ProviderLocation::Netbird { .. } => (Provider::Netbird, Some(Netbird::SETS)),
-        ProviderLocation::Tailscale { .. } => (Provider::Tailscale, Some(Tailscale::SETS)),
+pub(crate) const fn supplier(account: ProviderAccount<'_>) -> (Provider, Option<CredentialSets>) {
+    match account {
+        ProviderAccount::Aws => (Provider::Aws, Some(Aws::SETS)),
+        ProviderAccount::Azure { .. } => (Provider::Azure, Some(Azure::SETS)),
+        ProviderAccount::Cloudflare { .. } => (Provider::Cloudflare, Some(Cloudflare::SETS)),
+        ProviderAccount::Digitalocean => (Provider::Digitalocean, Some(Digitalocean::SETS)),
+        ProviderAccount::Google { .. } => (Provider::Google, Some(Google::SETS)),
+        ProviderAccount::Hostinger { .. } => (Provider::Hostinger, Some(Hostinger::SETS)),
+        ProviderAccount::Incus { endpoint: Endpoint::Unix(_), .. } => (Provider::Incus, None),
+        ProviderAccount::Incus { endpoint: Endpoint::Https(_), .. } => (Provider::Incus, Some(Incus::SETS)),
+        ProviderAccount::Neon { .. } => (Provider::Neon, Some(Neon::SETS)),
+        ProviderAccount::Netbird { .. } => (Provider::Netbird, Some(Netbird::SETS)),
+        ProviderAccount::Tailscale { .. } => (Provider::Tailscale, Some(Tailscale::SETS)),
     }
 }
 

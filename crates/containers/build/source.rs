@@ -12,6 +12,7 @@ mod worktree;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::nonpoison::Mutex;
 
 use gix::object::tree::EntryKind;
 use gix::{ObjectId, Repository};
@@ -20,12 +21,11 @@ use rpds::RedBlackTreeMapSync;
 use tempfile::TempDir;
 use tokio::sync::OnceCell;
 
-use crate::ecosystems::{Ecosystem, Role, within};
-use crate::source::baseline::Captured;
+use crate::ecosystems::recipe::{Purpose, Recipe};
+use crate::ecosystems::{Application, Ecosystem, FileRole, within};
 use crate::source::ignore::Rules;
 use crate::source::refusals::refuse;
 use crate::source::snapshot::{Store, blocking, difference, populate};
-use crate::source::status::Status;
 use crate::source::worktree::Worktree;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -39,13 +39,15 @@ pub enum Edit {
 
 #[derive(Clone, derive_more::Debug)]
 pub struct WorkingTree {
-    source: Snapshot,
+    pub(crate) source: Snapshot,
     #[debug(skip)]
     files: RedBlackTreeMapSync<PathBuf, File>,
     refusals: Arc<BTreeMap<PathBuf, Refusal>>,
     #[debug(skip)]
     baseline: Arc<Baseline>,
     manifests: OnceCell<Arc<BTreeMap<String, Vec<u8>>>>,
+    #[debug(skip)]
+    pub(crate) readings: Arc<Mutex<Vec<Reading>>>,
 }
 
 impl WorkingTree {
@@ -55,13 +57,13 @@ impl WorkingTree {
         let reading = blocking(move || {
             let hash = worktree.as_ref().map_or_default(|worktree| worktree.index.object_hash());
             let earlier = earlier.as_ref().filter(|earlier| earlier.tree().kind() == hash);
-            let store = earlier.map_or_else(|| Store::create(hash), |earlier| Ok(earlier.source.store.clone()))?;
-            let status = Status::read(worktree.map_or_else(|| Worktree::plain(&store, folder), Ok)?)?;
-            let store = store.link(status.databases())?;
-            let Captured { tree, refusals, baseline } = status.capture(&store, earlier.map(|earlier| &*earlier.baseline))?;
-            let source = Snapshot { tree, store };
+            let mut store = earlier.map_or_else(|| Store::create(hash), |earlier| Ok(earlier.source.store.clone()))?;
+            let worktree = worktree.map_or_else(|| Worktree::plain(&store, folder), Ok)?;
+            let baseline = worktree.capture(&mut store, earlier.map(|earlier| &*earlier.baseline))?;
+            let source = Snapshot { tree: baseline.tree, store };
             let files = source.files(earlier)?;
-            Ok(Self { source, files, refusals: Arc::new(refusals), baseline: Arc::new(baseline), manifests: OnceCell::new() })
+            let readings = earlier.map_or_default(|earlier| Arc::clone(&earlier.readings));
+            Ok(Self { source, files, refusals: Arc::new(baseline.refusals.clone()), baseline: Arc::new(baseline), manifests: OnceCell::new(), readings })
         });
         reading.await
     }
@@ -91,7 +93,7 @@ impl WorkingTree {
             let (files, refusals) = (self.files.clone(), Arc::clone(&self.refusals));
             self.source.open(move |repository, _| {
                 let captured = files.iter().filter_map(|(path, file)| {
-                    let bytes = match (Role::of(path).is_some_and(Role::is_manifest), file.kind) {
+                    let bytes = match (FileRole::of(path).is_some_and(FileRole::is_manifest), file.kind) {
                         (true, EntryKind::Link) => return None,
                         (true, _) => repository.try_find_object(file.id).ok().flatten().map_or_default(|blob| blob.detach().data),
                         (false, _) => Vec::new(),
@@ -110,30 +112,18 @@ impl WorkingTree {
     // --- [VIEWS]
 
     pub async fn checkout(self, projects: Vec<Ecosystem>) -> Result<(Self, TempDir), SourceError> {
-        if projects.is_empty() {
-            return Ok((self, tempfile::tempdir()?));
-        }
         let folders = projects.iter().filter_map(|project| within(project.folder())).collect::<BTreeSet<_>>();
-        let is_input = move |path: &Path| folders.iter().any(|folder| path.starts_with(folder)) || projects.iter().any(|project| project.is_compiler_input(path));
+        let is_around = |folder: &PathBuf, path: &Path| path.starts_with(folder) || path.parent().is_some_and(|parent| folder.starts_with(parent));
+        let is_input = move |path: &Path| folders.iter().any(|folder| is_around(folder, path)) || projects.iter().any(|project| project.role(path).is_some());
         let writing = blocking(move || {
             let (view, repository) = (tempfile::tempdir()?, self.source.store.repository());
             let (_, unwritten) = populate(&repository, self.files.iter().filter(|(path, file)| file.kind == EntryKind::Link || is_input(path)), view.path())?;
-            let tree = edit_tree(&repository, self.source.tree, unwritten.keys().map(|path| (path, None)))?;
+            let source = self.source.at(edit_tree(&repository, self.source.tree, unwritten.keys().map(|path| (path, None)))?);
+            let files = source.files(Some(&self))?;
             let refusals = Arc::new(BTreeMap::clone(&self.refusals).into_iter().chain(unwritten).collect());
-            Ok((Self { refusals, ..self.at(tree)? }, view))
+            Ok((Self { source, files, refusals, manifests: OnceCell::new(), ..self }, view))
         });
         writing.await
-    }
-
-    pub(crate) async fn with_files(&self, files: BTreeMap<String, Vec<u8>>) -> Result<Self, SourceError> {
-        let (working, tree) = (self.clone(), self.source.with_files(files).await?.tree);
-        blocking(move || working.at(tree)).await
-    }
-
-    fn at(&self, tree: ObjectId) -> Result<Self, SourceError> {
-        let source = Snapshot { tree, store: self.source.store.clone() };
-        let files = source.files(Some(self))?;
-        Ok(Self { source, files, refusals: Arc::clone(&self.refusals), baseline: Arc::clone(&self.baseline), manifests: OnceCell::new() })
     }
 
     // --- [SELECTIONS]
@@ -150,14 +140,14 @@ impl WorkingTree {
         selecting.await
     }
 
-    pub(crate) async fn text(&self, path: PathBuf) -> Result<String, SourceError> {
+    pub(crate) async fn text(&self, source: &Snapshot, path: PathBuf) -> Result<String, SourceError> {
         let refusals = Arc::clone(&self.refusals);
-        self.source.open(move |repository, tree| text(&repository, tree, &refusals, &path)?.ok_or_else(|| SourceError::refused(path, Refusal::Absent))).await
+        source.open(move |repository, tree| text(&repository, tree, &refusals, &path)?.ok_or_else(|| SourceError::refused(path, Refusal::Absent))).await
     }
 
-    pub(crate) async fn context(&self, folder: PathBuf, ignore_files: Vec<PathBuf>) -> Result<Snapshot, SourceError> {
+    pub(crate) async fn context(&self, source: &Snapshot, folder: PathBuf, ignore_files: Vec<PathBuf>) -> Result<Snapshot, SourceError> {
         let refusals = Arc::clone(&self.refusals);
-        let selecting = self.source.derive(move |repository, tree| {
+        let selecting = source.derive(move |repository, tree| {
             let patterns = ignore_files.iter().find_map(|file| text(repository, tree, &refusals, file).map(|text| Some((file, text?))).transpose()).transpose()?;
             let rules = patterns.map_or_else(|| Ok(Rules::default()), |(file, text)| Rules::parse(file, &text))?;
             let is_kept = |path: &Path, refusal: Refusal| if refusal.is_folder() { rules.keeps_below(path) } else { rules.keeps(path) };
@@ -182,6 +172,13 @@ impl WorkingTree {
         });
         composing.await
     }
+}
+
+pub(crate) struct Reading {
+    pub(crate) application: Application,
+    pub(crate) purpose: Purpose,
+    pub(crate) manifests: Arc<BTreeMap<String, Vec<u8>>>,
+    pub(crate) recipe: Arc<Recipe>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

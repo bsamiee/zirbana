@@ -27,19 +27,18 @@ pub(crate) struct Moving {
 
 impl Moving {
     pub(crate) async fn between(source: Arc<InMemoryProvider>, destination: Arc<InMemoryProvider>) -> Result<Self, DnsError> {
-        let current = Move::new(&source.client().await?, &destination.client().await?)?;
         let providers = Copies { source, destination };
         let client = MoveClient::new(providers.clone().map(|provider| provider as Arc<dyn ZoneProvider>), None)?;
+        let [source, destination] = [&providers.source, &providers.destination].map(|provider| Some(provider.zone.identity.id.as_str()));
+        let current = client.begin(&providers.source.zone.observed.domain, Copies { source, destination }).await?;
         Ok(Self { providers, client, current })
     }
 
     async fn of(kind: Capabilities) -> Result<Self, DnsError> { Self::between(InMemoryProvider::new(kind), InMemoryProvider::new(kind)).await }
 
-    pub(crate) fn publisher(&self, held: impl IntoIterator<Item = RecordSet>) -> Result<Publisher, DnsError> {
-        Ok(Publisher::new(self.client.publisher(&self.current, &self.current.zones.source)?, held))
-    }
+    pub(crate) fn publisher(&self, held: impl IntoIterator<Item = RecordSet>) -> Publisher { Publisher::new(self.client.publisher(&self.current), held) }
 
-    async fn settle(&mut self) -> Result<Vec<DnsError>, DnsError> {
+    pub(crate) async fn settle(&mut self) -> Result<Vec<DnsError>, DnsError> {
         for _ in 0..LOOKS {
             let comparison = self.client.compare(&self.current).await?;
             let is_stored = comparison.record == self.current;
@@ -122,23 +121,20 @@ async fn a_copy_without_a_proxy_keeps_the_lifetime_of_a_record_and_refuses_a_pro
 // --- [PUBLICATIONS]
 
 #[rstest]
-#[case::rejected(Fault::Rejection, zirbana_dns::Stage::Unsent)]
-#[case::request_lost(Fault::LostRequest, zirbana_dns::Stage::Sent)]
-#[case::half_written(Fault::HalfWritten, zirbana_dns::Stage::Sent)]
 #[tokio::test]
-async fn each_copy_keeps_its_own_outcome_of_a_change(#[case] fault: Fault, #[case] left: zirbana_dns::Stage, #[values(SETS, OWNED_RECORDS)] kind: Capabilities) -> Outcome {
+async fn a_copy_keeps_its_change_when_the_other_one_fails(
+    #[values(Fault::Rejection, Fault::LostRequest, Fault::HalfWritten)] fault: Fault,
+    #[values(SETS, OWNED_RECORDS)] kind: Capabilities,
+) -> Outcome {
     let moving = Moving::of(kind).await?;
     let Copies { source, destination } = &moving.providers;
     let (former, desired) = (record(HOST, "A", 300, &["192.0.2.1"])?, [record(HOST, "A", 300, &["192.0.2.2"])?, record("api.example.com", "A", 300, &["192.0.2.2"])?]);
     source.put(Some(SHOP), &former)?;
     destination.put(None, &former)?;
-    let mut shop = moving.publisher([former])?;
+    let mut shop = moving.publisher([former]);
     source.fail(fault);
-    let outcome = shop.publish(desired.clone()).await;
-    let stages = shop.stored.copies().map(|copy| &copy.stage).collect::<Vec<_>>();
-    assert_eq!(stages, [&left, &zirbana_dns::Stage::Served], "a rejection alone says that nothing was written: {outcome:?}");
-    assert_eq!(destination.contents(), values(&desired), "a failure at one copy keeps no change from the other");
-    assert_eq!((outcome.is_err(), shop.zone.is_current(&shop.stored).await?), (true, false));
+    assert_matches!(shop.publish(desired.clone()).await, Err(DnsError::Partial { .. }), "one of the copies was written");
+    assert_eq!((destination.contents(), shop.zone.is_current(&shop.stored).await?), (values(&desired), false));
 
     destination.fail(Fault::Rejection);
     shop.publish(desired.clone()).await?;
@@ -147,40 +143,47 @@ async fn each_copy_keeps_its_own_outcome_of_a_change(#[case] fault: Fault, #[cas
     Ok(())
 }
 
-#[rstest]
 #[tokio::test]
-async fn a_copy_that_took_the_records_is_remembered_while_the_other_one_fails(#[values(SETS, OWNED_SETS, RECORDS, OWNED_RECORDS)] kind: Capabilities) -> Outcome {
-    let mut moving = Moving::of(kind).await?;
-    let (destination, desired) = (Arc::clone(&moving.providers.destination), record(HOST, "A", 300, &["192.0.2.1"])?);
-    let Publisher { zone, stored } = moving.publisher([])?;
-    let (sent, _) = zone.advance(stored.revised([desired.clone()])).await?;
-    destination.fail(Fault::LostRequest);
-    let (mut stored, _) = zone.advance(sent).await?;
+async fn an_automatic_lifetime_is_300_seconds_in_both_copies_and_refused_where_the_zone_stands_alone() -> Outcome {
+    let moving = Moving::of(SETS).await?;
+    let Copies { source, destination } = &moving.providers;
+    let [automatic, explicit] = [Ttl::Automatic, Ttl::Seconds(300)].try_map(|ttl| RecordSet::parse(HOST, "A", ttl, ["192.0.2.1"]))?;
+    let alone = Publisher::new(source.client().await?, []).publish([automatic.clone()]).await;
+    assert_matches!(alone, Err(DnsError::Unsupported { reason: Unsupported::AutomaticTtl, .. }));
+    moving.publisher([]).publish([automatic]).await?;
+    assert_eq!([source.contents(), destination.contents()], [values([&explicit]), values([&explicit])]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_name_with_an_automatic_lifetime_goes_on_in_another_copy_that_knows_such_lifetimes() -> Outcome {
+    let mut moving = Moving::of(Capabilities { ttl: TtlLimits { automatic: true, .. }, ..OWNED_RECORDS }).await?;
+    let Copies { source, destination } = moving.providers.clone();
+    let [former, desired] = ["192.0.2.1", "192.0.2.2"].try_map(|address| RecordSet::parse(HOST, "A", Ttl::Automatic, [address]))?;
+    let mut shop = Publisher::new(source.client().await?, []);
+    shop.publish([former]).await?;
     moving.settle().await?;
-    assert_eq!(destination.contents(), values([&desired]), "the move brings the record without the mark of its owner");
-    for _ in 0..LOOKS {
-        stored = zone.advance(restored(&stored)?).await?.0;
-    }
-    assert!(stored.copies().all(|copy| copy.stage == zirbana_dns::Stage::Served), "{stored:?}");
+    shop.zone = moving.client.publisher(&moving.current);
+    shop.publish([desired.clone()]).await?;
+    assert_eq!([source.contents(), destination.contents()], [values([&desired]), values([&desired])], "the copy that the move made for 300 seconds is ours");
     Ok(())
 }
 
 #[rstest]
 #[tokio::test]
-async fn a_publication_keeps_what_the_move_copied_before_it(#[values(SETS, OWNED_SETS, RECORDS, OWNED_RECORDS)] kind: Capabilities) -> Outcome {
+async fn a_record_that_was_sent_is_ours_where_the_move_brings_it(#[values(SETS, OWNED_SETS, RECORDS, OWNED_RECORDS)] kind: Capabilities) -> Outcome {
     let mut moving = Moving::of(kind).await?;
     let Copies { source, destination } = moving.providers.clone();
-    let mut shop = moving.publisher([])?;
+    let mut shop = moving.publisher([]);
     let [first, second] = ["192.0.2.1", "192.0.2.2"].try_map(|address| record(HOST, "A", 300, &[address]))?;
     destination.fail(Fault::LostRequest);
-    let outcome = shop.publish([first.clone()]).await;
-    assert_eq!((&shop.stored.stage, outcome.is_err()), (&zirbana_dns::Stage::Served, true));
+    assert_matches!(shop.publish([first.clone()]).await, Err(DnsError::Partial { .. }));
     moving.settle().await?;
-    shop.publish([first]).await?;
-    shop.publish([second.clone()]).await?;
-    assert_eq!([source.contents(), destination.contents()], [values([&second]), values([&second])]);
-    shop.publish([]).await?;
-    assert_eq!([source.contents(), destination.contents()], [const { BTreeSet::new() }; 2]);
+    assert_eq!(destination.contents(), values([&first]), "the move brings the record without the mark of its owner");
+    for desired in [vec![first], vec![second], Vec::new()] {
+        shop.publish(desired.clone()).await?;
+        assert_eq!([source.contents(), destination.contents()], [values(&desired), values(&desired)]);
+    }
     Ok(())
 }
 
@@ -193,7 +196,7 @@ async fn an_equal_record_neither_copy_wrote_stays_with_its_owner(#[values(SETS, 
     source.replace(&held)?;
     destination.replace(&held)?;
     let [former, _] = &held;
-    let mut shop = moving.publisher([former.clone()])?;
+    let mut shop = moving.publisher([former.clone()]);
     assert_matches!(shop.publish(held.clone()).await, Err(DnsError::Refused { .. }), "nobody sent it");
     shop.publish([former.clone()]).await?;
     assert_eq!([source.contents(), destination.contents()], [values(&held), values(&held)]);
@@ -204,7 +207,7 @@ async fn an_equal_record_neither_copy_wrote_stays_with_its_owner(#[values(SETS, 
 async fn proofs_stand_in_both_copies_for_the_longer_of_their_shortest_lifetimes() -> Outcome {
     let moving = Moving::between(InMemoryProvider::new(Capabilities { ttl: TtlLimits { minimum: 60, .. }, ..OWNED_RECORDS }), InMemoryProvider::new(SETS)).await?;
     let Copies { source, destination } = &moving.providers;
-    let (mut shop, proofs) = (moving.publisher([])?, record(PROOFS, "TXT", 60, &["apex", "wildcard"])?);
+    let (mut shop, proofs) = (moving.publisher([]), record(PROOFS, "TXT", 60, &["apex", "wildcard"])?);
     shop.prove().await?;
     assert_eq!([source.contents(), destination.contents()], [values([&proofs]), values([&proofs])]);
     shop.publish([]).await?;
@@ -222,7 +225,7 @@ async fn a_proof_from_before_the_move_is_taken_back_at_the_destination(#[values(
     moving.settle().await?;
     assert_eq!(destination.contents(), source.contents(), "the move brings the proofs");
     let zone = destination.client().await?;
-    let stored = zone.carried(shop.stored);
+    let stored = shop.stored.carried(zone.zone());
     Publisher { zone, stored }.publish([]).await?;
     assert_eq!(destination.contents(), BTreeSet::new());
     Ok(())
@@ -236,10 +239,10 @@ async fn a_publication_goes_on_at_the_destination_once_the_move_is_over(#[case] 
     let mut moving = Moving::of(SETS).await?;
     let Copies { source, destination } = moving.providers.clone();
     let [former, desired] = ["192.0.2.1", "192.0.2.2"].try_map(|address| record(HOST, "A", 300, &[address]))?;
-    let mut shop = if is_mirrored { moving.publisher([])? } else { Publisher::new(source.client().await?, []) };
+    let mut shop = if is_mirrored { moving.publisher([]) } else { Publisher::new(source.client().await?, []) };
     shop.publish([former]).await?;
     moving.settle().await?;
-    let mut arrived = Publisher { zone: destination.client().await?, stored: moving.client.arrived(&moving.current, &shop.stored)? };
+    let mut arrived = Publisher { zone: destination.client().await?, stored: shop.stored.carried(&moving.current.zones.destination) };
     arrived.publish([desired.clone()]).await?;
     assert_eq!(destination.contents(), values([&desired]), "the copied record counts as ours");
     Ok(())

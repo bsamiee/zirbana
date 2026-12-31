@@ -97,7 +97,7 @@ impl Store for Files {
         Ok(written.boxed())
     }
 
-    async fn time(&self, _trial: &Path) -> Result<Timestamp> { Ok(Timestamp::now()) }
+    async fn time(&self) -> Result<Option<Timestamp>> { Ok(Some(Timestamp::now())) }
 
     fn locks(&self) -> Option<&dyn Locks> { Some(self) }
 }

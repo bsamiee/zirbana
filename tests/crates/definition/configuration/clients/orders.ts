@@ -18,7 +18,7 @@ const collected = async <Item>(items: AsyncIterable<Item>, taken: Item[] = []): 
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-const leased = { host: 'localhost', url: env['SECURE_URL'] ?? '', authority: env['AUTHORITY'] ?? '', publicUrl: '' };
+const leased = { host: 'localhost', url: env['ORDERS_SECURE_URL'] ?? '', authority: env['AUTHORITY'] ?? '', publicUrl: '' };
 
 for (const orders of [ordersClient(), ordersClient(leased, { headers: { authorization: 'Bearer amber' } })]) {
     const signature = await orders.getOrder({ id: 7 });

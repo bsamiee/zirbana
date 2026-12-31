@@ -1,15 +1,15 @@
 import asyncio
 import os
 
-from app_resources.clients.orders import StockClient, StockClientSync
-from app_resources.clients.orders.stock.v1.item_pb import Item
+from app_resources.clients.stock import StockClient, StockClientSync
+from app_resources.clients.stock.stock.v1.item_pb import Item
 from connectrpc.code import Code
 from connectrpc.errors import ConnectError
 import pyqwest
 
 
 class Leased:
-    url = os.environ["SECURE_URL"]
+    url = os.environ["STOCK_SECURE_URL"]
     authority = os.environ["AUTHORITY"]
 
 

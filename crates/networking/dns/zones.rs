@@ -109,6 +109,11 @@ impl Zone {
         Self { domain: without_root(domain), provider, account: None, status: None, visibility: Some(Visibility::Public), name_servers }
     }
 
+    pub fn is_same(one: &Observation<Self>, other: &Observation<Self>) -> bool {
+        let accounts = one.observed.account.as_ref().zip(other.observed.account.as_ref());
+        one.identity == other.identity && one.observed.provider == other.observed.provider && accounts.is_none_or(|(own, other)| own == other)
+    }
+
     pub fn serves(&self, domain: &str) -> bool { PresentationFormat::ZONE.absolute(domain).is_ok_and(|name| self.apex().is_ok_and(|apex| apex == name)) }
 
     pub fn delegation(&self, ttl: Ttl) -> Result<RecordSet, DnsError> { RecordSet::new(self.apex()?, ttl, self.servers()?.into_iter().map(|server| RData::NS(NS(server)))) }
@@ -231,7 +236,7 @@ pub struct ZoneClient {
     pub(crate) provider: Option<Arc<dyn ZoneProvider>>,
     pub(crate) servers: Servers,
     pub(crate) resolver: TokioResolver,
-    pub(crate) mirror: Option<Box<Self>>,
+    pub(crate) beside: Option<Box<Self>>,
 }
 
 impl ZoneClient {
@@ -251,22 +256,19 @@ impl ZoneClient {
             Some(account) => Some(account.clone()),
             None => provider.account().await?,
         };
-        Ok(Self { zone: zone.map(|zone| Zone { account, ..zone }), provider: Some(provider), servers: Servers::Delegated, resolver: resolver()?, mirror: None })
+        Ok(Self { zone: zone.map(|zone| Zone { account, ..zone }), provider: Some(provider), servers: Servers::Delegated, resolver: resolver()?, beside: None })
     }
 
     pub async fn external(domain: &str, resolver: TokioResolver) -> Result<Self, DnsError> {
         let apex = PresentationFormat::ZONE.absolute(domain)?;
         let zone = Zone { visibility: None, ..Zone::new(&PresentationFormat::ZONE.name(&apex), None, lookup(&resolver, &apex).await?) };
         let id = zone.domain.clone();
-        Ok(Self { zone: Observation::new(id.clone(), id, None, Condition::Ready, zone), provider: None, servers: Servers::Delegated, resolver, mirror: None })
+        Ok(Self { zone: Observation::new(id.clone(), id, None, Condition::Ready, zone), provider: None, servers: Servers::Delegated, resolver, beside: None })
     }
 
     pub const fn zone(&self) -> &Observation<Zone> { &self.zone }
 
-    pub fn is(&self, zone: &Observation<Zone>) -> bool {
-        let (own, other) = (&self.zone.observed, &zone.observed);
-        self.zone.identity == zone.identity && own.provider == other.provider && own.account.as_ref().zip(other.account.as_ref()).is_none_or(|(own, other)| own == other)
-    }
+    pub fn is(&self, zone: &Observation<Zone>) -> bool { Zone::is_same(&self.zone, zone) }
 
     pub fn managed(&self) -> Result<&dyn ZoneProvider, DnsError> {
         self.provider.as_deref().ok_or_else(|| DnsError::refused(&self.zone.observed.domain, "its records are managed outside the selected providers"))
@@ -312,11 +314,7 @@ impl ZoneClient {
     // --- [RECORDS]
 
     pub async fn records(&self, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
-        let proxies = self.capabilities().proxies;
-        let shares_name = |key: &RecordKey, requested: &RecordKey| {
-            key.name == requested.name && (key == requested || [key.kind, requested.kind].contains(&RecordType::CNAME) || proxies && key.kind.is_ip_addr() && requested.kind.is_ip_addr())
-        };
-        let is_relevant = |row: &Observation<Record>| keys.is_none_or(|keys| keys.iter().any(|requested| shares_name(&row.observed.key, requested)));
+        let is_relevant = |row: &Observation<Record>| keys.is_none_or(|keys| keys.iter().any(|requested| requested.concerns(&row.observed.key)));
         match keys {
             Some(keys) if keys.is_empty() => Ok(Vec::new()),
             _ => Ok(self.managed()?.records(&self.zone, keys).await?.into_iter().filter(is_relevant).collect()),

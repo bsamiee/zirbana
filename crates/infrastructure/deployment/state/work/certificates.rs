@@ -39,10 +39,6 @@ pub struct IssuedCertificate {
     pub expires: Timestamp,
 }
 
-impl IssuedCertificate {
-    pub(crate) fn new(names: NEBTreeSet<SubjectName>, certificate: &Certificate) -> Self { Self { names, fingerprint: certificate.fingerprint(), expires: *certificate.validity.end() } }
-}
-
 #[stored]
 pub struct RenewalSchedule {
     pub fingerprint: String,
@@ -50,14 +46,10 @@ pub struct RenewalSchedule {
     pub ask_again: Timestamp,
 }
 
-#[stored]
+#[stored(strum::EnumTryAs)]
 pub enum KeyMaterial {
     Ordered(PrivateKey),
     Issued(Certificate),
-}
-
-impl KeyMaterial {
-    pub(crate) const fn certificate(&self) -> Option<&Certificate> { if let Self::Issued(certificate) = self { Some(certificate) } else { None } }
 }
 
 // --- [ACCOUNTS]
@@ -80,11 +72,6 @@ impl From<&Acme> for AuthorityAccount {
     fn from(Acme { email, authority, .. }: &Acme) -> Self {
         Self { directory: directory(authority.as_ref()), contact: email.clone(), external: authority.as_ref().and_then(|authority| authority.external_account.clone()) }
     }
-}
-
-#[stored]
-pub struct RegisteredAccount {
-    pub id: String,
 }
 
 // --- [ORDERS]
@@ -117,8 +104,8 @@ impl OrderProgress {
     }
 
     pub(crate) fn is_published(&self) -> bool {
-        let mut copies = self.proofs.iter().flat_map(|proof| proof.publication.copies());
-        copies.all(|copy| copy.stage == Stage::Served || self.outcome.is_some() && matches!(copy.stage, Stage::Accepted { .. }))
+        let mut stages = self.proofs.iter().map(|proof| &proof.publication.stage);
+        stages.all(|stage| *stage == Stage::Served || self.outcome.is_some() && matches!(stage, Stage::Accepted { .. }))
     }
 
     pub(super) fn stage(&self) -> &'static str {

@@ -1,23 +1,19 @@
 use core::{num::NonZero, time::Duration};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::error::Report;
 
 use async_trait::async_trait;
-use bollard::models::ExecConfig;
+use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, TryStreamExt, stream};
 use http::StatusCode;
-use jiff::Timestamp;
 use secrecy::SecretSlice;
 use tokio::time::timeout;
-use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::files::{FileOwner, FileUpdate, Upload};
 use zirbana_docker::containers::{self, temporary};
 use zirbana_docker::{DockerError, ProjectClient};
 use zirbana_service_manager::grpc_health;
 
-use super::certificates::require_provable;
-use super::startup::Startup;
-use super::{Certificate, CertificateName, Check, Endpoint, HealthRequest, Host, Protocol, Proxy, RouteError, SubjectName};
+use super::{Check, Endpoint, Failure, HealthRequest, Host, Protocol, Proxies, Proxy, RouteError};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -40,7 +36,7 @@ impl Container {
         Some(Endpoint::Name { host: format!("{short}.{network}"), port })
     }
 
-    async fn ask(&self, helper: &temporary::Container, HealthRequest { hostname, endpoint, protocol, probe }: &HealthRequest) -> Result<Result<StatusCode, String>, DockerError> {
+    async fn ask(helper: &temporary::Container, HealthRequest { hostname, endpoint, protocol, probe }: &HealthRequest) -> Result<Result<StatusCode, String>, DockerError> {
         const STARTS_WITHIN: Duration = Duration::from_secs(3);
         let within = probe.timeout.saturating_add(STARTS_WITHIN);
         let (host, port) = match endpoint {
@@ -56,18 +52,16 @@ impl Container {
                 };
                 let limits = [version.to_owned(), "--max-time".to_owned(), probe.timeout.as_secs_f64().to_string()];
                 let header = hostname.iter().flat_map(|hostname| ["--header".to_owned(), format!("Host: {hostname}")]);
-                let command = options.map(str::to_owned).into_iter().chain(limits).chain(header).chain([format!("http://{endpoint}{path}")]).collect();
-                Ok(Self::run(helper, command, within).await?.and_then(|status| StatusCode::from_bytes(&status).map_err(|error| error.to_string())))
+                let command = options.map(str::to_owned).into_iter().chain(limits).chain(header).chain([format!("http://{endpoint}{path}")]);
+                Ok(Self::run(helper, "curl", command, within).await?.and_then(|status| StatusCode::from_bytes(&status).map_err(|error| error.to_string())))
             }
             Check::Connection => {
                 let seconds = probe.timeout.as_millis().div_ceil(1_000).to_string();
-                let command = ["nc", "-z", "-w", &seconds, &host, &port].map(str::to_owned).into();
-                Ok(Self::run(helper, command, within).await?.map(|_| StatusCode::OK))
+                Ok(Self::run(helper, "nc", ["nc", "-z", "-w", &seconds, &host, &port], within).await?.map(|_| StatusCode::OK))
             }
             Check::Grpc { service } => {
-                let command = ["nc", &host, &port].map(str::to_owned);
-                let served = match (self.serves(helper, &command, "", within).await?, service) {
-                    (Ok(()), Some(service)) => self.serves(helper, &command, service, within).await?,
+                let served = match (Self::serves(helper, [&host, &port], "", within).await?, service) {
+                    (Ok(()), Some(service)) => Self::serves(helper, [&host, &port], service, within).await?,
                     (served, _) => served,
                 };
                 Ok(served.map(|()| StatusCode::OK))
@@ -75,22 +69,20 @@ impl Container {
         }
     }
 
-    async fn serves(&self, helper: &temporary::Container, command: &[String], service: &str, within: Duration) -> Result<Result<(), String>, DockerError> {
-        let dialed = self.docker.attach_exec(helper.id(), ExecConfig { attach_stdin: Some(true), cmd: Some(command.to_vec()), ..ExecConfig::default() }).await?;
-        let answer = timeout(within, grpc_health(dialed.into_stream(), Some(service))).await;
+    async fn serves(helper: &temporary::Container, [host, port]: [&str; 2], service: &str, within: Duration) -> Result<Result<(), String>, DockerError> {
+        let dialed = helper.commands().open(["nc", host, port]).await?;
+        let answer = timeout(within, grpc_health(dialed, Some(service))).await;
         Ok(answer.map_or_else(|_| Err(format!("its health service gave no answer within {within:?}")), |served| served.map_err(|error| Report::new(error).to_string())))
     }
 
-    async fn run(helper: &temporary::Container, command: Vec<String>, within: Duration) -> Result<Result<Vec<u8>, String>, DockerError> {
-        let program = command.first().cloned().unwrap_or_default();
-        let output = helper.run(command, Limits { within, .. }).await?;
-        Ok(output.success(program).map_err(|failure| failure.to_string()))
+    async fn run(helper: &temporary::Container, program: &str, words: impl IntoIterator<Item: AsRef<str>>, within: Duration) -> Result<Result<Vec<u8>, String>, DockerError> {
+        Ok(helper.commands().within(within).run(words).await?.success(program).map_err(|failure| failure.to_string()))
     }
 }
 
 #[async_trait]
 impl Host for Container {
-    async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, RouteError> { Ok(self.docker.read_file(&self.id, path, Limits { .. }).await?) }
+    async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, RouteError> { Ok(self.docker.read_file(&self.id, path).await?) }
 
     async fn write(&self, files: &BTreeMap<String, Option<SecretSlice<u8>>>) -> Result<(), RouteError> {
         let removed = files.iter().filter(|(_, contents)| contents.is_none()).map(|(path, _)| path.clone()).collect();
@@ -98,57 +90,55 @@ impl Host for Container {
         Ok(self.docker.update_files(&self.id, &FileUpdate { uploads, removed, .. }).await?)
     }
 
-    async fn get(&self, url: &str) -> Result<Vec<u8>, RouteError> {
-        let command = ["wget", "-qO", "-", url].map(str::to_owned).into();
-        Ok(self.docker.output(&self.id, ExecConfig { cmd: Some(command), ..ExecConfig::default() }).await?)
+    async fn restart_with(&self, files: &BTreeMap<String, SecretSlice<u8>>) -> Result<(), RouteError> {
+        let uploads = files.iter().map(|(path, bytes)| Upload { path: path.clone(), owner: ROOT, bytes: bytes.clone(), .. }).collect();
+        Ok(self.docker.restart_with(&self.id, uploads).await?)
     }
 
+    async fn get(&self, url: &str) -> Result<Vec<u8>, RouteError> { Ok(self.docker.commands(&self.id).exec(["wget", "-qO", "-", url]).await?) }
+
     async fn check(&self, requests: &[HealthRequest]) -> Result<Vec<Result<StatusCode, String>>, RouteError> {
-        let helper = temporary::Container::in_network(&self.docker, format!("container:{}", self.id)).await?;
-        let asking = requests.iter().map(|request| self.ask(&helper, request)).collect::<Vec<_>>();
+        let helper = temporary::Container::beside(&self.docker, &self.id).await?;
+        let asking = requests.iter().map(|request| Self::ask(&helper, request)).collect::<Vec<_>>();
         let answers = stream::iter(asking).buffered(self.docker.concurrency.get()).try_collect::<Vec<_>>().await;
         let closed = helper.close().await;
         Ok(answers.and_then(|answers| closed.map(|()| answers))?)
     }
 
-    async fn log(&self) -> Result<Vec<u8>, RouteError> {
-        let limits = Limits { within: Duration::from_mins(1), bytes: 1 << 20, .. };
-        Ok(self.docker.tail_logs(&self.id, 1_000, limits).await?.into_bytes())
-    }
+    async fn log(&self) -> Result<Vec<u8>, RouteError> { Ok(self.docker.tail_logs(&self.id, 1_000, Duration::from_mins(1)).await?.into_bytes()) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Proxy<Container> {
-    pub async fn import_account(&self, account: &SecretSlice<u8>) -> Result<(), RouteError> { self.restart_with([(self.account_path(), account.clone())]).await }
-
-    async fn restart_with(&self, files: impl IntoIterator<Item = (String, SecretSlice<u8>)>) -> Result<(), RouteError> {
-        let uploads = files.into_iter().map(|(path, bytes)| Upload { path, owner: ROOT, bytes, .. }).collect();
-        Ok(self.host.docker.restart_with(&self.host.id, uploads).await?)
+    pub async fn outage(&self, failure: &RouteError) -> Result<String, DockerError> {
+        let container = self.host.docker.container(&self.host.id).await?;
+        let is_running = container.is_some_and(|container| container.is_running());
+        Ok(if is_running { Report::new(failure).to_string() } else { "its container does not run".to_owned() })
     }
+}
 
-    pub async fn move_certificates(&self, to_files: &[(CertificateName<'_>, &Certificate)], to_resolver: &[(CertificateName<'_>, &Certificate)], within: Duration) -> Result<(), RouteError> {
-        let (current, now) = (self.certificates().await?, Timestamp::now());
-        let joining = to_resolver.iter().map(|(_, certificate)| *certificate).filter(|certificate| certificate.validity.contains(&now)).collect::<Vec<_>>();
-        let names = joining.iter().flat_map(|certificate| &certificate.names).collect::<BTreeSet<_>>();
-        let is_filed = |name: &SubjectName| to_files.iter().any(|(_, certificate)| certificate.answers_for(name));
-        let contested = names.iter().filter(|name| is_filed(name)).map(|name| (*name).clone()).collect::<BTreeSet<_>>();
-        contested.is_empty().ok_or(RouteError::Overlapping { names: contested })?;
-        names.iter().try_for_each(|name| require_provable(name))?;
-        (names.is_empty() || current.loaded.orders_certificates()).ok_or(RouteError::ResolverAbsent)?;
-
-        let files = Startup { directory: &self.directory, entry_points: &[], certificates: to_files, .. }.files();
-        self.reassign(&current.ordered().filter(is_filed).collect(), &joining, files, within).await?;
-        let (current, left) = (self.certificates().await?, to_resolver.iter().map(|(name, _)| *name).collect::<BTreeSet<_>>());
-        self.install_certificates(current.changes(to_files.iter().copied(), |name| left.contains(&name)), within).await
-    }
-
-    pub async fn forget_certificates(&self, names: &BTreeSet<SubjectName>, within: Duration) -> Result<(), RouteError> { self.reassign(names, &[], BTreeMap::new(), within).await }
-
-    async fn reassign(&self, leaving: &BTreeSet<SubjectName>, joining: &[&Certificate], files: BTreeMap<String, SecretSlice<u8>>, within: Duration) -> Result<(), RouteError> {
-        self.cancel_orders(leaving.iter().filter_map(|name| if let SubjectName::Dns(host) = name { Some(host) } else { None })).await?;
-        let Some(account) = self.reassigned(leaving, joining).await? else { return Ok(()) };
-        self.restart_with(files.into_iter().chain([(self.account_path(), account)])).await?;
-        self.answering(within).await.map(drop)
+impl<K: Clone + Ord> Proxies<'_, K, Container> {
+    pub async fn outages(&self, failure: &Failure<K>) -> BTreeMap<K, Result<String, DockerError>> {
+        let failures = if let Failure::Proxies(failures) = failure { Some(failures) } else { None };
+        let asking = failures.into_iter().flatten().map(async |(name, failure)| {
+            let proxy = self.members.get(name);
+            let is_back = async || OptionFuture::from(proxy.map(|proxy| proxy.answering(self.loads_within))).await.is_some_and(|answer| answer.is_ok());
+            match failure {
+                RouteError::Path { .. }
+                | RouteError::Duplicate { .. }
+                | RouteError::Revision { .. }
+                | RouteError::Unready(_)
+                | RouteError::Uncertified { .. }
+                | RouteError::Overlapping { .. }
+                | RouteError::ResolverAbsent => None,
+                RouteError::Host(_) | RouteError::Docker(_) if is_back().await => None,
+                RouteError::Decode(_) | RouteError::Unloaded { .. } | RouteError::Unanswered { .. } | RouteError::LeftOut | RouteError::Host(_) | RouteError::Docker(_) => {
+                    let outage = OptionFuture::from(proxy.map(|proxy| proxy.outage(failure))).await;
+                    Some((name.clone(), outage.unwrap_or_else(|| Ok(failure.to_string()))))
+                }
+            }
+        });
+        join_all(asking).await.into_iter().flatten().collect()
     }
 }

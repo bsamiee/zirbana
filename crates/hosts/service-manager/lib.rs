@@ -4,6 +4,7 @@
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+pub mod runs;
 pub mod supervision;
 
 cfg_select! {
@@ -37,9 +38,9 @@ cfg_select! {
         pub mod units;
 
         pub use errors::ServiceError;
-        pub use files::{FileChange, FileState};
+        pub use files::FileChange;
         pub use logs::{LogEntry, LogItem, LogQuery, LogSource, LogStart, Severity};
-        pub use manager::{Folders, ServiceManager};
+        pub use manager::{Folders, ServiceGroup, ServiceManager};
         pub use observation::{InstalledService, Observation};
         pub use schedule::{Schedule, Timing};
         pub use service::{Activation, File, FileKind, Readiness, Service, ServiceId, Trigger};

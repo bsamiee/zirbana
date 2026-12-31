@@ -1,5 +1,6 @@
-use core::{future::ready, net::Ipv4Addr, num::NonZero};
-use std::{collections::HashMap, error::Report, io};
+use core::{future::ready, net::Ipv4Addr, num::NonZero, slice};
+use std::io::{self, ErrorKind};
+use std::{collections::HashSet, error::Report};
 
 use backon::{ExponentialBuilder, Retryable};
 use bollard::models::{CreateImageInfo, ImageConfig, ImageInspect, ImageSummary};
@@ -13,11 +14,12 @@ use oci_spec::image::{Digest, Platform};
 use secrecy::ExposeSecret;
 use tokio::net::TcpListener;
 use tokio_util::io::StreamReader;
-use zirbana_registry::{AuthConfig, Client, Credential, Layout, PinnedImage, RegistryError, platforms};
+use zirbana_registry::{Credential, Layout, PinnedImage, platforms};
+use zirbana_terminal::console::OutputStream;
 
 use crate::client::Docker;
 use crate::errors::{DockerError, allow_missing};
-use crate::output::Stream;
+use crate::ownership::Resource;
 use crate::progress::{Event, Reporter, Step};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -32,11 +34,6 @@ pub struct Image {
 }
 
 impl Image {
-    fn listed(ImageSummary { id, repo_tags, repo_digests, labels, .. }: ImageSummary) -> Result<Self, DockerError> {
-        let id = id.parse::<Digest>().map_err(|source| DockerError::malformed(format!("digest of image {id}"), source))?;
-        Ok(Self { id, manifest: None, config: Some(ImageConfig { labels: Some(labels), ..ImageConfig::default() }), names: repo_tags, digests: repo_digests })
-    }
-
     fn read(name: &str, platform: Option<&Platform>, held: ImageInspect) -> Result<Self, DockerError> {
         let digest = |text: &str| text.parse::<Digest>().map_err(|source| DockerError::malformed(format!("digest of image {name}"), source));
         let digests = held.repo_digests.unwrap_or_default();
@@ -58,68 +55,64 @@ impl Image {
     pub fn portable(&self) -> String { self.digests.first().cloned().unwrap_or_else(|| self.id.to_string()) }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, strum::EnumString)]
-enum LayerStatus {
-    #[strum(serialize = "Pulling fs layer")]
-    Waiting,
-    Downloading,
-    #[strum(serialize = "Download complete")]
-    Downloaded,
-    #[strum(serialize = "Already exists")]
-    Existing,
-    Extracting,
-    #[strum(serialize = "Pull complete")]
-    Extracted,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RateLimit {
-    Wait,
-    Refuse,
-}
-
-impl RateLimit {
-    fn repeats(self, refusal: &Error) -> usize {
-        const CUT: &str = "connection reset by peer";
-        let (Error::DockerResponseServerError { message, .. } | Error::DockerStreamError { error: message }) = refusal else { return 0 };
-        let cause = message.rsplit(": ").next().unwrap_or(message);
-        match (cause.split(' ').next().and_then(|code| code.parse::<u16>().ok()), self) {
-            (Some(429), Self::Wait) => 6,
-            (Some(500 | 502..=504), _) => 3,
-            _ if cause == CUT => 3,
-            _ => 0,
-        }
-    }
-}
-
 struct Pull<'pull> {
-    image: &'pull Step,
-    reporter: &'pull Reporter,
-    layers: HashMap<String, LayerStatus>,
+    docker: &'pull Docker,
+    platform: Option<&'pull Platform>,
+    image: Step,
+    reporter: Reporter,
 }
 
-impl Pull<'_> {
-    fn record(&mut self, CreateImageInfo { id, status, progress_detail, .. }: CreateImageInfo) {
-        let Some(text) = status.filter(|text| !text.is_empty()) else { return };
-        let Some((id, status)) = id.zip(text.parse::<LayerStatus>().ok()) else {
-            return self.reporter.report(self.image, Event::Output { stream: Stream::Stdout, text });
+impl<'pull> Pull<'pull> {
+    fn new(docker: &'pull Docker, name: &str, platform: Option<&'pull Platform>) -> Self {
+        Self { docker, platform, image: Step::new(&format!("pulling {name}")), reporter: Reporter::new(docker.observer.clone()) }
+    }
+
+    async fn run<T, F: Future<Output = Result<T, DockerError>>>(&self, attempt: impl FnMut() -> F) -> Result<T, DockerError> {
+        self.reporter.report(&self.image, Event::Started);
+        let mut repeats = 0;
+        let repeated = attempt.retry(ExponentialBuilder::default().with_jitter().without_max_times()).when(|refusal| {
+            repeats += 1;
+            let allowed = match registry_status(refusal) {
+                Some(429) => 6,
+                Some(500 | 502..=504) => 3,
+                Some(_) | None => 0,
+            };
+            repeats <= allowed
+        });
+        let reported = repeated.notify(|refusal, pause| tracing::debug!(step = self.image.name, error = %Report::new(refusal), seconds = pause.as_secs_f64(), "pulling again after a pause"));
+        let outcome = reported.await;
+        self.reporter.report(&self.image, Event::from(&outcome));
+        outcome
+    }
+
+    async fn fetch(&self, reference: &str, login: Option<&Credential>) -> Result<(), DockerError> {
+        let platform = self.platform.map_or_default(|platform| platforms::display(platform).to_string());
+        let options = CreateImageOptions { from_image: Some(reference.to_owned()), platform, ..CreateImageOptions::default() };
+        let reports = self.docker.api().create_image(Some(options), None, login.map(credentials));
+        let recorded = reports.try_fold(HashSet::new(), |mut begun, report| {
+            self.record(&mut begun, report);
+            ready(Ok(begun))
+        });
+        recorded.await.map(drop).map_err(DockerError::operation("pull", reference))
+    }
+
+    fn record(&self, begun: &mut HashSet<String>, CreateImageInfo { id, status, progress_detail, .. }: CreateImageInfo) {
+        let (id, text) = (id.unwrap_or_default(), status.unwrap_or_default());
+        let (layer, extraction) = (|| self.image.part(&id, &id), || self.image.part(&format!("extracting {id}"), &format!("extracting {id}")));
+        let (step, event) = match (text.as_str(), progress_detail) {
+            ("", _) | ("Downloading", None) => return,
+            ("Pulling fs layer", _) => (layer(), Event::Started),
+            ("Downloading", Some(detail)) => (layer(), Event::advanced(detail.current.unwrap_or_default(), detail.total.unwrap_or_default())),
+            ("Download complete", _) => (layer(), Event::Completed { cached: false }),
+            ("Already exists", _) => (layer(), Event::Completed { cached: true }),
+            ("Extracting", _) => (extraction(), Event::Started),
+            ("Pull complete", _) => (extraction(), Event::Completed { cached: false }),
+            _ => return self.reporter.report(&self.image, Event::Output { stream: OutputStream::Stdout, text }),
         };
-        let earlier = self.layers.get(&id).copied();
-        if earlier > Some(status) {
-            return;
+        let is_repeated = matches!((&event, begun.insert(step.id.clone())), (Event::Started, false) | (Event::Completed { cached: false }, true));
+        if !is_repeated {
+            self.reporter.report(&step, event);
         }
-        let (layer, extraction) = (self.image.part(&id, &id), format!("extracting {id}"));
-        let extraction = self.image.part(&extraction, &extraction);
-        let progress = match status {
-            LayerStatus::Waiting => Some((layer, Event::Started)),
-            LayerStatus::Downloading => progress_detail.map(|detail| (layer, Event::advanced(detail.current.unwrap_or_default(), detail.total.unwrap_or_default()))),
-            LayerStatus::Downloaded => Some((layer, Event::Completed { cached: false })),
-            LayerStatus::Existing => Some((layer, Event::Completed { cached: true })),
-            LayerStatus::Extracting => Some((extraction, Event::Started)),
-            LayerStatus::Extracted => (earlier == Some(LayerStatus::Extracting)).then_some((extraction, Event::Completed { cached: false })),
-        };
-        progress.into_iter().for_each(|(step, event)| self.reporter.report(&step, event));
-        self.layers.insert(id, status);
     }
 }
 
@@ -150,93 +143,42 @@ impl Docker {
 // --- [REGISTRIES]
 
 impl Docker {
-    pub async fn resolve(&self, reference: &Reference, platform: &Platform, registry: &Client) -> Result<PinnedImage, DockerError> {
+    pub async fn resolve(&self, reference: &Reference, platform: &Platform) -> Result<PinnedImage, DockerError> {
         let inspecting = reference.digest().map(|digest| self.image(digest, Some(platform)));
         match OptionFuture::from(inspecting).await.transpose()?.flatten() {
-            Some(_) => Ok(reference.whole().parse()?),
-            None => Ok(registry.resolve(reference).await?.image),
+            Some(_) => Ok(PinnedImage::try_from(reference)?),
+            None => Ok(self.registry.resolve(reference).await?.image),
         }
     }
 
     pub async fn acquire(&self, image: &PinnedImage, platform: Option<&Platform>) -> Result<Image, DockerError> {
-        match self.published(image, platform).await {
-            Err(refused) => self.copied(image, platform).await.ok_or(refused),
-            held => held,
+        if let Some(held) = self.image(image.digest.as_ref(), platform).await? {
+            return Ok(held);
         }
-    }
-
-    async fn copied(&self, image: &PinnedImage, platform: Option<&Platform>) -> Option<Image> {
-        let copy = self.registry.as_ref()?.copy_of(image)?;
-        let copying = async {
-            let login = self.login(&copy).await?;
-            self.pull(&image.reference.whole(), &copy.reference.whole(), platform, login.as_ref(), RateLimit::Wait).await?;
-            self.image(image.digest.as_ref(), platform).await
-        };
-        copying.await.unwrap_or_else(|failure| {
-            tracing::debug!(image = %copy, error = %failure, "the copy of an image could not be pulled either");
-            None
-        })
-    }
-
-    async fn published(&self, image: &PinnedImage, platform: Option<&Platform>) -> Result<Image, DockerError> {
-        let observe = async || self.image(image.digest.as_ref(), platform).await;
-        match observe().await? {
-            Some(held) => Ok(held),
-            None => {
-                let (origin, login) = (&image.reference.whole(), self.login(image).await?);
-                let credential = login.as_ref();
-                match self.registry.as_ref().map_or_else(|| Client::new(AuthConfig::default()).mirror(image), |registry| registry.mirror(image)) {
-                    None => self.pull(origin, origin, platform, credential, RateLimit::Wait).await,
-                    Some(mirror) => match self.pull(origin, origin, platform, credential, RateLimit::Refuse).await {
-                        Err(refused) => {
-                            let copying = async {
-                                let login = self.login(&mirror).await?;
-                                self.pull(origin, &mirror.reference.whole(), platform, login.as_ref(), RateLimit::Wait).await
-                            };
-                            copying.await.map_err(|_| refused)
-                        }
-                        pulled => pulled,
-                    },
-                }?;
-                observe().await?.ok_or_else(|| DockerError::ImageChanged { image: origin.clone(), digest: image.digest.clone() })
-            }
-        }
-    }
-
-    async fn login(&self, image: &PinnedImage) -> Result<Option<Credential>, DockerError> {
-        let Some(registry) = &self.registry else { return Ok(None) };
-        match registry.login(image).await {
-            Err(failure @ (RegistryError::Credential(_) | RegistryError::Unauthorized { .. })) => Err(failure.into()),
-            Err(unread) => {
-                tracing::debug!(image = %image, error = %unread, "pulling without a login, as its registry did not answer here");
-                Ok(None)
-            }
-            Ok(login) => Ok(login),
-        }
-    }
-
-    async fn pull(&self, name: &str, reference: &str, platform: Option<&Platform>, credential: Option<&Credential>, rate_limit: RateLimit) -> Result<(), DockerError> {
-        let platform = platform.map_or_default(|platform| platforms::display(platform).to_string());
-        let options = CreateImageOptions { from_image: Some(reference.to_owned()), platform, ..CreateImageOptions::default() };
-        let (credential, reporter, image) = (credential.map(credentials), Reporter::new(self.observer.clone()), Step::new(&format!("pulling {name}")));
-        reporter.report(&image, Event::Started);
+        let pull = Pull::new(self, &image.reference.whole(), platform);
         let pulling = || {
-            let pull = Pull { image: &image, reporter: &reporter, layers: HashMap::new() };
-            let reports = self.api().create_image(Some(options.clone()), None, credential.clone());
-            reports.try_fold(pull, |mut pull, report| {
-                pull.record(report);
-                ready(Ok(pull))
+            self.registry.pull(image, refusal, async |place, login| {
+                pull.fetch(&place.reference.whole(), login.as_ref()).await?;
+                let pulled = self.image(image.digest.as_ref(), platform).await?;
+                pulled.ok_or_else(|| DockerError::InputChanged { resource: Resource::Image(place.reference.whole()) })
             })
         };
-        let mut repeats = 0;
-        let repeated = pulling.retry(ExponentialBuilder::default().with_jitter().without_max_times()).when(|refusal| {
-            repeats += 1;
-            repeats <= rate_limit.repeats(refusal)
-        });
-        let reported = repeated.notify(|refusal, pause| tracing::debug!(image = reference, error = %refusal, seconds = pause.as_secs_f64(), "pulling again after a pause"));
-        let pulled = reported.await.map(drop).map_err(DockerError::operation("pull", reference));
-        reporter.report(&image, Event::from(&pulled));
-        pulled
+        pull.run(pulling).await
+    }
+}
+
+fn registry_status(failure: &DockerError) -> Option<u16> {
+    const CUT: &str = "connection reset by peer";
+    let DockerError::Operation { source: Error::DockerResponseServerError { message, .. } | Error::DockerStreamError { error: message }, .. } = failure else { return None };
+    let cause = message.rsplit(": ").next().unwrap_or(message);
+    cause.split(' ').next().and_then(|code| code.parse().ok()).or_else(|| (cause == CUT).then_some(502))
+}
+
+fn refusal(failure: &DockerError) -> ErrorKind {
+    match registry_status(failure) {
+        Some(401 | 403) => ErrorKind::PermissionDenied,
+        Some(404) => ErrorKind::NotFound,
+        Some(_) | None => failure.kind(),
     }
 }
 
@@ -288,9 +230,10 @@ impl Docker {
         let forward = self.host().machine.current().await?.expose(listener.local_addr()?).await?;
         let served = format!("{}/{}@{}", forward.address, layout.digest().digest(), layout.digest());
         let name = layout.names().first().cloned().unwrap_or_else(|| layout.digest().to_string());
+        let pull = Pull::new(self, &name, Some(platform));
         tokio::select! {
             Err(stopped) = layout.serve(listener) => Err(stopped.into()),
-            pulled = self.pull(&name, &served, Some(platform), None, RateLimit::Refuse) => pulled.map(|()| served),
+            pulled = pull.run(|| pull.fetch(&served, None)) => pulled.map(|()| served),
         }
     }
 }
@@ -306,15 +249,14 @@ impl Docker {
 
     pub async fn remove_image(&self, name: &str) -> Result<(), DockerError> { allow_missing(self.api().remove_image(name, None::<RemoveImageOptions>, None).await).map(drop) }
 
-    pub async fn prune_images(&self, keep: impl Fn(&Image, &str) -> bool, bound: NonZero<usize>) -> Result<Vec<String>, DockerError> {
+    pub async fn prune_images(&self, keep: impl Fn(&ImageSummary, &str) -> bool, bound: NonZero<usize>) -> Result<Vec<String>, DockerError> {
         let listed = self.api().list_images(None::<ListImagesOptions>).await.map_err(DockerError::from)?;
-        let unneeded = listed.into_iter().map(|summary| {
-            let (is_used, image) = (summary.containers > 0, Image::listed(summary)?);
-            let names = if image.names.is_empty() { vec![image.id.to_string()] } else { image.names.clone() };
-            let (removed, kept) = names.into_iter().partition::<Vec<_>, _>(|name| !keep(&image, name));
-            Ok(if is_used && kept.is_empty() && removed.len() > 1 { Vec::new() } else { removed })
+        let unneeded = listed.into_iter().map(|image| {
+            let names = if image.repo_tags.is_empty() { slice::from_ref(&image.id) } else { image.repo_tags.as_slice() };
+            let (removed, kept) = names.iter().cloned().partition::<Vec<_>, _>(|name| !keep(&image, name));
+            if image.containers > 0 && kept.is_empty() && removed.len() > 1 { Vec::new() } else { removed }
         });
-        let unneeded = unneeded.collect::<Result<Vec<_>, DockerError>>()?;
+        let unneeded = unneeded.collect::<Vec<_>>();
         let removing = stream::iter(unneeded).map(async |names| {
             let gone = stream::iter(names).map(Ok).try_filter_map(async |name| match allow_missing(self.api().remove_image(&name, None::<RemoveImageOptions>, None).await) {
                 Err(used) if used.status() == Some(409) => Ok(None),

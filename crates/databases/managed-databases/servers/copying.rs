@@ -24,7 +24,6 @@ pub struct Copying {
     pub lifetime: Option<SignedDuration> = None,
     #[schemars(with = "Option<String>")]
     pub recoverable: Option<SignedDuration> = None,
-    pub nests: bool = true,
 }
 
 impl fmt::Display for Copying {

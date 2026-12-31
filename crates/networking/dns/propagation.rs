@@ -20,7 +20,7 @@ use crate::zones::{Visibility, ZoneClient};
 
 // --- [EXPECTATIONS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
 pub enum Expectation {
     #[display("published")]
     Published(RecordSet),
@@ -33,6 +33,13 @@ pub enum Expectation {
 }
 
 impl Expectation {
+    pub const fn records(&self) -> Option<&RecordSet> {
+        match self {
+            Self::Published(records) | Self::Included(records) | Self::Withdrawn(records) => Some(records),
+            Self::Absent(_) => None,
+        }
+    }
+
     pub const fn key(&self) -> &RecordKey {
         match self {
             Self::Published(records) | Self::Included(records) | Self::Withdrawn(records) => records.key(),
@@ -69,7 +76,7 @@ impl Propagation {
         let Self { expected, answers: Answers(answers) } = self;
         let unserved = (answers.is_empty() && !expected.is_withdrawal()).then(|| "no name server is named for the zone".to_owned());
         let objections = answers.iter().flat_map(|(server, answers)| match answers {
-            Err(reason) => vec![format!("the address of {server} is unknown ({reason})")],
+            Err(reason) => vec![reason.clone()],
             Ok(answers) if answers.is_empty() => vec![format!("{server} has no address")],
             Ok(answers) => {
                 let is_heard = |answer: &Answer| !matches!(answer, Answer::Silent(_));
@@ -86,10 +93,7 @@ impl fmt::Display for Propagation {
     fn fmt(&self, line: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { expected, .. } = self;
         write!(line, "{}", expected.key())?;
-        match expected {
-            Expectation::Absent(_) => (),
-            Expectation::Published(records) | Expectation::Included(records) | Expectation::Withdrawn(records) => write!(line, " {records}")?,
-        }
+        expected.records().iter().try_for_each(|records| write!(line, " {records}"))?;
         match self.objections().as_slice() {
             [] => write!(line, " is {expected}"),
             reasons => write!(line, " is not {expected} yet: {}", reasons.iter().format("; ")),
@@ -121,6 +125,10 @@ impl ZoneClient {
         Ok(expected.into_iter().enumerate().map(|(position, expected)| Propagation { expected, answers: servers.answers(|ip| answers.get(ip)?.get(position).cloned()) }).collect())
     }
 
+    pub(crate) async fn unproven(&self, expected: Vec<Expectation>) -> Result<Vec<Propagation>, DnsError> {
+        Ok(self.propagation(expected).await?.into_iter().filter(|proof| !proof.is_proven()).collect())
+    }
+
     pub async fn private_resolution(&self, server: SocketAddr, records: &RecordSet) -> Result<Answer, DnsError> {
         let (zone, key) = (&self.zone.observed, records.key());
         zone.check_record_name(key)?;
@@ -141,30 +149,27 @@ impl ZoneClient {
     }
 
     async fn answer(&self, ip: IpAddr, apex: &Name, expected: &Expectation) -> Answer {
-        let records = match expected {
-            Expectation::Absent(key) => return Answer::ask(&self.resolver, ip, apex, &key.name, key.kind).await,
-            Expectation::Published(records) | Expectation::Included(records) | Expectation::Withdrawn(records) => records,
-        };
-        let name = &records.key().name;
-        let answer = self.answer_for_name(ip, apex, name, records).await;
+        let name = &expected.key().name;
+        let answer = self.answer_for_name(ip, apex, name, expected).await;
         let closest = if name.is_wildcard() { name.base_name() } else { name.clone() };
-        let is_doubtful = matches!((expected, &answer), (Expectation::Withdrawn(_), Answer::Served { .. } | Answer::Flattened { .. })) && !expected.holds(&answer) && closest != *apex;
+        let is_doubtful = expected.is_withdrawal() && matches!(answer, Answer::Served { .. } | Answer::Flattened { .. }) && !expected.holds(&answer) && closest != *apex;
         let unused = format!("{:x}", RandomState::new().hash_one(name));
         match closest.base_name().prepend_label(unused.as_str()) {
-            Ok(beside) if is_doubtful && self.answer_for_name(ip, apex, &beside, records).await == answer => Answer::Absent(Absence::Wildcard),
-            _ => answer,
+            Ok(beside) if is_doubtful && self.answer_for_name(ip, apex, &beside, expected).await == answer => Answer::Absent(Absence::Wildcard),
+            Ok(_) | Err(_) => answer,
         }
     }
 
-    async fn answer_for_name(&self, ip: IpAddr, apex: &Name, name: &Name, records: &RecordSet) -> Answer {
-        let kind = records.key().kind;
-        let is_flattened = !records.is_proxied() && kind == RecordType::CNAME && self.capabilities().flattens_cnames;
-        let is_replaced = records.is_proxied() || is_flattened;
+    async fn answer_for_name(&self, ip: IpAddr, apex: &Name, name: &Name, expected: &Expectation) -> Answer {
+        let (kind, records) = (expected.key().kind, expected.records());
+        let is_proxied = records.is_some_and(RecordSet::is_proxied);
+        let is_flattened = records.is_some() && !is_proxied && kind == RecordType::CNAME && self.capabilities().flattens_cnames;
+        let is_replaced = is_proxied || is_flattened;
         let answer = match Answer::ask(&self.resolver, ip, apex, name, if is_replaced { RecordType::A } else { kind }).await {
             Answer::Absent(_) if is_replaced => Answer::ask(&self.resolver, ip, apex, name, RecordType::AAAA).await,
             answer => answer,
         };
-        match (answer, records.values().first()) {
+        match (answer, records.and_then(|records| records.values().first())) {
             (Answer::Served { values, .. }, Some(RData::CNAME(CNAME(target)))) if is_flattened && values.iter().all(|value| value.ip_addr().is_some()) => {
                 let addresses = addresses(&self.resolver, target).await;
                 addresses.map_or_else(|reason| Answer::Unusable(format!("an address, and those of its target {target} are unknown ({reason})")), |target| Answer::Flattened { values, target })

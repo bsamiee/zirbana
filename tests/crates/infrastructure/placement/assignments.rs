@@ -18,9 +18,9 @@ use zirbana::names::Name;
 use zirbana::quantities::{Cpus, Size};
 use zirbana::reference::{Address, ComputeTarget, Id, Kind, Segment};
 use zirbana::{literal, machine::MachineReference};
-use zirbana_costs::rates::Rate;
+use zirbana_costs::rates::Cost;
 use zirbana_declarations::digitalocean::droplet;
-use zirbana_declarations::{Backend, MachineConnection, Process, ProcessRun, RouteTarget, Run};
+use zirbana_declarations::{Backend, ContainerRun, MachineConnection, Process, ProcessRun, RouteTarget};
 use zirbana_declarations::{app, cloudflare, container, entrance, environment, ingress, machine, node, place, route};
 use zirbana_placement::candidates::Assignment;
 use zirbana_placement::catalog::ServiceEngine;
@@ -28,7 +28,7 @@ use zirbana_placement::inventory::{Availability, FailureDomain, Limits, Resource
 use zirbana_placement::placement::Placement;
 use zirbana_placement::scheduling::{Goal, Passed, SearchLimits};
 use zirbana_placement::selection::Change;
-use zirbana_placement::{PlacementConflict, PlanError};
+use zirbana_placement::{PlacementConflict, PlanError, UnsuitableReason};
 use zirbana_placement_tests::{backends, scheduled};
 
 use crate::{Failure, Fleet, copies, hourly, on, production, program, refusals, server, studio, web};
@@ -154,7 +154,7 @@ impl Packing {
         let kept = placed.iter().filter_map(|(app, on)| Some(staying(on, self.programs.get(app)?))).sum();
         let used = self.programs.iter().filter(|(app, _)| !placed.contains_key(*app)).flat_map(|(_, program)| program.running.machines()).collect::<BTreeSet<_>>();
         let opened = placed.values().flat_map(Assignment::machines).filter(|machine| !used.contains(machine)).collect::<BTreeSet<_>>();
-        (Reverse(leaving), [apart, spread, kept], Reverse(opened.into_iter().filter_map(|machine| Some(limits(machine)?.cost?.hourly())).sum()))
+        (Reverse(leaving), [apart, spread, kept], Reverse(opened.into_iter().filter_map(|machine| Some(limits(machine)?.cost?.hourly)).sum()))
     }
 }
 
@@ -261,8 +261,11 @@ fn admission_names_each_machine_that_no_longer_holds_its_copies(#[strategy = dra
     let Ok(placement) = packing.fleet()?.changed(packing.change()) else { return Ok(()) };
     let placed = packing.placed(Ok(placement.clone()))?;
     let later = Packing { machines: packing.machines.into_keys().zip(later).collect(), ..packing };
-    let conflicts = later.fleet()?.admission(&placement)?;
+    let fleet = later.fleet()?;
+    let conflicts = fleet.admission(&placement);
     let named = conflicts.iter().filter_map(PlacementConflict::machine).collect::<BTreeSet<_>>();
+    let refused = fleet.environment.machines.iter().map(|machine| &machine.id).filter(|machine| placement.admit(Some(machine), &fleet.evidence).result.is_err());
+    prop_assert_eq!(&named, &refused.map(Id::name).collect::<BTreeSet<_>>(), "machines admitted one after the other");
     prop_assert_eq!(named, later.machines.keys().filter(|machine| !later.holds(machine, &placed)).collect::<BTreeSet<_>>(), "machines that hold {:?}", placed);
 }
 
@@ -278,7 +281,7 @@ fn a_second_deployment_moves_nothing_and_leaves_each_server_its_memory(#[strateg
             ..limits.clone()
         };
     });
-    let reserved = |placement: &Placement| placement.allocations().map(|held| ((held.workload.clone(), held.machine.clone()), (held.copies, held.compute.memory))).collect::<BTreeMap<_, _>>();
+    let reserved = |placement: &Placement| placement.allocations.iter().map(|held| ((held.workload.clone(), held.machine.clone()), (held.copies, held.compute.memory))).collect::<BTreeMap<_, _>>();
     let first = fleet.placed()?;
     prop_assert_eq!(&first.refused, &BTreeMap::new());
     prop_assert_eq!(reserved(&fleet.deployed(&first).placed()?), reserved(&first));
@@ -315,14 +318,14 @@ fn a_repair_moves_no_copy_from_a_machine_that_does_not_answer() -> Result<(), Fa
 #[case::in_no_other_site(
     |fleet: Fleet| fleet.with("web", |limits| limits.failure_domain = Some(site("graz"))), |passed: &Passed| *passed == Passed::Fewer { goal: Goal::Domains, held: 2, kept: 1 }
 )]
-#[case::dearer(|fleet: Fleet| fleet.with("box", |limits| limits.cost = hourly(3, "EUR")), |passed: &Passed| matches!(passed, Passed::Costs(more) if more.hourly() == Decimal::TWO))]
+#[case::dearer(|fleet: Fleet| fleet.with("box", |limits| limits.cost = hourly(3, "EUR")), |passed: &Passed| matches!(passed, Passed::Costs(more) if more.hourly == Decimal::TWO))]
 #[case::dearer_also_while_a_machine_in_use_has_no_price(
     |fleet: Fleet| fleet.with("box", |limits| limits.cost = hourly(3, "EUR")).with("far", |limits| limits.cost = None).running(web("blog"), on(&[("far", 1)])),
-    |passed: &Passed| matches!(passed, Passed::Costs(more) if more.hourly() == Decimal::TWO)
+    |passed: &Passed| matches!(passed, Passed::Costs(more) if more.hourly == Decimal::TWO)
 )]
-#[case::without_a_known_price(|fleet: Fleet| fleet.with("box", |limits| limits.cost = None), |passed: &Passed| matches!(passed, Passed::Incomparable { rate: None, .. }))]
+#[case::without_a_known_price(|fleet: Fleet| fleet.with("box", |limits| limits.cost = None), |passed: &Passed| matches!(passed, Passed::Incomparable { cost: None, .. }))]
 #[case::priced_in_another_currency(
-    |fleet: Fleet| fleet.with("box", |limits| limits.cost = hourly(0, "USD")), |passed: &Passed| matches!(passed, Passed::Incomparable { rate: Some(_), .. })
+    |fleet: Fleet| fleet.with("box", |limits| limits.cost = hourly(0, "USD")), |passed: &Passed| matches!(passed, Passed::Incomparable { cost: Some(_), .. })
 )]
 #[case::as_good(|fleet: Fleet| fleet, |passed: &Passed| *passed == Passed::Equal)]
 fn a_machine_is_passed_over(#[case] observed: fn(Fleet) -> Fleet, #[case] is_told: fn(&Passed) -> bool) -> Result<(), Failure> {
@@ -335,12 +338,24 @@ fn a_machine_is_passed_over(#[case] observed: fn(Fleet) -> Fleet, #[case] is_tol
     Ok(())
 }
 
+#[test]
+fn a_lost_machine_is_passed_over_as_it_is_unavailable_though_a_copy_ran_there() -> Result<(), Failure> {
+    let desk = program("desk", Process::new());
+    let fleet = Fleet::new(&studio(production(["box", "web", "yard"]).place(place(&desk).replicas(zirbana_declarations::Replicas::each()))).apps(desk))?;
+    let fleet = fleet.with("web", |limits| limits.availability = Availability::Lost).running(web("desk"), on(&[("box", 1), ("web", 1)]));
+    let placement = fleet.placed()?;
+    let passed = placement.choices.values().flat_map(|choice| choice.passed.values()).collect_vec();
+    let unavailable = PlacementConflict::Unsuitable { workload: web("desk"), machine: literal!(Name, "web"), reason: UnsuitableReason::Unavailable };
+    assert_eq!((copies(&placement, "desk"), passed), (on(&[("box", 1), ("yard", 1)]), vec![&Passed::Refused(unavailable)]));
+    Ok(())
+}
+
 #[rstest]
 #[case::that_nobody_knows(None)]
 #[case::in_another_currency(hourly(9, "USD"))]
-fn prices_decide_nothing_beside_one(#[case] other: Option<Rate>) -> Result<(), Failure> {
+fn prices_decide_nothing_beside_one(#[case] other: Option<Cost>) -> Result<(), Failure> {
     let fleet = Fleet::new(&studio(production(["box", "web"])).apps(program("shop", Process::new())))?;
-    let chosen = |[here, there]: [Option<Rate>; 2]| {
+    let chosen = |[here, there]: [Option<Cost>; 2]| {
         let priced = fleet.clone().with("box", |limits| limits.cost = here).with("web", |limits| limits.cost = there);
         Ok::<_, Failure>(copies(&priced.placed()?, "shop"))
     };
@@ -373,7 +388,7 @@ fn admission_counts_the_present_state_of(#[case] before: &[(&str, usize, u64)], 
             Ok::<_, Failure>(fleet.running(workload.clone(), on(&[("web", copies)])).limited(workload, "web", limit))
         })
     };
-    let conflicts = observing(now)?.admission(&observing(before)?.applied("app:shop".parse()?)?)?;
+    let conflicts = observing(now)?.admission(&observing(before)?.applied("app:shop".parse()?)?);
     let short = conflicts.iter().map(|conflict| if let PlacementConflict::Capacity { resource: Resource::Memory, held, .. } = conflict { held.clone() } else { BTreeMap::new() });
     let held = held.map(|(workload, mebibytes)| Ok::<_, Failure>(BTreeMap::from([(workload.parse::<Address>()?, mebibytes << 20)]))).transpose()?;
     assert_eq!(short.collect_vec(), Vec::from_iter(held), "{conflicts:?}");
@@ -382,13 +397,13 @@ fn admission_counts_the_present_state_of(#[case] before: &[(&str, usize, u64)], 
 
 #[rstest]
 #[case::an_app("app:export/process:web", studio(production(["web"])).apps(program("export", Process::new().run(ProcessRun::manual()).memory("1GiB"))))]
-#[case::a_container("container:batch", studio(production(["web"]).containers(container("batch", "busybox:1.37.0").run(Run::Manual).memory("1GiB"))))]
+#[case::a_container("container:batch", studio(production(["web"]).containers(container("batch", "busybox:1.37.0").run(ContainerRun::Manual).memory("1GiB"))))]
 fn only_the_first_run_of_a_task_takes_the_room_that_its_registration_holds(#[case] task: Address, #[case] declared: Backend) -> Result<(), Failure> {
     let fleet = Fleet::new(&declared)?.each(|limits| limits.memory_bytes = Some(1 << 30));
     let placement = fleet.clone().running(task.clone(), on(&[("web", 1)])).placed()?;
     let twice = fleet.running(task, on(&[("web", 2)]));
     let is_short = |conflicts: Vec<PlacementConflict>| conflicts.iter().any(|conflict| matches!(conflict, PlacementConflict::Capacity { resource: Resource::Memory, .. }));
-    assert_eq!([twice.admission(&placement)?, refusals(twice.placed())?].map(is_short), [true, true]);
+    assert_eq!([twice.admission(&placement), refusals(twice.placed())?].map(is_short), [true, true]);
     Ok(())
 }
 
@@ -398,7 +413,7 @@ fn each_machine_reserves_the_limit_of_its_own_copy_or_the_declared_one_where_tha
     let fleet = Fleet::new(&studio(production(["box", "web"]).place(place(&shop).replicas(zirbana_declarations::Replicas::each()))).apps(shop))?;
     let fleet = fleet.running(web("shop"), on(&[("box", 1), ("web", 1)])).limited(web("shop"), "box", 2_048).limited(web("shop"), "web", 512);
     let placement = fleet.with("web", |limits| limits.memory_bytes = Some(1 << 30)).placed()?;
-    let reserved = placement.allocations().map(|held| (held.machine.name().to_string(), held.compute.memory.map(|Size(bytes)| bytes.get() >> 20)));
+    let reserved = placement.allocations.iter().map(|held| (held.machine.name().to_string(), held.compute.memory.map(|Size(bytes)| bytes.get() >> 20)));
     assert_eq!(reserved.collect_vec(), [("box".to_owned(), Some(2_048)), ("web".to_owned(), Some(1_024))]);
     Ok(())
 }

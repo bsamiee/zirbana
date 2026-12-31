@@ -4,10 +4,8 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
-use serde_json::Deserializer;
 
 use super::{Archive, BaseBackup, Interval, Segment};
-use crate::errors::PostgresError;
 use crate::replication::{Lsn, Position};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -101,30 +99,6 @@ impl Recovery {
     pub fn restore_options(&self, excluded: &[u32]) -> Vec<String> {
         let own = [format!("--set={}", self.backup.label), "--type=default".to_owned(), format!("--target-timeline={}", self.timeline), "--delta".to_owned()];
         own.into_iter().chain(excluded.iter().map(|database| format!("--db-exclude={database}"))).collect()
-    }
-
-    pub fn databases_beside(&self, description: &[u8], database: Option<&str>) -> Result<Vec<u32>, PostgresError> {
-        #[derive(Deserialize)]
-        struct Described {
-            backup: [Contents; 1],
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "kebab-case")]
-        struct Contents {
-            database_ref: Vec<Named>,
-            tablespace: Option<Vec<Named>>,
-        }
-        #[derive(Deserialize)]
-        struct Named {
-            name: String,
-            oid: u32,
-        }
-        const FIRST_USER_OID: u32 = 16384;
-        let [Described { backup: [Contents { database_ref, tablespace }] }] = PostgresError::decode("pgbackrest info", Deserializer::from_slice(description))?;
-        let elsewhere = tablespace.into_iter().flatten().map(|tablespace| format!("holds tablespace `{}`, whose folder the running server uses", tablespace.name));
-        PostgresError::unless(format_args!("base backup {}", self.backup.label), elsewhere)?;
-        let others = database_ref.into_iter().filter(|other| other.oid >= FIRST_USER_OID && database.is_some_and(|database| database != other.name));
-        Ok(others.map(|other| other.oid).collect())
     }
 }
 

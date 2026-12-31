@@ -3,7 +3,6 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use futures::TryStreamExt;
-use futures::future::{OptionFuture, join_all};
 use google_cloud_compute_v1::model::{
     self, AccessConfig, AttachedDisk, AttachedDiskInitializeParams, InstancesSetMachineTypeRequest, MachineType, Metadata, Scheduling, access_config, attached_disk, instances, metadata,
 };
@@ -13,35 +12,35 @@ use google_cloud_oslogin_v1::client::OsLoginService;
 use itertools::Itertools;
 use jiff::Timestamp;
 use uuid::Uuid;
-use zirbana_accounts::google::compute_engine::{self, NAME_PREFIX, Native, Path, last, marks, resource_path, zone_of};
-use zirbana_accounts::google::{Mutation, Project, items, located, optional};
-use zirbana_accounts::{Guarantees, Idempotency, Kind, Location, Mutations, Natives, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Scope, Submission};
+use zirbana_accounts::google::compute_engine::{self, Native, Path, last, marks, resource_path};
+use zirbana_accounts::google::{Mutation, PROVIDER, Project, located, optional};
+use zirbana_accounts::{Kind, Location, Natives, Observation, Operation, Owner, ProviderError, Refusal, Scope, Submission};
 
 use super::{AddressScope, Change, DiskRetention, Lifecycle, LocalStorage, Machine, MachineDisk, NetworkInterface, Power, PowerState, Recovery, Request, addresses};
-use crate::accounts::{Compute, KeyAuthority, KeyChange, LoginKey, Suppliers};
+use crate::accounts::{Compute, Suppliers};
 use crate::attachments::Attachment;
 use crate::disks;
 use crate::hardware::{self, DiskKind, Hardware};
 use crate::health::{Event, EventKind, Health, Report};
+use crate::logins::{KeyAuthority, KeyChange, LoginKey, ssh_port_script};
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-pub(crate) const PROVIDER: Provider = Provider::Google;
 
 pub(crate) const EXTERNAL_IPV6: &str = "External IPv6";
 
 const OS_LOGIN: &str = "enable-oslogin";
 const SSH_KEYS: &str = "ssh-keys";
-const BLOCK_PROJECT_KEYS: &str = "block-project-ssh-keys";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
     pub image: String,
-    pub network: Option<String>,
-    pub subnetwork: Option<String>,
-    pub external_ip: bool,
+    pub network: Option<String> = None,
+    pub subnetwork: Option<String> = None,
+    pub external_ip: bool = false,
+    pub ipv6: Option<AddressScope> = None,
+    pub ip_forwarding: bool = false,
 }
 
 #[derive(Debug, Default)]
@@ -49,25 +48,19 @@ pub struct Instances(BTreeMap<[String; 2], model::Instance>);
 
 impl Instances {
     pub(crate) async fn read(project: &Project, users: Vec<String>) -> Result<Self, ProviderError> {
-        let zones = users.iter().filter_map(|user| instance(project, user)).unique().into_group_map();
-        let reads = zones.into_iter().map(async |(zone, names)| {
-            let instances = match names.as_slice() {
-                [only] => Vec::from_iter(model::Instance::read(project, Path { place: compute_engine::Location::Zone(zone), name: only }).await?),
-                _ => {
-                    let listed = project.client.open(client::Instances::builder()).await?.list().set_project(&project.id).set_zone(zone);
-                    items(listed.by_item()).try_collect().await?
-                }
-            };
-            Ok::<_, ProviderError>(instances.into_iter().filter_map(|instance| Some(([zone.to_owned(), instance.name.clone()?], instance))).collect::<Vec<_>>())
-        });
-        join_all(reads).await.into_iter().flatten_ok().collect::<Result<_, _>>().map(Self)
+        let instances = match *users.iter().filter_map(|user| instance(project, user)).unique().collect::<Vec<_>>() {
+            [] => Vec::new(),
+            [(zone, name)] => Vec::from_iter(model::Instance::read(project, Path { place: compute_engine::Location::Zone(zone), name }).await?),
+            [_, _, ..] => model::Instance::list(project, None).try_collect().await?,
+        };
+        Ok(Self(instances.into_iter().filter_map(|instance| Some(([last(instance.zone.as_deref())?, instance.name.clone()?], instance))).collect()))
     }
 
     pub(crate) fn attachments<'read>(&'read self, project: &'read Project, users: &'read [String]) -> impl Iterator<Item = (Attachment, Option<&'read model::Instance>)> {
         users.iter().map(move |user| match instance(project, user) {
             Some((zone, name)) => {
-                let location = located(Location { region: None, zone: Some(zone.to_owned()) });
-                (Attachment { machine: name.to_owned(), location: Some(location), .. }, self.0.get(&[zone, name].map(str::to_owned)))
+                let (location, found) = (located(Location { region: None, zone: Some(zone.to_owned()) }), self.0.get(&[zone, name].map(str::to_owned)));
+                (Attachment { machine: name.to_owned(), immutable: found.and_then(|instance| instance.id).map(|id| id.to_string()), location, .. }, found)
             }
             None => (Attachment { machine: resource_path(user).to_owned(), .. }, None),
         })
@@ -81,17 +74,13 @@ fn instance<'user>(project: &'user Project, user: &'user str) -> Option<(&'user 
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait]
 impl Kind<Project> for Machine {
     type Native = model::Instance;
     type Related = BTreeMap<[String; 2], Result<MachineType, ProviderError>>;
 
-    const ENDPOINT: &'static str = "vm";
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
-
     async fn related(project: &Project, instances: &[model::Instance]) -> Result<Self::Related, ProviderError> {
         let listed = async |[zone, name]: [String; 2]| hardware::google::machine_type(project, &zone, &name).await;
-        Ok(hardware::machine_types(PROVIDER, instances.iter().filter_map(machine_type), listed).await)
+        Ok(hardware::machine_types(instances.iter().filter_map(machine_type), listed).await)
     }
 
     fn observe(_: &Project, native: model::Instance, listed: &Self::Related) -> Result<Observation<Self>, ProviderError> {
@@ -144,32 +133,34 @@ impl Kind<Project> for Machine {
         Ok(Observation { name: native.description.filter(|text| !text.is_empty()).or(observation.name), ..observation })
     }
 
+    fn id(_: &Project, _: &Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(Owner::name("vm", owner))) }
+
     fn check(project: &Project, request: &Request<'_>) -> Result<(), ProviderError> {
         interface(request)?;
-        request.size.name(PROVIDER).and(zone_of(project, &project.location)).map(drop)
+        request.order.size.name(PROVIDER).and(project.zone()).map(drop)
     }
 
-    async fn create(project: &Project, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(project: &Project, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let (launch, interface) = (request.launch::<Launch>(PROVIDER)?, interface(&request)?);
-        let (zone, size) = (zone_of(project, &project.location)?, request.size.name(PROVIDER)?);
-        let (kind, iops, throughput) = performance(zone, request.boot.kind);
+        let (zone, size) = (project.zone()?, request.order.size.name(PROVIDER)?);
+        let (kind, iops, throughput) = performance(zone, request.order.boot.kind.as_ref());
         let image = if launch.image.contains('/') { launch.image.clone() } else { format!("global/images/{}", launch.image) };
         let boot = AttachedDiskInitializeParams::new()
             .set_source_image(image)
             .set_labels(marks(owner))
-            .set_or_clear_disk_size_gb(request.boot.bytes.map(|bytes| PROVIDER.gibibytes::<i64>(bytes)).transpose()?)
+            .set_or_clear_disk_size_gb(request.order.boot.bytes.map(|bytes| PROVIDER.gibibytes::<i64>(bytes)).transpose()?)
             .set_or_clear_disk_type(kind)
             .set_or_clear_provisioned_iops(iops)
             .set_or_clear_provisioned_throughput(throughput);
         let done = format!("/var/lib/{}", Owner::name("ssh-port", owner));
-        let once = request.ssh_port_script().map(|script| ("startup-script", format!("test -e {done} || {{\n{script}\ntouch {done}\n}}")));
-        let is_pinned = hardware::google::machine_type(project, zone, size).await?.is_some_and(|listed| stops_for_maintenance(&listed));
-        let login = admit(project, LoginKey { user: request.user, public: request.public_key }).await?;
+        let once = request.port.map(|port| ("startup-script", format!("test -e {done} || {{\n{}\ntouch {done}\n}}", ssh_port_script(port))));
+        let is_pinned = stops_for_maintenance(&hardware::google::machine_type(project, zone, size).await?);
+        let login = admit(project, request.login).await?;
         let instance = model::Instance::new()
             .set_description(request.name)
             .set_machine_type(format!("zones/{zone}/machineTypes/{size}"))
             .set_or_clear_scheduling(is_pinned.then(|| Scheduling::new().set_on_host_maintenance(OnHostMaintenance::Terminate)))
-            .set_can_ip_forward(request.network.is_some_and(|network| network.ip_forwarding))
+            .set_can_ip_forward(launch.ip_forwarding)
             .set_labels(marks(owner))
             .set_metadata(Metadata::new().set_items(login.into_iter().chain(once).map(|(key, value)| metadata::Items::new().set_key(key).set_value(value))))
             .set_disks([AttachedDisk::new().set_boot(true).set_auto_delete(false).set_initialize_params(boot)])
@@ -178,15 +169,10 @@ impl Kind<Project> for Machine {
     }
 
     async fn mark(project: &Project, machine: &Observation<Self>, owner: Uuid) -> Result<Operation, ProviderError> {
-        let disks = disks::owned(project, machine).await?;
-        let marking = disks.iter().map(async |disk| {
-            let sent = Natives::<model::Disk>::tag(project, NAME_PREFIX, disk, owner).await?;
-            project.finish(&sent, "mark the disk of the instance", project.limits().step).await
-        });
-        Mutations::new().then_each(marking).then([Natives::<model::Instance>::tag(project, <Self as Kind<Project>>::ENDPOINT, machine, owner)]).await
+        disks::mark(project, machine, owner).await?.then([Natives::<model::Instance>::tag(project, (), machine, owner)]).await
     }
 
-    async fn apply(project: &Project, machine: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
+    async fn apply(project: &Project, machine: &Observation<Self>, change: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
         let path = model::Instance::at(project, machine)?;
         let (zone, name) = (path.place.name(), path.name);
         match (change, machine.observed.power) {
@@ -202,10 +188,10 @@ impl Kind<Project> for Machine {
             }
             (Change::Retain(disposition), _) => {
                 disks::check_exclusive(project, machine, Some(*disposition)).await?;
-                let Some(disk) = machine.observed.disks.iter().find(|disk| disk.retention != disposition.for_disk(disk)) else { return Ok(Operation::default()) };
+                let Some((disk, retention)) = disposition.changes(&machine.observed).next() else { return Ok(Operation::default()) };
                 let device = disk.interface.as_deref().ok_or_else(|| ProviderError::incomplete(PROVIDER, name))?;
                 let call = instances::SetDiskAutoDeleteRequest::new().set_zone(zone).set_instance(name).set_device_name(device);
-                call.set_auto_delete(disposition.for_disk(disk) == DiskRetention::Delete).submit(project).await
+                call.set_auto_delete(retention == DiskRetention::Delete).submit(project).await
             }
         }
     }
@@ -216,16 +202,14 @@ impl Kind<Project> for Machine {
 fn machine_type(instance: &model::Instance) -> Option<[String; 2]> { Some([last(instance.zone.as_deref()).unwrap_or_default(), last(instance.machine_type.as_deref())?]) }
 
 fn interface(request: &Request<'_>) -> Result<model::NetworkInterface, ProviderError> {
-    let launch = request.launch::<Launch>(PROVIDER)?;
-    let (network, subnetwork) = request.networks(PROVIDER, launch.network.as_deref(), launch.subnetwork.as_deref())?;
-    (network.is_some() || subnetwork.is_some()).ok_or_else(|| PROVIDER.refuse(request.name, "an instance needs a network, a subnetwork or a prepared network"))?;
-    let ipv6 = request.network.and_then(|network| network.ipv6);
+    let Launch { network, subnetwork, external_ip, ipv6, .. } = request.launch::<Launch>(PROVIDER)?;
+    (network.is_some() || subnetwork.is_some()).ok_or_else(|| PROVIDER.refuse(request.name, "an instance needs a network or a subnetwork"))?;
     let interface = model::NetworkInterface::new()
-        .set_or_clear_network(network)
-        .set_or_clear_subnetwork(subnetwork)
-        .set_access_configs(launch.external_ip.then(|| AccessConfig::new().set_type(access_config::Type::OneToOneNat)))
+        .set_or_clear_network(network.as_deref())
+        .set_or_clear_subnetwork(subnetwork.as_deref())
+        .set_access_configs(external_ip.then(|| AccessConfig::new().set_type(access_config::Type::OneToOneNat)))
         .set_or_clear_stack_type(ipv6.map(|_| StackType::Ipv4Ipv6));
-    let external = (ipv6 == Some(AddressScope::Public)).then(|| AccessConfig::new().set_type(access_config::Type::DirectIpv6).set_name(EXTERNAL_IPV6));
+    let external = (*ipv6 == Some(AddressScope::Public)).then(|| AccessConfig::new().set_type(access_config::Type::DirectIpv6).set_name(EXTERNAL_IPV6));
     Ok(interface.set_ipv_6_access_configs(external))
 }
 
@@ -255,31 +239,19 @@ impl Compute for Project {
         })
     }
 
-    async fn user(&self, machine: &Observation<Machine>, public_key: &str) -> Result<Option<String>, ProviderError> {
-        let is_governed = uses_os_login(self, Machine::current(self, machine).await?.metadata.as_ref()).await?;
-        let Some(account) = OptionFuture::from(is_governed.then(|| self.client.account())).await.transpose()?.flatten() else { return Ok(None) };
-        let answer = self.client.open(OsLoginService::builder()).await?.get_login_profile().set_name(format!("users/{account}")).set_project_id(&self.id).send().await;
-        let is_this = |key: &SshPublicKey| key.key.split_whitespace().take(2).eq(public_key.split_whitespace().take(2));
-        let profile = optional(answer, "read the OS Login profile")?.filter(|profile| profile.ssh_public_keys.values().any(is_this));
-        let logins = profile.into_iter().flat_map(|profile| profile.posix_accounts).filter(|login| login.system_id.is_empty());
-        Ok(logins.max_by_key(|login| login.primary).map(|login| login.username))
-    }
-
-    async fn key_authority(&self, machine: &Observation<Machine>, key: LoginKey<'_>) -> Result<KeyAuthority, ProviderError> {
-        authority(self, Machine::current(self, machine).await?.metadata.as_ref(), key).await
-    }
+    async fn key_authority(&self, machine: &Observation<Machine>, key: LoginKey<'_>) -> Result<KeyAuthority, ProviderError> { authority(self, &Machine::current(self, machine).await?, key).await }
 
     async fn change_key(&self, machine: &Observation<Machine>, change: KeyChange<'_>) -> Result<(), ProviderError> {
         let path = model::Instance::at(self, machine)?;
         let write = async |native: model::Instance| {
-            let mut metadata = native.metadata.unwrap_or_default();
             let (KeyChange::Authorize(key) | KeyChange::Revoke(key)) = change;
-            let added = match (authority(self, Some(&metadata), key).await?, change) {
-                (KeyAuthority::Shared, _) => return Err(PROVIDER.refuse(path.name, "the VM uses OS Login, a project key or an expiring SSH key")),
+            let added = match (authority(self, &native, key).await?, change) {
+                (KeyAuthority::Shared | KeyAuthority::Account(_), _) => return Err(PROVIDER.refuse(path.name, "the VM uses OS Login, a project key or an expiring SSH key")),
                 (KeyAuthority::Machine, KeyChange::Authorize(_)) | (KeyAuthority::Guest, KeyChange::Revoke(_)) => return Ok(Operation::default()),
                 (KeyAuthority::Guest, KeyChange::Authorize(_)) => Some(format!("{}:{}", key.user, key.public)),
                 (KeyAuthority::Machine, KeyChange::Revoke(_)) => None,
             };
+            let mut metadata = native.metadata.unwrap_or_default();
             let present = item(Some(&metadata), SSH_KEYS).unwrap_or_default();
             let keys = present.lines().filter(|line| entry(line, key).is_none()).chain(added.as_deref()).join("\n");
             metadata.items.retain(|item| item.key.as_deref() != Some(SSH_KEYS));
@@ -294,25 +266,36 @@ impl Compute for Project {
 // --- [LOGINS]
 
 async fn admit(project: &Project, key: LoginKey<'_>) -> Result<Vec<(&'static str, String)>, ProviderError> {
-    if uses_os_login(project, None).await? {
+    if item(shared_metadata(project).await?.as_ref(), OS_LOGIN).is_some_and(|value| value.eq_ignore_ascii_case("true") || value == "1") {
         let unnamed = || PROVIDER.refuse(&project.id, Refusal::Unsupported("the project uses OS Login, which takes the SSH key of a Google or service account alone"));
         let account = project.client.account().await?.ok_or_else(unnamed)?;
         let import = project.client.open(OsLoginService::builder()).await?.import_ssh_public_key().set_parent(format!("users/{account}")).set_project_id(&project.id);
         import.set_ssh_public_key(SshPublicKey::new().set_key(key.public)).send().await.map_err(ProviderError::sdk(PROVIDER, "register the SSH key with OS Login"))?;
         Ok(vec![(OS_LOGIN, "TRUE".to_owned())])
     } else {
-        Ok(vec![(SSH_KEYS, format!("{}:{}", key.user, key.public)), (BLOCK_PROJECT_KEYS, "TRUE".to_owned())])
+        Ok(vec![(SSH_KEYS, format!("{}:{}", key.user, key.public)), ("block-project-ssh-keys", "TRUE".to_owned())])
     }
 }
 
-async fn authority(project: &Project, local: Option<&Metadata>, key: LoginKey<'_>) -> Result<KeyAuthority, ProviderError> {
+async fn authority(project: &Project, instance: &model::Instance, key: LoginKey<'_>) -> Result<KeyAuthority, ProviderError> {
+    let effective = instance.resource_status.as_ref().and_then(|status| status.effective_instance_metadata.as_ref());
+    let effective = effective.ok_or_else(|| ProviderError::incomplete(PROVIDER, instance.name.as_deref().unwrap_or("a Compute Engine instance")))?;
     let among = |metadata: Option<&Metadata>| item(metadata, SSH_KEYS).into_iter().flat_map(str::lines).filter_map(|line| entry(line, key)).max();
-    let (login, blocks, own) = (flag(local, OS_LOGIN), flag(local, BLOCK_PROJECT_KEYS) == Some(true), among(local).unwrap_or(KeyAuthority::Guest));
-    let is_decided = login == Some(true) || own == KeyAuthority::Shared || (login == Some(false) && blocks);
-    let shared = OptionFuture::from((!is_decided).then(|| shared_metadata(project))).await.transpose()?.flatten();
-    let is_governed = login.or_else(|| flag(shared.as_ref(), OS_LOGIN)) == Some(true);
-    let is_inherited = !blocks && among(shared.as_ref()).is_some();
-    Ok(if is_governed || is_inherited { KeyAuthority::Shared } else { own })
+    let own = among(instance.metadata.as_ref()).unwrap_or(KeyAuthority::Guest);
+    match (effective.enable_oslogin_metadata_value, effective.block_project_ssh_keys_metadata_value) {
+        (Some(true), _) => account_login(project, key.public).await.map(KeyAuthority::Account),
+        (_, Some(true)) => Ok(own),
+        (..) => Ok(among(shared_metadata(project).await?.as_ref()).map_or(own, |_| KeyAuthority::Shared)),
+    }
+}
+
+async fn account_login(project: &Project, public_key: &str) -> Result<Option<String>, ProviderError> {
+    let Some(account) = project.client.account().await? else { return Ok(None) };
+    let answer = project.client.open(OsLoginService::builder()).await?.get_login_profile().set_name(format!("users/{account}")).set_project_id(&project.id).send().await;
+    let is_this = |key: &SshPublicKey| key.key.split_whitespace().take(2).eq(public_key.split_whitespace().take(2));
+    let profile = optional(answer, "read the OS Login profile")?.filter(|profile| profile.ssh_public_keys.values().any(is_this));
+    let logins = profile.into_iter().flat_map(|profile| profile.posix_accounts).filter(|login| login.system_id.is_empty());
+    Ok(logins.max_by_key(|login| login.primary).map(|login| login.username))
 }
 
 fn entry(line: &str, key: LoginKey<'_>) -> Option<KeyAuthority> {
@@ -328,15 +311,6 @@ fn entry(line: &str, key: LoginKey<'_>) -> Option<KeyAuthority> {
 // --- [METADATA]
 
 fn item<'metadata>(metadata: Option<&'metadata Metadata>, key: &str) -> Option<&'metadata str> { metadata?.items.iter().find(|item| item.key.as_deref() == Some(key))?.value.as_deref() }
-
-fn flag(metadata: Option<&Metadata>, key: &str) -> Option<bool> { item(metadata, key).map(|value| value.eq_ignore_ascii_case("true") || value == "1") }
-
-async fn uses_os_login(project: &Project, instance: Option<&Metadata>) -> Result<bool, ProviderError> {
-    match flag(instance, OS_LOGIN) {
-        Some(is_on) => Ok(is_on),
-        None => Ok(flag(shared_metadata(project).await?.as_ref(), OS_LOGIN) == Some(true)),
-    }
-}
 
 async fn shared_metadata(project: &Project) -> Result<Option<Metadata>, ProviderError> {
     let answer = project.client.open(client::Projects::builder()).await?.get().set_project(&project.id).send().await;

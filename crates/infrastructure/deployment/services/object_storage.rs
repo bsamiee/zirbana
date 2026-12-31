@@ -1,13 +1,11 @@
-use core::{convert::identity, iter, num::NonZero, time::Duration};
+use core::{iter, num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use futures::{StreamExt, stream};
-use itertools::{Either, Itertools, chain};
+use itertools::Itertools;
 use secrecy::ExposeSecret;
-use zirbana::app::process::{Probe, Ready};
-use zirbana::errors::grouped;
-use zirbana::grant::{self, Terms};
+use zirbana::app::process::{Probe, Probed, Ready};
+use zirbana::grant;
 use zirbana::names::Name;
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Origin};
@@ -15,27 +13,25 @@ use zirbana_accounts::{Difference, ProviderError, Refusal, aws_sdk::AccessKey};
 use zirbana_docker::ContainerSpec;
 use zirbana_object_storage::PORT;
 use zirbana_object_storage::buckets::{Bucket, BucketSpec};
-use zirbana_object_storage::container::{Container, DiskSpace, ServerConfig, Storage};
+use zirbana_object_storage::container::{Container, DiskSpace, ServerConfig};
 use zirbana_object_storage::servers::{Access, BucketPlan, Desired, Engine, Failures, Grant, Management, Plan, Server, UserPlan};
-use zirbana_placement::catalog::Generated;
-use zirbana_placement::services::{BucketPolicy, Instance, Share, ShareKind};
+use zirbana_placement::services::{BucketPolicy, Instance, Share};
 use zirbana_provisioning::desired::ObservedState;
 use zirbana_provisioning::graph::{DataEffect, Interruption};
 use zirbana_registry::PinnedImage;
 use zirbana_service_manager::supervision::Stop;
-use zirbana_state::exchange::{Effect, Task};
+use zirbana_state::exchange::Task;
 
-use super::containers::ServiceLifetime;
 use super::traefik::{Front, Overwrites};
 use super::{ServiceTarget, Settled, ShareRequest, bucket_spec};
+use crate::DeploymentError;
 use crate::changes::comparison::{Field, Reading};
 use crate::changes::observation::ResourceObservation;
 use crate::errors::class::FailureClass;
 use crate::state::Snapshot;
-use crate::state::grants::{Backends, Content, Credential, ServedObject};
+use crate::state::grants::{Backends, Content, Credential};
 use crate::state::record::{self, InstanceRecord, MemberRecord, Record};
 use crate::state::work::databases;
-use crate::{DeploymentError, RecordError};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -45,15 +41,15 @@ const CHANGES_WITHIN: Duration = Duration::from_secs(90);
 
 // --- [CONTAINERS]
 
-pub(super) fn ready(engine: Engine) -> (NonZero<u16>, Ready<NonZero<u16>>) { (PORT, Ready { probe: Probe::Exec(engine.healthcheck(PORT)), .. }) }
+pub(super) fn ready(engine: Engine) -> (NonZero<u16>, Probed<Ready>) { (PORT, Probe::Exec(engine.healthcheck(PORT)).into()) }
 
-pub(super) fn container(target: ServiceTarget<'_>, engine: Engine, image: PinnedImage, memory: Option<Size>, lifetime: ServiceLifetime<'_>) -> Result<ContainerSpec, DeploymentError> {
+pub(super) fn container(target: ServiceTarget<'_>, engine: Engine, image: PinnedImage, memory: Option<Size>, volume: Option<String>) -> Result<ContainerSpec, DeploymentError> {
     let ServiceTarget { docker, stored } = target;
     let config = ServerConfig {
         engine,
-        encryption_key: stored.secret(Generated::KeyEncryptionKey)?,
+        encryption_key: stored.encryption_key()?,
         memory_target: memory.map(|Size(bytes)| bytes),
-        storage: lifetime.volume(target.container()).map_or(Storage::Disposable, |volume| Storage::Durable { volume: Some(volume) }),
+        volume,
         stop_timeout: Stop::GRACE,
         settings: stored.instance.startup.iter().map(|(name, value)| (name.clone(), value.to_string())).collect(),
         ..
@@ -63,7 +59,9 @@ pub(super) fn container(target: ServiceTarget<'_>, engine: Engine, image: Pinned
 
 // --- [ENTRANCES]
 
-pub(super) fn front(stored: MemberRecord<'_>, overwrites: Overwrites) -> Result<Front<'_>, RecordError> { Ok(Front { name: stored.name, listen: stored.port(PORT)?, upstream: PORT, overwrites, .. }) }
+pub(super) fn front(stored: MemberRecord<'_>, overwrites: Overwrites) -> Result<Front<'_>, DeploymentError> {
+    Ok(Front { name: stored.name, listen: stored.port(PORT)?, upstream: PORT, overwrites, .. })
+}
 
 impl Record {
     pub(crate) fn fronts(&self, machine: Option<&Name>, overwrites: Overwrites, includes: impl Fn(&Name) -> bool) -> Vec<Front<'_>> {
@@ -76,7 +74,7 @@ impl Record {
 fn server<'target>(target: ServiceTarget<'target>, container: &'target str) -> Result<Container<'target>, DeploymentError> {
     match &target.stored.ownership()?.engine {
         record::Engine::ObjectStorage(engine) => Ok(Container { docker: target.docker, name: container, engine: *engine, proxy: Some(target.stored.port(PORT)?) }),
-        engine => Err(DeploymentError::Unsupported { target: target.stored.name.clone(), reason: format!("{engine} keeps no buckets") }),
+        engine => Err(DeploymentError::refused(target.stored.name, format!("{engine} keeps no buckets"))),
     }
 }
 
@@ -119,93 +117,56 @@ fn management(share: &Share, policy: &BucketPolicy) -> Option<Management> {
     }
 }
 
-fn grant<'share>(stored: InstanceRecord<'share>, share: &'share Share, policy: &BucketPolicy) -> Result<Grant<'share>, RecordError> {
-    let user = share.native_name.as_str();
-    let access = if share.is_read() && policy.lock { Access::Append } else { Access::Write };
-    let [id, secret] = [Generated::AccessKeyId, Generated::SecretAccessKey].try_map(|word| Ok::<_, RecordError>(stored.credential(user, word)?.expose_secret()))?;
-    let former = stored.instance.credentials.overlapping_keys.get(user).map(ExposeSecret::expose_secret);
-    Ok(Grant { bucket: share.object(), access, key: AccessKey { id, secret, session_token: None }, former })
+fn desired<'share>(stored: InstanceRecord<'share>, shares: &[(&'share Share, &'share BucketPolicy)]) -> (Desired<'share>, Vec<(String, DeploymentError)>) {
+    let managed = shares.iter().filter_map(|&(share, policy)| Some((share.object(), management(share, policy)?)));
+    let granted = shares.iter().map(|&(share, policy)| {
+        let user = share.native_name.as_str();
+        let access = if share.is_read() && policy.lock { Access::Append } else { Access::Write };
+        let key = stored.instance.key(user).ok_or_else(|| (user.to_owned(), stored.missing(format_args!("access key of `{user}`"))))?;
+        let former = stored.instance.logins.get(user).and_then(|login| Some(login.overlapping()?.try_as_key_ref()?.id.expose_secret()));
+        Ok::<_, (String, DeploymentError)>((user, Some(Grant { bucket: share.object(), access, key: key.access(), former })))
+    });
+    let (users, missing) = granted.partition_result();
+    (Desired { buckets: managed.collect(), users }, missing)
 }
 
-pub(super) async fn reconcile<'request>(
-    target: ServiceTarget<'request>,
-    requests: &'request [ShareRequest<'_>],
-    state: &'request Snapshot,
-    leaving: BTreeSet<&'request str>,
-) -> Result<Settled<'request>, DeploymentError> {
+pub(super) async fn settle(target: ServiceTarget<'_>, requests: &[ShareRequest<'_>], state: &Snapshot, leaving: BTreeSet<&str>, tasks: &[Task<Backends>]) -> Result<Settled, DeploymentError> {
     let (stored, ownership) = (target.stored.instance, target.stored.ownership()?);
-    let consumers = state.lent_logins(target.stored.name).filter_map(|(object, lease, login)| lent(object, &lease.terms, login.credential.as_ref()?)).collect::<BTreeMap<_, _>>();
-    let is_open = |user: &str| !stored.credentials.revoked.contains(user);
+    let is_open = |user: &str| !stored.is_revoked(user);
     let selected = requests.iter().filter(|request| request.is_selected && is_open(&request.share.native_name));
-    let shares = selected.filter_map(|request| if let ShareKind::Bucket(policy) = &request.share.kind { Some((request.share, policy)) } else { None }).collect::<Vec<_>>();
-    let managed = shares.iter().filter_map(|(share, policy)| Some((share.object(), management(share, policy)?)));
-    let (granted, unrecorded): (Vec<_>, Vec<_>) = shares.iter().partition_map(|(share, policy)| match grant(*target.stored, share, policy) {
-        Ok(grant) => Either::Left((share.native_name.as_str(), Some(grant))),
-        Err(missing) => Either::Right((share.native_name.as_str(), [DeploymentError::from(missing)])),
-    });
-
+    let shares = selected.filter_map(|request| Some((request.share, request.share.kind.try_as_bucket_ref()?))).collect::<Vec<_>>();
+    let (Desired { buckets, users }, unrecorded) = desired(*target.stored, &shares);
     let leaving = leaving.into_iter().filter(|user| is_open(user)).collect::<Vec<_>>();
     let relinquished = leaving.iter().filter(|user| ownership.shares.contains_key(**user)).map(|user| (*user, Management::Relinquish));
-    let users = leaving.iter().map(|user| (*user, None)).chain(granted).chain(consumers.into_iter().map(|(user, grant)| (user, Some(grant))));
-    let desired = Desired { buckets: relinquished.chain(managed).collect(), users: users.collect() };
+    let lent = target.lent(state, tasks).filter_map(|(object, credential, access)| {
+        let (Content::Bucket(bucket), Credential::Bucket { user, key }) = (&object.content, credential) else { return None };
+        let access = match access {
+            Some(grant::Access::Read) => Access::Read,
+            Some(grant::Access::Write) => Access::Write,
+            None => Access::Revoked,
+        };
+        Some((user.as_str(), Some(Grant { bucket, access, key: key.access(), .. })))
+    });
+    let desired = Desired { buckets: relinquished.chain(buckets).collect(), users: leaving.iter().map(|user| (*user, None)).chain(users).chain(lent).collect() };
+    let used = desired.users.iter().map(|(user, grant)| (*user, grant.filter(|grant| grant.access != Access::Revoked).map_or(*user, |grant| grant.bucket))).collect::<BTreeMap<_, _>>();
 
-    let (locked, Failures { buckets, users }) = connected(target, async |server| {
-        let plan = server.plan(&desired, target.docker.concurrency).await?;
+    let (locked, Failures { buckets, mut users }) = connected(target, async |server| {
+        let plan = server.plan(&desired).await?;
         let locked = plan.locked().map(str::to_owned).collect();
-        Ok((locked, server.apply(plan, target.docker.concurrency).await))
+        Ok((locked, server.apply(plan).await))
     })
     .await?;
-    let using = shares.iter().map(|(share, _)| (share.native_name.as_str(), share.object())).chain(leaving.iter().map(|user| (*user, *user))).collect::<BTreeMap<_, _>>();
-    let buckets = buckets.into_iter().map(|(name, error)| (name, Arc::new(DeploymentError::from(error).during(format!("change bucket {name}"))))).collect::<BTreeMap<_, _>>();
-    let concerned = using.iter().filter(|(user, bucket)| user == bucket || !using.contains_key(*bucket));
-    let unchanged = concerned.filter_map(|(user, bucket)| Some((*user, [DeploymentError::from(Arc::clone(buckets.get(bucket)?))]))).collect::<BTreeMap<_, _>>();
-    let users = users.into_iter().filter(|(user, error)| using.contains_key(user) && (error.refusal() != Some(Refusal::Absent) || !unchanged.contains_key(user)));
-    let users = users.map(|(user, error)| (user, [DeploymentError::from(error).during(format!("change the access of `{user}`"))])).collect::<Vec<_>>();
-    let refused = grouped::<_, _, Vec<_>>(chain!(unrecorded, unchanged, users)).into_iter().filter_map(|(name, errors)| Some((name, DeploymentError::all(errors).err()?)));
-    Ok(Settled { locked, refused: explained(target, refused).await? })
-}
-
-async fn explained<K: Ord>(target: ServiceTarget<'_>, refused: impl Iterator<Item = (K, DeploymentError)>) -> Result<BTreeMap<K, DeploymentError>, DeploymentError> {
-    let unit = target.container();
+    let buckets = buckets.into_iter().map(|(name, error)| (name, DeploymentError::from(error).during(format!("change bucket {name}")))).collect::<BTreeMap<_, _>>();
+    let refused = used.iter().filter_map(|(user, bucket)| {
+        let unchanged = buckets.get(bucket).filter(|_| user == bucket || !used.contains_key(bucket)).cloned();
+        let denied = users.remove(user).filter(|error| unchanged.is_none() || error.refusal() != Some(Refusal::Absent));
+        let denied = denied.map(|error| DeploymentError::from(error).during(format!("change the access of `{user}`")));
+        Some(((*user).to_owned(), DeploymentError::all(unchanged.into_iter().chain(denied)).err()?))
+    });
+    let (unit, refused) = (target.container(), unrecorded.into_iter().chain(refused).collect::<Vec<_>>());
     let container = server(target, &unit)?;
-    Ok(stream::iter(refused).map(async |(name, failure)| (name, with_disk(container, failure).await)).buffered(target.docker.concurrency.get()).collect().await)
-}
-
-// --- [CONSUMERS]
-
-fn lent<'lent>(object: &'lent ServedObject, terms: &Terms, credential: &'lent Credential) -> Option<(&'lent str, Grant<'lent>)> {
-    let (Content::Bucket(bucket), Credential::Bucket { user, key }) = (&object.content, credential) else { return None };
-    let access = match terms.access {
-        grant::Access::Read => Access::Read,
-        grant::Access::Write => Access::Write,
-    };
-    Some((user, Grant { bucket, access, key: key.access(), .. }))
-}
-
-pub(crate) async fn lend(target: ServiceTarget<'_>, tasks: &[Task<Backends>]) -> Result<BTreeMap<String, DeploymentError>, DeploymentError> {
-    let logins = tasks.iter().map(|task| {
-        let login = task.server.as_ref().zip(task.credential.as_ref()).and_then(|(object, credential)| lent(object, &task.terms, credential));
-        let login = login.ok_or_else(|| target.stored.missing(format!("login of `{}` to `{}`", task.consumer, task.object)))?;
-        Ok(match task.effect {
-            Effect::End => Either::Left(login),
-            Effect::Issue(_) => Either::Right(login),
-        })
-    });
-    let (ending, issuing): (Vec<_>, BTreeMap<_, _>) = logins.collect::<Result<Vec<_>, DeploymentError>>()?.into_iter().partition_map(identity);
-    let desired = Desired { users: issuing.iter().map(|(user, grant)| (*user, Some(*grant))).collect(), ..Desired::default() };
-    let (Failures { buckets, users }, unended) = connected(target, async |server| {
-        let issued = server.apply(server.plan(&desired, target.docker.concurrency).await?, target.docker.concurrency).await;
-        let revoking = stream::iter(ending).map(async |(user, Grant { key, .. })| Some((user, server.revoke(user, key).await.err()?)));
-        Ok((issued, revoking.buffer_unordered(target.docker.concurrency.get()).collect::<Vec<_>>().await))
-    })
-    .await?;
-    let unread = buckets.into_iter().map(|(bucket, errors)| (bucket, Arc::new(DeploymentError::from(errors)))).collect::<BTreeMap<_, _>>();
-    let unissued = users.into_iter().map(|(user, error)| {
-        let cause = issuing.get(user).and_then(|grant| unread.get(grant.bucket)).map(|cause| Arc::clone(cause).into());
-        (user, iter::once(DeploymentError::from(error)).chain(cause).collect::<Vec<_>>())
-    });
-    let unended = unended.into_iter().flatten().map(|(user, error)| (user, vec![DeploymentError::from(error)]));
-    explained(target, unissued.chain(unended).filter_map(|(user, errors)| Some((user.to_owned(), DeploymentError::all(errors).err()?)))).await
+    let explaining = stream::iter(refused).map(async |(user, failure)| (user, with_disk(container, failure).await));
+    Ok(Settled { locked, refused: explaining.buffered(target.docker.concurrency.get()).collect().await, .. })
 }
 
 // --- [REVIEW]
@@ -217,52 +178,44 @@ pub(crate) async fn review<P>(
     includes: impl Fn(&Address) -> bool,
 ) -> Result<Vec<(Address, Result<ResourceObservation, DeploymentError>)>, DeploymentError> {
     let stored = *target.stored;
-    let selected = instance.shares.iter().filter(|share| includes(&share.owner) && !stored.instance.credentials.revoked.contains(&share.native_name));
-    let shares = selected.filter_map(|share| if let ShareKind::Bucket(policy) = &share.kind { Some((share, policy)) } else { None }).collect::<Vec<_>>();
-    let desired = Desired {
-        buckets: shares.iter().filter_map(|(share, policy)| Some((share.object(), management(share, policy)?))).collect(),
-        users: shares.iter().filter_map(|(share, policy)| Some((share.native_name.as_str(), Some(grant(stored, share, policy).ok()?)))).collect(),
-    };
-    let Plan { mut buckets, mut users } = connected(target, async |server| Ok(server.plan(&desired, target.docker.concurrency).await?)).await?;
-    let reviewed = shares.iter().filter_map(|(share, policy)| {
+    let selected = instance.shares.iter().filter(|share| includes(&share.owner) && !stored.instance.is_revoked(&share.native_name));
+    let shares = selected.filter_map(|share| Some((share, share.kind.try_as_bucket_ref()?))).collect::<Vec<_>>();
+    let (desired, _) = desired(stored, &shares);
+    let Plan { mut buckets, mut users } = connected(target, async |server| Ok(server.plan(&desired).await?)).await?;
+    let reviewed = shares.iter().filter_map(|(share, _)| {
         let bucket = (!share.is_read()).then(|| buckets.remove(share.object())).flatten();
         let user = users.remove(share.native_name.as_str());
-        (bucket.is_some() || user.is_some()).then(|| (share.owner.clone(), observation((share, policy), state, bucket, user)))
+        (bucket.is_some() || user.is_some()).then(|| (share.owner.clone(), observation(share, state, bucket, user)))
     });
     Ok(reviewed.collect())
 }
 
-fn observation(
-    (share, policy): (&Share, &BucketPolicy),
-    state: &Snapshot,
-    bucket: Option<Result<BucketPlan, ProviderError>>,
-    user: Option<Result<UserPlan<'_>, ProviderError>>,
-) -> Result<ResourceObservation, DeploymentError> {
-    let bucket = bucket.transpose()?;
+fn observation(share: &Share, state: &Snapshot, bucket: Option<BucketPlan>, user: Option<Result<UserPlan<'_>, ProviderError>>) -> Result<ResourceObservation, DeploymentError> {
     let deletes_objects = bucket.as_ref().is_some_and(BucketPlan::deletes_objects);
     let (bucket, changes) = bucket.map(|plan| (plan.observed, plan.changes)).unzip();
     let changes = changes.transpose()?.unwrap_or_default();
     let access = user.transpose()?.map_or_default(|plan| plan.differences);
     let changed = iter::chain(changes.iter().map(|change| &change.difference), &access).map(|difference| difference.field.to_string()).collect::<BTreeSet<_>>();
-    let settings = bucket.iter().flatten().flat_map(|bucket| fields(&share.owner, Some(policy), state, bucket));
+    let settings = bucket.iter().flatten().flat_map(|bucket| fields(share, state, bucket));
     let unfinished = changes.iter().map(|change| &change.difference).filter(|difference| difference.field == "unfinishedUploadDays" && matches!(bucket, Some(Some(_)))).cloned();
     let undeclared = unfinished
         .chain(access)
-        .filter_map(|Difference { field, desired, observed }| Field::compared(field, [Reading::Unknown, desired.into(), Some(observed).filter(|value| !value.is_null()).into()]));
-    let fields = BTreeMap::from([(Some(share.object().to_owned()), settings.chain(undeclared).collect())]);
+        .filter_map(|Difference { field, desired, observed }| Field::compared(field, [Reading::Unknown, desired.into(), Some(observed).filter(|value| !value.is_null()).into()]))
+        .map(|field| field.about(share.object()));
     Ok(ResourceObservation {
         state: match &bucket {
             Some(None) => ObservedState::Absent,
             Some(Some(_)) | None => changed.into(),
         },
         effects: deletes_objects.then_some((Interruption::None, DataEffect::Deleted)),
-        fields,
+        fields: settings.chain(undeclared).collect(),
         ..
     })
 }
 
-pub(crate) fn fields(owner: &Address, declared: Option<&BucketPolicy>, state: &Snapshot, bucket: &Bucket) -> Vec<Field> {
-    let recorded = state.work_of::<databases::Share>(owner).and_then(|share| if let ShareKind::Bucket(policy) = &share.kind { Some(policy) } else { None });
+pub(crate) fn fields(share: &Share, state: &Snapshot, bucket: &Bucket) -> impl Iterator<Item = Field> {
+    let declared = share.policy();
+    let recorded = state.work_of::<databases::Share>(&share.owner).and_then(|share| share.kind.try_as_bucket_ref());
     let settings = bucket.settings();
     let expiration = |policy: &BucketPolicy| policy.expire.map(|days| NonZero::<u32>::from(days.0)).into_iter().collect::<BTreeSet<_>>();
     let compared = [
@@ -271,5 +224,5 @@ pub(crate) fn fields(owner: &Address, declared: Option<&BucketPolicy>, state: &S
         Field::of("lock", declared.map(|policy| policy.lock), recorded.map(|policy| policy.lock), settings.object_lock.map(|lock| lock.mode.is_some())),
         Field::of("expirationDays", declared.map(expiration), recorded.map(expiration), settings.expiration_days),
     ];
-    compared.into_iter().flatten().collect()
+    compared.into_iter().flatten().map(move |field| field.about(share.object()))
 }

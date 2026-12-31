@@ -1,100 +1,155 @@
 use core::{assert_matches, error::Error};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::io;
+use std::path::PathBuf;
 
-use itertools::Itertools;
+use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zirbana::{app::App, decoding::read};
-use zirbana_configuration::protobuf::ProtoError;
-use zirbana_configuration::{Calls, Interface, InterfaceError, ProjectError, SourceTree, Variables};
+use zirbana::Document;
+use zirbana::decoding::read;
+use zirbana_configuration::openapi::Omission;
+use zirbana_configuration::{Interface, ProjectError, SourceTree, Variables};
+use zirbana_declarations::{Api, Process, app, backend, grpc, node, openapi};
+use zirbana_project_tests::document;
+
+use crate::programs::write;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn app(api: &Value) -> Result<App, serde_path_to_error::Error<serde_json::Error>> {
-    serde_path_to_error::deserialize(json!({ "id": "app:shop", "source": { "node": { "path": "shop" } }, "processes": { "web": { "port": 3000, "api": api } } }))
+const REFERRING: &str = r#"{ "openapi": "3.1.0", "paths": { "/a": { "get": { "responses": { "200": { "content": { "application/json": { "schema": { "$ref": "schemas/a.yaml" } } } } } } } } }"#;
+
+const STOCK: &str = "syntax = \"proto3\";\npackage stock.v1;\nimport \"stock/item.proto\";\nservice Stock { rpc Get(Item) returns (Item); }\n";
+
+struct Shop {
+    checkout: TempDir,
+    document: Document,
 }
 
-fn folder(files: &[(&str, &str)]) -> Result<TempDir, std::io::Error> {
-    let root = TempDir::new()?;
-    for (path, text) in files {
-        let file = root.path().join("shop").join(path);
-        fs_err::create_dir_all(file.parent().unwrap_or(&file))?;
-        fs_err::write(file, text)?;
+impl Shop {
+    fn new(api: Api, files: &[(&str, &str)]) -> io::Result<Self> {
+        let shop = app("shop", node("shop")).processes("web", Process::new().port(3000).api(api));
+        let shop = Self { checkout: TempDir::new()?, document: document(&backend("studio").apps(shop))? };
+        files.iter().try_for_each(|(file, text)| shop.write(file, text))?;
+        Ok(shop)
     }
-    Ok(root)
-}
 
-async fn interface(root: &Path, app: &App) -> Result<Interface, Box<dyn Error>> { Ok(SourceTree { root, .. }.interfaces([app]).await.into_iter().exactly_one()?.1?) }
+    fn write(&self, file: &str, text: &str) -> io::Result<()> { write(&self.checkout.path().join("shop"), [(file, text)]) }
 
-async fn refreshed(root: &Path, app: &App) -> Result<Option<PathBuf>, Box<dyn Error>> { Ok(printed(root, app, Variables::default()).await?) }
+    fn read(&self, file: &str) -> io::Result<String> { fs_err::read_to_string(self.checkout.path().join("shop").join(file)) }
 
-async fn printed(root: &Path, app: &App, variables: Variables) -> Result<Option<PathBuf>, ProjectError> {
-    SourceTree { root, .. }.refresh_interfaces([app], |_| variables.clone()).await.into_iter().find_map(|(_, printed)| printed.transpose()).transpose()
+    fn tree(&self) -> SourceTree<'_> { SourceTree { root: self.checkout.path(), .. } }
+
+    async fn interface(&self) -> Option<Result<Interface, ProjectError>> { self.tree().interfaces(&self.document.apps).await.pop().map(|(_, interface)| interface) }
+
+    async fn digest(&self) -> Result<String, Box<dyn Error>> { Ok(self.interface().await.ok_or("no process is described")??.digest) }
+
+    async fn printed(&self, variables: &Variables) -> Result<Option<PathBuf>, ProjectError> {
+        self.tree().refresh_interfaces(&self.document.apps, |_| variables.clone()).await.into_iter().find_map(|(_, printed)| printed.transpose()).transpose()
+    }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn a_printed_document_is_written_once_its_content_changed_and_concerns_callers_by_its_calls() -> Result<(), Box<dyn Error>> {
-    let root = folder(&[("openapi.json", r#"{ "openapi": "3.1.0", "paths": {} }"#), ("printed", r#"{"paths":{},"openapi":"3.1.0"}"#)])?;
-    let app = app(&json!({ "openapi": { "document": "./openapi.json", "print": ["cat", "printed"] } }))?;
-    let document = root.path().join("shop/openapi.json");
-    let written = fs_err::read(&document)?;
-    assert_eq!((refreshed(root.path(), &app).await?, fs_err::read(&document)?), (None, written));
+    let (stated, variables) = (r#"{ "openapi": "3.1.0", "paths": {} }"#, Variables::default());
+    let shop = Shop::new(openapi("./openapi.json").print(["cat", "printed"]).into(), &[("openapi.json", stated), ("printed", r#"{"paths":{},"openapi":"3.1.0"}"#)])?;
+    assert_eq!((shop.printed(&variables).await?, shop.read("openapi.json")?.as_str()), (None, stated));
 
-    let printed = json!({ "openapi": "3.1.0", "paths": {}, "info": { "title": "Shop", "version": "2" } });
-    fs_err::write(root.path().join("shop/printed"), printed.to_string())?;
-    let former = interface(root.path(), &app).await?.digest;
-    assert_eq!(refreshed(root.path(), &app).await?, Some("shop/openapi.json".into()));
-    assert_eq!((read::<Value>(&fs_err::read(&document)?)?, refreshed(root.path(), &app).await?), (printed, None));
-    assert_eq!(interface(root.path(), &app).await?.digest, former);
+    let (printed, former) = (json!({ "openapi": "3.1.0", "paths": {}, "info": { "title": "Shop", "version": "2" } }), shop.digest().await?);
+    shop.write("printed", &printed.to_string())?;
+    assert_eq!(shop.printed(&variables).await?, Some("shop/openapi.json".into()));
+    assert_eq!((read::<Value>(shop.read("openapi.json")?.as_bytes())?, shop.printed(&variables).await?), (printed, None));
+    assert_eq!(shop.digest().await?, former);
     Ok(())
 }
 
 #[tokio::test]
 async fn a_command_gets_the_settings_that_are_known_and_names_the_others_when_it_fails() -> Result<(), Box<dyn Error>> {
-    let root = folder(&[("openapi.json", "{}")])?;
-    let app = app(&json!({ "openapi": { "document": "openapi.json", "print": ["sh", "-c", r#"printf '{"title":"%s"}' "${TITLE:?is not set}""#] } }))?;
-    let document = || fs_err::read_to_string(root.path().join("shop/openapi.json"));
-
-    assert_matches!(printed(root.path(), &app, Variables::default()).await, Err(ProjectError::Refused { project, .. }) if project == *"shop/openapi.json");
+    let shop = Shop::new(openapi("openapi.json").print(["sh", "-c", r#"printf '{"title":"%s"}' "${TITLE:?is not set}""#]).into(), &[("openapi.json", "{}")])?;
     let missing = Variables { missing: ["DB_URL".to_owned()].into(), ..Variables::default() };
-    let refused = printed(root.path(), &app, missing.clone()).await;
-    assert_matches!(refused, Err(ProjectError::Unprinted { document, missing, source }) if document == *"shop/openapi.json" && missing.contains("DB_URL") && matches!(&*source, ProjectError::Refused { .. }));
-    assert_eq!(document()?, "{}");
+    let refused = shop.printed(&missing).await;
+    assert_matches!(
+        refused,
+        Err(refused) if refused.path == *"shop/openapi.json" && ["TITLE", "The document stays as it was", "The command ran without `DB_URL`"].iter().all(|part| refused.reason.contains(part))
+    );
+    assert_eq!(shop.read("openapi.json")?, "{}");
 
     let supplied = Variables { supplied: [("TITLE".to_owned(), "Shop".to_owned())].into(), ..missing };
-    assert_eq!(printed(root.path(), &app, supplied).await?, Some("shop/openapi.json".into()));
-    assert_eq!(read::<Value>(document()?.as_bytes())?, json!({ "title": "Shop" }));
+    assert_eq!(shop.printed(&supplied).await?, Some("shop/openapi.json".into()));
+    assert_eq!(read::<Value>(shop.read("openapi.json")?.as_bytes())?, json!({ "title": "Shop" }));
+    Ok(())
+}
+
+#[rstest]
+#[case::schema_beside_a_document(openapi("openapi.json").into(), &[("openapi.json", REFERRING)], "schemas/a.yaml", ["type: string\n", "# A name\ntype: string\n", "type: integer\n"])]
+#[case::file_that_another_imports(
+    grpc("./proto").into(), &[("proto/stock/stock.proto", STOCK), ("proto/README.md", "Stock")], "proto/stock/item.proto",
+    [
+        "syntax = \"proto3\";\npackage stock.v1;\nmessage Item { string id = 1; }\n",
+        "syntax = \"proto3\";\npackage stock.v1;\n\n// Part of an order\nmessage Item { string id = 1; }\n",
+        "syntax = \"proto3\";\npackage stock.v1;\nmessage Item { int64 id = 1; }\n",
+    ]
+)]
+#[tokio::test]
+async fn callers_are_concerned_by_the_types_in_every_file_and_by_no_comment(
+    #[case] api: Api,
+    #[case] files: &[(&str, &str)],
+    #[case] file: &str,
+    #[case] texts: [&str; 3],
+) -> Result<(), Box<dyn Error>> {
+    let (shop, [stated, explained, changed]) = (Shop::new(api, files)?, texts);
+    shop.write(file, stated)?;
+    let former = shop.digest().await?;
+    shop.write(file, explained)?;
+    assert_eq!(shop.digest().await?, former, "{explained}");
+    shop.write(file, changed)?;
+    assert_ne!(shop.digest().await?, former, "{changed}");
+    Ok(())
+}
+
+#[rstest]
+#[case::document_of_openapi_2(openapi("openapi.json").into(), ("openapi.json", r#"{ "swagger": "2.0", "paths": {} }"#), "OpenAPI document of version 3. It states `2.0`")]
+#[case::file_without_its_import(grpc("proto").into(), ("proto/stock/stock.proto", STOCK), "stock/item.proto")]
+#[tokio::test]
+async fn a_description_nobody_can_read_is_named_with_the_reason(#[case] api: Api, #[case] stated: (&str, &str), #[case] reason: &str) -> Result<(), Box<dyn Error>> {
+    let refused = Shop::new(api, &[stated])?.interface().await;
+    assert_matches!(refused, Some(Err(refused)) if refused.path == PathBuf::from("shop").join(stated.0) && refused.reason.contains(reason));
     Ok(())
 }
 
 #[tokio::test]
-async fn a_changed_schema_beside_the_document_changes_its_digest() -> Result<(), Box<dyn Error>> {
-    let document = r#"{ "openapi": "3.1.0", "paths": { "/a": { "get": { "responses": { "200": { "content": { "application/json": { "schema": { "$ref": "schemas/a.yaml" } } } } } } } } }"#;
-    let root = folder(&[("openapi.json", document), ("schemas/a.yaml", "type: string\n")])?;
-    let app = app(&json!({ "openapi": { "document": "openapi.json" } }))?;
-    let former = interface(root.path(), &app).await?;
-    fs_err::write(root.path().join("shop/schemas/a.yaml"), "# A name\ntype: string\n")?;
-    assert_eq!(interface(root.path(), &app).await?, former);
-    fs_err::write(root.path().join("shop/schemas/a.yaml"), "type: integer\n")?;
-    assert_ne!(interface(root.path(), &app).await?.digest, former.digest);
-    Ok(())
-}
-
-#[tokio::test]
-async fn proto_files_are_named_from_their_folder() -> Result<(), Box<dyn Error>> {
-    let service = "syntax = \"proto3\";\npackage stock.v1;\nimport \"stock/item.proto\";\nservice Stock { rpc Get(Item) returns (Item); }\n";
-    let item = "syntax = \"proto3\";\npackage stock.v1;\nmessage Item { string id = 1; }\n";
-    let root = folder(&[("proto/stock/stock.proto", service), ("proto/stock/item.proto", item), ("proto/README.md", "Stock")])?;
-    let app = app(&json!({ "grpc": { "protos": "./proto" } }))?;
-    let Interface { calls: Calls::Grpc(protos), digest } = interface(root.path(), &app).await? else { return Err("no gRPC services".into()) };
-    assert_eq!(protos.services().map(|service| service.file).collect_vec(), ["stock/stock.proto"]);
-    fs_err::write(root.path().join("shop/proto/stock/item.proto"), item.replace("message", "\n// Part of an order\nmessage"))?;
-    assert_eq!(interface(root.path(), &app).await?.digest, digest);
-
-    fs_err::remove_file(root.path().join("shop/proto/stock/item.proto"))?;
-    let refused = SourceTree { root: root.path(), .. }.interfaces([&app]).await.into_iter().exactly_one()?.1;
-    assert_matches!(refused, Err(InterfaceError::Protos { source: ProtoError::Compile(error), .. }) if error.file() == Some("stock/stock.proto"));
+async fn whatever_a_client_lacks_is_named_at_its_place_with_the_call_it_takes_along() -> Result<(), Box<dyn Error>> {
+    let shop = Shop::new(openapi("openapi.yaml").into(), &[("openapi.yaml", include_str!("descriptions/omissions.yaml"))])?;
+    let interface = shop.interface().await.ok_or("no process is described")??;
+    let omissions = interface.omissions().iter().map(|Omission { at, operation, reason }| (at.pointer.as_str(), (operation.as_deref(), reason.as_str()))).collect::<BTreeMap<_, _>>();
+    let expected = [
+        ("/webhooks", None, "the process makes itself"),
+        ("/components/securitySchemes/key", None, "key in the query"),
+        ("/paths/~1style/get/parameters/0", Some("style"), "`deepObject`"),
+        ("/paths/~1location/get/parameters/0", Some("location"), "`querystring`"),
+        ("/paths/~1nested/get/parameters/0", Some("nested"), "nests"),
+        ("/paths/~1absent/get/parameters/0/schema", Some("absent"), "`#/components/schemas/Bird`"),
+        ("/paths/~1remote/get/parameters/0/schema", Some("remote"), "`https://example.com/cat.json` on the network"),
+        ("/paths/~1unplaced/get", Some("unplaced"), "the path lacks"),
+        ("/paths/~1undeclared~1{id}/get", Some("undeclared"), "among no `parameters`"),
+        ("/paths/~1unanswered/get", Some("unanswered"), "succeeds"),
+        ("/paths/~1once/get", Some("read"), "openapi.yaml#/paths/~1twice/get"),
+        ("/paths/~1twice/get", Some("read"), "openapi.yaml#/paths/~1once/get"),
+        ("/components/schemas/Loop", Some("circular"), "itself"),
+        ("/components/schemas/Node/properties/own/$dynamicRef", Some("dynamic"), "Use `$ref`"),
+        ("/paths/~1events/get/responses/200/content/text~1event-stream", Some("events"), "`change`"),
+        ("/paths/~1chats/post", None, "`chat_stream`, as the one at openapi.yaml#/paths/~1streams/get"),
+        ("/paths/~1files/get/callbacks", None, "the process makes itself"),
+        ("/paths/~1files/get/responses/200/headers", None, "headers"),
+        ("/paths/~1files/get/responses/200/links", None, "links"),
+        ("/paths/~1files/get/responses/200/content/text~1csv", None, "`application/json`"),
+    ];
+    let missing = omissions.iter().map(|(pointer, (operation, _))| (*pointer, *operation)).collect::<BTreeMap<_, _>>();
+    assert_eq!(missing, expected.iter().map(|(pointer, operation, _)| (*pointer, *operation)).collect());
+    for (pointer, _, fact) in expected {
+        assert!(omissions.get(pointer).is_some_and(|(_, reason)| reason.contains(fact)), "{pointer} is without {fact}: {omissions:?}");
+    }
     Ok(())
 }

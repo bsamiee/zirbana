@@ -4,12 +4,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::{lock::Mutex, stream::BoxStream};
-use reqwest::{Method, StatusCode, Url};
+use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use serde_with::DefaultOnNull;
 use uuid::Uuid;
-use zirbana_accounts::{Guarantees, Idempotency, Kind, Lookup, Mutations, Natives, Observation, Operation, Owner, Ownership, Provider, ProviderError, Resource, Scope, http};
+use zirbana_accounts::{Guarantees, Idempotency, Kind, Lookup, Mutations, Natives, Observation, Operation, Owner, Ownership, Provider, ProviderError, Scope, Status, http};
 
 use self::routes::Routing;
 use crate::peers::{Change, Peer};
@@ -57,8 +57,6 @@ struct Group {
 
 impl Group {
     fn owner(&self) -> Option<Uuid> { self.name.rsplit_once('-')?.1.parse().ok() }
-
-    fn has(&self, peer: &str) -> bool { self.peers.iter().any(|member| member.id == peer) }
 }
 
 // --- [MANAGEMENT_API]
@@ -89,10 +87,7 @@ impl Scope for Client {
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.api.url([])?.into())) }
 }
 
-#[async_trait]
 impl Natives<PeerDetails> for Client {
-    type Endpoint = ();
-
     fn rows(&self, (): (), _: Option<Lookup<'_>>) -> BoxStream<'_, Result<PeerDetails, ProviderError>> { self.api.rows(["peers"], []) }
 
     async fn fetch(&self, (): (), id: &str) -> Result<Option<PeerDetails>, ProviderError> { self.api.find(["peers", id]).await }
@@ -130,17 +125,15 @@ impl PeerDetails {
     fn owner(&self) -> Option<Uuid> { self.groups.iter().flatten().find_map(Group::owner) }
 }
 
-#[async_trait]
 impl Kind<Client> for Peer {
     type Native = PeerDetails;
     type Related = Option<Routing>;
 
-    const ENDPOINT: () = ();
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name };
+    fn guarantees() -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name } }
 
     async fn related(client: &Client, _: &[PeerDetails]) -> Result<Option<Routing>, ProviderError> {
         match client.routing().await {
-            Err(error) if matches!(error.status(), Some(StatusCode::FORBIDDEN | StatusCode::NOT_FOUND)) => Ok(None),
+            Err(error) if matches!(error.status(), Status::Forbidden | Status::Absent) => Ok(None),
             routing => routing.map(Some),
         }
     }
@@ -158,7 +151,7 @@ impl Kind<Client> for Peer {
         Ok(peer.observed(native.id, native.name, owner, obstacles))
     }
 
-    async fn apply(client: &Client, peer: &Observation<Self>, change: &<Self as Resource>::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
+    async fn apply(client: &Client, peer: &Observation<Self>, change: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
         const RETAINED: [&str; 4] = ["name", "ssh_enabled", "login_expiration_enabled", "inactivity_expiration_enabled"];
         match change {
             Change::Approval(approved) => {

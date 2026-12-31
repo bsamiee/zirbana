@@ -1,14 +1,19 @@
+use core::{fmt, iter};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::errors::ProviderError;
+use crate::errors::{ProviderError, Refusal};
 use crate::provider::Provider;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
-#[display("{name} ({scope}) {used}/{limit} in use at {observed}, {required} required")]
+#[display("{name} ({scope}) {used}/{limit} in use at {observed}, {required} required{}", fmt::from_fn(|out| reservations.iter().try_for_each(|slots| write!(out, ", {slots}"))))]
 pub struct Quota {
     pub scope: QuotaScope,
     pub name: String,
@@ -17,14 +22,31 @@ pub struct Quota {
     pub required: u64,
     #[schemars(with = "String")]
     pub observed: Timestamp,
-    #[serde(default)]
-    pub counts_reservations: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(description = "Reservations with free slots, which an order takes before it takes from the quota.")]
+    pub reservations: Vec<Reservation>,
 }
 
 impl Quota {
     pub const fn remaining(&self) -> u64 { self.limit.saturating_sub(self.used) }
 
     pub const fn is_exceeded(&self) -> bool { self.required > self.remaining() }
+
+    pub fn headroom(&self) -> Option<u64> {
+        let slots = self.reservations.iter().map(|slots| u64::from(slots.available)).sum::<u64>();
+        self.remaining().checked_div(self.required).map(|orders| orders.saturating_add(slots))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
+#[display("reservation {id} ({account}) has {available} available in {zone} at {observed}")]
+pub struct Reservation {
+    pub id: String,
+    pub account: String,
+    pub zone: String,
+    pub available: u32,
+    #[schemars(with = "String")]
+    pub observed: Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
@@ -36,11 +58,39 @@ pub struct QuotaScope {
 }
 
 impl QuotaScope {
-    pub fn quota(&self, name: &str, used: Option<u64>, limit: Option<u64>, required: Option<u64>, observed: Timestamp) -> Result<Quota, ProviderError> {
-        let (Some(used), Some(limit), Some(required)) = (used, limit, required) else {
-            let [usage, ceiling, demand] = [used, limit, required].map(|count| count.map_or_else(|| "unreported".to_owned(), |count| count.to_string()));
-            return Err(ProviderError::sdk(self.provider, "read a quota")(format!("{name} ({self}) has usage {usage}, limit {ceiling} and demand {demand}")));
+    pub fn quota(&self, name: &str, ServiceLimit { value, used }: ServiceLimit, required: Option<u64>, observed: Timestamp) -> Result<Quota, ProviderError> {
+        let (Some(used), Some(limit), Some(required)) = (used, value, required) else {
+            let [usage, ceiling, demand] = [used, value, required].map(|count| count.map_or_else(|| "unreported".to_owned(), |count| count.to_string()));
+            let refusal = Refusal::Unsupported("one of them is unreported");
+            return Err(self.provider.refuse(format_args!("the quota {name} ({self}) with usage {usage}, limit {ceiling} and demand {demand}"), refusal));
         };
-        Ok(Quota { scope: self.clone(), name: name.to_owned(), used, limit, required, observed, counts_reservations: false })
+        Ok(Quota { scope: self.clone(), name: name.to_owned(), used, limit, required, observed, reservations: Vec::new() })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ServiceLimits {
+    pub scope: QuotaScope,
+    pub limits: Arc<BTreeMap<String, ServiceLimit>>,
+    pub observed: Timestamp,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ServiceLimit {
+    pub value: Option<u64>,
+    pub used: Option<u64> = None,
+}
+
+impl ServiceLimits {
+    pub fn find(&self, name: &str, required: Option<u64>) -> Option<Result<Quota, ProviderError>> {
+        let (name, limit) = self.limits.iter().find(|(listed, _)| listed.eq_ignore_ascii_case(name))?;
+        Some(self.scope.quota(name, *limit, required, self.observed))
+    }
+
+    pub fn quota(&self, name: &str, required: Option<u64>) -> Result<Quota, ProviderError> { self.find(name, required).unwrap_or_else(|| self.count(name, None, None, required)) }
+
+    pub fn count(&self, name: &str, holder: Option<&str>, used: Option<u64>, required: Option<u64>) -> Result<Quota, ProviderError> {
+        let value = self.limits.get(name).and_then(|limit| limit.value);
+        self.scope.quota(&iter::once(name).chain(holder).join(" "), ServiceLimit { value, used }, required, self.observed)
     }
 }

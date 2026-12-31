@@ -1,8 +1,4 @@
-"""Builders of a definition, and the types they accept.
-
-`zirbana-bindings` writes this file from the schema of the definition. Change a type or a description
-where the schema declares it, and the form of this file in the generator's `python.rs`.
-"""
+"""Builders of a definition and the types they take, written by `cargo xtask generate` from the schema of the definition."""
 
 from zirbana import _values
 lazy import zirbana
@@ -12,6 +8,7 @@ lazy from string.templatelib import Template
 lazy from typing import Any, Literal, NotRequired, overload, TypedDict
 
 __all__ = ["Order", "Vps", "vps"]
+
 
 
 class Order(TypedDict, closed=True):
@@ -28,6 +25,7 @@ class Vps(_values.Declaration):
     """A VPS plan in the Hostinger billing catalog. Without `order`, the plan prices the offering and creates nothing."""
 
     __slots__ = ()
+
 
 
 def vps(

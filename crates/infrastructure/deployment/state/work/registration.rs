@@ -65,7 +65,7 @@ pub struct Registration {
 
 impl Registration {
     pub(crate) fn container(target: Option<ComputeTarget>, schedule: Option<Schedule>, timeout: Option<Duration>, spec: ContainerSpec) -> Self {
-        let executable = Executable::Container(Arc::new(ContainerSpec { provenance: Provenance { .. }, ..spec }));
+        let executable = Executable::Container(Arc::new(ContainerSpec { provenance: Provenance { labels: BTreeMap::new(), ..spec.provenance }, ..spec }));
         Self { registered: Timestamp::now(), credentials: BTreeSet::new(), target, schedule, timeout, executable }
     }
 
@@ -77,10 +77,9 @@ impl Registration {
         Ok(Self { registered: Timestamp::now(), credentials: BTreeSet::new(), target, schedule: Some(schedule), timeout, executable })
     }
 
-    pub(crate) fn activated(self, former: Option<&Self>, at: Timestamp) -> Self {
-        let cron = |registration: &Self| registration.schedule.as_ref().map(|schedule| schedule.cron.clone());
-        let continued = former.filter(|former| cron(former) == cron(&self));
-        Self { registered: continued.map_or(at, |former| former.registered), ..self }
+    pub(crate) fn continued(self, former: Option<&Self>) -> Self {
+        let continued = former.filter(|former| former.schedule.as_ref().map(|schedule| &schedule.cron) == self.schedule.as_ref().map(|schedule| &schedule.cron));
+        Self { registered: continued.map_or(self.registered, |former| former.registered), ..self }
     }
 
     // --- [QUESTIONS]

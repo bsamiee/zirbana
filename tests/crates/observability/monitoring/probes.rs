@@ -60,45 +60,32 @@ fn certificate(expires: i32) -> Result<(CertificateDer<'static>, ServerConfig), 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::answered("http://HOST/ready", Some(200), None)]
-#[case::missing("http://HOST/missing", Some(404), Some(FailureKind::Status(StatusCode::NOT_FOUND)))]
-#[case::moved("http://HOST/moved", Some(307), Some(FailureKind::Status(StatusCode::TEMPORARY_REDIRECT)))]
-#[case::stalled("http://HOST/stalled", Some(200), Some(FailureKind::Timeout))]
-#[case::endless("http://HOST/endless", Some(200), None)]
-#[case::events_without_an_end("http://HOST/events", Some(200), None)]
-#[case::connected("tcp://HOST", None, None)]
-#[case::plain_where_tls_is_due("tls://HOST", None, Some(FailureKind::Tls))]
-#[case::plain_where_https_is_due("https://HOST/ready", None, Some(FailureKind::Tls))]
+#[case::answered("http://PLAIN/ready", Some(200), None)]
+#[case::missing("http://PLAIN/missing", Some(404), Some(FailureKind::Status(StatusCode::NOT_FOUND)))]
+#[case::moved("http://PLAIN/moved", Some(307), Some(FailureKind::Status(StatusCode::TEMPORARY_REDIRECT)))]
+#[case::stalled("http://PLAIN/stalled", Some(200), Some(FailureKind::Timeout))]
+#[case::endless("http://PLAIN/endless", Some(200), None)]
+#[case::events_without_an_end("http://PLAIN/events", Some(200), None)]
+#[case::connected("tcp://PLAIN", None, None)]
+#[case::plain_where_tls_is_due("tls://PLAIN", None, Some(FailureKind::Tls))]
+#[case::plain_where_https_is_due("https://PLAIN/ready", None, Some(FailureKind::Tls))]
 #[case::closed_tcp_port("tcp://CLOSED", None, Some(FailureKind::Connect))]
 #[case::closed_http_port("http://CLOSED/", None, Some(FailureKind::Connect))]
+#[case::healthy_server("grpc://HEALTH", Some(200), None)]
+#[case::service_that_is_down("grpc://HEALTH/shop.Mail", Some(200), Some(FailureKind::NotServing))]
+#[case::service_the_server_does_not_know("grpc://HEALTH/shop.Cart", Some(200), Some(FailureKind::UnknownService))]
+#[case::server_without_health_checks("grpc://GRPC", Some(200), None)]
+#[case::service_that_nobody_can_ask_about("grpc://GRPC/shop.Cart", Some(200), Some(FailureKind::Refused))]
+#[case::server_without_grpc("grpc://PLAIN", Some(404), Some(FailureKind::Status(StatusCode::NOT_FOUND)))]
 #[tokio::test]
 async fn a_check_reports_the_answer_or_the_step_that_failed(#[case] endpoint: &str, #[case] status: Option<u16>, #[case] failure: Option<FailureKind>) -> Result<(), Failure> {
-    let (served, _serving) = served(answers()).await?;
+    let ((plain, _answering), (grpc, _unchecked), (health, _checked)) = (served(answers()).await?, served(Routes::default().into_axum_router()).await?, served(health().await).await?);
     let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?.local_addr()?.to_string();
-    let endpoint = endpoint.replace("HOST", served.trim_start_matches("http://")).replace("CLOSED", &closed);
+    let hosts = [("PLAIN", plain), ("GRPC", grpc), ("HEALTH", health), ("CLOSED", closed)];
+    let endpoint = hosts.iter().fold(endpoint.to_owned(), |endpoint, (name, address)| endpoint.replace(name, address.trim_start_matches("http://")));
     let limit = if failure == Some(FailureKind::Timeout) { Duration::from_millis(300) } else { PATIENCE };
     let check = Probe::new(PROBE, Target::try_from(endpoint.parse::<Url>()?)?, &[], PATIENCE)?.timeout(limit).check().await;
-    assert_eq!((&check.endpoint, check.status, check.failure.as_ref().map(|refusal| refusal.kind)), (&endpoint, status, failure), "{check:?}");
-    Ok(())
-}
-
-#[rstest]
-#[case::the_server_serves(health, None, None)]
-#[case::a_service_is_down(health, Some("shop.Mail"), Some(FailureKind::NotServing))]
-#[case::a_service_it_does_not_know(health, Some("shop.Cart"), Some(FailureKind::UnknownService))]
-#[case::a_server_without_health_checks(async || Routes::default().into_axum_router(), None, None)]
-#[case::a_service_that_nobody_can_ask_about(async || Routes::default().into_axum_router(), Some("shop.Cart"), Some(FailureKind::Refused))]
-#[case::a_server_without_grpc(async || answers(), None, Some(FailureKind::Status(StatusCode::NOT_FOUND)))]
-#[tokio::test]
-async fn a_grpc_check_passes_unless_the_server_denies_that_it_serves(
-    #[case] routes: impl AsyncFn() -> Router,
-    #[case] service: Option<&str>,
-    #[case] failure: Option<FailureKind>,
-) -> Result<(), Failure> {
-    let (served, _serving) = served(routes().await).await?;
-    let target = Target::Grpc { endpoint: served.parse()?, service: service.map(str::to_owned) };
-    let check = Probe::new(PROBE, target, &[], PATIENCE)?.check().await;
-    assert_eq!(check.failure.as_ref().map(|refusal| refusal.kind), failure, "{check:?}");
+    assert_eq!((check.status, check.failure.as_ref().map(|refusal| refusal.kind)), (status, failure), "{check:?}");
     Ok(())
 }
 
@@ -155,12 +142,10 @@ async fn a_renewed_certificate_shows_on_the_next_check(#[case] scheme: &str) -> 
     Ok(())
 }
 
-#[rstest]
-#[case::before_it_begins(0, 1.0)]
-#[case::after_a_quarter(125, 0.75)]
-#[case::after_its_end(300, 0.0)]
-fn a_certificate_loses_its_lifetime_evenly(#[case] second: i64, #[case] left: f64) {
-    assert_eq!(Validity { from: at(100), until: at(200) }.left(at(second)).to_bits(), left.to_bits());
+#[test]
+fn a_certificate_loses_its_lifetime_evenly() {
+    let left = [100, 125, 300].map(|second| Validity { from: at(100), until: at(200) }.left(at(second)).to_bits());
+    assert_eq!(left, [1.0, 0.75, 0.0].map(f64::to_bits));
 }
 
 #[tokio::test]

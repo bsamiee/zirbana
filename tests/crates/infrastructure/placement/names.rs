@@ -77,8 +77,8 @@ fn a_renamed_app_keeps_every_name_it_was_deployed_with(#[strategy = backends()] 
     let environment = document.environments.first().cloned().ok_or(Failure::Missing("environment"))?;
     let (before, after) = (Fleet::from(backend), Fleet::from(zirbana_placement_tests::Backend { environment, document }));
     let renames = after.view().renames();
-    let names = recorded(&Intent::named(before.view(), &NativeNames::default()).map_err(PlanError::Refused)?, &renames);
-    prop_assert_eq!(recorded(&Intent::named(after.view(), &names).map_err(PlanError::Refused)?, &renames), names);
+    let names = recorded(&Intent::named(&before.view(), &NativeNames::default()).map_err(PlanError::Refused)?, &renames);
+    prop_assert_eq!(recorded(&Intent::named(&after.view(), &names).map_err(PlanError::Refused)?, &renames), names);
 }
 
 #[rstest]
@@ -87,7 +87,7 @@ fn a_renamed_app_keeps_every_name_it_was_deployed_with(#[strategy = backends()] 
 #[case::the_login_of_a_sender_at_its_receiver(55, |length| (requesting(&"m".repeat(length), "uploads", queue("uploads")), format!("app:{}/queue:uploads", "m".repeat(length))))]
 fn a_derived_name_fits(#[case] longest: usize, #[case] declared: fn(usize) -> (App, String)) -> Result<(), Failure> {
     let outcome =
-        |app: App| Ok::<_, Failure>(Intent::named(Fleet::new(&studio(production(["web"])).apps([app, requesting("desk", "uploads", receive(queue("uploads")))]))?.view(), &NativeNames::default()));
+        |app: App| Ok::<_, Failure>(Intent::named(&Fleet::new(&studio(production(["web"])).apps([app, requesting("desk", "uploads", receive(queue("uploads")))]))?.view(), &NativeNames::default()));
     let (long, address) = declared(longest + 1);
     assert_refused(outcome(declared(longest).0)?, &[], &format!("a name of {longest}"));
     assert_refused(outcome(long)?, &[&format!("`{address}`")], &format!("a name one past {longest}"));
@@ -132,7 +132,7 @@ fn a_derived_name_fits(#[case] longest: usize, #[case] declared: fn(usize) -> (A
 #[case::a_bucket_that_starts_as_one_of_amazon(uploading("sthree", "assets"), &["`app:sthree/bucket:assets`"])]
 #[case::no_bucket_beside_the_reserved_names(uploading("sthreefold", "S3AliasData"), &[])]
 fn a_plan_refuses_the_names_of(#[case] declared: Backend, #[case] want: &[&str]) -> Result<(), Failure> {
-    assert_refused(Intent::named(Fleet::new(&declared)?.view(), &NativeNames::default()), want, "");
+    assert_refused(Intent::named(&Fleet::new(&declared)?.view(), &NativeNames::default()), want, "");
     Ok(())
 }
 
@@ -142,7 +142,7 @@ fn a_plan_refuses_the_names_of(#[case] declared: Backend, #[case] want: &[&str])
 fn an_app_signs_in_under_its_own_name_to_a_bucket_that_is_not_its_own(#[case] native: NativeNames) -> Result<(), Failure> {
     let shop = requesting("shop", "files", bucket(Unnamed));
     let fleet = Fleet::new(&studio(production(["web"]).overrides(override_(&shop).resources("files", Binding::existing("media")))).apps(shop))?;
-    let intent = Intent::named(fleet.view(), &native).map_err(PlanError::Refused)?;
+    let intent = Intent::named(&fleet.view(), &native).map_err(PlanError::Refused)?;
     let shares = intent.resources.instances.iter().flat_map(|instance| &instance.shares).map(|share| (share.native_name.as_str(), share.object()));
     assert_eq!(shares.collect_vec(), [("shop-files", "media")]);
     Ok(())
@@ -161,7 +161,7 @@ fn recovery_finds_every_declared_reader_of_the_same_object_on_the_same_server() 
         override_(&archive).resources("db", Binding::existing("ledger")),
     ];
     let fleet = Fleet::new(&studio(production(["web"]).instances(instances).overrides(overrides)).apps([shop, api, desk, blog, archive]))?;
-    let dependencies = Intent::named(fleet.view(), &NativeNames::default()).map_err(PlanError::Refused)?.dependencies;
+    let dependencies = Intent::named(&fleet.view(), &NativeNames::default()).map_err(PlanError::Refused)?.dependencies;
     let readers = dependencies.readers().map(|(owner, reader)| (owner.to_string(), reader.to_string())).sorted_unstable().collect_vec();
     let want = [("app:shop/bucket:files", "app:api/bucket:files"), ("app:shop/database:db", "app:api/database:db"), ("app:shop/database:db", "app:desk/database:db")];
     assert_eq!(readers, want.map(|(owner, reader)| (owner.to_owned(), reader.to_owned())));

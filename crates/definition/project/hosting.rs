@@ -10,7 +10,6 @@ use nonempty_collections::{NEBTreeSet, NEVec, NonEmptyIterator};
 use schemars::JsonSchema;
 use serde::de::{Error, IntoDeserializer};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Map, json};
 use serde_untagged::UntaggedEnumVisitor;
 use serde_with::DeserializeAs;
 use zirbana_rollouts::autoscaling::Policy;
@@ -20,9 +19,9 @@ use crate::errors::{Refusal, Site};
 use crate::machine::MachineReference;
 use crate::names::Name;
 use crate::network::host_bits;
-use crate::provider::{Admission, ObjectStorage, ProviderLocation, ProviderScope, aws, azure, digitalocean, google, neon};
+use crate::provider::{Admission, ObjectStorage, ProviderAccount, ProviderScope, aws, azure, digitalocean, google, neon};
 use crate::quantities::{Cpus, Duration, Size};
-use crate::reference::{Address, Id, Kind, Origin, ResourceOptions};
+use crate::reference::{Address, Id, Kind};
 use crate::schema::{Annotation, builder, record, words};
 use crate::values::SettingValue;
 
@@ -128,6 +127,7 @@ pub enum HostedService {
 
 #[derive(Debug, Clone)]
 pub struct Terms<'service> {
+    pub scope: ProviderScope<'service>,
     pub serves: ServiceKind,
     pub size: Option<Cow<'service, str>> = None,
     pub admits: Option<&'service [Admission]> = None,
@@ -135,35 +135,30 @@ pub struct Terms<'service> {
 
 impl HostedService {
     pub fn terms(&self) -> Terms<'_> {
-        let (postgres, bucket) = (ServiceKind::Resource(ResourceKind::Postgres), ServiceKind::Resource(ResourceKind::Bucket));
+        let database = |scope, size, admits| Terms { scope, serves: ResourceKind::Postgres.into(), size: Some(size), admits };
+        let bucket = |scope| Terms { scope, serves: ResourceKind::Bucket.into(), .. };
         match self {
-            Self::AwsRds(aws::Rds { class, .. }) => Terms { serves: postgres, size: Some(Cow::Borrowed(&**class)), .. },
-            Self::AzurePostgres(azure::FlexibleServer { size, admits, .. })
-            | Self::GoogleCloudSql(google::CloudSql { tier: size, admits, .. })
-            | Self::DigitaloceanPostgres(digitalocean::Postgres { size, admits, .. }) => Terms { serves: postgres, size: Some(Cow::Borrowed(&**size)), admits: Some(admits.as_slice()) },
-            Self::NeonPostgres(neon::Postgres { size, admits, .. }) => Terms { serves: postgres, size: Some(Cow::Owned(size.to_string())), admits: admits.as_deref() },
-            Self::AwsObjectStorage(_) | Self::DigitaloceanSpaces(_) | Self::CloudflareR2 {} => Terms { serves: bucket, .. },
+            Self::AwsRds(aws::Rds { region, class, credential, .. }) => database(ProviderAccount::Aws.scope(credential.as_ref(), Some(region)), Cow::Borrowed(&**class), None),
+            Self::AzurePostgres(azure::FlexibleServer { subscription, region, resource_group, size, admits, credential, .. }) => {
+                let scope = ProviderAccount::Azure { subscription }.scope(credential.as_ref(), Some(region));
+                database(ProviderScope { placement: Some(resource_group), ..scope }, Cow::Borrowed(&**size), Some(admits.as_slice()))
+            }
+            Self::GoogleCloudSql(google::CloudSql { project, region, tier, admits, credential }) =>
+                database(ProviderAccount::Google { project }.scope(credential.as_ref(), Some(region)), Cow::Borrowed(&**tier), Some(admits.as_slice())),
+            Self::DigitaloceanPostgres(digitalocean::Postgres { region, size, admits, credential }) =>
+                database(ProviderAccount::Digitalocean.scope(credential.as_ref(), Some(region)), Cow::Borrowed(&**size), Some(admits.as_slice())),
+            Self::NeonPostgres(neon::Postgres { region, size, organization, admits, credential, .. }) =>
+                database(ProviderAccount::Neon { organization: organization.as_deref() }.scope(credential.as_ref(), Some(region)), Cow::Owned(size.to_string()), admits.as_deref()),
+            Self::AwsObjectStorage(ObjectStorage { region, credential }) => bucket(ProviderAccount::Aws.scope(credential.as_ref(), Some(region))),
+            Self::DigitaloceanSpaces(ObjectStorage { region, credential }) => bucket(ProviderAccount::Digitalocean.scope(credential.as_ref(), Some(region))),
+            Self::CloudflareR2 {} => bucket(ProviderAccount::Cloudflare { account: None }.scope(None, None)),
         }
     }
 
-    pub fn provider_scope(&self) -> ProviderScope<'_> {
-        let (credential, location, placement) = match self {
-            Self::AwsRds(aws::Rds { region, credential, .. }) | Self::AwsObjectStorage(ObjectStorage { region, credential }) => (credential, ProviderLocation::Aws { region, zone: None }, None),
-            Self::AzurePostgres(azure::FlexibleServer { subscription, region, resource_group, credential, .. }) =>
-                (credential, ProviderLocation::Azure { subscription, region: Some(region), zone: None }, Some(&**resource_group)),
-            Self::CloudflareR2 {} => (&None, ProviderLocation::Cloudflare { account: None }, None),
-            Self::DigitaloceanPostgres(digitalocean::Postgres { region, credential, .. }) | Self::DigitaloceanSpaces(ObjectStorage { region, credential }) =>
-                (credential, ProviderLocation::Digitalocean { region: Some(region) }, None),
-            Self::GoogleCloudSql(google::CloudSql { project, region, credential, .. }) => (credential, ProviderLocation::Google { project, region: Some(region), zone: None }, None),
-            Self::NeonPostgres(neon::Postgres { organization, region, credential, .. }) => (credential, ProviderLocation::Neon { organization: organization.as_deref(), region }, None),
-        };
-        ProviderScope { credential: credential.as_ref(), location, placement }
-    }
+    pub fn provider_scope(&self) -> ProviderScope<'_> { self.terms().scope }
 
     pub(crate) fn check(&self, root: &Site) -> Vec<Refusal> {
-        let stated = json!(self);
-        let tag = stated.as_object().into_iter().flat_map(Map::keys).map(String::as_str).collect::<Vec<_>>();
-        let at = root.keys(&tag);
+        let at = root.case(self);
         let limits = if let Self::NeonPostgres(neon::Postgres { size, .. }) = self { Some(size).filter(|size| size.min > size.max) } else { None };
         let limits = limits.map(|size| at.keys(&["size", "max"]).refuse(format!("a server that starts with {} compute units cannot end at {}", size.min, size.max)));
         let refused = at.rows("admits", self.terms().admits.into_iter().flatten()).filter_map(|(at, admission)| match admission {
@@ -177,7 +172,7 @@ impl HostedService {
 
 // --- [INSTANCES]
 
-#[record]
+#[record(managed)]
 #[schemars(description = "Named service instance. Assign resources to it with `serves` and select its machine with a placement rule.", transform = builder(&["service", "id"]))]
 pub struct Instance {
     #[schemars(description = "Resource category this instance serves, such as `postgres` or `bucket`.")]
@@ -202,10 +197,6 @@ pub struct Instance {
     pub standbys: Option<Standbys> = None,
     #[schemars(description = "Startup settings of the selected self-hosted engine. PostgreSQL settings replace environment values of the same name.")]
     pub settings: BTreeMap<String, SettingValue> = BTreeMap::new(),
-    #[serde(flatten)]
-    pub origin: Origin = Origin::Create,
-    #[serde(flatten)]
-    pub options: ResourceOptions = ResourceOptions { .. },
 }
 
 #[record(Copy)]
@@ -255,19 +246,11 @@ pub enum Failover {
     MaxLag(Size),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumTryAs)]
 pub enum ServiceHost<'document> {
+    #[strum(disabled)]
     Machines(Option<&'document Place>),
     Provider(&'document HostedService),
-}
-
-impl<'document> ServiceHost<'document> {
-    pub const fn provider(self) -> Option<&'document HostedService> {
-        match self {
-            Self::Provider(offering) => Some(offering),
-            Self::Machines(_) => None,
-        }
-    }
 }
 
 // --- [PLACEMENT]
@@ -296,7 +279,7 @@ pub struct Place {
     pub service: Option<Name> = None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::From, crate::Rewrite)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::From, strum::EnumTryAs, crate::Rewrite)]
 #[serde(untagged)]
 pub enum ComputeTargets {
     Machines(NEBTreeSet<MachineReference>),
@@ -331,6 +314,8 @@ impl Workload {
             Self::Service(_) => None,
         }
     }
+
+    pub fn is_portable(&self) -> bool { matches!(self.declared().map(Address::kind), Some(Kind::App | Kind::Process | Kind::Volume)) }
 }
 
 impl<T> From<T> for Workload

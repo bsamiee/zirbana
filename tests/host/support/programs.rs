@@ -1,4 +1,6 @@
-use zirbana_declarations::{App, Container, Lifecycle, Process, Ready, Signal, Stop, app, container, image};
+use zirbana_declarations::{App, Container, Daemon, Lifecycle, Process, Ready, Signal, Stop, Unnamed, app, bucket, container, daemon, image, kv, postgres};
+#[cfg(target_os = "linux")]
+use zirbana_placement::catalog::ServiceEngine;
 
 use super::BUSYBOX;
 
@@ -16,8 +18,21 @@ pub(crate) fn file_server(folder: &str) -> Process { Process::new().entry(["http
 
 pub(crate) fn idle() -> Process { Process::new().entry(["tail", "-f", "/dev/null"]).keep(kill_on_stop()) }
 
+// --- [APPS]
+
 pub(crate) fn site(name: &str, word: &str) -> App { app(name, image(BUSYBOX)).processes("web", httpd(word).port(8080)) }
 
-// --- [CONTAINERS]
+pub(crate) fn unrouted(name: &str, word: &str) -> App { app(name, image(BUSYBOX)).processes("web", httpd(word)) }
+
+#[cfg(target_os = "linux")]
+pub(crate) fn client(name: &str, engine: ServiceEngine) -> App { app(name, image(engine.image().to_string())) }
+
+pub(crate) fn tenant(name: &str) -> App { app(name, image(BUSYBOX)).resources("db", postgres()).resources("cart", kv()).resources("files", bucket(Unnamed)) }
+
+// --- [SERVICES]
+
+pub(crate) fn site_container(name: &str, word: &str) -> Container { container(name, BUSYBOX).command(serve(word)).port(8080).keep(kill_on_stop().ready(Ready::tcp(8080))) }
 
 pub(crate) fn idle_container(name: &str) -> Container { container(name, BUSYBOX).command(["tail", "-f", "/dev/null"]).keep(kill_on_stop()) }
+
+pub(crate) fn idle_daemon(name: &str) -> Daemon { daemon(name, ["tail", "-f", "/dev/null"]) }

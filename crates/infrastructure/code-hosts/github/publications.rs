@@ -43,7 +43,7 @@ pub enum Publication<T = ()> {
 }
 
 impl<T: Clone> Publication<T> {
-    pub async fn publish<E: From<GitHubError>>(&self, save: impl AsyncFn(Self) -> Result<(), E>, post: impl AsyncFnOnce(Attempt) -> Result<T, GitHubError>) -> Result<T, E> {
+    pub async fn publish<E>(&self, save: impl AsyncFn(Self) -> Result<(), E>, post: impl AsyncFnOnce(Attempt) -> Result<T, E>) -> Result<T, E> {
         let attempt = match self {
             Self::Published(published) => return Ok(published.clone()),
             Self::Pending(attempt) => *attempt,

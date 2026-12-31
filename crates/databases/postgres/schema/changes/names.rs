@@ -5,72 +5,63 @@ use std::collections::BTreeMap;
 use itertools::Itertools;
 
 use super::Objects;
-use crate::schema::catalog::{Constraint, Detail, Id, Kind, Object, Origin};
+use crate::hazards::split_path;
+use crate::schema::catalog::{Detail, Id, Kind, Object, Origin, Sequence};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub(in crate::schema) struct Rename {
-    pub(super) former: Id,
-    pub(super) id: Id,
+    former: Id,
+    id: Id,
     pub(in crate::schema) statement: String,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn with_declared_names<'schema>(live: &'schema Objects, declared: &'schema Objects) -> (Cow<'schema, Objects>, Vec<Rename>) {
-    let named = iter::successors(renamed_parts(live, declared), |(live, _)| renamed_parts(live, declared));
-    let (objects, renames): (Vec<_>, Vec<_>) = named.unzip();
-    (objects.into_iter().next_back().map_or(Cow::Borrowed(live), Cow::Owned), renames.concat())
+impl Object {
+    fn part(&self, kind: Kind) -> Option<(Kind, Id, String, bool)> {
+        let (holder, definition) = match &self.detail {
+            Detail::Sequence(Sequence { owner, .. }) if kind == Kind::Sequence => (owner, String::new()),
+            _ => (&self.parent, self.definition.clone()),
+        };
+        Some((kind, holder.clone()?, definition, self.is_unfinished))
+    }
+}
+
+pub(super) fn with_declared_names<'schema>(live: &'schema Objects, declared: &Objects) -> Cow<'schema, Objects> {
+    iter::successors(Some(Cow::Borrowed(live)), |live| renamed_parts(live, declared).map(Cow::Owned)).last().unwrap_or(Cow::Borrowed(live))
 }
 
 pub(in crate::schema) fn renames(live: &Objects, declared: &Objects, is_part: impl Fn(&Object) -> bool) -> Vec<Rename> {
-    let parts = |objects: &'_ Objects, is_free: &dyn Fn(&Id, &Object) -> bool| {
-        let parts = objects.iter().filter(|(id, object)| is_part(object) && object.rename.is_some() && is_free(id, object));
-        parts.filter_map(|(id, object)| Some((object.part(id.kind).map(|(kind, holder, definition)| (kind, holder.clone(), definition.to_owned()))?, id.clone()))).into_group_map()
-    };
-    let leaving = parts(live, &|id, held| (!held.is_unfinished || id.kind == Kind::Constraint) && declared.get(id).is_none_or(|object| object.definition != held.definition));
-    let arriving = parts(declared, &|id, _| !live.contains_key(id));
-    let pairs = arriving.into_iter().filter_map(|(part, ids)| Some(iter::zip(leaving.get(&part)?.clone(), ids))).flatten();
-    let renames = pairs.filter_map(|(former, id)| {
-        let statement = format!("{}{}", live[&former].rename.as_ref()?.statement, declared[&id].rename.as_ref()?.name);
-        Some(Rename { former, id, statement })
+    let is_changed = |id: &Id, object: &Object| live.get(id).is_none_or(|held| held.definition != object.definition);
+    let places = declared.iter().filter_map(|(id, object)| Some((&object.beside.as_ref()?.place, (id, object)))).collect::<BTreeMap<_, _>>();
+    let leaving = live.iter().filter(|(id, held)| is_part(held) && !places.contains_key(id) && declared.get(*id).is_none_or(|object| object.definition != held.definition));
+    let leaving = leaving.filter_map(|(id, held)| Some((held.part(id.kind)?, (id, &held.rename.as_ref()?.statement)))).into_group_map();
+    let adopted = places.iter().filter(|(place, (id, object))| place.kind == Kind::Index && !live.contains_key(**place) && is_changed(id, object)).filter_map(|(&place, (_, object))| {
+        let [_, name, _] = split_path(&place.path)?;
+        Some(((Kind::Index, object.parent.clone()?, object.beside.as_ref()?.definition.clone(), false), (place, name)))
     });
+    let own = declared.iter().filter(|(id, object)| is_part(object) && !live.contains_key(*id));
+    let own = own.filter_map(|(id, object)| Some((object.part(id.kind)?, (id, object.rename.as_ref()?.name.as_str()))));
+    let pairs = adopted.chain(own).into_group_map().into_iter().filter_map(|(part, arriving)| Some(iter::zip(leaving.get(&part)?.clone(), arriving))).flatten();
+    let renames = pairs.map(|((former, statement), (id, name))| Rename { former: former.clone(), id: id.clone(), statement: format!("{statement}{name}") });
     renames.sorted_unstable_by(|one, other| one.id.cmp(&other.id)).collect()
 }
 
-fn renamed_parts(live: &Objects, declared: &Objects) -> Option<(Objects, Vec<Rename>)> {
-    let renames = renames(live, declared, |object| object.origin == Origin::Declared);
+fn renamed_parts(live: &Objects, declared: &Objects) -> Option<Objects> {
+    let renames = renames(live, declared, |object| object.origin == Origin::Declared).into_iter().map(|rename| (rename.former.clone(), rename)).collect::<BTreeMap<_, _>>();
     (!renames.is_empty()).then_some(())?;
-    let index = |object: &Object| if let Detail::Constraint(Constraint { key: Some(key), .. }) = &object.detail { Some(key.index.id(&key.index.name)) } else { None };
-    let named = renames.iter().flat_map(|Rename { former, id, .. }| iter::once((former.clone(), id.clone())).chain(index(&live[former]).zip(index(&declared[id]))));
-    let stems = named.flat_map(|(former, id)| [(former.to_string(), id.to_string()), (former.path, id.path)]);
-    let (stems, ids) = (stems.collect::<Vec<_>>(), renames.iter().map(|rename| (&rename.former, &rename.id)).collect::<BTreeMap<_, _>>());
-    let named = |id: &Id| match (ids.get(id), id.kind) {
-        (Some(id), _) => (*id).clone(),
-        (None, Kind::Comment | Kind::SecurityLabel | Kind::Property | Kind::SequenceOwner) => {
-            let path = stems.iter().find_map(|(former, name)| id.path.strip_prefix(former.as_str()).filter(|rest| rest.is_empty() || rest.starts_with(' ')).map(|rest| format!("{name}{rest}")));
-            path.map_or_else(|| id.clone(), |path| Id { kind: id.kind, path })
-        }
-        (None, _) => id.clone(),
+    let named = |id: &Id| {
+        let carried = || {
+            let parent = live.get(id)?.parent.as_ref()?;
+            Some(Id { kind: id.kind, path: id.path.replacen(&parent.path, &renames.get(parent)?.id.path, 1) })
+        };
+        renames.get(id).map(|rename| rename.id.clone()).or_else(carried).unwrap_or_else(|| id.clone())
     };
     let objects = live.iter().map(|(id, held)| {
-        let (parent, needs) = (held.parent.as_ref().map(named), held.needs.iter().map(named).collect());
-        let object = match ids.get(id) {
-            Some(id) => Object {
-                parent,
-                needs,
-                origin: held.origin.clone(),
-                is_unfinished: held.is_unfinished,
-                definition: held.definition.clone(),
-                alter: held.alter.clone(),
-                detail: held.detail.clone(),
-                ..declared[*id].clone()
-            },
-            None => Object { parent, needs, ..held.clone() },
-        };
-        (named(id), object)
+        let renaming = renames.get(id).map(|rename| rename.statement.clone()).or_else(|| held.renaming.clone());
+        (named(id), Object { parent: held.parent.as_ref().map(named), needs: held.needs.iter().map(named).collect(), renaming, ..held.clone() })
     });
-    let objects = objects.collect();
-    Some((objects, renames))
+    Some(objects.collect())
 }

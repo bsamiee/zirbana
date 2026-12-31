@@ -7,7 +7,7 @@ use zirbana_terminal::process::{CommandError, ExitStatus};
 
 use crate::commands::shell;
 use crate::errors::MachineError;
-use crate::machine::{Machine, poll};
+use crate::machine::Machine;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -42,7 +42,7 @@ struct Report {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn wait(machine: &Machine, within: Duration) -> Result<CloudInit, MachineError> {
-    poll(machine.host().into_owned(), "cloud-init", within, async || status(&machine.current().await?, within).await, is_pending).await
+    machine.poll("cloud-init", within, async || status(&machine.current().await?, within).await, is_pending).await
 }
 
 fn is_pending(failure: &MachineError) -> bool {

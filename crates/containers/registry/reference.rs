@@ -30,10 +30,13 @@ impl PinnedImage {
 impl FromStr for PinnedImage {
     type Err = RegistryError;
 
-    fn from_str(image: &str) -> Result<Self, RegistryError> {
-        let reference = image.parse::<Reference>().map_err(|source| RegistryError::Reference { image: image.to_owned(), source })?;
-        Ok(Self::new(&reference, digest(image, reference.digest().unwrap_or_default())?))
-    }
+    fn from_str(image: &str) -> Result<Self, RegistryError> { Self::try_from(&image.parse::<Reference>().map_err(|source| RegistryError::Reference { image: image.to_owned(), source })?) }
+}
+
+impl TryFrom<&Reference> for PinnedImage {
+    type Error = RegistryError;
+
+    fn try_from(reference: &Reference) -> Result<Self, RegistryError> { Ok(Self::new(reference, digest(&reference.whole(), reference.digest().unwrap_or_default())?)) }
 }
 
 impl fmt::Display for PinnedImage {
@@ -54,7 +57,7 @@ pub fn tagged(repository: &Reference, tag: &str) -> Reference { Reference::with_
 
 pub(crate) fn digest(subject: &str, text: &str) -> Result<Digest, RegistryError> {
     let parsed = text.strip_prefix("sha256:").unwrap_or(text).parse::<Sha256Digest>();
-    parsed.map(Digest::from).map_err(|source| RegistryError::Digest { subject: subject.to_owned(), found: text.to_owned(), source })
+    parsed.map(Digest::from).map_err(|source| RegistryError::malformed(format!("digest `{text}` of `{subject}`"), source))
 }
 
 pub(crate) fn referrers_tag(subject: &Digest) -> String {

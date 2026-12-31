@@ -43,7 +43,7 @@ impl ShellSession {
 // --- [LOCKS]
 
 impl Machine {
-    pub fn while_locked<T, E>(&self, path: &Path, work: impl Future<Output = Result<T, E>>, failed: impl FnOnce(MachineError) -> E) -> impl Future<Output = Result<T, E>> {
+    pub fn while_locked<T, E>(&self, path: impl AsRef<Path>, work: impl Future<Output = Result<T, E>>) -> impl Future<Output = Result<Result<T, E>, MachineError>> {
         const LOCK: &str = r#"
             folder=$1 file=$2
             shift 2
@@ -56,14 +56,12 @@ impl Machine {
             exec "$@""#;
         Box::pin(async move {
             if self.is_this_process() {
-                return match LockFile::new(path).lock_async(Access::Exclusive).await {
-                    Ok(_lock) => work.await,
-                    Err(refused) => Err(failed(refused.into())),
-                };
+                let _lock = LockFile::new(path.as_ref()).lock_async(Access::Exclusive).await?;
+                return Ok(work.await);
             }
             let file = Path::new(".").join(path);
             let lock = shell(LOCK).args([file.parent().unwrap_or(&file), &file]);
-            self.with_shell(&lock, async move |_| work.await, failed).await
+            self.with_shell(&lock, async move |_| work.await).await
         })
     }
 }
@@ -71,12 +69,7 @@ impl Machine {
 // --- [SESSIONS]
 
 impl Machine {
-    pub fn with_shell<T, E>(
-        &self,
-        wrapper: impl IntoIterator<Item: AsRef<OsStr>>,
-        work: impl AsyncFnOnce(ShellSession) -> Result<T, E>,
-        failed: impl FnOnce(MachineError) -> E,
-    ) -> impl Future<Output = Result<T, E>> {
+    pub fn with_shell<T, E>(&self, wrapper: impl IntoIterator<Item: AsRef<OsStr>>, work: impl AsyncFnOnce(ShellSession) -> Result<T, E>) -> impl Future<Output = Result<Result<T, E>, MachineError>> {
         const SERVE: &str = r#"
             LC_ALL=C
             limit=
@@ -89,8 +82,8 @@ impl Machine {
             while sign=$($limit dd bs=1 count=1 2>/dev/null) || { echo "heard nothing for $1 seconds" >&2; exit 1; }; test -n "$sign"; do
                 test "$sign" = . || { read -r size && words=$(dd bs="$size" count=1 iflag=fullblock status=none) && test "${#words}" -eq "$size" && answer "$words"; } || exit
             done"#;
-        let running = Box::pin(async move {
-            let (interval, limit) = self.connection.as_ref().and_then(|connection| connection.keepalive()).unzip();
+        Box::pin(async move {
+            let (interval, limit) = self.connection().keepalive().unzip();
             let limit = limit.map_or_default(|limit| limit.as_secs().max(1).to_string());
             let command = iter::chain(wrapper.into_iter().map(|word| word.as_ref().to_owned()), shell(SERVE).args([limit])).collect::<Vec<_>>();
             let mut process = self.hold(command).await?;
@@ -111,8 +104,7 @@ impl Machine {
                 Err(failure) => Ok(Err(failure)),
                 Ok(value) => ended.and_then(|_| value.ok_or_else(|| self.failed("keep a shell until the work in it is done", None))).map(Ok),
             }
-        });
-        async move { running.await.map_err(failed).flatten() }
+        })
     }
 }
 

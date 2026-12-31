@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use backon::{BackoffBuilder, ExponentialBuilder};
 use http::StatusCode;
 use itertools::Itertools;
-use secrecy::SecretSlice;
+use secrecy::{ExposeSecret, SecretSlice};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::time::{Instant, sleep, timeout};
@@ -53,6 +53,8 @@ pub trait Host: Send + Sync {
 
     async fn write(&self, files: &BTreeMap<String, Option<SecretSlice<u8>>>) -> Result<(), RouteError>;
 
+    async fn restart_with(&self, files: &BTreeMap<String, SecretSlice<u8>>) -> Result<(), RouteError>;
+
     async fn get(&self, url: &str) -> Result<Vec<u8>, RouteError>;
 
     async fn check(&self, requests: &[HealthRequest]) -> Result<Vec<Result<StatusCode, String>>, RouteError>;
@@ -61,9 +63,10 @@ pub trait Host: Send + Sync {
 }
 
 #[derive(Debug, Clone)]
+#[expect(unevaluated_default_field_value, reason = "the default is the same for every host")]
 pub struct Proxy<H> {
     pub host: H,
-    pub administration: Administration,
+    pub administration: Administration = Administration { .. },
     pub directory: String,
 }
 
@@ -169,7 +172,10 @@ impl<H: Host> Proxy<H> {
 
     fn path(&self, file: &str) -> String { format!("{}/{file}.yml", self.directory) }
 
-    pub async fn installed(&self, file: &str) -> Result<Option<Configuration>, RouteError> { self.host.read(&self.path(file)).await?.map(|contents| decode(&contents)).transpose() }
+    pub async fn is_installed(&self, file: &str, routes: &Routes) -> Result<bool, RouteError> {
+        let contents = self.host.read(&self.path(file)).await?;
+        Ok(contents.as_deref() == routes.file(file).as_ref().map(|file| file.contents.expose_secret()))
+    }
 
     pub async fn install<'files>(&self, files: impl IntoIterator<Item = (&'files str, &'files Routes)>, within: Duration) -> Result<(), RouteError> {
         let (started, files) = (Instant::now(), files.into_iter().collect::<Vec<_>>());
@@ -177,30 +183,25 @@ impl<H: Host> Proxy<H> {
             return Ok(());
         }
         let loaded = self.answering(within).await?;
-        let unserved = files.into_iter().filter(|(file, routes)| !loaded.serves(file, routes)).collect::<Vec<_>>();
-        self.put(&unserved, within.saturating_sub(started.elapsed())).await
+        let unserved = files.into_iter().filter(|(file, routes)| !loaded.serves(file, routes));
+        self.load(&rendered(unserved), within.saturating_sub(started.elapsed())).await
     }
 
-    async fn put(&self, files: &[(&str, &Routes)], within: Duration) -> Result<(), RouteError> {
+    async fn load(&self, files: &BTreeMap<String, Option<File>>, within: Duration) -> Result<(), RouteError> {
         if files.is_empty() {
             return Ok(());
         }
-        let loaded = self.load(&rendered(files.iter().copied()), within).await?;
-        let reasons = files.iter().flat_map(|(_, routes)| loaded.issues(routes)).collect::<Vec<_>>();
-        reasons.is_empty().ok_or_else(|| RouteError::Unloaded { files: files.iter().map(|(file, _)| self.path(file)).collect(), reasons })
-    }
-
-    async fn load(&self, files: &BTreeMap<String, Option<File>>, within: Duration) -> Result<LoadedConfiguration, RouteError> {
         self.upload(files, within).await?;
-        let is_loaded = |loaded: &LoadedConfiguration| files.iter().all(|(name, file)| loaded.files.get(name) == file.as_ref().map(|file| &file.marker));
+        let is_loaded = |loaded: &LoadedConfiguration| files.iter().all(|(name, file)| loaded.holds(name, file.as_ref()));
         let loaded = poll_until(within, async || self.loaded().await, is_loaded).await?;
-        if is_loaded(&loaded) {
-            return Ok(loaded);
-        }
-        let rejected = self.logged_errors("providerName", |provider| provider == "file").await.into_values().next();
-        let error = rejected.unwrap_or_else(|| format!("its log names the file in {} that is invalid", self.directory));
-        let reason = format!("it keeps its earlier configuration while one file in the folder is invalid: {error}");
-        Err(RouteError::Unloaded { files: files.keys().map(|name| self.path(name)).collect(), reasons: vec![reason] })
+        let reasons = if is_loaded(&loaded) {
+            files.keys().filter_map(|file| loaded.routes(file)).flat_map(|routes| loaded.issues(routes)).collect()
+        } else {
+            let rejected = self.logged_errors("providerName", |provider| provider == "file").await.into_values().next();
+            let error = rejected.unwrap_or_else(|| format!("its log names the file in {} that is invalid", self.directory));
+            vec![format!("it keeps its earlier configuration while one file in the folder is invalid: {error}")]
+        };
+        reasons.is_empty().ok_or_else(|| RouteError::Unloaded { files: files.keys().map(|name| self.path(name)).collect(), reasons })
     }
 
     async fn upload(&self, files: &BTreeMap<String, Option<File>>, within: Duration) -> Result<(), RouteError> {
@@ -211,7 +212,7 @@ impl<H: Host> Proxy<H> {
 }
 
 fn rendered<'files>(files: impl IntoIterator<Item = (&'files str, &'files Routes)>) -> BTreeMap<String, Option<File>> {
-    files.into_iter().map(|(name, routes)| (name.to_owned(), (!routes.is_empty()).then(|| routes.file(name)))).collect()
+    files.into_iter().map(|(name, routes)| (name.to_owned(), routes.file(name))).collect()
 }
 
 // --- [POLLING]
@@ -241,7 +242,6 @@ async fn poll_until<T>(within: Duration, observe: impl AsyncFn() -> Result<T, Ro
 pub use zirbana_certificates::{Certificate, Domain, SubjectName};
 
 pub use self::certificates::{CertificateName, Certificates, ServedCertificate};
-pub use self::configuration::Configuration;
 pub use self::health::{Check, Expected, HealthRequest, Probe};
 pub use self::routes::{Backend, Endpoint, Http, Listener, Protocol, Revision, Route, Routes};
 pub use self::runtime::LoadedConfiguration;

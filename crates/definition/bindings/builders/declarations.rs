@@ -1,9 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use core::iter;
+use std::collections::BTreeMap;
 
-use itertools::{Either, Itertools};
-use serde_json::Value;
-use zirbana::resource::message::Scalar;
+use itertools::Itertools;
+use zirbana::resource::message::Reference;
 
+use crate::builders::annotations::Parameter;
 use crate::types::{Body, Case, Declaration, Shape, Type, Types, Word};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -12,7 +13,6 @@ use crate::types::{Body, Case, Declaration, Shape, Type, Types, Word};
 pub(super) enum Target {
     Handle,
     Key(String),
-    Word(Word),
     Expression { name: String, admitted: Admitted },
     Tree,
 }
@@ -25,9 +25,11 @@ pub(super) enum Admitted {
 }
 
 impl Type {
-    pub(super) fn item(&self) -> Option<&Self> { if let Shape::List { item, .. } = &self.0 { Some(item) } else { None } }
+    pub(super) fn item(&self) -> Option<&Self> { if let Shape::List { item, .. } | Shape::OneOrMany(item) = &self.0 { Some(item) } else { None } }
 
     pub(super) fn row(&self) -> Option<&Self> { if let Shape::Map { values, .. } = &self.0 { Some(values) } else { None } }
+
+    pub(super) const fn word(&self) -> Option<&Word> { if let Shape::Word { word, .. } = &self.0 { Some(word) } else { None } }
 }
 
 // --- [CATALOG]
@@ -36,15 +38,18 @@ impl Type {
 pub(super) struct Catalog {
     pub(super) types: Types,
     pub(super) targets: BTreeMap<String, Target>,
-    pub(super) definitions: BTreeSet<String>,
+    pub(super) places: BTreeMap<Reference, Type>,
 }
 
 impl Catalog {
+    #[expect(clippy::indexing_slicing, reason = "`Catalog::new` lowers the type of every parameter under its place")]
+    pub(super) fn accepted(&self, parameter: &Parameter) -> &Type { &self.places[&parameter.place] }
+
     pub(super) fn target(&self, value: &Type) -> Option<&Target> { self.targets.get(value.declared()?) }
 
     pub(super) fn handle<'value>(&self, value: &'value Type) -> Option<&'value str> { value.declared().filter(|name| self.targets.get(*name) == Some(&Target::Handle)).map(String::as_str) }
 
-    pub(super) fn word(&self, value: &Type) -> Option<&Word> { if let Target::Word(word) = self.target(value)? { Some(word) } else { None } }
+    pub(super) fn handles(&self, name: &str) -> impl Iterator<Item = &str> { self.cases(name).iter().filter_map(|case| self.handle(&case.annotation)) }
 
     pub(super) fn body(&self, name: &str) -> Option<&Body> { self.types.declarations.get(name).filter(|_| !self.targets.contains_key(name)).map(|own| &own.body) }
 
@@ -52,26 +57,17 @@ impl Catalog {
 
     pub(super) fn choice<'value>(&'value self, value: &'value Type) -> Option<(&'value str, &'value [Case])> {
         let name = self.resolved(value).declared()?;
-        if let Body::Union(union) = self.body(name)? { Some((name, &union.cases)) } else { None }
+        Some((name.as_str(), self.cases(name))).filter(|(_, cases)| !cases.is_empty())
     }
 
-    pub(super) fn one_of_many<'value>(&'value self, value: &'value Type) -> Option<&'value Type> {
-        let (_, cases) = self.choice(value)?;
-        let (lists, ones): (Vec<_>, Vec<_>) = cases.iter().map(|case| &case.annotation).partition_map(|own| own.item().map_or(Either::Right(own), Either::Left));
-        let [item] = lists.as_slice() else { return None };
-        let (ones, items) = (ones.into_iter().flat_map(|one| self.leaves(one)).collect_vec(), self.leaves(item));
-        (ones.len() == items.len() && ones.iter().all(|one| items.contains(one))).then_some(*item)
+    pub(super) fn alternatives<'catalog>(&'catalog self, cases: &'catalog [Case]) -> Vec<&'catalog Case> {
+        let named = cases.iter().filter(|case| self.inline(&case.annotation).is_none());
+        named.flat_map(|case| iter::once(case).chain(self.choice(&case.annotation).map_or_default(|(_, nested)| self.alternatives(nested)))).collect()
     }
 
-    fn leaves<'value>(&'value self, value: &'value Type) -> Vec<Either<&'value Word, &'value Type>> {
-        match (self.choice(value), value.declared().and_then(|name| self.body(name))) {
-            (Some((_, cases)), _) => cases.iter().flat_map(|case| self.leaves(&case.annotation)).collect(),
-            (None, Some(Body::Words { words, .. })) => words.iter().map(Either::Left).collect(),
-            (None, _) => vec![self.word(value).map_or(Either::Right(value), Either::Left)],
-        }
+    pub(super) fn is_anonymous(&self, name: &str) -> bool {
+        !self.targets.contains_key(name) && !self.places.iter().any(|(place, value)| place.is_definition() && value.declared().is_some_and(|own| own == name))
     }
-
-    pub(super) fn is_anonymous(&self, name: &str) -> bool { !(self.definitions.contains(name) || self.targets.contains_key(name)) }
 
     pub(super) fn inline(&self, value: &Type) -> Option<(&str, &Declaration)> {
         let (name, own) = self.types.declarations.get_key_value(value.declared()?)?;
@@ -81,26 +77,20 @@ impl Catalog {
     pub(super) fn is_nominal(&self, name: &str) -> bool {
         let value = Type(Shape::Named(name.to_owned()));
         let is_inline = self.inline(&value).is_some() && self.types.declarations.values().flat_map(|own| own.body.cases()).any(|case| case.annotation == value);
-        self.body(name).is_some() && !is_inline && self.alias(name).is_none() && self.one_of_many(&value).is_none()
+        self.body(name).is_some() && !is_inline && self.alias(name).is_none()
     }
 
     pub(super) fn alias(&self, name: &str) -> Option<&Type> {
         match self.body(name)? {
-            Body::Alias(inner) => Some(inner),
+            Body::Alias(inner) | Body::Recursive(inner) => Some(inner),
             Body::Union(union) => union.cases.iter().map(|case| Some(self.resolved(&case.annotation)).filter(|own| matches!(own.0, Shape::Scalar(_)))).all_equal_value().ok().flatten(),
             Body::Words { .. } | Body::Record { .. } => None,
         }
     }
 
     pub(super) fn resolved<'value>(&'value self, value: &'value Type) -> &'value Type { value.declared().and_then(|name| self.alias(name)).map_or(value, |inner| self.resolved(inner)) }
-
-    pub(super) fn is_text(&self, value: &Type) -> bool { self.resolved(value).0 == Shape::Scalar(Scalar::String) }
-
-    pub(super) fn is_words(&self, value: &Type) -> bool { self.word(value).is_some() || matches!(value.declared().and_then(|name| self.body(name)), Some(Body::Words { .. })) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) fn split_qualified(name: &str) -> (Option<&str>, &str) { name.split_once('.').map_or((None, name), |(module, name)| (Some(module), name)) }
-
-pub(super) fn quoted(text: &str) -> String { Value::from(text).to_string() }

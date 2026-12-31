@@ -5,7 +5,7 @@ use itertools::Itertools;
 use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::names::Name;
-use zirbana::reference::{Address, Id, Kind};
+use zirbana::reference::{Id, Kind};
 use zirbana::volume::Volume;
 use zirbana_machine::Machine;
 use zirbana_placement::candidates::Assignment;
@@ -21,6 +21,7 @@ use crate::changes::execution::Executor;
 use crate::errors::refused;
 use crate::host::first_success;
 use crate::machines::filesystems::{exports, mounts};
+use crate::state::Identities;
 use crate::state::work::filesystems::{DiskExport, Unexport};
 use crate::state::work::steps::StepKind;
 use crate::state::work::{Infrastructure, Work};
@@ -35,7 +36,7 @@ impl Deploying<'_> {
         let connectivity = operator.connectivity(&self.placement, &state, self.reports());
         let is_kept = |desired: &Desired<Infrastructure>| matches!(desired.work, Work::Export(_) | Work::Mount(_)) && filesystems.iter().any(|filesystem| filesystem.contains(&desired.address));
         let changes = exports::changes(&connectivity).into_iter().chain(mounts::changes(&connectivity)).filter(is_kept).map(|Desired { address, work, .. }| {
-            let server = Address::from(address.root().clone());
+            let server = address.owner();
             let dependencies = (server != address).then(|| (server, BTreeSet::new())).into_iter().collect();
             Change { dependencies, reason: Reason::Unfinished, ..state.change(address, Action::Update, work) }
         });
@@ -49,7 +50,7 @@ impl Deploying<'_> {
         let connectivity = operator.connectivity(&self.placement, &state, self.reports());
         match (StepKind::of(address), &step.change.work) {
             (Some(kind @ (StepKind::Mount(_, on) | StepKind::MountRelease(_, on))), _) => {
-                let client = self.login(self.host(on)?, step).await?.into();
+                let client = Box::pin(self.claimed.first_login(self.host(on)?.machine, Identities::of(&state, step))).await?.into();
                 match (kind, step.change.action) {
                     (StepKind::MountRelease(..), _) => mounts::unmount(&self.claimed, &client, step).await,
                     (_, Action::Remove) => mounts::release(&client, step).await,
@@ -62,9 +63,10 @@ impl Deploying<'_> {
                 self.claimed.export(&connectivity, host.machine, client, facts, step).await
             }
             (_, work) => {
-                let recorded = state.work_of::<DiskExport>(&address.root().clone().into()).map(|export| &export.on);
-                let serving = work.of::<Unexport>().map(|unexport| &unexport.on).or(recorded).filter(|server| !state.is_down(server.name()));
-                let login = OptionFuture::from(serving.and_then(|server| self.hosts.get(server.name())).map(|host| self.login(host, step))).await.transpose()?;
+                let recorded = state.work_of::<DiskExport>(&address.owner()).map(|export| &export.on);
+                let serving = work.of::<Unexport>().map(|unexport| &unexport.on).or(recorded).filter(|server| !state.target(server.name()).is_down());
+                let host = serving.and_then(|server| self.hosts.get(server.name()));
+                let login = OptionFuture::from(host.map(|host| Box::pin(self.claimed.first_login(host.machine, Identities::of(&state, step))))).await.transpose()?;
                 operator.unexport(&state, login.map(Machine::from).as_ref(), step).await
             }
         }

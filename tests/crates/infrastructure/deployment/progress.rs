@@ -10,7 +10,7 @@ use zirbana::names::Name;
 use zirbana::reference::{Address, Producer, Segment};
 use zirbana_accounts_tests::Outcome;
 use zirbana_deployment::host::progress::{Activity, Current, Exception, Phase, Progress, RunEvent, Serving, Session, Steps, Transfer};
-use zirbana_deployment::{Failure, FailureClass};
+use zirbana_deployment::{DeploymentError, Failure, FailureClass};
 use zirbana_docker::progress::{Event, Step};
 use zirbana_provisioning::graph::Wait;
 
@@ -26,7 +26,12 @@ fn change(phase: Phase) -> Progress { Progress::Change { address: web(), phase }
 
 fn current(current: Current) -> Progress { Progress::Current { address: web(), current } }
 
-fn failure(message: &str) -> Failure<()> { Failure::diagnostic(FailureClass::Refused, message.to_owned()) }
+fn failure(message: &str) -> Failure<()> { DeploymentError::reported(FailureClass::Refused, message).into() }
+
+fn recorded(sequence: u64, second: i64, phase: Phase) -> Progress {
+    let event = RunEvent { attempt: 1, sequence, at: at(second), address: web(), phase };
+    Progress::RunEvent { environment: literal!(Name, "production"), id: Uuid::nil(), event }
+}
 
 fn failed(message: &str) -> Progress { change(Phase::Failed { failure: failure(message) }) }
 
@@ -36,18 +41,18 @@ fn held() -> Progress { change(Phase::Waiting { needs: BTreeMap::new(), reason: 
 
 fn waiting() -> Progress { change(Phase::Waiting { needs: BTreeMap::from([(Producer::Declared(Segment::Instance(literal!(Name, "primary")).into()), Wait::Success)]), reason: None, retry_in: None }) }
 
-fn serving(container: &str, since: i64) -> Progress { current(Current::Serving(Serving { source: None, container: Some(container.to_owned()), ports: Vec::new(), restarts: 0, since: at(since) })) }
+fn serving(container: &str) -> Progress { current(Current::Serving(Serving { source: None, container: Some(container.to_owned()), ports: Vec::new(), restarts: 0 })) }
 
-fn exited(output: &[&str]) -> Progress { current(Current::Exited { source: None, status: Some(1), cause: None, output: output.iter().map(ToString::to_string).collect(), at: at(0) }) }
+fn exited() -> Progress { current(Current::Exited { source: None, status: Some(1), cause: None, output: Vec::new(), at: at(0) }) }
 
 fn activity(step: &str, transfer: Option<(u64, u64)>, since: i64) -> Activity {
     let transfer = transfer.map(|(done_bytes, total_bytes)| Transfer { done_bytes, total_bytes: NonZero::new(total_bytes) });
     Activity { step: step.to_owned(), transfer, since: at(since) }
 }
 
-fn filling(done_bytes: u64) -> Progress { change(Phase::Advanced { activity: activity("2 of 3: fill", Some((done_bytes, 1_000)), 0) }) }
+fn filling(done_bytes: u64) -> Progress { recorded(0, 0, Phase::Advanced { activity: Some(activity("2 of 3: fill", Some((done_bytes, 1_000)), 0)) }) }
 
-fn altering() -> Progress { change(Phase::Advanced { activity: activity("1 of 3: alter", None, 0) }) }
+fn altering() -> Progress { recorded(0, 0, Phase::Advanced { activity: Some(activity("1 of 3: alter", None, 0)) }) }
 
 fn revision(name: &str) -> Progress { Progress::Revision { revision: Some(name.to_owned()) } }
 
@@ -70,24 +75,24 @@ fn after<'event>(events: impl IntoIterator<Item = &'event Progress>) -> (Session
 
 #[rstest]
 #[case::an_edit_that_fails(&[
-    (started(), false), (serving("one", 0), true), (change(Phase::Completed), false),
+    (started(), false), (serving("one"), true), (change(Phase::Completed), false),
     (failed("no such module"), true), (failed("no such module"), false), (failed("a type error"), true),
 ])]
 #[case::a_crash_beside_a_failed_update(&[
-    (serving("one", 0), true), (failed("a type error"), true), (serving("one", 0), false), (exited(&[]), true), (failed("a type error"), false), (exited(&[]), false),
+    (serving("one"), true), (failed("a type error"), true), (serving("one"), false), (exited(), true), (failed("a type error"), false), (exited(), false),
     (current(Current::Absent), true), (change(Phase::Completed), false),
 ])]
 #[case::a_recovery_in_the_same_container(&[
-    (serving("one", 0), true), (failed("a type error"), true), (started(), false), (serving("one", 9), false), (change(Phase::Completed), true), (change(Phase::Completed), false),
+    (serving("one"), true), (failed("a type error"), true), (started(), false), (serving("one"), false), (change(Phase::Completed), true), (change(Phase::Completed), false),
 ])]
-#[case::a_recovery_in_a_successor(&[(serving("one", 0), true), (failed("a type error"), true), (started(), false), (serving("two", 9), true), (change(Phase::Completed), false)])]
+#[case::a_recovery_in_a_successor(&[(serving("one"), true), (failed("a type error"), true), (started(), false), (serving("two"), true), (change(Phase::Completed), false)])]
 #[case::a_definition_that_recovers(&[
     (revision("one"), false), (refused(), true), (refused(), false), (Progress::Settled, false),
     (revision("two"), false), (refused(), true), (revision("three"), false), (Progress::Settled, true), (revision("four"), false), (Progress::Settled, false),
 ])]
 #[case::a_backfill_at_each_tenth_and_every_wait(&[
     (started(), false), (altering(), true), (altering(), false), (filling(10), true), (filling(99), false), (filling(100), true),
-    (held(), true), (held(), false), (filling(190), false), (held(), true), (filling(1_000), true), (change(Phase::Completed), true),
+    (held(), true), (held(), false), (filling(190), true), (held(), true), (filling(1_000), true), (change(Phase::Completed), true),
 ])]
 #[case::a_file_written_again(&[(written(), true), (written(), false)])]
 #[case::an_exception_logged_and_traced(&[
@@ -108,7 +113,7 @@ fn a_new_revision_clears_what_stopped_the_last_one() {
 #[test]
 fn a_failed_build_says_whether_a_process_of_its_app_serves_on() -> Outcome {
     let build = Progress::Change { address: "app:api/artifacts".parse()?, phase: Phase::Failed { failure: failure("a type error") } };
-    let Progress::Current { current, .. } = serving("one", 0) else { return Err("a component that serves".into()) };
+    let Progress::Current { current, .. } = serving("one") else { return Err("a component that serves".into()) };
     let beside = |app| after(&[Progress::Current { address: process(app), current: current.clone() }, build.clone()]).1.pop().flatten();
     let (own, other, alone) = (beside(literal!(Name, "api")), beside(literal!(Name, "shop")), after([&build]).1.pop().flatten());
     assert!(alone.is_some() && alone != own, "{own:?}");
@@ -117,19 +122,7 @@ fn a_failed_build_says_whether_a_process_of_its_app_serves_on() -> Outcome {
 }
 
 #[test]
-fn the_last_lines_of_a_crash_come_without_a_second_crash() -> Outcome {
-    let (_, lines) = after(&[serving("one", 0), exited(&[]), exited(&["out of memory"])]);
-    let [_, Some(crash), Some(output)] = lines.as_slice() else { return Err(format!("{lines:?}").into()) };
-    assert!(output.contains("out of memory") && !output.contains(crash), "{crash} then {output}");
-    Ok(())
-}
-
-#[test]
 fn a_followed_run_reports_each_end_with_the_time_of_its_events() {
-    let recorded = |sequence, second, phase| {
-        let event = RunEvent { attempt: 1, sequence, at: at(second), address: web(), phase };
-        Progress::RunEvent { environment: literal!(Name, "production"), id: Uuid::nil(), event }
-    };
     let begun = || Phase::Started { request: Uuid::nil(), resumed: false };
     let events = [recorded(1, 10, begun()), recorded(2, 14, Phase::Failed { failure: failure("the port is taken") }), recorded(3, 20, begun()), recorded(4, 62, Phase::Completed)];
     let (session, lines) = after(&events);
@@ -139,7 +132,7 @@ fn a_followed_run_reports_each_end_with_the_time_of_its_events() {
 
 #[test]
 fn the_time_of_work_leaves_out_the_wait_and_follows_the_step() {
-    let pulling = |activity| Progress::Activity { address: web(), activity };
+    let pulling = |activity| change(Phase::Advanced { activity });
     let events = [
         (waiting(), 0, 0),
         (started(), 30, 0),
@@ -157,7 +150,7 @@ fn the_time_of_work_leaves_out_the_wait_and_follows_the_step() {
 }
 
 #[test]
-fn a_build_shows_the_step_it_is_at_with_the_bytes_of_all_its_layers() -> Outcome {
+fn a_build_shows_the_step_it_is_at_with_the_bytes_of_all_its_layers() {
     let build = Step::new("api");
     let (base, install) = (build.part("sha256:1", "[1/2] FROM node"), build.part("sha256:2", "[2/2] RUN npm ci"));
     let [first, second] = ["sha256:3", "sha256:4"].map(|id| base.part(id, id));
@@ -173,10 +166,9 @@ fn a_build_shows_the_step_it_is_at_with_the_bytes_of_all_its_layers() -> Outcome
         (&base, Event::Completed { cached: false }, Some(Some(activity(&install.name, None, 5)))),
         (&build, Event::Failed { reason: "cancelled".to_owned() }, Some(None)),
     ];
-    let mut steps = Steps::new("app:api/artifacts".parse()?);
+    let mut steps = Steps::default();
     for ((step, event, want), second) in reports.into_iter().zip(0..) {
         let shown = steps.advance(zirbana_docker::progress::Progress { step: step.clone(), event }, at(second));
-        assert_eq!(shown.map(|event| if let Progress::Activity { activity, .. } = event { activity } else { None }), want, "after {second} seconds");
+        assert_eq!(shown.map(|phase| if let Phase::Advanced { activity } = phase { activity } else { None }), want, "after {second} seconds");
     }
-    Ok(())
 }

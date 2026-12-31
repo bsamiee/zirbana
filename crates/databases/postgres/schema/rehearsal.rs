@@ -1,7 +1,7 @@
 use super::catalog::{Catalog, Detail, Kind, Origin, Work};
 use super::changes::{Step, names::renames};
 use super::execution::Space;
-use super::versions::{Records, SCHEMA};
+use super::versions::Records;
 use crate::server::literal;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -19,7 +19,7 @@ impl Catalog {
     }
 
     pub(crate) fn restoration(&self) -> impl Iterator<Item = String> {
-        let positions = self.objects.values().filter_map(|object| if let Detail::Sequence(sequence) = &object.detail { sequence.position.zip(Some(&sequence.name)) } else { None });
+        let positions = self.objects.values().filter_map(|object| if let Detail::Sequence(sequence) = &object.detail { sequence.position.zip(object.name.as_ref()) } else { None });
         let positions = positions.map(|(position, name)| format!("SELECT pg_catalog.setval({}, {position})", literal(name)));
         let privileges = self.objects.values().flat_map(|object| object.privileges.iter().chain(object.view_columns().iter().filter_map(|column| column.privileges.as_ref())));
         privileges.cloned().chain(positions)
@@ -27,14 +27,7 @@ impl Catalog {
 }
 
 impl Records {
-    pub(crate) fn restoration(&self) -> String {
-        let renames = literal(&serde_json::json!(self.renames).to_string());
-        format!(
-            "INSERT INTO {}.column_rename (relation, former, current, up, down, state) SELECT held.key::regclass, renamed.* FROM jsonb_each({renames}) held
-            CROSS JOIN LATERAL jsonb_to_recordset(held.value -> 'columns') renamed(former text, current text, up text, down text, state text)",
-            SCHEMA.name
-        )
-    }
+    pub(crate) fn restoration(&self) -> impl Iterator<Item = String> { self.renames.iter().map(|(table, renamed)| renamed.statement(table)) }
 }
 
 impl Space {

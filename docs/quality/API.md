@@ -26,7 +26,7 @@ Start from the path a caller imports. Follow each input back to its source and e
 - Put an operation on the value that owns its state. Use a free function for a calculation across independent inputs
 - Use variants for mutually exclusive modes (`InitialPosition`) and fields for independent choices
 - Keep omission, an empty selection and a request for the default apart. `ZoneClient::records` reads all for `None` and nothing for an empty set
-- Keep unit, currency and scope with a value, as `Price` does with `currency`, `measure` and `period`
+- Keep unit, currency and scope with a value, as `UnitPrice` does with `currency`, `measure` and `per`
 - Take deadlines and concurrency from the caller, within the limits of the provider. State a default where its meaning is defined
 - Decode text at the boundary. Keep IDs, units and status typed through planning and execution. Render them at the output boundary
 

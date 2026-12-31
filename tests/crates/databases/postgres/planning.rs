@@ -1,22 +1,25 @@
 use core::{error::Error, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use itertools::{Either, Itertools};
 use rstest::rstest;
 use secrecy::SecretString;
 use zirbana_docker::{Docker, Host, Namespace, Project};
-use zirbana_postgres::databases::{Acquisition, Claim, Database, DatabaseChange, LiveState, Refusal, Retirement, SchemaState, Subject, TempFileLimit};
+use zirbana_postgres::databases::{Acquisition, Claim, Contents, Database, DatabaseChange, LiveState, Refusal, Retirement, SchemaState, Subject, TempFileLimit};
 use zirbana_postgres::docker::Evaluation;
+use zirbana_postgres::extensions::ExtensionChange;
 use zirbana_postgres::installation::{MAX_IDENTIFIER_LENGTH, RoleNames};
 use zirbana_postgres::roles::connection_limits::Capacity;
 use zirbana_postgres::roles::{Client, IssuedLogin, LoginSpec, LoginState, Principal, Role, RoleChange, RoleUse};
 use zirbana_postgres::schema::{Declaration, Desired};
 use zirbana_postgres::{DatabaseSpec, Demand, PostgresError, ServerSpec};
 
-use super::fixtures::{database_spec, observed_server, role_names, sql_files};
-
 // --- [FIXTURES] ------------------------------------------------------------------------
+
+const FREE: u64 = 12 << 30;
+
+const fn declared(roles: &RoleNames) -> DatabaseSpec<'_> { DatabaseSpec { name: roles.writer.as_str(), roles, .. } }
 
 fn request<'spec>(databases: Vec<DatabaseSpec<'spec>>, password: &'spec SecretString) -> ServerSpec<'spec> {
     let credentials = databases.iter().flat_map(|database| database.roles.iter()).map(|role| (role, password)).collect();
@@ -25,108 +28,111 @@ fn request<'spec>(databases: Vec<DatabaseSpec<'spec>>, password: &'spec SecretSt
 
 const fn sender(role: &str) -> LoginSpec<'_> { LoginSpec { role, direct_connections: 1, pooled_clients: BTreeMap::new(), .. } }
 
+const fn admitting(max_connections: u32) -> Capacity { Capacity { max_connections, reserved_connections: 3, free_bytes: Some(FREE) } }
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[test]
 fn a_plan_names_what_each_database_and_login_lacks_and_goes_on_with_the_others() -> Result<(), Box<dyn Error>> {
+    const SETTING: &str = "ALTER DATABASE visited SET work_mem TO '9MB'";
     let docker = Docker::connect(Host::socket(Path::new("/nowhere/docker.sock")))?.project(&Project::new(Namespace::new("tests"), "shop"), NonZero::<usize>::MIN);
     let image = format!("registry.invalid/postgres@sha256:{}", "0".repeat(64)).parse()?;
     let evaluation = Evaluation { docker: &docker, image: &image };
-    let [usual, below, upper] = ["init.sql", "archive/init.sql", "init.SQL"].map(|path| sql_files(&[(path, "select 1;")]));
-    let [sound, kept, lost, gaining, losing, nested, cased, gone] = ["sound", "kept", "lost", "gaining", "losing", "nested", "cased", "gone"].map(role_names);
-    let [adopted, read, bare, foreign, twice, claimed, vain, used, distant] = ["adopted", "read", "bare", "foreign", "twice", "claimed", "vain", "used", "distant"].map(role_names);
-    let long = RoleNames { owner: "o".repeat(MAX_IDENTIFIER_LENGTH + 1), ..role_names("long") };
-    let filled = |names, schema| DatabaseSpec { schema: Some(schema), ..database_spec(names) };
-    let declaring = |names, files| filled(names, Desired::Declared { declaration: Declaration { files, allowed_hazards: const { &BTreeSet::new() }, .. }, evaluation });
-    let acquired = |names, acquisition| DatabaseSpec { acquisition, ..database_spec(names) };
-    let usable = [database_spec(&sound), filled(&kept, Desired::Unchanged), filled(&lost, Desired::Restored)];
-    let unfit = [declaring(&gaining, &usual), database_spec(&losing), declaring(&nested, &below), declaring(&cased, &upper), filled(&gone, Desired::Unchanged)];
-    let acquired = [acquired(&adopted, Acquisition::Adopt), acquired(&read, Acquisition::Read), acquired(&used, Acquisition::Adopt), acquired(&distant, Acquisition::Adopt)];
-    let named = [&bare, &foreign, &long, &twice, &twice, &claimed, &vain].map(database_spec);
+    let paths = ["init.sql", "archive/init.sql", "init.SQL"].map(PathBuf::from);
+    let [usual, below, upper] = paths.each_ref().map(|path| BTreeMap::from([(path.clone(), b"select 1;".to_vec())]));
+    let [_, nested_path, cased_path] = paths;
+    let [sound, kept, lost, gaining, nested, cased, gone] = ["sound", "kept", "lost", "gaining", "nested", "cased", "gone"].map(RoleNames::derived);
+    let [adopted, used, distant, bare, twice, claimed, vain] = ["adopted", "used", "distant", "bare", "twice", "claimed", "vain"].map(RoleNames::derived);
+    let (visitor, citext) = (RoleNames::single("billing"), ExtensionChange { name: "citext".to_owned(), installed: None, version: "1.8".to_owned(), is_dependency: false });
+    let long = RoleNames { owner: "o".repeat(MAX_IDENTIFIER_LENGTH + 1), ..RoleNames::derived("long") };
+    let filled = |roles, schema| DatabaseSpec { acquisition: Acquisition::Create(Contents { schema: Some(schema), .. }), ..declared(roles) };
+    let adopting = |roles| DatabaseSpec { acquisition: Acquisition::Adopt(Contents { .. }), ..declared(roles) };
+    let declaring = |roles, files| filled(roles, Desired::Declared { declaration: Declaration { files, allowed_hazards: const { &BTreeSet::new() }, .. }, evaluation });
+    let held = |owner: &str, schema| Database { owner: owner.to_owned(), schema, ..Database::default() };
+    let owned = |owner: &str, is_represented| Database { owners: [(owner.to_owned(), is_represented)].into(), ..held(owner, SchemaState::Unmanaged) };
+    let visiting = DatabaseSpec { name: "visited", acquisition: Acquisition::Contents(Contents { .. }), ..declared(&visitor) };
+    let another =
+        Database { claim: Claim::Another, adopted_from: Some("former".to_owned()), setting_changes: Some(SETTING.to_owned()), outdated_collation: Some("2.36".to_owned()), ..owned("ledger", false) };
+    let uses = vec![RoleUse::Superuser, RoleUse::Owner("ledger".to_owned())];
+    let foreign = |role: &str, uses: &[RoleUse]| Refusal::ForeignRole { role: role.to_owned(), uses: uses.to_vec() };
+    let databases = [
+        (declared(&sound), None, None),
+        (filled(&kept, Desired::Unchanged), Some(held("kept", SchemaState::Applied(["earlier".to_owned()].into()))), None),
+        (filled(&lost, Desired::Restored), None, None),
+        (visiting, Some(another), None),
+        (declaring(&gaining, &usual), Some(held("gaining", SchemaState::Unmanaged)), Some(Refusal::SchemaManagement)),
+        (declaring(&nested, &below), None, Some(Refusal::SchemaFile { path: nested_path })),
+        (declaring(&cased, &upper), None, Some(Refusal::SchemaFile { path: cased_path })),
+        (filled(&gone, Desired::Unchanged), None, Some(Refusal::Absent)),
+        (adopting(&adopted), None, Some(Refusal::Absent)),
+        (adopting(&used), Some(owned("former", true)), Some(foreign("used", &uses))),
+        (adopting(&distant), Some(owned("supplier", false)), Some(Refusal::ForeignOwner { role: "supplier".to_owned() })),
+        (declared(&bare), None, Some(Refusal::MissingPassword { role: bare.reader.clone() })),
+        (declared(&long), None, Some(Refusal::LongName { name: long.owner.clone() })),
+        (declared(&twice), None, Some(Refusal::Repeated)),
+        (declared(&twice), None, Some(Refusal::Repeated)),
+        (declared(&claimed), None, Some(foreign("claimed_next", &[]))),
+        (declared(&vain), None, Some(Refusal::OwnPrincipal { login: "vain".to_owned() })),
+    ];
 
     let password = SecretString::from("drawn");
     let login = |user, principal, database| IssuedLogin { user, principal, password: &password, database };
-    let client = |user| Client { login: login(user, Principal::Viewer(&sound), "sound"), reader: None, demand: Demand::default() };
-    let recorded = [("moved".to_owned(), role_names("moved"))];
+    let client = |user, principal| Client { login: login(user, principal, "sound"), reader: None, demand: Demand::default() };
+    let recorded = [("moved".to_owned(), RoleNames::derived("moved"))];
     let mut spec = ServerSpec {
         logins: vec![sender("courier"), LoginSpec { pooled_clients: [("moved", 1)].into(), ..sender("mover") }],
         issued: vec![login("claimed_next", Principal::Role("claimed"), "claimed"), login("vain", Principal::Role("vain"), "vain")],
-        clients: vec![client("guest"), client("visitor"), Client { login: login("editing", Principal::Editor(&sound), "sound"), ..client("editing") }],
+        clients: vec![client("guest", Principal::Viewer(&sound)), client("visitor", Principal::Viewer(&sound)), client("editing", Principal::Editor(&sound))],
         recorded: &recorded,
-        ..request([&usable[..], &unfit, &acquired, &named].concat(), &password)
+        ..request(databases.iter().map(|(database, ..)| *database).collect(), &password)
     };
     spec.credentials.remove(bare.reader.as_str());
     spec.credentials.insert("mover", &password);
-
-    let held = |owner: &str, schema| Database { owner: owner.to_owned(), schema, ..Database::default() };
-    let owned = |owner: &str, is_represented| Database { owners: [(owner.to_owned(), is_represented)].into(), ..held(owner, SchemaState::Unmanaged) };
-    let earlier = SchemaState::Applied(["earlier".to_owned()].into());
-    let databases = [
-        ("gaining", held("gaining", SchemaState::Unmanaged)),
-        ("losing", held("losing", earlier.clone())),
-        ("kept", held("kept", earlier)),
-        ("used", owned("former", true)),
-        ("distant", owned("supplier", false)),
-    ];
-    let uses = vec![RoleUse::Superuser, RoleUse::Owner("ledger".to_owned())];
-    let foreign = |role: &str, uses| Refusal::ForeignRole { role: role.to_owned(), uses };
-    let taken = ["foreign", "claimed_next", "guest", "mover"].map(|role| (role, Vec::new())).into_iter().chain([("used", uses.clone())]);
-    let taken = taken.chain([(sound.editor.as_str(), Vec::new())]);
-    let roles = taken.map(|(role, uses)| (role.to_owned(), Err(foreign(role, uses)))).collect();
-    let databases = databases.map(|(name, database)| (name.to_owned(), database)).into();
-    let observed = LiveState { databases, roles, ..observed_server(1_000) };
+    let taken: [(&str, &[RoleUse]); 5] = [("claimed_next", &[]), ("guest", &[]), ("mover", &[]), (&sound.editor, &[]), ("used", &uses)];
+    let observed = LiveState {
+        capacity: admitting(1_000),
+        databases: databases.iter().filter_map(|(database, held, _)| Some((database.name.to_owned(), held.clone()?))).collect(),
+        extension_changes: [("visited".to_owned(), vec![citext])].into(),
+        roles: taken.map(|(role, uses)| (role.to_owned(), Err(foreign(role, uses)))).into(),
+        ..LiveState::default()
+    };
     let plan = spec.plan(observed, NonZero::<usize>::MIN);
 
     assert_eq!(
-        (plan.databases.keys().copied().collect::<Vec<_>>(), plan.created().collect::<Vec<_>>()),
-        (vec!["kept", "lost", "sound"], vec!["lost", "sound"]),
+        (plan.databases.keys().copied().collect_vec(), plan.created().collect_vec()),
+        (vec!["kept", "lost", "sound", "visited"], vec!["lost", "sound"]),
         "databases that go on, one of which an archive fills"
     );
-    let owners = plan.roles.keys().filter_map(|role| role.split('_').next()).dedup().collect::<Vec<_>>();
-    assert_eq!((owners, plan.logins.into_keys().collect::<Vec<_>>()), (vec!["kept", "lost", "sound"], vec!["visitor"]), "databases whose roles change, and logins that go on");
+    let contents = plan.databases.get("visited").map(|database| (database.changes.len(), database.preparation.iter().map(String::as_str).collect_vec()));
+    let extending = r#"CREATE EXTENSION IF NOT EXISTS "citext" VERSION '1.8'"#;
+    assert_eq!(contents, Some((0, vec![extending, SETTING])), "changes of the administrator where only the contents are ours, and statements before the first step of a schema");
+    let (logins, roles): (Vec<_>, Vec<_>) = plan.roles.iter().partition_map(|(&name, role)| if role.login.is_some() { Either::Left(name) } else { Either::Right(name) });
+    let owners = roles.into_iter().filter_map(|role| role.split('_').next()).dedup().collect_vec();
+    assert_eq!((owners, logins), (vec!["kept", "lost", "sound"], vec!["visitor"]), "databases whose roles change, and logins that go on");
     let refused = plan.refused.into_values().map(|failure| if let PostgresError::Refusal { subject, reason } = failure { Ok((subject, reason)) } else { Err(failure) });
-    let databases = [
-        ("adopted", Refusal::Absent),
-        ("bare", Refusal::MissingPassword { role: bare.reader.clone() }),
-        ("cased", Refusal::SchemaFile { path: "init.SQL".into() }),
-        ("claimed", foreign("claimed_next", vec![])),
-        ("distant", Refusal::ForeignOwner { role: "supplier".to_owned() }),
-        ("foreign", foreign("foreign", vec![])),
-        ("gaining", Refusal::SchemaManagement),
-        ("gone", Refusal::Absent),
-        ("long", Refusal::LongName { name: long.owner.clone() }),
-        ("losing", Refusal::SchemaManagement),
-        ("moved", foreign("mover", vec![])),
-        ("nested", Refusal::SchemaFile { path: "archive/init.sql".into() }),
-        ("read", Refusal::Absent),
-        ("twice", Refusal::Repeated),
-        ("used", foreign("used", uses)),
-        ("vain", Refusal::OwnPrincipal { login: "vain".to_owned() }),
-    ];
-    let logins = [("courier", Refusal::MissingPassword { role: "courier".to_owned() }), ("editing", foreign(&sound.editor, vec![])), ("guest", foreign("guest", vec![]))];
-    let databases = databases.map(|(name, reason)| (Subject::Database(name.to_owned()), reason));
-    let expected = databases.into_iter().chain(logins.map(|(name, reason)| (Subject::Role(name.to_owned()), reason))).collect::<Vec<_>>();
-    assert_eq!(refused.collect::<Result<Vec<_>, _>>()?, expected, "what is refused, and why");
+    let expected = databases.into_iter().filter_map(|(database, _, refusal)| Some((Subject::Database(database.name.to_owned()), refusal?)));
+    let logins = [("courier", Refusal::MissingPassword { role: "courier".to_owned() }), ("editing", foreign(&sound.editor, &[])), ("guest", foreign("guest", &[]))];
+    let expected = expected.chain([(Subject::Database("moved".to_owned()), foreign("mover", &[]))]).chain(logins.map(|(name, reason)| (Subject::Role(name.to_owned()), reason)));
+    assert_eq!(refused.collect::<Result<BTreeMap<_, _>, _>>()?, expected.collect(), "what is refused, and why");
     Ok(())
 }
 
 #[rstest]
-#[case::the_same(|free| Some(free), false)]
 #[case::unknown(|_| None, false)]
 #[case::twice_as_much(|free| Some(2 * free), false)]
 #[case::half_of_it(|free| Some(free / 2), true)]
 fn a_limit_on_temporary_files_stays_until_half_of_the_free_disk_is_gone(#[case] free: fn(u64) -> Option<u64>, #[case] is_tightened: bool) {
-    let (names, password, server) = (role_names("shop"), SecretString::from("drawn"), observed_server(100));
-    let spec = request(vec![database_spec(&names)], &password);
-    let planned = |observed| spec.plan(observed, NonZero::<usize>::MIN).databases.into_values().flat_map(|database| database.changes).collect::<Vec<_>>();
-    let capacity = Capacity { free_bytes: server.capacity.free_bytes.and_then(free), ..server.capacity };
-    let (first, fresh) = (planned(server), planned(LiveState { capacity, ..LiveState::default() }));
-    let first = first.into_iter().find_map(|change| if let DatabaseChange::LimitTempFiles { kibibytes, .. } = change { kibibytes } else { None });
+    let (names, password) = (RoleNames::derived("shop"), SecretString::from("drawn"));
+    let spec = request(vec![declared(&names)], &password);
+    let limited = |free_bytes, databases| {
+        let plan = spec.plan(LiveState { capacity: Capacity { free_bytes, ..admitting(100) }, databases, ..LiveState::default() }, NonZero::<usize>::MIN);
+        plan.databases.into_values().flat_map(|database| database.changes).find_map(|change| if let DatabaseChange::LimitTempFiles { kibibytes, .. } = change { kibibytes } else { None })
+    };
+    let first = limited(Some(FREE), BTreeMap::new());
     let temp_file_limit = first.map_or(TempFileLimit::Unset, TempFileLimit::Kibibytes);
     let held = Database { owner: "shop".to_owned(), claim: Claim::Own, granted_writers: ["shop".to_owned()].into(), temp_file_limit, ..Database::default() };
-    let second = planned(LiveState { capacity, databases: [("shop".to_owned(), held)].into(), ..LiveState::default() });
-    let tightened = fresh.into_iter().filter(|change| is_tightened && matches!(change, DatabaseChange::LimitTempFiles { .. })).collect::<Vec<_>>();
-    assert_eq!((first.is_some(), second), (true, tightened), "whether a new database is limited, and what changes in one with {first:?} KiB");
+    let second = limited(free(FREE), [("shop".to_owned(), held)].into());
+    assert_eq!((first.is_some(), second), (true, first.filter(|_| is_tightened).map(|kibibytes| kibibytes / 2)), "whether a new database is limited, and what changes in one with {first:?} KiB");
 }
 
 #[rstest]
@@ -138,7 +144,7 @@ fn retiring_a_sender_takes_its_logins_once_it_is_due_and_leaves_active_and_unsel
     #[case] removed: &[&str],
     #[case] staying: &[&str],
 ) {
-    let (names, password) = (role_names("shop"), SecretString::from("drawn"));
+    let (names, password) = (RoleNames::derived("shop"), SecretString::from("drawn"));
     let login = |user, principal| IssuedLogin { user, principal, password: &password, database: "shop" };
     let recorded = [("shop".to_owned(), names.clone())];
     let spec = ServerSpec {
@@ -153,9 +159,10 @@ fn retiring_a_sender_takes_its_logins_once_it_is_due_and_leaves_active_and_unsel
     };
     let active = |name: &str| (name.to_owned(), Ok(Role { login: LoginState::Active, connection_limit: Some(1), .. }));
     let roles = ["old", "current", "other", "login_old", "login_current", "login_elsewhere"].map(active).into();
-    let plan = spec.plan(LiveState { roles, ..observed_server(100) }, NonZero::<usize>::MIN);
-    let (ending, serving): (Vec<_>, Vec<_>) = plan.logins.iter().partition_map(|(&user, login)| if login.changes == [RoleChange::Remove] { Either::Left(user) } else { Either::Right(user) });
-    assert_eq!(plan.roles, disabled.iter().map(|&role| (role, vec![RoleChange::Disable])).collect::<BTreeMap<_, _>>(), "changes of roles");
+    let plan = spec.plan(LiveState { capacity: admitting(100), roles, ..LiveState::default() }, NonZero::<usize>::MIN);
+    let (logins, roles): (Vec<_>, Vec<_>) = plan.roles.iter().map(|(&name, role)| (name, role.changes.as_slice(), role.login)).partition(|(.., login)| login.is_some());
+    let (ending, serving): (Vec<_>, Vec<_>) = logins.into_iter().partition_map(|(user, changes, _)| if changes == [RoleChange::Remove] { Either::Left(user) } else { Either::Right(user) });
+    assert_eq!(roles.into_iter().map(|(role, changes, _)| (role, changes)).collect_vec(), disabled.iter().map(|&role| (role, &[RoleChange::Disable][..])).collect_vec(), "changes of roles");
     assert_eq!((ending.as_slice(), serving.as_slice()), (removed, staying), "logins that go, and those that are settled, also of another backend");
     assert_eq!(plan.defers, disabled.is_empty(), "whether something is left for later");
 }

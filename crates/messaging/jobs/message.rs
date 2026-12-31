@@ -6,8 +6,8 @@ use serde_json::value::RawValue;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema), schemars(with = "Value"))]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[schemars(with = "Value")]
 #[serde(try_from = "Value")]
 pub struct MessageSchema(Validator<JsonText>);
 

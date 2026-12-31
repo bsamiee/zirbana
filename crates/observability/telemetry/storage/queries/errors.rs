@@ -14,9 +14,9 @@ use uuid::Uuid;
 use super::{Line, Page, Query, severity_name};
 use crate::ServiceIdentity;
 use crate::signals::attributes::{attribute, text};
-use crate::signals::stack_traces::StackTrace;
 use crate::signals::{Severity, timestamp};
 use crate::storage::database::UnixNanos;
+use crate::storage::stack_traces::StackTrace;
 use crate::storage::{StoreError, TelemetryStore};
 
 // --- [TYPES] ---------------------------------------------------------------------------

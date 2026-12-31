@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use http::StatusCode;
 use itertools::Itertools;
@@ -9,9 +9,9 @@ use secrecy::SecretString;
 use serde_json::Value;
 use zirbana::names::VariableName;
 use zirbana::{literal, reference::Address};
-use zirbana_accounts_tests::{Answers, Bytes, Outcome, Request, connected};
+use zirbana_accounts_tests::{Answers, Bytes, Objects, Outcome, Request, connected};
 use zirbana_costs::Gap;
-use zirbana_costs::prices::{Charge, Measure};
+use zirbana_costs::prices::{Charge, Measure, Tier, UnitPrice};
 use zirbana_costs::rates::{Currency, Period, Rate};
 use zirbana_declarations::{Backend, google, json};
 use zirbana_declarations::{app, disk, disk_snapshot, environment, machine_image, node, postgres, reserved_address};
@@ -49,7 +49,7 @@ fn exported(request: &Request<Bytes>) -> Option<Value> {
 fn stocked() -> Backend {
     let web = server("web", droplet()).existing("7");
     let data = disk("data", &web).size("50GiB");
-    let production = environment("production").snapshots(disk_snapshot("before", &data)).images(machine_image("base", &web)).addresses(reserved_address("edge", &web));
+    let production = media("1TiB").snapshots(disk_snapshot("before", &data)).images(machine_image("base", &web)).addresses(reserved_address("edge", &web));
     tools(production.machines(web).disks(data))
 }
 
@@ -88,8 +88,8 @@ fn an_account_that_holds_a_database_alone_is_asked_for_its_bill(#[case] project:
         let (report, _) = Box::pin(checkout.operator()?.costs(Some(date(2026, 2, 1)..date(2026, 2, 2)))).await?;
         let billing = report.billing.ok_or("no bill was asked for")?;
         let billed = billing.accounts.iter().map(|account| {
-            let statement = account.evidence.as_ref().map(|statement| (statement.charges.len(), statement.gaps.iter().map(Gap::is_unread).collect_vec()));
-            (account.resources.iter().join(","), statement.ok())
+            let statement = account.evidence.read().map(|statement| (statement.charges.len(), statement.gaps.iter().map(Gap::is_unread).collect_vec()));
+            (account.resources.iter().join(","), statement)
         });
         assert_eq!(billed.collect_vec(), [("instance:main".to_owned(), Some(want))], "{billing}");
         assert_eq!(billing.unread, BTreeSet::from(["machine:web".parse()?]), "nobody bills a server somebody else runs");
@@ -98,45 +98,35 @@ fn an_account_that_holds_a_database_alone_is_asked_for_its_bill(#[case] project:
 }
 
 #[test]
-fn a_cost_report_prices_each_disk_snapshot_image_and_address_from_the_list_of_its_supplier() -> Outcome {
+fn a_cost_report_prices_each_asset_from_the_list_of_its_supplier_and_names_what_costs_by_use_beside_the_total() -> Outcome {
     Checkout::with_suppliers(&stocked(), async |checkout| {
-        let (report, _) = Box::pin(checkout.operator()?.costs(None)).await?;
-        let quoted = report.quotes.iter().map(|quote| {
-            let prices = quote.evidence.iter().flat_map(|listing| match listing {
-                Listing::Asset(estimate) => estimate.prices.as_slice(),
-                Listing::Machine(_) | Listing::Database(_) => &[],
-            });
-            (quote.resources.iter().join(","), prices.map(|price| price.charge.clone()).collect_vec())
-        });
-        let hourly = |amount: &str| -> Outcome<Rate> { Ok(Rate::new(amount.parse()?, Currency::USD, Period::Hour)?) };
-        let want = [("disk:data", "0.0075", None), ("snapshot:before", "0.00009", Some(Measure::Gibibyte)), ("image:base", "0.00008", Some(Measure::Gibibyte)), ("address:edge", "0", None)];
-        let want = want.into_iter().map(|(resource, amount, measure)| Ok((resource.to_owned(), vec![Charge::Usage { rate: hourly(amount)?, measure }])));
-        assert_eq!(quoted.collect::<BTreeMap<_, _>>(), want.collect::<Outcome<_>>()?, "{report}");
-        let unrated = ["snapshot:before", "image:base"].try_map(str::parse::<Address>)?;
-        assert_eq!((&report.total, &report.unpriced), (&vec![hourly("0.0075")?], &BTreeSet::new()), "{report}");
-        assert_eq!(report.unrated, BTreeSet::from(unrated), "nobody knows their size, and the address is free while a server has it: {report}");
+        let (report, unread) = Box::pin(checkout.operator()?.costs(None)).await?;
+        let charged = |resource: &str| {
+            let quote = report.quotes.iter().find(|quote| quote.resources.iter().join(",") == resource)?;
+            if let Listing::Asset(estimate) = quote.evidence.read()? { Some(estimate.items.iter().map(|price| price.charge.clone()).collect_vec()) } else { None }
+        };
+        let hourly = |amount: &str| -> Outcome<_> { Ok(Some(vec![Charge::Usage { cost: Rate { amount: amount.parse()?, currency: Currency::USD, per: Period::Hour }.into() }])) };
+        let stored = |amount: &str| -> Outcome<_> {
+            let tiers = vec![Tier { from: "0".parse()?, amount: amount.parse()?, .. }];
+            Ok(Some(vec![Charge::Metered { price: UnitPrice { currency: Currency::USD, measure: Some(Measure::Gibibyte), per: Some(Period::Hour), tiers } }]))
+        };
+        assert_eq!(charged("disk:data"), hourly("0.0075")?, "{report}");
+        assert_eq!([charged("snapshot:before"), charged("image:base")], [stored("0.00009")?, stored("0.00008")?], "{report}");
+        assert_eq!(charged("address:edge"), hourly("0")?, "an address is free while a server has it: {report}");
+        let total = report.total.iter().map(|cost| cost.monthly.round_dp(6).normalize().to_string()).collect_vec();
+        assert_eq!(total, ["466.275"], "460.8 for a terabyte that is shared and 5.475 for the disk: {report}");
+        let unrated = ["snapshot:before", "image:base", "shared-filesystem:media"].try_map(str::parse::<Address>)?;
+        assert_eq!((&report.unrated, &report.unpriced, unread.is_none()), (&BTreeSet::from(unrated), &BTreeSet::new(), true), "nobody knows their size or their traffic: {report}");
         Ok(())
     })
 }
 
 #[test]
-fn a_cost_report_adds_up_what_a_shared_filesystem_costs_each_hour_and_names_its_traffic_beside_it() -> Outcome {
-    Checkout::with_suppliers(&tools(media("1TiB")), async |checkout| {
-        let (report, _) = Box::pin(checkout.operator()?.costs(None)).await?;
-        let total = report.total.iter().map(|rate| rate.over(Period::Month).round_dp(6).normalize().to_string()).collect_vec();
-        assert_eq!((total, report.unrated.iter().join(","), report.unpriced.len()), (vec!["460.8".to_owned()], "shared-filesystem:media".to_owned(), 0), "{report}");
-        Ok(())
-    })
-}
-
-#[rstest]
-#[case::whose_size_nobody_knows(&[], false)]
-#[case::whose_price_list_cannot_be_read(&["volume-volume-snapshots/skus", "droplet-snapshots/skus"], true)]
-fn a_cost_report_is_partial_only_while_a_read_fails(#[case] unread: &'static [&'static str], #[case] is_partial: bool) -> Outcome {
-    supplied(suppliers(move |objects| unread.iter().for_each(|list| objects.hide(list, StatusCode::NOT_FOUND))), async || {
-        let checkout = Checkout::declaring(&stocked())?;
-        let (report, unread) = Box::pin(checkout.operator()?.costs(None)).await?;
-        assert_eq!((report.unrated.contains(&"snapshot:before".parse()?), unread.is_some()), (true, is_partial), "{report}");
+fn a_cost_report_is_partial_while_a_price_list_cannot_be_read() -> Outcome {
+    let hiding = |objects: &mut Objects| ["volume-volume-snapshots/skus", "droplet-snapshots/skus"].into_iter().for_each(|list| objects.hide(list, StatusCode::NOT_FOUND));
+    supplied(suppliers(hiding), async || {
+        let (report, unread) = Box::pin(Checkout::declaring(&stocked())?.operator()?.costs(None)).await?;
+        assert_eq!((report.unrated.contains(&"snapshot:before".parse()?), unread.is_some()), (true, true), "{report}");
         Ok(())
     })
 }

@@ -17,13 +17,14 @@ bench = false
 [[test]]
 name = "terminal"
 path = "../../../tests/crates/hosts/terminal/main.rs"
-required-features = ["status-lines"]
+required-features = ["logs", "status-lines"]
 
 [features]
+logs = ["dep:jiff"]
 schema = ["serde", "dep:schemars"]
 serde = ["dep:serde"]
 program = ["dep:clap", "clap/error-context", "clap/std", "dep:sysexits", "dep:tracing-subscriber", "tokio/rt-multi-thread"]
-status-lines = ["dep:jiff", "dep:unicode-truncate", "dep:unicode-width", "dep:vte"]
+status-lines = ["dep:jiff", "dep:unicode-truncate", "dep:unicode-width", "dep:vte", "tokio/sync"]
 
 [dependencies]
 clap = { workspace = true, optional = true }
@@ -31,7 +32,7 @@ derive_more = { workspace = true, features = ["debug"] }
 futures.workspace = true
 jiff = { workspace = true, optional = true }
 libc.workspace = true
-nix = { workspace = true, features = ["poll", "process", "signal"] }
+nix = { workspace = true, features = ["poll", "signal"] }
 rustix = { workspace = true, features = ["event", "fs", "net", "pipe", "process", "pty", "stdio", "termios"] }
 schemars = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
@@ -52,7 +53,9 @@ proptest.workspace = true
 rstest.workspace = true
 temp-env = { workspace = true, features = ["async_closure"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 vt100.workspace = true
+zirbana-faults.workspace = true
 
 [lints]
 workspace = true

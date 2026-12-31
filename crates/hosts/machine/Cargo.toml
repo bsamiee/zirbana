@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Run commands, handle files, read facts and prepare hosts, here or over SSH"
+description = "Run commands, place files, read facts and install packages, on this computer or a host over SSH"
 keywords = ["linux", "provisioning", "inventory", "ssh"]
 categories = ["os", "asynchronous"]
 
@@ -33,10 +33,10 @@ derive_more = { workspace = true, features = ["debug", "from", "into_iterator"] 
 fs-err = { workspace = true, features = ["tokio"] }
 futures.workspace = true
 hex = { workspace = true, features = ["std"] }
-hex-literal.workspace = true
 ipnet = { workspace = true, features = ["serde"] }
 itertools.workspace = true
 jiff = { workspace = true, optional = true }
+nix.workspace = true
 oci-spec.workspace = true
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, optional = true }
@@ -45,7 +45,6 @@ procfs-core = { workspace = true, features = ["serde1"] }
 rustix = { workspace = true, features = ["process", "system"] }
 schemars = { workspace = true, features = ["uuid1"] }
 secrecy.workspace = true
-semver = { workspace = true, features = ["std"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
@@ -66,6 +65,7 @@ zirbana-terminal.workspace = true
 sysinfo.workspace = true
 
 [dev-dependencies]
+hex-literal.workspace = true
 proptest.workspace = true
 rstest.workspace = true
 tempfile.workspace = true

@@ -72,16 +72,17 @@ Programs that keep a record of each request run the parts one by one.
 - `Topology::keys` lists the parts of all networks, and `dependencies` what each one needs first
 - `Topology::part` returns what is declared about a part. `PartSpec` serializes, so a record can keep the declaration a request had
 - `Topology::outline` answers the same without an account, from the capabilities of the supplier. Use it to plan before anybody signs in
-- `Topology::settle` creates, adopts or reads parts by their `source`, in a step of [provisioning](../../infrastructure/provisioning/README.md)
+- `Topology::settle` brings parts to a `Goal`, in a step of [provisioning](../../infrastructure/provisioning/README.md)
+- `Goal::Declared` creates, adopts or reads each part by its `origin`
+- `Goal::Absent` deletes a part with what it encloses, and `Goal::Released` takes your mark off it
 - Pass both ends of a peering to one `settle`, as the second end answers the first. Parts go in the order you state
-- `settle` and `remove` take the reference that your record holds, or `None`
-- `settle` returns the reference to record, and `None` where nothing stands, as for a table whose routes all wait for a machine
+- `settle` takes the reference that your record holds, or `None`
+- `settle` returns the reference to record, and `None` where nothing stands, as after a removal or for a table whose routes all wait for a machine
 - `Provenance::Recovered` marks a network or subnet that stood under your mark already, `Provenance::Default` one that came with its network
-- `Topology::remove` deletes parts with what they enclose, `release` takes the mark off, and `recorded` returns what a removal would find
+- `Topology::recorded` returns what a removal would find
 - `Observed::next_hop` returns the native hop that a declared route leads to
 - `Topology::compare` gives the differences of each part, and `interruption` whether a change breaks connections
-- `Topology::planned` returns one part as a `Supplier` of its own, and `PlannedPart::settle` brings it to its `Goal` without a record
-- `Goal::Declared` is met once such a part is as declared, `Goal::Released` once it carries no mark and `Goal::Absent` once it is gone
+- `Topology::reconcile_part` brings one part to a `Goal` without a record, and returns what stands then
 
 ## [03]-[DECLARATION]
 
@@ -104,11 +105,11 @@ Pass the identity of each machine in `routes` to `Topology::new`. A missing iden
 |  [01]   | AWS          | /64 of the network, which needs `ipv6` |                                        |
 |  [02]   | Google Cloud | /64 of Google, with or without `ipv6`  | /64 of the network, which needs `ipv6` |
 
-Subnets that are there already take an IPv6 range in a later run. When you drop `ipv6`, AWS keeps the range and gives new machines no address of it. Google Cloud neither takes the range back nor changes who reaches it, so a run refuses both. Subnets with `Read` as `source` keep what they have. Internal ranges at Google Cloud lie inside `fd20::/20`, which the firewall admits between machines of the network and its peers.
+Subnets that are there already take an IPv6 range in a later run. When you drop `ipv6`, AWS keeps the range and gives new machines no address of it. Google Cloud neither takes the range back nor changes who reaches it, so a run refuses both. Subnets with `Existing` as `origin` keep what they have. Internal ranges at Google Cloud lie inside `fd20::/20`, which the firewall admits between machines of the network and its peers.
 
-### [03.2]-[SOURCES]
+### [03.2]-[ORIGINS]
 
-`source` says how a network or subnet comes into the declaration. `Create` makes it. `Read` uses the one with a native ID and never deletes it, but writes the rules and routes you state. `Adopt` names the native `id` and the ownership `mark` you expect, if any. Once adopted, the resource is deleted when it leaves the declaration.
+`origin` says how a network or subnet comes into the declaration. `Create` makes it. `Existing` uses the one with a native ID and never deletes it, but writes the rules and routes you state. `Adopt` names the native `id` and the ownership `mark` you expect, if any. Once adopted, the resource is deleted when it leaves the declaration.
 
 ### [03.3]-[NAT_GATEWAYS]
 
@@ -127,7 +128,7 @@ Subnets that are there already take an IPv6 range in a later run. When you drop 
 - AWS: name a subnet in one of these zones as `uplink`, and a zonal gateway stands there
 - AWS: the uplink is an IPv4 subnet of the network that leads to the internet by itself. The gateway waits for its route table, and leaves before it
 - AWS: a gateway never moves. `compare` names `uplink` and refuses another one, so remove `nat` in one run and state it in the next
-- AWS: with `Read` or `Adopt` as `source`, the gateway can be zonal and stand in any subnet of the network. State `uplink` to insist on one
+- AWS: with `Existing` or `Adopt` as `origin`, the gateway can be zonal and stand in any subnet of the network. State `uplink` to insist on one
 - AWS: a refused gateway leaves no Elastic IP behind
 - AWS: where that release fails, or a later run finds the address of a gateway that ended, the error names it. Removing `nat` releases it
 - AWS: subnets with `nat` get no IPv6 route to the internet
@@ -137,7 +138,7 @@ Subnets that are there already take an IPv6 range in a later run. When you drop 
 - AWS: delete the failed one then, or wait the hour until AWS drops it
 - Azure: `timeouts` are 4 to 120 whole minutes
 - `recorded` still names a gateway whose network somebody deleted, by its mark, and a removal takes it with its address
-- Azure: with `Read` as `source`, more than one subnet can use a gateway. Subnets attached to a gateway of somebody else are refused
+- Azure: with `Existing` as `origin`, more than one subnet can use a gateway. Subnets attached to a gateway of somebody else are refused
 - Google Cloud: `observe` does not list automatic addresses, and changed ones end open connections
 - Google Cloud: each network and region holds five Cloud Routers. The gateway needs the default route to the internet, which a new network has
 - Google Cloud: a change sends every gateway of its router, and Google gives a router no fingerprint to refuse an outdated one by
@@ -173,7 +174,7 @@ To read the packet filter of another supplier, state each native rule as a `Nati
 - Traffic that a rule passes on for some machines alone, or sends to an inspection, counts as unread
 - `Firewall::across` joins the filters in front of parts of a network. Another owner's rule counts when every part has it
 
-Azure keeps the priorities of existing rules and assigns free ones in request order, also when a subnet has to rejoin its security group. The group and a route table outlive a network that somebody deleted. `recorded` still names both, and a removal takes them.
+Azure keeps the priorities of existing rules and assigns free ones in request order, also when a subnet has to rejoin its security group. The group and a route table there outlive a network that somebody deleted, and so does a firewall at DigitalOcean. `recorded` and `discover` still name them, and a removal takes them.
 
 `reconcile` refuses a rule that a denial blocks in full. At Azure, it also refuses a denial that somebody adds between its read and its write. There, a denial from the service tag `Internet` counts for every address, including private ranges. Partial denials and denials for individual machines appear in `undecoded`. At Google Cloud, firewall policies of the organization, the network and the regions of its subnets count in their order of evaluation, and what a policy admits before the rules of the network needs no rule. Reads exclude network ACLs of private subnets at AWS and security groups of network interfaces at Azure. `discover` lists Google Cloud firewalls without policies.
 

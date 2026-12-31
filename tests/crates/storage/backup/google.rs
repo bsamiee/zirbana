@@ -17,8 +17,8 @@ use tokio::time::sleep;
 use uuid::Uuid;
 use zirbana_accounts::{google, http::parse};
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, google_key, online, reply};
-use zirbana_backup::{Capture, Need, Storage, StorageControl, Store, Versions};
-use zirbana_backup_tests::{Archives, a_lock_starts_with_the_upload_and_never_gets_shorter, a_store_keeps_what_a_backup_reports, contents};
+use zirbana_backup::{Capture, Need, Repository, Storage, StorageControl, Store, Versions};
+use zirbana_backup_tests::{Archives, contents, holds_its_archives, keeps_the_contract};
 
 use crate::{object_name, query, remaining};
 
@@ -232,16 +232,12 @@ fn at_google<C: Cloud + 'static>(line: impl FnOnce(GoogleBucket) -> C, run: impl
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[test]
-fn google_keeps_the_first_contents_and_the_lock_of_an_archive() -> Outcome {
-    at_google(identity, async |store| {
-        a_store_keeps_what_a_backup_reports(store.clone(), &contents(200_000)).await?;
-        a_lock_starts_with_the_upload_and_never_gets_shorter(store, b"archive").await
-    })
-}
+fn google_keeps_the_contract() -> Outcome { at_google(identity, async |store| keeps_the_contract(store, &contents(200_000)).await) }
 
 #[test]
 fn an_upload_to_google_goes_on_where_its_connection_broke() -> Outcome {
-    at_google(|bucket| BreakingLine { bucket, uploads: AtomicUsize::new(0) }, async |store| a_lock_starts_with_the_upload_and_never_gets_shorter(store, &contents(17 << 20)).await)
+    let broken = |bucket| BreakingLine { bucket, uploads: AtomicUsize::new(0) };
+    at_google(broken, async |store| holds_its_archives(&Repository::new(store, "locked"), &[&contents(17 << 20)]).await)
 }
 
 #[test]

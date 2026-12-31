@@ -8,8 +8,8 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
-use zirbana_accounts::digitalocean::{Endpoint, Team};
-use zirbana_accounts::{Condition, Discovery, Guarantees, Idempotency, Kind, Lookup, Mutations, Observation, Operation, Ownership, Provider, ProviderError, Submission, Supplier};
+use zirbana_accounts::digitalocean::{Endpoint, PROVIDER, Team};
+use zirbana_accounts::{Condition, Discovery, Guarantees, Kind, Lookup, Mutations, Observation, Operation, Ownership, ProviderError, Submission, Supplier};
 
 use super::{Content, Record, Zone, ZoneProvider, apex, bare_name, check_unused, single_name};
 use crate::capabilities::{Capabilities, Capacity, TtlLimits, Unsupported};
@@ -19,8 +19,6 @@ use crate::records::presentation::{PresentationFormat, decode, encode};
 use crate::records::{RecordKey, RecordSet, relative_name};
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-const PROVIDER: Provider = Provider::Digitalocean;
 
 const CAPABILITIES: Capabilities = Capabilities {
     types: Some(&[RecordType::A, RecordType::AAAA, RecordType::CAA, RecordType::CNAME, RecordType::MX, RecordType::NS, RecordType::SRV, RecordType::TXT]),
@@ -59,12 +57,12 @@ impl NativeRecord {
 
 // --- [ZONES]
 
-#[async_trait]
 impl Kind<Team> for Zone {
     type Native = Domain;
 
-    const ENDPOINT: Endpoint = Endpoint { collection: |_| "domains", listings: &[("domains", &[])], tagged_as: None };
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Unrecorded, idempotency: Idempotency::None };
+    const ENDPOINT: Endpoint = Endpoint { collections: &["domains"], .. };
+
+    fn guarantees() -> Guarantees { Guarantees { ownership: Ownership::Unrecorded, .. } }
 
     fn capabilities() -> Capabilities { CAPABILITIES }
 
@@ -73,7 +71,7 @@ impl Kind<Team> for Zone {
         Ok(Observation::new(&name, &name, None, Condition::Ready, zone))
     }
 
-    async fn create(team: &Team, domain: &str, _: Uuid) -> Result<Submission, ProviderError> { team.post(&["domains"], json!({ "name": bare_name(&apex(PROVIDER, domain)?) })).await }
+    async fn create(team: &Team, domain: Self::Request<'_>, _: Uuid) -> Result<Submission, ProviderError> { team.post(&["domains"], json!({ "name": bare_name(&apex(PROVIDER, domain)?) })).await }
 
     async fn check_removal(team: &Team, found: &Observation<Self>) -> Result<(), ProviderError> { check_unused(team, found).await }
 }

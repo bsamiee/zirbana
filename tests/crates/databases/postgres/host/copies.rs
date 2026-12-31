@@ -5,11 +5,11 @@ use std::path::PathBuf;
 
 use futures::future::join_all;
 use sqlx::Connection;
-use zirbana_postgres::databases::DatabasePlan;
+use zirbana_postgres::databases::{Contents, DatabasePlan};
 use zirbana_postgres::docker::{Configuration, Storage};
 use zirbana_postgres::roles::{LoginSpec, RoleChange};
 use zirbana_postgres::schema::{Declaration, Desired};
-use zirbana_postgres::{DatabaseSpec, PostgresError, ServerSpec};
+use zirbana_postgres::{PostgresError, ServerSpec};
 use zirbana_postgres_tests::{OwnServer, SharedServer, image, login};
 
 use super::{App, planned};
@@ -30,7 +30,7 @@ async fn copies_made_at_once_are_what_a_reconcile_would_have_made_and_leave_noth
     let copies = copies.take(4).collect::<Vec<_>>();
     let entering = join_all(copies.iter().map(async |copy| {
         let relay = format!("{}_relay", copy.name);
-        let databases = vec![DatabaseSpec { schema: Some(schema), ..copy.spec() }];
+        let databases = vec![copy.creating(Contents { schema: Some(schema), ..copy.contents() })];
         let logins = vec![LoginSpec { role: &relay, direct_connections: 1, pooled_clients: BTreeMap::new(), .. }];
         let credentials = copy.roles.iter().chain([relay.as_str()]).map(|role| (role, shared.password)).collect();
         copy.server().copy(&ServerSpec { databases, logins, credentials, .. }).await?;
@@ -43,10 +43,11 @@ async fn copies_made_at_once_are_what_a_reconcile_would_have_made_and_leave_noth
     assert_eq!(visited, BTreeSet::from([(3, true, "1137ms".to_owned())]), "tables of each copy, whether its own role owns them, and its setting");
 
     let first = copies.first().ok_or("no copy was made")?;
-    let spec = first.server_spec(DatabaseSpec { schema: Some(schema), ..first.spec() });
+    let spec = first.server_spec(first.creating(Contents { schema: Some(schema), ..first.contents() }));
     let plan = planned(&first.server(), &spec).await?;
-    let is_same = |database: &DatabasePlan<'_>| database.schema.as_ref().is_some_and(|proposal| proposal.steps.is_empty()) && DatabasePlan { schema: None, ..database.clone() }.is_empty();
-    let is_settled = plan.databases.values().all(is_same) && plan.roles.values().flatten().all(|change| matches!(change, RoleChange::LimitConnections(_)));
+    let is_same =
+        |database: &DatabasePlan<'_>| database.schema.as_ref().is_some_and(|proposal| proposal.steps.is_empty()) && DatabasePlan { schema: None, grants: Vec::new(), ..database.clone() }.is_empty();
+    let is_settled = plan.databases.values().all(is_same) && plan.roles.values().flat_map(|role| &role.changes).all(|change| matches!(change, RoleChange::LimitConnections(_)));
     assert!(is_settled, "{plan:?} for a copy, where the connection limits alone may be left");
 
     let dropped = join_all(copies.iter().map(async |copy| {
@@ -77,13 +78,11 @@ async fn a_copy_without_a_declared_schema_lets_its_writer_create_tables_for_its_
 async fn an_unsynced_server_that_was_killed_comes_back_with_what_was_committed() -> Result<(), Box<dyn Error>> {
     let own = OwnServer::of(Configuration { image: image("postgres")?, storage: Storage::Unsynced, .. }).await?;
     own.execute("postgres", &["CREATE TABLE note (body text)", "INSERT INTO note VALUES ('committed')"]).await?;
-    let mut writer = own.login(own.ports[0], "postgres", "postgres").await?;
+    let mut writer = own.login(own.port, "postgres", "postgres").await?;
     sqlx::raw_sql("BEGIN; INSERT INTO note VALUES ('open')").execute(&mut writer).await?;
     own.docker.kill(&own.container()).await?;
     Box::pin(own.server().run(&own.configuration)).await?;
-    for port in own.ports {
-        let rows = sqlx::query_scalar::<_, String>("SELECT body FROM note").fetch_all(&mut own.login(port, "postgres", "postgres").await?).await?;
-        assert_eq!(rows, ["committed"], "rows through port {port}, of the server or its pooler");
-    }
+    let rows = sqlx::query_scalar::<_, String>("SELECT body FROM note").fetch_all(&mut own.login(own.port, "postgres", "postgres").await?).await?;
+    assert_eq!(rows, ["committed"], "rows of the server after its end");
     Ok(())
 }

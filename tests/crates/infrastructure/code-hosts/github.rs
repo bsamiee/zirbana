@@ -4,15 +4,14 @@ use std::collections::BTreeSet;
 use http::{HeaderName, HeaderValue, StatusCode};
 use jiff::Timestamp;
 use rstest::rstest;
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana_accounts_tests::{Cloud, Outcome, online, reply};
 use zirbana_code_hosts::Commit;
-use zirbana_code_hosts::github::actions::Run;
 use zirbana_code_hosts::github::{GitHubError, RepositoryName};
-use zirbana_code_hosts_tests::{CodeHosts, State, git, pull};
+use zirbana_code_hosts_tests::git;
 
-use crate::{COMMIT, REPOSITORY, open, with_api, with_repository};
+use crate::{COMMIT, REPOSITORY, SHOP, open, run, shop, with_api, with_repository};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -47,18 +46,20 @@ fn the_origin_is_found_from_a_folder_inside_the_clone() -> Outcome {
 
 #[test]
 fn a_renamed_repository_is_read_by_its_id() -> Outcome {
-    let state = State { pulls: [(7, [pull(COMMIT, None)].into())].into(), ..State::default() };
-    with_api(state, async |_, hosts, github, _| {
+    let renamed = shop(|objects| {
+        objects.stock("repos/acme/store", &json!({ "id": REPOSITORY }));
+        objects.stock(&format!("{SHOP}/pulls/7"), &json!({ "head": { "sha": COMMIT } }));
+    });
+    with_api(renamed, async |_, _, github, _| {
         let former = open("store").await?;
-        hosts.state().repositories = vec![("acme/market", REPOSITORY)];
-        assert_eq!((former.id(), former.pull(7_u64.try_into()?).await?.head.sha.to_string()), (github.id(), COMMIT.to_owned()), "acme/store renamed twice");
+        assert_eq!((former.id(), former.pull(7_u64.try_into()?).await?.head.sha.to_string()), (github.id(), COMMIT.to_owned()));
         Ok(())
     })
 }
 
 #[test]
 fn a_commit_of_another_repository_is_refused_before_it_is_read() -> Outcome {
-    with_api(State::default(), async |_, _, github, commit| {
+    with_api(shop(|_| {}), async |_, _, github, commit| {
         let (foreign, scratch) = (Commit { repository: NonZero::<u64>::MIN, ..commit }, TempDir::new()?);
         let refused = (github.checkout(foreign, None, scratch.path()).await, github.merged_pulls([foreign], "main").await);
         assert_matches!(refused, (Err(GitHubError::OtherRepository { .. }), Err(GitHubError::OtherRepository { .. })));
@@ -85,13 +86,13 @@ fn every_pull_request_that_a_push_merged_into_its_branch_is_found() -> Outcome {
     const BROUGHT: &str = "1111111111111111111111111111111111111111";
     const SQUASH: &str = "4444444444444444444444444444444444444444";
     let day = Some("2026-12-29T10:00:00Z");
-    let merged = |number: u64, branch: &str, at: Option<&str>| {
-        let revision = |branch: &str| json!({ "ref": branch, "sha": COMMIT, "repo": null });
-        json!({ "number": number, "created_at": "2026-12-28T10:00:00Z", "merged_at": at, "base": revision(branch), "head": revision("topic") })
-    };
-    let merges = [(COMMIT, vec![merged(7, "main", day)]), (SQUASH, vec![merged(2, "main", None), merged(5, "release", day), merged(8, "main", day)])];
-    let state = State { merges: merges.map(|(sha, pulls)| (sha.to_owned(), pulls)).into(), pull_commits: [(7, vec![json!({ "sha": BROUGHT })])].into(), ..State::default() };
-    with_api(state, async |_, _, github, merge| {
+    let merged = shop(move |objects| {
+        for (sha, number, branch, at) in [(COMMIT, 7, "main", day), (SQUASH, 2, "main", None), (SQUASH, 5, "release", day), (SQUASH, 8, "main", day)] {
+            objects.stock(&format!("{SHOP}/commits/{sha}/pulls/{number}"), &json!({ "merged_at": at, "base": { "ref": branch } }));
+        }
+        objects.stock(&format!("{SHOP}/pulls/7/commits/{BROUGHT}"), &json!({}));
+    });
+    with_api(merged, async |_, _, github, merge| {
         let commits = [Commit { id: BROUGHT.parse()?, ..merge }, merge, Commit { id: SQUASH.parse()?, ..merge }];
         let expected = [7_u64, 8].map(NonZero::try_from).into_iter().collect::<Result<BTreeSet<_>, _>>()?;
         assert_eq!(github.merged_pulls(commits, "main").await?, expected, "a merge with the commit it brought, and a squash");
@@ -99,16 +100,13 @@ fn every_pull_request_that_a_push_merged_into_its_branch_is_found() -> Outcome {
     })
 }
 
-#[test]
-fn a_run_goes_on_until_it_has_a_conclusion_or_somebody_deletes_it() -> Outcome {
-    let conclusions = [(173, None), (174, Some("cancelled"))].into();
-    with_api(State { conclusions, ..State::default() }, async |_, _, github, _| {
-        let mut ended = Vec::new();
-        for id in [173_u64, 174, 175] {
-            let run = Run { id: id.try_into()?, attempt: 2_u64.try_into()?, url: "https://github.com/acme/shop/actions/runs/173".parse()? };
-            ended.push(github.has_ended(&run).await?);
-        }
-        assert_eq!(ended, [false, true, true], "a run without a conclusion, a cancelled one and a deleted one");
+#[rstest]
+#[case::without_a_conclusion(Some(json!({})), false)]
+#[case::cancelled(Some(json!({ "conclusion": "cancelled" })), true)]
+#[case::that_somebody_deleted(None, true)]
+fn a_run_has_ended(#[case] stated: Option<Value>, #[case] expected: bool) -> Outcome {
+    with_api(shop(move |objects| stated.iter().for_each(|run| objects.stock(&format!("{SHOP}/actions/runs/173"), run))), async |_, _, github, _| {
+        assert_eq!(github.has_ended(&run(173)?).await?, expected);
         Ok(())
     })
 }
@@ -131,8 +129,7 @@ fn a_limit_says_until_when_and_is_asked_once(
     let documentation = format!("https://docs.github.com/rest/using-the-rest-api/rate-limits-for-the-rest-api{section}");
     let mut refused = reply(status, json!({ "message": "refused", "documentation_url": documentation }).to_string());
     refused.headers_mut().extend(headers.iter().map(|&(name, value)| (HeaderName::from_static(name), HeaderValue::from_static(value))));
-    let hosts = CodeHosts::without_repositories(State { repositories: vec![("acme/shop", REPOSITORY)], ..State::default() });
-    online(hosts.answering(1, move |_| Some(refused.clone())), async |_| {
+    online(shop(|_| {}).answering(1, move |_| Some(refused.clone())), async |_| {
         let expected = limit(Timestamp::now());
         match (open("shop").await, expected) {
             (Err(GitHubError::Limited { until, .. }), Some(least)) => assert!((least..=least + Duration::from_mins(1)).contains(&until), "{until} for a limit until {least}"),

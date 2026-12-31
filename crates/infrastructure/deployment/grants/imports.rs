@@ -23,10 +23,10 @@ use zirbana_placement::placement::Placement;
 use zirbana_provisioning::graph::{Action, Wait};
 use zirbana_reachability::networks::{Carrier, Topology};
 use zirbana_reachability::paths::{Admission, Caller, Encryption, Namespace, Path};
-use zirbana_state::exchange::{self, Connection, Contract, ContractId, Holding, Receipt, Use};
+use zirbana_state::exchange::{self, Connection, Contract, ContractId, Holding, Reading, Receipt, Use};
 
+use super::Grants;
 use super::supplies::ProgramConnection;
-use super::{Exchanged, Grants};
 use crate::DeploymentError;
 use crate::errors::refused;
 use crate::host::ownership;
@@ -163,11 +163,11 @@ pub(crate) struct Imports {
 
 impl Imports {
     pub(crate) fn field(&self, contract: &RecordedAddress, field: Property) -> Result<Option<SecretString>, DeploymentError> {
-        let values = self.values.get(contract).ok_or_else(|| DeploymentError::Unresolved("a field another backend grants"))?;
+        let values = self.values.get(contract).ok_or_else(|| DeploymentError::unresolved("a field another backend grants"))?;
         Ok(values.get(&field).cloned())
     }
 
-    pub(crate) fn variables(&self, view: View<'_>, app: &App) -> Vec<(VariableName, SecretString)> {
+    pub(crate) fn variables(&self, view: &View<'_>, app: &App) -> Vec<(VariableName, SecretString)> {
         let bound = app.connections().filter_map(|(key, connection)| match view.binding(app, key) {
             Some((_, Binding::Granted(contract))) => Some((self.values.get(contract)?, connection.fields)),
             _ => None,
@@ -219,26 +219,26 @@ impl Grants {
         demanded: impl IntoIterator<Item = &'field Property>,
         on: impl IntoIterator<Item = ComputeTarget>,
     ) -> Result<Import, Absence> {
-        let exchanged = self.exchanged()?;
+        let reading = self.reading()?;
         let absent = |absence: exchange::Absence| Absence::new(contract, &absence);
         let Some(id) = identified(contract) else {
-            let (offered, _) = exchanged.reading.offers(&contract.producer, &contract.address).map_err(absent)?.next().ok_or(Absence::Ungranted)?;
+            let (offered, _) = reading.offers(&contract.producer, &contract.address).map_err(absent)?.next().ok_or(Absence::Ungranted)?;
             return Err(Absence::Unpinned { pin: pinned(contract, offered.revision) });
         };
-        let connection = exchanged.reading.import(program, &id).map_err(absent)?;
+        let connection = reading.import(program, &id).map_err(absent)?;
         let withheld = demanded.into_iter().copied().filter(|field| !connection.terms.fields.contains_key(field)).collect::<BTreeSet<_>>();
         withheld.is_empty().ok_or(Absence::Withheld { fields: withheld })?;
-        Ok(self.reach(exchanged, program, contract, connection, on))
+        Ok(self.reach(reading, program, contract, connection, on))
     }
 
-    fn reach(&self, exchanged: &Exchanged, program: &Address, contract: &RecordedAddress, connection: Connection<Backends>, on: impl IntoIterator<Item = ComputeTarget>) -> Import {
+    fn reach(&self, reading: &Reading<Backends>, program: &Address, contract: &RecordedAddress, connection: Connection<Backends>, on: impl IntoIterator<Item = ComputeTarget>) -> Import {
         let paths = connection.supply.server().map_or_default(|server| {
-            let given = exchanged.reading.hosts(&contract.producer).into_iter().flat_map(BTreeMap::values);
+            let given = reading.hosts(&contract.producer).into_iter().flat_map(BTreeMap::values);
             let hosts = Topology::new(self.hosts.values().chain(given).cloned());
             let namespace = if program.kind() == Kind::Daemon { Namespace::Host } else { Namespace::Container };
             let reached = on.into_iter().map(|target| {
                 let paths = self.hosts.get(&target).ok_or_else(|| Absence::Unlocated { target: target.clone() }).and_then(|host| {
-                    let paths = hosts.paths(&Caller { host: &host.id, namespace, project: &exchanged.participant.environment }, server).map_err(|_| {
+                    let paths = hosts.paths(&Caller { host: host.id.clone(), namespace, project: reading.participant.environment.clone() }, server).map_err(|_| {
                         let serving = server.host.as_ref().and_then(|id| hosts.host(id));
                         Absence::Apart { target: target.clone(), networks: host.to_string(), server: serving.map_or_else(|| "no reported address".to_owned(), ToString::to_string) }
                     })?;
@@ -313,10 +313,10 @@ impl Grants {
     pub(crate) async fn supply(&self, program: &Address, target: &ComputeTarget, probe: &Probe<'_>, authorities: &str) -> Result<Imports, DeploymentError> {
         let supplying = self.demands.get(program).into_iter().flat_map(BTreeMap::keys).map(async |contract| {
             let supplied = async {
-                let exchanged = self.exchanged()?;
-                let (announcement, id) = exchanged.announcement.as_ref().zip(identified(contract)).ok_or(Absence::Ungranted)?;
-                let connection = announcement.supply(program, &id).await.map_err(|absence| Absence::new(contract, &absence))?;
-                self.reach(exchanged, program, contract, connection, [target.clone()]).reached()
+                let reading = self.reading()?;
+                let id = identified(contract).ok_or(Absence::Ungranted)?;
+                let connection = reading.supply(program, &id).await.map_err(|absence| Absence::new(contract, &absence))?;
+                self.reach(reading, program, contract, connection, [target.clone()]).reached()
             };
             supplied.await.map(|import| (contract, import)).map_err(|reason| refused(program, reason.of(contract).to_string()))
         });
@@ -329,7 +329,7 @@ impl Grants {
         let (values, certificates): (BTreeMap<_, _>, Vec<_>) = read.collect::<Result<Vec<_>, DeploymentError>>()?.into_iter().unzip();
         let project = |of: &EnvironmentAddress| ownership::project(&of.backend, of.environment.name()).name;
         let bridged = selected.iter().filter(|(_, path)| path.route.carrier == Carrier::Bridge);
-        let networks = bridged.filter_map(|(contract, _)| Some(SharedNetwork { owner: project(&contract.producer), peer: project(&self.exchanged().ok()?.participant.environment) })).collect();
+        let networks = bridged.filter_map(|(contract, _)| Some(SharedNetwork { owner: project(&contract.producer), peer: project(&self.reading().ok()?.participant.environment) })).collect();
         Ok(Imports { values, certificates: certificates.into_iter().flatten().collect(), networks })
     }
 
@@ -338,7 +338,7 @@ impl Grants {
     pub(super) fn contract(&self, address: &RecordedAddress) -> Option<&Contract<Backends>> {
         let is_named =
             |id: &ContractId<EnvironmentAddress>, object: &Address| id.producer == address.producer && address.revision.map_or_else(|| *object == address.address, |pinned| pinned == id.revision);
-        self.exchanged().ok()?.reading.contracts().find(|(id, contract, _)| is_named(id, &contract.object)).map(|(_, contract, _)| contract)
+        self.reading().ok()?.contracts().find(|(id, contract, _)| is_named(id, &contract.object)).map(|(_, contract, _)| contract)
     }
 
     pub(crate) fn contracts(&self, placement: &Placement) -> BTreeMap<RecordedAddress, ImportReport> {
@@ -346,7 +346,7 @@ impl Grants {
         let reports = grouped::<_, _, Vec<_>>(demands).into_iter().map(|(address, programs)| {
             let contract = self.contract(address);
             let object = contract.map_or(&address.address, |contract| &contract.object);
-            let given = self.exchanged().ok().and_then(|exchanged| exchanged.reading.hosts(&address.producer).ok()).into_iter().flatten();
+            let given = self.reading().ok().and_then(|reading| reading.hosts(&address.producer).ok()).into_iter().flatten();
             let given = given.map(|(target, host)| (&host.id, format!("{}/{target}", address.producer)));
             let names = given.chain(self.hosts.iter().map(|(target, host)| (&host.id, target.to_string()))).collect::<BTreeMap<_, _>>();
             let named = |host: String| names.get(&host).cloned().unwrap_or(host);
@@ -378,12 +378,12 @@ impl Grants {
 
     // --- [USES]
 
-    pub(super) fn uses(&self) -> impl Iterator<Item = (&Address, &ContractId<EnvironmentAddress>, &Use<Backends>)> { self.exchanged().ok().into_iter().flat_map(|exchanged| exchanged.reading.uses()) }
+    pub(crate) fn uses(&self) -> impl Iterator<Item = (&Address, &ContractId<EnvironmentAddress>, &Use<Backends>)> { self.reading().ok().into_iter().flat_map(Reading::uses) }
 
-    pub(super) fn planned_uses<'held>(&'held self, view: View<'held>, placement: &'held Placement) -> impl Iterator<Item = ((Address, ContractId<EnvironmentAddress>), Use<Backends>)> {
-        let overrides = view.environment.map_or_default(|named| named.overrides.as_slice());
+    pub(super) fn planned_uses<'held>(&'held self, view: &'held View<'held>, placement: &'held Placement) -> impl Iterator<Item = ((Address, ContractId<EnvironmentAddress>), Use<Backends>)> {
+        let overrides = view.environment.overrides.as_slice();
         self.demands.iter().flat_map(move |(program, contracts)| {
-            let app = program.root().try_as_app_ref().and_then(|name| view.document.apps.find(name));
+            let app = view.document.apps.find(&program.owner());
             let borrower = Borrower { program: program.clone(), app, overrides, copies: placement.on(program).occupied() };
             contracts.keys().filter_map(move |contract| borrower.used(contract, Holding::Awaited))
         })
@@ -396,13 +396,12 @@ impl Snapshot {
     pub(super) fn uses(&self) -> impl Iterator<Item = ((Address, ContractId<EnvironmentAddress>), Use<Backends>)> {
         let runs = |app: &Address| !self.is_stopped() && self.work(&app.child(Segment::Release)).is_some();
         let returnable = self.released().filter(move |(app, _)| runs(app)).map(|(app, request)| (app, &request.work, self.copies_of(request)));
-        let running = self.records.iter().flat_map(|(address, record)| record.live().filter(|request| request.action != Action::Remove).map(move |request| (address, request)));
-        let running = running.map(|(address, request)| {
+        let running = self.live().filter(|(_, request)| request.action != Action::Remove).map(|(address, request)| {
             let copies = match &request.work {
                 Work::Release(_) => self.copies_of(request),
                 work => work.machines().map(|on| (on.clone().into(), 1)).collect(),
             };
-            (Address::from(address.root().clone()), &request.work, copies)
+            (address.owner(), &request.work, copies)
         });
         let waiting = self.waiting.iter().filter(|_| !self.is_stopped()).flat_map(|(program, release)| {
             let borrower = Borrower::new(program.clone(), release.request.work_of::<Contents>(), release.copies());
@@ -440,11 +439,11 @@ impl Snapshot {
 
     pub(super) fn imports(&self) -> BTreeMap<Address, &BTreeMap<RecordedAddress, Receipt>> {
         let last = self.records.iter().filter_map(|(address, record)| Some((address, record.last().filter(|request| request.action != Action::Remove)?)));
-        last.filter_map(|(address, request)| Some((address.root().clone().into(), Some(request.work.requirements().imports).filter(|imports| !imports.is_empty())?))).collect()
+        last.filter_map(|(address, request)| Some((address.owner(), Some(request.work.requirements().imports).filter(|imports| !imports.is_empty())?))).collect()
     }
 }
 
-pub(super) fn demands(view: View<'_>) -> BTreeMap<Address, BTreeMap<RecordedAddress, BTreeSet<Property>>> {
+pub(super) fn demands(view: &View<'_>) -> BTreeMap<Address, BTreeMap<RecordedAddress, BTreeSet<Property>>> {
     let requested = view.apps().flat_map(|app| {
         app.connections().filter_map(move |(key, connection)| match view.binding(app, key) {
             Some((_, Binding::Granted(contract))) => Some((Address::from(&app.id), (contract.clone(), connection.fields.into_iter().map(|field| field.property).collect::<Vec<_>>()))),
@@ -453,7 +452,7 @@ pub(super) fn demands(view: View<'_>) -> BTreeMap<Address, BTreeMap<RecordedAddr
     });
     let read = view.programs().into_iter().flat_map(|program| {
         let fields = program.fields().filter_map(|field| if let Supplier::Granted(contract) = field.supplier { Some((contract.clone(), vec![field.output.field])) } else { None });
-        fields.map(|demand| (Address::from(program.address.root().clone()), demand)).collect::<Vec<_>>()
+        fields.map(|demand| (program.address.owner(), demand)).collect::<Vec<_>>()
     });
     let demands = grouped::<_, _, Vec<_>>(requested.chain(read).map(|(program, demand)| (program, [demand])));
     demands.into_iter().map(|(program, contracts)| (program, grouped(contracts))).collect()

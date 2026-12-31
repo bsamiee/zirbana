@@ -1,14 +1,15 @@
 use core::fmt::{self, Display};
-use core::{convert::identity, ops::Not, time::Duration};
+use core::{convert::identity, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Either, Itertools};
 use jiff::fmt::serde::unsigned_duration;
 use petgraph::{algo::kosaraju_scc, graph::DiGraph};
-use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
+use zirbana_costs::prices::{Charge, Price};
+use zirbana_costs::rates::Cost;
 
 use crate::errors::{ChangeError, Fault};
 use crate::record::{Record, Request};
@@ -89,26 +90,6 @@ pub enum DataEffect {
     Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Charge {
-    #[schemars(with = "String")]
-    pub amount: Decimal,
-    pub currency: String,
-    pub per: Option<String>,
-    #[serde(default, skip_serializing_if = "Not::not")]
-    #[schemars(description = "Rate of what is stored, sent or read, which nobody knows beforehand. A total names it and never adds it up.")]
-    pub by_use: bool = false,
-}
-
-impl Display for Charge {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(out, "{} {}", self.amount, self.currency)?;
-        self.per.iter().try_for_each(|unit| write!(out, " per {unit}"))?;
-        if self.by_use { out.write_str(" by use") } else { Ok(()) }
-    }
-}
-
 // --- [EDGES]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
@@ -122,13 +103,6 @@ pub enum Wait {
 }
 
 impl Wait {
-    fn joined(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Values(names), Self::Values(others)) => Self::Values(names.into_iter().chain(others).collect()),
-            (wait, other) => wait.max(other),
-        }
-    }
-
     pub fn on(&self, address: impl Display) -> impl Display {
         fmt::from_fn(move |out| match self {
             Self::End => write!(out, "{address} to end"),
@@ -150,6 +124,14 @@ pub enum Hold {
 
 // --- [CHANGES]
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Conflict {
+    Refuse,
+    Amend,
+    Supersede,
+}
+
 #[expect(unevaluated_default_field_value, reason = "the defaults are the same for all resources")]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, bound = "")]
@@ -169,13 +151,13 @@ pub struct Change<R: Resources> {
     pub scope: Option<R::Scope> = None,
     pub protected: bool = false,
     pub recorded: bool = true,
-    pub supersedes: bool = false,
+    pub conflict: Conflict = Conflict::Refuse,
     #[serde(default, serialize_with = "unsigned_duration::optional::serialize", deserialize_with = "unsigned_duration::optional::deserialize")]
     #[schemars(with = "Option<String>")]
     pub within: Option<Duration> = None,
     pub interruption: Interruption = Interruption::Unknown,
     pub data: DataEffect = DataEffect::Unknown,
-    pub cost: Option<Vec<Charge>> = None,
+    pub cost: Option<Vec<Price>> = None,
 }
 
 impl<R: Resources> Change<R> {
@@ -201,7 +183,9 @@ impl<R: Resources> Change<R> {
 
     fn uses(&self, address: &R::Address) -> bool { self.references.contains(address) || self.prerequisites().any(|needed| needed == address) }
 
-    pub(crate) fn refused(&self, request: Option<Uuid>, fault: Fault) -> ChangeError<R::Address> { ChangeError { address: self.address.clone(), request, fault } }
+    fn fixed(&self) -> Option<Vec<Cost>> { self.cost.as_ref()?.iter().filter_map(|price| price.cost().transpose()).collect::<Result<_, _>>().ok() }
+
+    pub fn refused(&self, request: Option<Uuid>, fault: Fault) -> ChangeError<R::Address> { ChangeError { address: self.address.clone(), request, fault } }
 }
 
 impl<R: Resources> Display for Change<R> {
@@ -220,7 +204,7 @@ impl<R: Resources> Display for Change<R> {
         }?;
         observed.iter().try_for_each(|observed| write_observation(out, observed, 2))?;
         inputs.iter().try_for_each(|producer| writeln!(out, "  reads {producer}"))?;
-        writeln!(out, "  interruption: {interruption}, data: {data}, cost: {}", display_charges(cost.as_deref()))
+        writeln!(out, "  interruption: {interruption}, data: {data}, cost: {}", cost.as_deref().map_or_else(|| Either::Left("unknown"), |prices| Either::Right(listed(prices))))
     }
 }
 
@@ -331,16 +315,11 @@ impl<R: Resources> Graph<R> {
         planned.zip(record.last()).is_some_and(|(planned, last)| last.release == planned.release && last.has_work_of(&planned) && last.has_edges_of(&planned))
     }
 
-    pub fn cost(&self) -> Option<Vec<Charge>> {
-        let charges = self.changes().map(|change| change.cost.as_ref()).collect::<Option<Vec<_>>>()?;
-        let (rates, fixed): (Vec<_>, Vec<_>) = charges.into_iter().flatten().partition(|charge| charge.by_use);
-        let mut totals = BTreeMap::<_, Decimal>::new();
-        fixed.into_iter().try_for_each(|Charge { amount, currency, per, .. }| {
-            let total = totals.entry((currency, per)).or_default();
-            total.checked_add(*amount).map(|sum| *total = sum)
-        })?;
-        let totals = totals.into_iter().map(|((currency, per), amount)| Charge { amount, currency: currency.clone(), per: per.clone(), .. });
-        Some(totals.chain(rates.into_iter().unique_by(|rate| (rate.amount, &rate.currency, &rate.per)).cloned()).collect())
+    pub fn cost(&self) -> Option<Vec<Cost>> { self.changes().map(Change::fixed).collect::<Option<Vec<_>>>().map(|costs| Cost::totals(costs.concat())) }
+
+    pub fn metered(&self) -> impl Iterator<Item = &Price> {
+        let metered = self.changes().flat_map(|change| &change.cost).flatten().filter(|price| matches!(price.charge, Charge::Metered { .. }));
+        metered.sorted_by_key(|price| &price.product).dedup()
     }
 }
 
@@ -363,10 +342,12 @@ impl<R: Resources> Display for Graph<R> {
             let needs = waits.remove(&change.address).filter(|needs| !needs.is_empty()).map(|needs| issued(needs, |part| wholes.get(part).copied()));
             needs.map_or(Ok(()), |needs| writeln!(out, "  {}", waiting(&needs)))
         })?;
-        let unpriced = self.changes().filter(|change| change.cost.is_none()).map(|change| &change.address).collect::<Vec<_>>();
-        match unpriced.as_slice() {
-            [] => writeln!(out, "total cost: {}", display_charges(self.cost().as_deref())),
-            addresses => writeln!(out, "total cost: unknown, as no price is known for {}", addresses.iter().format(", ")),
+        match self.cost() {
+            Some(costs) => writeln!(out, "total cost: {}", listed(&costs.into_iter().map(Either::Left).chain(self.metered().map(Either::Right)).collect_vec())),
+            None => {
+                let unpriced = self.changes().filter(|change| change.fixed().is_none()).map(|change| &change.address);
+                writeln!(out, "total cost: unknown, as no price is known for {}", unpriced.format(", "))
+            }
         }
     }
 }
@@ -390,7 +371,7 @@ pub fn waiting<Address: Display>(needs: &BTreeMap<Address, Wait>) -> impl Displa
     fmt::from_fn(move |out| write!(out, "waits for {}", needs.iter().format_with(", ", |(address, wait), text| text(&wait.on(address)))))
 }
 
-pub(crate) fn issued<'graph, Address: Ord>(needs: BTreeMap<&'graph Address, Wait>, whole: impl Fn(&Address) -> Option<&'graph Address>) -> BTreeMap<&'graph Address, Wait> {
+pub(crate) fn issued<'graph, Address: Ord>(needs: impl IntoIterator<Item = (&'graph Address, Wait)>, whole: impl Fn(&Address) -> Option<&'graph Address>) -> BTreeMap<&'graph Address, Wait> {
     merged(needs.into_iter().map(|(address, wait)| match wait {
         Wait::Values(_) => (whole(address).unwrap_or(address), wait),
         Wait::End | Wait::Success | Wait::Release | Wait::Restore => (address, wait),
@@ -398,43 +379,35 @@ pub(crate) fn issued<'graph, Address: Ord>(needs: BTreeMap<&'graph Address, Wait
 }
 
 fn merged<Address: Ord>(waits: impl IntoIterator<Item = (Address, Wait)>) -> BTreeMap<Address, Wait> {
-    waits.into_iter().fold(BTreeMap::new(), |mut merged, (address, wait)| {
-        let wait = merged.remove(&address).into_iter().fold(wait, Wait::joined);
-        merged.insert(address, wait);
-        merged
-    })
+    let merged = waits.into_iter().sorted().coalesce(|former, next| match (former, next) {
+        ((address, Wait::Values(names)), (same, Wait::Values(others))) if address == same => Ok((address, Wait::Values(names.into_iter().chain(others).collect()))),
+        (former, next) if former.0 == next.0 => Ok(next),
+        (former, next) => Err((former, next)),
+    });
+    merged.collect()
 }
 
-fn has_content(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Array(values) => !values.is_empty(),
-        Value::Object(fields) => !fields.is_empty(),
-        Value::Bool(_) | Value::Number(_) | Value::String(_) => true,
-    }
-}
+fn has_content(value: &Value) -> bool { !value.is_null() && value.as_array().is_none_or(|items| !items.is_empty()) && value.as_object().is_none_or(|fields| !fields.is_empty()) }
 
 fn write_observation(out: &mut fmt::Formatter<'_>, value: &Value, depth: usize) -> fmt::Result {
-    let within = |text: &str| text.trim_end().replace('\n', &format!("\n{:1$}", "", depth + 2));
+    let line = |value: &Value| value.as_str().map_or_else(|| value.to_string(), |text| text.trim_end().replace('\n', &format!("\n{:1$}", "", depth + 2)));
     match value {
-        Value::Object(fields) => fields.iter().filter(|(_, held)| has_content(held)).try_for_each(|(name, held)| match held {
-            Value::Object(_) | Value::Array(_) => {
+        Value::Object(fields) => fields.iter().filter(|(_, held)| has_content(held)).try_for_each(|(name, held)| {
+            if held.is_object() || held.is_array() {
                 writeln!(out, "{:depth$}{name}:", "")?;
                 write_observation(out, held, depth + 2)
+            } else {
+                writeln!(out, "{:depth$}{name}: {}", "", line(held))
             }
-            Value::String(text) => writeln!(out, "{:depth$}{name}: {}", "", within(text)),
-            plain => writeln!(out, "{:depth$}{name}: {plain}", ""),
         }),
         Value::Array(items) => items.iter().try_for_each(|item| write_observation(out, item, depth)),
-        Value::String(text) => writeln!(out, "{:depth$}{}", "", within(text)),
-        plain => writeln!(out, "{:depth$}{plain}", ""),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => writeln!(out, "{:depth$}{}", "", line(value)),
     }
 }
 
-fn display_charges(charges: Option<&[Charge]>) -> impl Display {
-    fmt::from_fn(move |out| match charges {
-        None => out.write_str("unknown"),
-        Some([]) => out.write_str("none"),
-        Some(charges) => write!(out, "{}", charges.iter().format(", ")),
+fn listed(prices: &[impl Display]) -> impl Display {
+    fmt::from_fn(move |out| match prices {
+        [] => out.write_str("none"),
+        prices => write!(out, "{}", prices.iter().format(", ")),
     })
 }

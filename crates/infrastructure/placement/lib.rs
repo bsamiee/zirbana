@@ -8,7 +8,6 @@ pub mod connection;
 pub mod dependencies;
 mod errors;
 pub mod inventory;
-mod links;
 pub mod placement;
 pub mod postgres;
 pub mod resources;
@@ -19,4 +18,4 @@ mod supervision;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use errors::{Interruption, IssuedValue, PlacementConflict, PlanError, UnconnectedReason};
+pub use errors::{Interruption, IssuedValue, Location, PlacementConflict, PlanError, UnconnectedReason, UnsuitableReason};

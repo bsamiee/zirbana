@@ -8,7 +8,8 @@ use nonempty_collections::{IntoNonEmptyIterator, NEBTreeMap, NEBTreeSet, NEVec, 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::networks::{Attachment, Carrier, Interface, Opening, Reach, Route, Topology};
+use crate::networks::{Attachment, Carrier, Interface, Reach, Route, Topology};
+use crate::rules::Source;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -21,11 +22,11 @@ pub enum Namespace {
     Pod { range: IpNet },
 }
 
-#[derive(Debug)]
-pub struct Caller<'caller, H, P> {
-    pub host: &'caller H,
+#[derive(Debug, Clone)]
+pub struct Caller<H, P> {
+    pub host: H,
     pub namespace: Namespace,
-    pub project: &'caller P,
+    pub project: P,
 }
 
 // --- [SERVERS]
@@ -189,7 +190,7 @@ pub enum Encryption {
 }
 
 impl Encryption {
-    pub fn is_protected(self) -> bool { self <= Self::Tls }
+    fn is_protected(self) -> bool { self <= Self::Tls }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,9 +214,9 @@ impl<H> Path<H> {
         }
     }
 
-    pub fn openings(&self) -> impl Iterator<Item = (Opening, NonZero<u16>)> {
+    pub fn openings(&self) -> impl Iterator<Item = (SocketAddr, Source)> {
         let ports = self.endpoints.values().filter_map(|endpoint| Some(endpoint.socket.as_ref()?.port));
-        self.route.opening().into_iter().cartesian_product(ports)
+        self.route.opening().into_iter().cartesian_product(ports).map(|((address, source), port)| (SocketAddr::new(address, port.get()), source))
     }
 
     pub fn sockets(&self) -> impl Iterator<Item = SocketAddr> {
@@ -254,26 +255,26 @@ pub struct Unanswered {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<H: Clone + Ord + fmt::Display> Topology<H> {
-    pub fn paths<P: Ord>(&self, caller: &Caller<'_, H, P>, server: &Server<H, P>) -> Result<NEVec<Path<H>>, Unreachable> {
+    pub fn paths<P: Ord>(&self, caller: &Caller<H, P>, server: &Server<H, P>) -> Result<NEVec<Path<H>>, Unreachable> {
         let routes = self.routes(caller, server);
-        let paths = server.listeners.iter().flat_map(|listener| listener.paths(&routes, caller.project));
-        let paths = paths.sorted_by_cached_key(|path| self.rank([(caller.host, path)]));
-        NEVec::try_from_vec(paths.collect()).ok_or_else(|| self.apart(NEVec::new(caller.host), server))
+        let paths = server.listeners.iter().flat_map(|listener| listener.paths(&routes, &caller.project));
+        let paths = paths.sorted_by_cached_key(|path| self.rank([(&caller.host, path)]));
+        NEVec::try_from_vec(paths.collect()).ok_or_else(|| self.apart(NEVec::new(&caller.host), server))
     }
 
-    pub fn common_paths<P: Ord>(&self, callers: &NEVec<Caller<'_, H, P>>, server: &Server<H, P>) -> Result<NEVec<NEVec<Path<H>>>, Unreachable> {
+    pub fn common_paths<P: Ord>(&self, callers: &NEVec<Caller<H, P>>, server: &Server<H, P>) -> Result<NEVec<NEVec<Path<H>>>, Unreachable> {
         let routed = callers.iter().map(|caller| (caller, self.routes(caller, server))).collect::<Vec<_>>();
         let shared = server.listeners.iter().filter_map(|listener| {
-            let paths = routed.iter().map(|(caller, routes)| listener.paths(routes, caller.project).min_by_key(|path| self.rank([(caller.host, path)])));
+            let paths = routed.iter().map(|(caller, routes)| listener.paths(routes, &caller.project).min_by_key(|path| self.rank([(&caller.host, path)])));
             NEVec::try_from_vec(paths.collect::<Option<Vec<_>>>()?)
         });
-        let ranked = shared.sorted_by_cached_key(|paths| self.rank(callers.iter().map(|caller| caller.host).zip(paths)));
-        NEVec::try_from_vec(ranked.collect()).ok_or_else(|| self.apart(callers.nonempty_iter().map(|caller| caller.host).collect(), server))
+        let ranked = shared.sorted_by_cached_key(|paths| self.rank(callers.iter().map(|caller| &caller.host).zip(paths)));
+        NEVec::try_from_vec(ranked.collect()).ok_or_else(|| self.apart(callers.nonempty_iter().map(|caller| &caller.host).collect(), server))
     }
 
-    fn routes<P: Ord>(&self, caller: &Caller<'_, H, P>, server: &Server<H, P>) -> Vec<Route<H>> {
-        let near = self.host(caller.host);
-        let is_beside = server.host.as_ref() == Some(caller.host);
+    fn routes<P: Ord>(&self, caller: &Caller<H, P>, server: &Server<H, P>) -> Vec<Route<H>> {
+        let near = self.host(&caller.host);
+        let is_beside = server.host.as_ref() == Some(&caller.host);
         let own = |interface: &Interface<H>| {
             let from = match caller.namespace {
                 Namespace::Host => Some(interface.attachment.extent()),
@@ -289,7 +290,7 @@ impl<H: Clone + Ord + fmt::Display> Topology<H> {
             Namespace::Pod { .. } => None,
         };
         let beside = local.into_iter().chain(near.into_iter().flat_map(|host| &host.interfaces).filter_map(own)).filter(|_| is_beside);
-        let links = server.host.iter().filter(|_| !is_beside).flat_map(|server| self.between(caller.host, server));
+        let links = server.host.iter().filter(|_| !is_beside).flat_map(|server| self.between(&caller.host, server));
         let egress = near.and_then(|host| host.egress.as_ref());
         let families = egress.into_iter().flatten().copied().into_group_map_by(|range| range.addr().is_ipv4());
         let families = families.into_values().map(|from| Some(from.into_iter().collect())).pad_using(1, |_| egress.cloned());

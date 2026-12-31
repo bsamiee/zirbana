@@ -1,11 +1,12 @@
-use core::{fmt, time::Duration};
-use std::collections::{BTreeMap, BTreeSet};
+use core::{fmt, iter, time::Duration};
+use std::collections::BTreeMap;
 
-use itertools::{Itertools, chain};
+use itertools::Itertools;
 use jiff::Timestamp;
 use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, SeverityNumber};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sqlx::types::{Json, Text};
 use sqlx_sqlite::{SqliteConnection, SqliteExecutor};
 use uuid::Uuid;
@@ -13,10 +14,11 @@ use zirbana_telemetry::signals::{log_record, resource_logs, text};
 use zirbana_telemetry::storage::{BatchFilter, Query, StoreError, UnixNanos};
 use zirbana_telemetry::{ServiceIdentity, Signal, TelemetryStore};
 
-use super::deliveries::Recipient;
-use super::occurrences::{Occurrence, Silence, identifier, silences};
-use super::{Severity, labels, lies_within};
-use crate::objectives::checks::{Source, checked_days, results, save_checks};
+use super::deliveries::hold_back;
+use super::occurrences::{Occurrence, Silence, apply, enforce, identifier, revise};
+use super::receivers::Receiver;
+use super::{Evaluation, Severity, labels, lies_within};
+use crate::objectives::checks::{checked_days, results, save_checks};
 use crate::probes::{CheckResult, ProbeIdentity};
 use crate::storage::{MonitoringStore, contents};
 use crate::thresholds::metrics::{Series, known_series, remember};
@@ -35,6 +37,8 @@ pub struct Peers<'monitor> {
     pub destinations: &'monitor [&'monitor str],
     pub definitions: &'monitor [&'monitor str],
     pub probes: &'monitor [ProbeIdentity<'monitor>],
+    pub receivers: &'monitor [Receiver],
+    pub wait: Duration,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -43,6 +47,7 @@ enum Record {
     Occurrence(Occurrence),
     Silence(Silence),
     Series { definition: String, series: Vec<Series> },
+    Evaluation { definition: String, through: Timestamp, evaluation: Evaluation<Value> },
     Checks { probe: BTreeMap<String, String>, day: Timestamp, checks: Vec<CheckResult> },
 }
 
@@ -50,6 +55,7 @@ impl Record {
     fn transition(&self) -> (Uuid, Uuid) {
         let subject = match self {
             Self::Occurrence(occurrence) => return (occurrence.transition(), occurrence.id),
+            Self::Evaluation { definition, through, .. } => return (identifier(&(definition, through)), identifier(definition)),
             Self::Silence(silence) => identifier(silence),
             Self::Series { definition, series } => identifier(&(definition, series.iter().map(|series| (&series.rule, &series.subject)).collect::<Vec<_>>())),
             Self::Checks { probe, day, .. } => identifier(&(probe, day)),
@@ -64,7 +70,8 @@ impl Record {
                 let attributes = attributes.map(|(name, value)| KeyValue::new(format!("alert.{name}"), value));
                 (if occurrence.is_open() && acknowledged.is_none() { SeverityNumber::from(*severity) } else { SeverityNumber::Info }, Vec::from(attributes))
             }
-            Self::Silence(Silence { definition, .. }) | Self::Series { definition, .. } => (SeverityNumber::Info, vec![KeyValue::new("alert.definition", definition.clone())]),
+            Self::Silence(Silence { definition, .. }) | Self::Series { definition, .. } | Self::Evaluation { definition, .. } =>
+                (SeverityNumber::Info, vec![KeyValue::new("alert.definition", definition.clone())]),
             Self::Checks { .. } => (SeverityNumber::Info, Vec::new()),
         };
         let record = KeyValue::new(RECORD, serde_json::to_string(self)?);
@@ -80,15 +87,10 @@ impl Record {
 impl fmt::Display for Record {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Occurrence(Occurrence { alert, severity, state, opened, recipients, .. }) => {
-                write!(out, "{severity} alert {alert} · {state} · opened {opened}")?;
-                recipients.values().try_for_each(|Recipient { receiver, firing, recovery }| {
-                    write!(out, " · firing {receiver} {firing}")?;
-                    recovery.iter().try_for_each(|recovery| write!(out, " · recovery {receiver} {recovery}"))
-                })
-            }
+            Self::Occurrence(occurrence) => write!(out, "{occurrence}"),
             Self::Silence(silence) => write!(out, "{silence}"),
             Self::Series { definition, series } => write!(out, "{} series known to the absence rules of {definition}", series.len()),
+            Self::Evaluation { definition, through, evaluation } => write!(out, "{} alerts of {definition} evaluated at {through}", evaluation.alerts.len()),
             Self::Checks { probe, day, checks } => write!(out, "{} checks of the day from {day}{}", checks.len(), labels(probe)),
         }
     }
@@ -115,26 +117,41 @@ impl MonitoringStore {
 
     // --- [WRITING]
 
+    pub async fn forward<Evidence: Serialize>(&self, definition: &str, evaluation: &Evaluation<Evidence>, through: Timestamp) -> Result<(), StoreError> {
+        let evaluation = evaluation.encode().map_err(|source| sqlx::Error::Encode(source.into()))?;
+        let record = Record::Evaluation { definition: definition.to_owned(), through, evaluation };
+        let forward = sqlx::query(
+            "
+            INSERT INTO monitoring_evaluation (definition, through, continued, forwarded) VALUES (?1, ?2, FALSE, ?3)
+            ON CONFLICT (definition) DO UPDATE SET through = excluded.through, continued = FALSE, forwarded = excluded.forwarded WHERE excluded.through > through
+            ",
+        );
+        forward.bind(definition).bind(UnixNanos::from(through)).bind(Json(record)).execute(self.database.writer().await?).await?;
+        Ok(())
+    }
+
     async fn publish(&self, Peers { telemetry, origin, destinations, probes, .. }: &Peers<'_>, now: Timestamp) -> Result<(), StoreError> {
         const DAY: Duration = Duration::from_hours(24);
         let kept = telemetry.retention().await?.get(&Signal::Logs).map_or(DAY, |limits| DAY.min(limits.age / 2));
         let mut transaction = self.begin().await?;
         let records = unpublished(&mut transaction, probes, now.saturating_sub(kept).unwrap_or(Timestamp::MIN), now).await?;
         transaction.commit().await?;
+        let mut told = BTreeMap::new();
         for record in records {
             let (log, (transition, subject)) = (record.encode(now).map_err(|source| sqlx::Error::Encode(source.into()))?, record.transition());
-            match telemetry.record(&resource_logs(origin.attributes(), vec![log]).into(), now, Some(transition), destinations).await {
+            let identity = if let Record::Evaluation { .. } = record { subject } else { transition };
+            match telemetry.record(&resource_logs(origin.attributes(), vec![log]).into(), now, Some(identity), destinations).await {
                 Err(error @ StoreError::Oversized { .. }) => tracing::warn!(%error, %record, "alert state is too large for the history"),
                 stored => stored.map(drop)?,
             }
-            mark_published(self.database.writer().await?, &[(transition, subject)].into(), now).await?;
+            told.insert(transition, subject);
         }
-        Ok(())
+        mark_published(self.database.writer().await?, &told, now).await
     }
 
     // --- [READING]
 
-    async fn merge(&self, Peers { telemetry, origin, definitions, probes, .. }: &Peers<'_>, now: Timestamp) -> Result<(), StoreError> {
+    async fn merge(&self, Peers { telemetry, origin, definitions, probes, receivers, wait, .. }: &Peers<'_>, now: Timestamp) -> Result<(), StoreError> {
         let store = telemetry.identity().await?.to_string();
         let position = sqlx::query_scalar::<_, i64>("SELECT position FROM monitoring_exchange WHERE store = ?");
         let position = position.bind(&store).fetch_optional(&self.database.reader().await?).await?.unwrap_or(0);
@@ -145,37 +162,35 @@ impl MonitoringStore {
         let records = page.log_records().filter_map(|(_, log)| Record::decode(log));
         let records = records.filter_map(|read| read.inspect_err(|error| tracing::warn!(%error, "alert state of the history is unreadable")).ok()).collect::<Vec<_>>();
         let is_concerned = |definition: &str| definitions.iter().any(|parent| lies_within(definition, parent));
+        let hold = receivers.first().map_or(*wait, |_| Duration::ZERO);
         let mut transaction = self.begin().await?;
         let told = records.iter().filter(|record| !matches!(record, Record::Checks { .. })).map(Record::transition).collect::<BTreeMap<_, _>>();
         let mut received = Vec::new();
         for record in records {
             match record {
                 Record::Occurrence(occurrence) if is_concerned(&occurrence.alert.definition) => received.push(occurrence),
-                Record::Silence(silence) => self.enforce(&mut transaction, &silence).await?,
+                Record::Silence(silence) => enforce(&mut transaction, &silence).await?,
                 Record::Series { definition, series } if is_concerned(&definition) => {
                     let known = known_series(&mut *transaction, &definition).await?;
                     remember(&mut *transaction, &definition, known.into_iter().chain(series)).await?;
                 }
-                Record::Occurrence(_) | Record::Series { .. } => {}
+                Record::Evaluation { definition, through, evaluation } if is_concerned(&definition) => apply(&mut transaction, &definition, &evaluation, through, receivers, hold).await?,
+                Record::Occurrence(_) | Record::Series { .. } | Record::Evaluation { .. } => {}
                 Record::Checks { probe, checks, .. } => {
                     let location = probe.get("location").map_or_default(String::as_str);
                     for own in probes.iter().filter(|own| BTreeMap::from(ProbeIdentity { location, ..**own }) == probe) {
-                        save_checks(&mut *transaction, *own, &checks, if own.location == location { Source::Returned } else { Source::Peer }).await?;
+                        save_checks(&mut *transaction, *own, location, &checks).await?;
                     }
                 }
             }
         }
-        let stored = sqlx::query_scalar(
-            "
-            SELECT record FROM monitoring_occurrence WHERE occurrence IN (SELECT value ->> 'occurrence' FROM json_each(?1))
-            UNION SELECT record FROM monitoring_occurrence
-            WHERE open AND (definition, rule, subject) IN (SELECT value ->> '$.alert.definition', value ->> '$.alert.rule', value -> '$.alert.subject' FROM json_each(?1))
-            ",
-        );
-        let stored = contents::<Occurrence>(stored.bind(Json(&received)).fetch_all(&mut *transaction).await?);
-        let merged = stored.iter().cloned().chain(received).into_grouping_map_by(|occurrence| occurrence.id).reduce(|former, _, more| former.merged(more));
-        let changed = merged.values().filter(|occurrence| !stored.contains(occurrence)).map(|occurrence| occurrence.alert.clone()).collect::<BTreeSet<_>>();
-        self.save(&mut transaction, merged.into_values().filter(|occurrence| changed.contains(&occurrence.alert)), now).await?;
+        hold_back(&mut transaction, &received).await?;
+        let known = sqlx::query_scalar("SELECT record FROM monitoring_occurrence WHERE occurrence IN (SELECT value ->> 'occurrence' FROM json_each(?))").bind(Json(&received));
+        let merging = revise(&mut transaction, known, *wait, |known| {
+            let merged = iter::chain(&known, &received).cloned().into_grouping_map_by(|occurrence| occurrence.id).reduce(|former, _, more| former.merged(more));
+            merged.into_values().filter(move |occurrence| !known.contains(occurrence))
+        });
+        merging.await?;
         mark_published(&mut *transaction, &told, now).await?;
         sqlx::query("INSERT OR REPLACE INTO monitoring_exchange (store, position) VALUES (?, ?)").bind(&store).bind(page.after).execute(&mut *transaction).await?;
         Ok(transaction.commit().await?)
@@ -185,33 +200,38 @@ impl MonitoringStore {
 async fn unpublished(connection: &mut SqliteConnection, probes: &[ProbeIdentity<'_>], before: Timestamp, now: Timestamp) -> Result<Vec<Record>, StoreError> {
     const HOUR: Duration = Duration::from_hours(1);
     sqlx::query("DELETE FROM monitoring_publication WHERE at <= ?").bind(UnixNanos::from(before)).execute(&mut *connection).await?;
-    let published = sqlx::query_as::<_, (Text<Uuid>, UnixNanos)>("SELECT subject, at FROM monitoring_publication").fetch_all(&mut *connection).await?;
-    let published = published.into_iter().map(|(Text(subject), at)| (subject, Timestamp::from(at))).collect::<BTreeMap<_, _>>();
-    let occurrences = sqlx::query_scalar(
+    let published = sqlx::query_as::<_, (Text<Uuid>, Text<Uuid>, UnixNanos)>("SELECT subject, transition, at FROM monitoring_publication").fetch_all(&mut *connection).await?;
+    let published = published.into_iter().map(|(Text(subject), Text(transition), at)| (subject, (transition, Timestamp::from(at)))).collect::<BTreeMap<_, _>>();
+    let states = sqlx::query_scalar(
         "
-        SELECT record FROM monitoring_occurrence WHERE (occurrence, transition) NOT IN (SELECT subject, transition FROM monitoring_publication) AND occurrence IN (
+        SELECT json_object('occurrence', json(record)) FROM monitoring_occurrence
+        WHERE (occurrence, transition) NOT IN (SELECT subject, transition FROM monitoring_publication) AND occurrence IN (
             SELECT occurrence FROM monitoring_occurrence INDEXED BY monitoring_occurrence_open WHERE open
-            UNION ALL SELECT occurrence FROM monitoring_occurrence INDEXED BY monitoring_occurrence_history WHERE through > ?
+            UNION ALL SELECT occurrence FROM monitoring_occurrence INDEXED BY monitoring_occurrence_history WHERE through > ?1
             UNION ALL SELECT occurrence FROM monitoring_queue
         )
+        UNION ALL SELECT json_object('silence', json(record)) FROM monitoring_silence WHERE until > ?2
+        UNION ALL SELECT json_object('series', json_object('definition', definition, 'series', json(series))) FROM monitoring_evaluation WHERE series <> '[]'
+        UNION ALL SELECT forwarded FROM monitoring_evaluation WHERE forwarded IS NOT NULL AND through > ?1
         ",
     );
-    let occurrences = contents(occurrences.bind(UnixNanos::from(before)).fetch_all(&mut *connection).await?);
-    let silences = silences(&mut *connection).await?.into_iter().filter(|silence| silence.until > now);
-    let series = sqlx::query_as::<_, (String, Json<Vec<Series>>)>("SELECT definition, series FROM monitoring_evaluation WHERE series <> '[]'").fetch_all(&mut *connection).await?;
-    let series = series.into_iter().map(|(definition, Json(series))| Record::Series { definition, series });
+    let states = contents::<Record>(states.bind(UnixNanos::from(before)).bind(UnixNanos::from(now)).fetch_all(&mut *connection).await?);
     let mut days = Vec::new();
     for probe in probes {
         for day in checked_days(&mut *connection, *probe).await? {
             let known = published.get(&identifier(&(BTreeMap::from(*probe), day.start)));
-            if known.is_none_or(|at| *at < day.end && now.duration_since(*at).unsigned_abs() >= HOUR) {
+            if known.is_none_or(|(_, at)| *at < day.end && now.duration_since(*at).unsigned_abs() >= HOUR) {
                 let checks = results(&mut *connection, *probe, day.clone()).await?.into_iter().filter(|check| !check.is_imported).collect();
                 days.push(Record::Checks { probe: BTreeMap::from(*probe), day: day.start, checks });
             }
         }
     }
-    let states = silences.map(Record::Silence).chain(series).filter(|record| !published.contains_key(&record.transition().1));
-    Ok(chain!(occurrences.into_iter().map(Record::Occurrence), states, days).collect())
+    let is_new = |record: &Record| {
+        let (transition, subject) = record.transition();
+        published.get(&subject).is_none_or(|(former, _)| *former != transition)
+    };
+    let states = states.into_iter().filter(is_new);
+    Ok(states.chain(days).collect())
 }
 
 async fn mark_published(connection: impl SqliteExecutor<'_>, told: &BTreeMap<Uuid, Uuid>, at: Timestamp) -> Result<(), StoreError> {

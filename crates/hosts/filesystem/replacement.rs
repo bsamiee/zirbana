@@ -1,10 +1,9 @@
-use core::hash::BuildHasher;
-use core::mem::DropGuard;
+use core::{hash::BuildHasher, iter, mem::DropGuard};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{Metadata, Permissions};
 use std::hash::RandomState;
-use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{self, Path, PathBuf};
 
@@ -22,6 +21,18 @@ pub enum Source {
     Bytes(SecretSlice<u8>),
     File(PathBuf),
 }
+
+impl PartialEq for Source {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Bytes(bytes), Self::Bytes(other)) => bytes.expose_secret() == other.expose_secret(),
+            (Self::File(path), Self::File(other)) => path == other,
+            (Self::Bytes(_), Self::File(_)) | (Self::File(_), Self::Bytes(_)) => false,
+        }
+    }
+}
+
+impl Eq for Source {}
 
 impl Source {
     pub fn length(&self) -> io::Result<u64> {
@@ -46,7 +57,7 @@ impl Source {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content {
     Absent,
     File { source: Source, mode: u32, owner: Option<Owner> = None },
@@ -56,6 +67,13 @@ pub enum Content {
 
 impl Content {
     pub fn file(bytes: impl Into<Vec<u8>>, mode: u32) -> Self { Self::File { source: Source::Bytes(SecretSlice::from(Into::<Vec<u8>>::into(bytes))), mode, .. } }
+
+    pub fn bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::File { source: Source::Bytes(bytes), .. } => Some(bytes.expose_secret()),
+            Self::File { source: Source::File(_), .. } | Self::Absent | Self::Link(_) | Self::Copy(_) => None,
+        }
+    }
 
     fn write(&self, destination: &Path, batch: &str) -> io::Result<()> {
         match self {
@@ -71,16 +89,6 @@ impl Content {
             Self::Copy(source) => copy_entry(source, &fs_err::symlink_metadata(source)?, &prepare_parent(destination)?, batch),
         }
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct Placement {
-    pub path: PathBuf,
-    pub content: Content,
-}
-
-impl<P: Into<PathBuf>> From<(P, Content)> for Placement {
-    fn from((path, content): (P, Content)) -> Self { Self { path: path.into(), content } }
 }
 
 #[derive(Debug)]
@@ -101,14 +109,15 @@ pub struct Batch {
 }
 
 impl Batch {
-    pub fn new(placements: impl IntoIterator<Item: Into<Placement>>, resolve: impl Fn(PathBuf) -> io::Result<PathBuf>) -> io::Result<Self> {
-        let resolved = |path: PathBuf| resolve(path).map(|path| path.components().collect::<PathBuf>());
-        let steps = placements.into_iter().map(Into::into).try_fold(Vec::<Step>::new(), |mut steps, Placement { path: placement, content }| {
+    pub fn new(files: impl IntoIterator<Item = (impl Into<PathBuf>, Content)>) -> io::Result<Self> {
+        let resolved = |path: &Path| Path::new(".").join(path).components().collect::<PathBuf>();
+        let steps = files.into_iter().try_fold(Vec::<Step>::new(), |mut steps, (path, content)| {
+            let placement: PathBuf = path.into();
             placement.file_name().ok_or(ErrorKind::InvalidInput).map_err(replacement_error(&placement))?;
-            let path = resolved(placement.clone())?;
+            let path = resolved(&placement);
             let outer = steps.iter().filter(|step| step.outer.is_none()).rfind(|step| path.starts_with(&step.path)).map(|step| step.path.clone());
             let content = match content {
-                Content::Copy(source) => Content::Copy(resolved(source)?),
+                Content::Copy(source) => Content::Copy(resolved(&source)),
                 content => content,
             };
             steps.push(Step { path, outer, content, placement });
@@ -218,20 +227,11 @@ fn replacement_error<E: Into<io::Error>>(path: &Path) -> impl FnOnce(E) -> io::E
 fn has_same_bytes(staged: &Path, current: &Path) -> io::Result<bool> {
     let open = |path: &Path| match fs_err::File::open(path) {
         Err(unreadable) if unreadable.kind() == ErrorKind::PermissionDenied => Ok(None),
-        file => file.map(BufReader::new).map(Some),
+        file => file.map(|file| Some(BufReader::new(file).bytes())),
     };
-    let Some((mut staged, mut current)) = open(staged)?.zip(open(current)?) else { return Ok(false) };
-    loop {
-        let (left, right) = (staged.fill_buf()?, current.fill_buf()?);
-        match left.len().min(right.len()) {
-            0 => break Ok(left.len() == right.len()),
-            length if left.get(..length) == right.get(..length) => {
-                staged.consume(length);
-                current.consume(length);
-            }
-            _ => break Ok(false),
-        }
-    }
+    let Some((staged, current)) = open(staged)?.zip(open(current)?) else { return Ok(false) };
+    let mut pairs = iter::zip(staged, current).map(|(left, right)| Ok::<_, io::Error>(left? == right?));
+    Ok(pairs.find(|is_same| !matches!(is_same, Ok(true))).transpose()?.is_none())
 }
 
 fn preserve_owner(destination: &Path, metadata: &Metadata) -> io::Result<()> {
@@ -259,8 +259,8 @@ pub(super) fn commit(staged: NamedTempFile, file: &Path, mode: Option<u32>) -> i
 
 // --- [BATCHES]
 
-pub fn place(placements: impl IntoIterator<Item: Into<Placement>>) -> io::Result<BTreeSet<PathBuf>> {
-    let batch = Batch::new(placements, path::absolute)?;
+pub fn place(files: impl IntoIterator<Item = (impl Into<PathBuf>, Content)>) -> io::Result<BTreeSet<PathBuf>> {
+    let batch = Batch::new(files)?;
     let name = format!(".{:016x}", RandomState::new().hash_one(()));
     let outermost = batch.steps.iter().enumerate().filter(|(_, step)| step.outer.is_none());
     let staged = outermost.map(|(index, Step { path, content, .. })| Staged { path, content, temporary: path.with_file_name(format!("{name}.{index}")) }).collect::<Vec<_>>();

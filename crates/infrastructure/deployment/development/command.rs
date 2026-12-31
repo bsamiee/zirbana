@@ -1,5 +1,4 @@
 use core::mem;
-use core::str::FromStr;
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
@@ -13,11 +12,10 @@ use tempfile::TempDir;
 use tokio::process::Command;
 use zirbana::app::App;
 use zirbana::declaration::Undeclared;
-use zirbana::errors::InvalidValue;
 use zirbana::program::Destination;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, ProcessReference};
-use zirbana::values::{Form, Source};
+use zirbana::values::Source;
 use zirbana_placement::selection::Target;
 use zirbana_service_manager::supervision::Stop;
 use zirbana_telemetry::ServiceIdentity;
@@ -29,38 +27,27 @@ use super::configuration::interfaces;
 use super::environment::{Attempt, LocalEnvironment, Scope};
 use crate::accounts::credentials::is_app_variable;
 use crate::accounts::requirements::{application_names, unheld};
-use crate::application::generated_files::discovery_secrets;
 use crate::application::listening;
+use crate::application::sources::discovery_secrets;
 use crate::definition::branched;
-use crate::definition::values::{Inputs, Reader};
+use crate::definition::values::{Inputs, Reader, Suppliers};
 use crate::observation::{instrumentation, session_exporter};
 use crate::operator::Context;
 use crate::{Cancel, DeploymentError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, strum::EnumTryAs, DeserializeFromStr, JsonSchema)]
 #[schemars(with = "Address", description = "An app, or the process of an app that the command replaces while it runs")]
 pub enum Program {
     App(Id<{ Kind::App }>),
     Process(ProcessReference),
 }
 
-impl FromStr for Program {
-    type Err = InvalidValue;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let address = text.parse::<Address>()?;
-        ProcessReference::try_from(&address).map(Self::Process).or_else(|_| Id::try_from(&address).map(Self::App))
-    }
-}
-
-impl From<&Program> for Address {
-    fn from(value: &Program) -> Self {
-        match value {
-            Program::App(app) => app.into(),
-            Program::Process(process) => process.into(),
-        }
+zirbana::references! {
+    Program as "an app or a process of one, such as `app:shop/process:web`" {
+        [App(app)] = { Program::App(app) }
+        [App(app) / Process(process)] = { Program::Process(ProcessReference { app, process }) }
     }
 }
 
@@ -70,20 +57,13 @@ impl Program {
             Self::App(app) | Self::Process(ProcessReference { app, .. }) => app,
         }
     }
-
-    const fn process(&self) -> Option<&ProcessReference> {
-        match self {
-            Self::App(_) => None,
-            Self::Process(process) => Some(process),
-        }
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Context<'_> {
     pub async fn exec(&self, program: &Program, command: &[OsString], console: Option<Console<'_>>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
-        let bound = branched(self.document, &self.state().await?)?.map(Document::compile).transpose()?;
+        let bound = branched(self.document, &self.state().await?).map(Document::compile).transpose()?;
         let context = bound.as_ref().map_or_else(|| self.clone(), |bound| Context::new(self.run, self.host, bound.document()).with_positions(self.positions));
         let (prepared, attempt, _trusted) = Box::pin(context.prepare(program, command)).await?;
         let stop = match &console {
@@ -106,22 +86,20 @@ impl Context<'_> {
     async fn prepare(&self, program: &Program, command: &[OsString]) -> Result<(Command, Attempt, TempDir), DeploymentError> {
         let (Context { run, host, .. }, document) = (self, self.document);
         let app = self.require::<App>(program.app())?;
-        let process = program.process().map(|ProcessReference { process: name, .. }| {
-            let undeclared = || Undeclared { kind: Kind::Process, name: name.clone(), declared: app.processes().map(|(name, _)| name.clone()).collect() };
-            app.process(name).map(|process| (name, process)).ok_or_else(undeclared)
-        });
+        let process = program.try_as_process_ref().map(|ProcessReference { process: name, .. }| Ok::<_, Undeclared>((name, app.declared(name)?)));
         let process = process.transpose()?;
-        let (executable, arguments) = command.split_first().ok_or_else(|| DeploymentError::Destination { name: app.id.name().to_string(), reason: "state the command to run in it".to_owned() })?;
+        let name = process.map(|(name, _)| name);
+        let (executable, arguments) = command.split_first().ok_or_else(|| DeploymentError::refused(app.id.name(), "state the command to run in it"))?;
 
         // --- [SETTINGS]
 
         let has_headers = self.telemetry().is_some_and(|telemetry| !telemetry.headers.is_empty());
-        let is_read = has_headers || discovery_secrets(app) || self.values().command(app, process).requirements().next().is_some();
-        let context = self.clone().with_secrets(run.bounded(async || self.application_secrets(is_read).await).await?);
+        let is_read = has_headers || discovery_secrets(app) || self.values().command(app, name).requirements().next().is_some();
+        let context = run.bounded(async || self.with_settings(is_read).await).await?;
         let (values, held) = (context.values(), &context.secrets);
-        let inputs = values.command(app, process);
-        let raw = inputs.inputs().iter().filter_map(|input| match (input.destination, &input.content.form) {
-            (Destination::Setting(..), Form::Source(Source::Secret(name))) if held.is_ambient() => Some((input.name(), env::var_os(name.to_string()).filter(|value| value.to_str().is_none())?)),
+        let inputs = values.command(app, name);
+        let raw = inputs.inputs().iter().filter_map(|input| match (input.destination, input.content.source()) {
+            (Destination::Setting(..), Some(Source::Secret(name))) if held.is_ambient() => Some((input.name(), env::var_os(name.to_string()).filter(|value| value.to_str().is_none())?)),
             _ => None,
         });
         let raw = raw.collect::<BTreeMap<_, _>>();
@@ -139,18 +117,18 @@ impl Context<'_> {
         };
         run.bounded(writing).await?;
         let scope = Scope::Session(Some([Target::Command(Address::from(program))].into()));
-        let environment = LocalEnvironment::open(&context, scope, Some(held.clone())).await?;
+        let environment = run.bounded(async || LocalEnvironment::select(&context, scope).await).await?;
         let mut attempt = Box::pin(environment.start()).await;
         let outcome = mem::take(&mut attempt.outcome);
         let preparing = async {
             DeploymentError::all(outcome.into_errors())?;
             let trusted = TempDir::new()?;
             let suppliers = environment.suppliers(Reader::Program, &attempt.state).trusting(format!("{}/", trusted.path().display()));
-            let connections = suppliers.app(app)?;
+            let connections = suppliers.connections(app)?;
             let Inputs { variables, files, .. } = inputs.resolve(&suppliers)?;
             files.into_iter().try_for_each(|file| fs_err::write(file.path, file.content.expose_secret()))?;
-            let port = match program.process().zip(attempt.lease.as_ref()) {
-                Some((replaced, lease)) => run.bounded(async || lease.addresses.substitute(replaced, document).await).await?,
+            let port = match program.try_as_process_ref().zip(attempt.lease.as_ref()) {
+                Some((replaced, lease)) => run.bounded(async || lease.substitute(replaced, document).await).await?,
                 None => app.processes().filter_map(|(_, declaration)| app.serving_port(declaration)).exactly_one().ok(),
             };
             let files = app.files.keys().chain(process.iter().flat_map(|(_, replaced)| replaced.files.keys()));
@@ -159,7 +137,7 @@ impl Context<'_> {
             let identity = ServiceIdentity {
                 session: own.map(|own| own.id.to_string()),
                 name: Some(app.id.name().to_string()),
-                process: process.map(|(name, _)| name.to_string()),
+                process: name.map(ToString::to_string),
                 instance: Some(format!("{}.{}", app.id.name(), std::process::id())),
                 ..self.origin()
             };

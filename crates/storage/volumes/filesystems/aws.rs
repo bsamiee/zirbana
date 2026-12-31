@@ -10,48 +10,20 @@ use aws_sdk_efs::types::{BackupPolicy, FileSystemDescription, LifeCycleState, Mo
 use aws_sdk_efs::{Client, config::Builder};
 use aws_smithy_types_convert::date_time::DateTimeExt;
 use futures::future::{OptionFuture, join};
-use futures::{Stream, StreamExt, TryStreamExt, stream, stream::BoxStream};
+use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt, stream, stream::BoxStream};
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::{Value, json};
 use url::Host;
 use uuid::Uuid;
 use zirbana_accounts::aws::ec2::Regional;
-use zirbana_accounts::aws::{Account, AvailabilityZone, items, read_error, regional_domain, write_error};
+use zirbana_accounts::aws::{Account, PROVIDER, items, read_error, regional_domain, write_error};
 use zirbana_accounts::aws_sdk::SafeMutationRetries;
 use zirbana_accounts::aws_sdk::policies::{Effect, Policy, Statement};
-use zirbana_accounts::{
-    Condition, Discovery, Guarantees, Idempotency, Kind, Location, Lookup, Mutations, Natives, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Scope, Submission, Supplier,
-    http, present,
-};
+use zirbana_accounts::{Condition, Discovery, Guarantees, Idempotency, Location, Mutations, Observation, Operation, Owner, ProviderError, Refusal, Scope, Submission, Supplier, http, present};
 
-use super::{Capabilities, Files, MountTarget, MountTargetRequest, Redundancy, Request, Setting, SettingName, SharedFilesystem, Snapshot, Throughput, Tls};
-use crate::export::{Export, Transport, Version};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub(crate) const PROVIDER: Provider = Provider::Aws;
-
-const CAPABILITIES: Capabilities = Capabilities { changeable: &[SettingName::Throughput, SettingName::AutomaticBackups, SettingName::Tls], .. };
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [NATIVES]
-
-#[derive(Debug, Clone)]
-pub struct FileSystem {
-    location: Location,
-    native: FileSystemDescription,
-    requires_tls: bool,
-    has_backups: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct Target {
-    location: Location,
-    native: MountTargetDescription,
-    owner: Option<Owner>,
-    security_groups: Option<BTreeSet<String>>,
-}
+use super::{Capabilities, Files, MountTarget, MountTargetRequest, Redundancy, Request, Setting, SharedFilesystem, Snapshot, Tls};
+use crate::export::{Export, Transport, Tunnel, Version};
+use crate::throughput::Throughput;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -81,114 +53,60 @@ fn condition(state: &LifeCycleState, message: Option<String>) -> Condition {
     }
 }
 
-async fn read<T>(account: &Account, native: T::Native) -> Result<Observation<T>, ProviderError>
-where
-    T: Kind<Account, Related = ()>,
-    Account: Natives<T::Native>,
-{
-    T::observe(account, T::complete(account, native).await?, &())
-}
-
 // --- [FILESYSTEMS]
 
 #[async_trait]
-impl Natives<FileSystem> for Account {
-    type Endpoint = ();
+impl Supplier<SharedFilesystem> for Account {
+    fn guarantees(&self) -> Guarantees { Guarantees { idempotency: Idempotency::Name, .. } }
 
-    fn rows(&self, (): (), _: Option<Lookup<'_>>) -> BoxStream<'_, Result<FileSystem, ProviderError>> { file_systems(self, |call| call) }
+    fn capabilities(&self) -> Capabilities { Capabilities { changeable: &[Setting::Throughput, Setting::AutomaticBackups, Setting::Tls], .. } }
 
-    async fn fetch(&self, (): (), id: &str) -> Result<Option<FileSystem>, ProviderError> { PROVIDER.unique(id, file_systems(self, |call| call.file_system_id(id)).try_collect::<Vec<_>>().await?) }
+    fn list(&self) -> Discovery<'_, SharedFilesystem> { discover_filesystems(self, |call| call) }
 
-    async fn tag<T: Sync>(&self, (): (), found: &Observation<T>, owner: Uuid) -> Result<Operation, ProviderError> { put_tag(self, &found.location, &found.identity.id, tag(Owner::KEY, owner)?).await }
-
-    async fn erase<T: Sync>(&self, (): (), found: &Observation<T>, _: Uuid) -> Result<Operation, ProviderError> {
-        writer(self, &found.location).delete_file_system().file_system_id(&found.identity.id).send().await.map(|_| Operation::default()).map_err(write_error)
-    }
-}
-
-#[async_trait]
-impl Kind<Account> for SharedFilesystem {
-    type Native = FileSystem;
-
-    const ENDPOINT: () = ();
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
-
-    fn capabilities() -> Capabilities { CAPABILITIES }
-
-    async fn complete(account: &Account, filesystem: FileSystem) -> Result<FileSystem, ProviderError> {
-        let (client, id) = (Client::new(&account.at(&filesystem.location)), &filesystem.native.file_system_id);
-        let (policy, has_backups) = join(find_policy(&client, id), has_automatic_backups(&client, id)).await;
-        Ok(FileSystem { requires_tls: policy?.as_ref().is_some_and(requires_tls), has_backups: has_backups?, ..filesystem })
+    async fn find_by_id(&self, id: &str) -> Result<Option<Observation<SharedFilesystem>>, ProviderError> {
+        PROVIDER.unique(id, discover_filesystems(self, |call| call.file_system_id(id)).try_collect::<Vec<_>>().await?)
     }
 
-    fn observe(_: &Account, FileSystem { location, native, requires_tls, has_backups }: FileSystem, (): &()) -> Result<Observation<Self>, ProviderError> {
-        let id = native.file_system_id;
-        let name = format!("{id}.efs.{}", regional_domain(location.region.as_deref().unwrap_or_default())?);
-        let rate = native.provisioned_throughput_in_mibps.and_then(|rate| NonZero::new(rate.ceil().to_u32()?));
-        let observed = Self {
-            redundancy: Some(if native.availability_zone_name.is_some() { Redundancy::Zonal } else { Redundancy::Regional }),
-            throughput: match native.throughput_mode {
-                Some(ThroughputMode::Bursting) => Some(Throughput::Bursting),
-                Some(ThroughputMode::Elastic) => Some(Throughput::Elastic),
-                Some(ThroughputMode::Provisioned) => rate.map(Throughput::Provisioned),
-                _ => None,
-            },
-            automatic_backups: Some(has_backups),
-            tls: if requires_tls { Tls::Required } else { Tls::Accepted },
-            export: Some(Export {
-                host: Host::Domain(name.clone()),
-                path: "/".to_owned(),
-                version: Version::V4_1,
-                connections: NonZero::new(1),
-                transport: Transport::Tunnel { name, authority: None },
-                ..
-            }),
-            mount_targets: native.number_of_mount_targets.try_into().unwrap_or_default(),
-            used_bytes: native.size_in_bytes.and_then(|size| size.value.try_into().ok()),
-            created_at: native.creation_time.to_jiff().ok(),
-            ..
-        };
-        let owner = Owner::among(native.tags.iter().map(|tag| (tag.key(), tag.value())));
-        Ok(Observation { name: native.name, location, ..Observation::new(&id, &id, owner, condition(&native.life_cycle_state, None), observed) })
+    async fn find_order(&self, _: &Request<'_>, owner: Uuid) -> Result<Option<Observation<SharedFilesystem>>, ProviderError> {
+        discover_filesystems(self, |call| call.creation_token(owner.to_string())).try_next().await
     }
 
-    fn check(_: &Account, request: &Request<'_>) -> Result<(), ProviderError> { request.check(PROVIDER, CAPABILITIES) }
-
-    async fn find_order(account: &Account, _: &Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
-        let ordered = file_systems(account, |call| call.creation_token(owner.to_string()));
-        ordered.map_ok(|native| read::<Self>(account, native)).try_buffered(account.limits().concurrency.get()).boxed().try_next().await
-    }
-
-    async fn create(account: &Account, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(&self, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let zone = match request.redundancy {
             Redundancy::Regional => None,
-            Redundancy::Zonal => Some(account.zone_name().await?.ok_or_else(|| PROVIDER.refuse("a zonal EFS filesystem", "it needs a zone"))?),
+            Redundancy::Zonal => Some(self.zone_name(None).await?.ok_or_else(|| PROVIDER.refuse("a zonal EFS filesystem", "it needs a zone"))?),
         };
         let (mode, rate) = request.throughput.map(throughput_mode).unzip();
-        let call = writer(account, account.location()).create_file_system().creation_token(owner.to_string()).encrypted(true).tags(tag(Owner::KEY, owner)?);
+        let call = writer(self, self.location()).create_file_system().creation_token(owner.to_string()).encrypted(true).tags(tag(Owner::KEY, owner)?);
         let call = call.set_throughput_mode(mode).set_provisioned_throughput_in_mibps(rate.flatten()).set_availability_zone_name(zone).set_backup(request.automatic_backups);
         call.send().await.map(|native| Submission::new(native.file_system_id, ())).map_err(write_error)
     }
 
-    async fn apply(account: &Account, filesystem: &Observation<Self>, desired: &Request<'_>, _: Uuid) -> Result<Operation, ProviderError> {
-        let (id, client) = (&filesystem.identity.id, &writer(account, &filesystem.location));
-        let changes = filesystem.observed.changes(*desired, CAPABILITIES).map(async |(change, _)| match change {
-            Setting::Tls(_) => {
-                let policy = json!(secured(find_policy(client, id).await?)).to_string();
-                client.put_file_system_policy().file_system_id(id).policy(policy).send().await.map(drop).map_err(write_error)
-            }
-            Setting::AutomaticBackups(is_enabled) => {
-                let policy = BackupPolicy::builder().status(if is_enabled { Status::Enabled } else { Status::Disabled }).build();
-                let policy = policy.map_err(ProviderError::sdk(PROVIDER, "state the backup policy of the EFS filesystem"))?;
-                client.put_backup_policy().file_system_id(id).backup_policy(policy).send().await.map(drop).map_err(write_error)
-            }
-            Setting::Throughput(throughput) => {
-                let (mode, rate) = throughput_mode(throughput);
-                client.update_file_system().file_system_id(id).throughput_mode(mode).set_provisioned_throughput_in_mibps(rate).send().await.map(drop).map_err(write_error)
-            }
-            Setting::Redundancy(_) | Setting::Tier(_) | Setting::Network(_) | Setting::Capacity(_) | Setting::Iops(_) => Ok(()),
+    async fn mark(&self, filesystem: &Observation<SharedFilesystem>, owner: Uuid) -> Result<Operation, ProviderError> {
+        put_tag(self, &filesystem.location, &filesystem.identity.id, tag(Owner::KEY, owner)?).await
+    }
+
+    async fn apply(&self, filesystem: &Observation<SharedFilesystem>, desired: &Request<'_>, _: Uuid) -> Result<Operation, ProviderError> {
+        let (id, client) = (&filesystem.identity.id, &writer(self, &filesystem.location));
+        let SharedFilesystem { tls, throughput, automatic_backups, .. } = &filesystem.observed;
+        let policy = (*tls == Tls::Accepted).then(async || {
+            let policy = json!(secured(find_policy(client, id).await?)).to_string();
+            client.put_file_system_policy().file_system_id(id).policy(policy).send().await.map(drop).map_err(write_error)
         });
-        Mutations::new().then_each(changes).await
+        let throughput = desired.throughput.filter(|desired| Some(*desired) != *throughput).map(async |throughput| {
+            let (mode, rate) = throughput_mode(throughput);
+            client.update_file_system().file_system_id(id).throughput_mode(mode).set_provisioned_throughput_in_mibps(rate).send().await.map(drop).map_err(write_error)
+        });
+        let backups = desired.automatic_backups.filter(|desired| Some(*desired) != *automatic_backups).map(async |is_enabled| {
+            let policy = BackupPolicy::builder().status(if is_enabled { Status::Enabled } else { Status::Disabled }).build();
+            let policy = policy.map_err(ProviderError::sdk(PROVIDER, "state the backup policy of the EFS filesystem"))?;
+            client.put_backup_policy().file_system_id(id).backup_policy(policy).send().await.map(drop).map_err(write_error)
+        });
+        Mutations::new().then(policy).then(throughput).then(backups).await
+    }
+
+    async fn delete(&self, filesystem: &Observation<SharedFilesystem>, _: Uuid) -> Result<Operation, ProviderError> {
+        writer(self, &filesystem.location).delete_file_system().file_system_id(&filesystem.identity.id).send().await.map(|_| Operation::default()).map_err(write_error)
     }
 }
 
@@ -200,15 +118,39 @@ fn throughput_mode(throughput: Throughput) -> (ThroughputMode, Option<f64>) {
     }
 }
 
-fn file_systems<'scope>(
+fn discover_filesystems<'scope>(
     account: &'scope Account,
     select: impl Fn(DescribeFileSystemsFluentBuilder) -> DescribeFileSystemsFluentBuilder + Send + 'scope,
-) -> BoxStream<'scope, Result<FileSystem, ProviderError>> {
-    let placed = move |Regional { region, native, .. }: Regional<FileSystemDescription>| {
-        let zone = account.zone(AvailabilityZone { id: native.availability_zone_id(), name: native.availability_zone_name() });
-        FileSystem { location: Location { region: Some(region), zone }, native, requires_tls: false, has_backups: false }
+) -> Discovery<'scope, SharedFilesystem> {
+    let rows = account.regional(move |config| filesystems(select(Client::new(&config).describe_file_systems())));
+    rows.map_ok(move |row| observe_filesystem(account, row)).try_buffered(account.limits().concurrency.get()).boxed()
+}
+
+async fn observe_filesystem(account: &Account, Regional { region, native, .. }: Regional<FileSystemDescription>) -> Result<Observation<SharedFilesystem>, ProviderError> {
+    let id = &native.file_system_id;
+    let name = format!("{id}.efs.{}", regional_domain(&region)?);
+    let location = Location { zone: account.zone(native.availability_zone_id(), native.availability_zone_name()), region: Some(region) };
+    let client = Client::new(&account.at(&location));
+    let (policy, has_backups) = join(find_policy(&client, id), has_automatic_backups(&client, id)).await;
+    let rate = native.provisioned_throughput_in_mibps.and_then(|rate| NonZero::new(rate.ceil().to_u32()?));
+    let observed = SharedFilesystem {
+        redundancy: Some(if native.availability_zone_name.is_some() { Redundancy::Zonal } else { Redundancy::Regional }),
+        throughput: match native.throughput_mode {
+            Some(ThroughputMode::Bursting) => Some(Throughput::Bursting),
+            Some(ThroughputMode::Elastic) => Some(Throughput::Elastic),
+            Some(ThroughputMode::Provisioned) => rate.map(Throughput::Provisioned),
+            _ => None,
+        },
+        automatic_backups: Some(has_backups?),
+        tls: if policy?.as_ref().is_some_and(requires_tls) { Tls::Required } else { Tls::Accepted },
+        export: Some(Export { host: Host::Domain(name.clone()), path: "/".to_owned(), version: Version::V4_1, connections: NonZero::new(1), transport: Transport::Tunnel(Tunnel { name, .. }), .. }),
+        mount_targets: native.number_of_mount_targets.try_into().unwrap_or_default(),
+        used_bytes: native.size_in_bytes.as_ref().and_then(|size| size.value.try_into().ok()),
+        created_at: native.creation_time.to_jiff().ok(),
+        ..
     };
-    account.regional(move |config| filesystems(select(Client::new(&config).describe_file_systems()))).map_ok(placed).boxed()
+    let owner = Owner::among(native.tags.iter().map(|tag| (tag.key(), tag.value())));
+    Ok(Observation { name: native.name, location, ..Observation::new(id, id, owner, condition(&native.life_cycle_state, None), observed) })
 }
 
 pub(crate) fn filesystems(call: DescribeFileSystemsFluentBuilder) -> BoxStream<'static, Result<FileSystemDescription, ProviderError>> {
@@ -262,93 +204,74 @@ async fn find_policy(client: &Client, id: &str) -> Result<Option<Policy>, Provid
 // --- [MOUNT_TARGETS]
 
 #[async_trait]
-impl Natives<Target> for Account {
-    type Endpoint = ();
+impl Supplier<MountTarget> for Account {
+    fn guarantees(&self) -> Guarantees { Guarantees { idempotency: Idempotency::Name, .. } }
 
-    fn rows(&self, (): (), _: Option<Lookup<'_>>) -> BoxStream<'_, Result<Target, ProviderError>> { targets(self, every_mount_target) }
+    fn list(&self) -> Discovery<'_, MountTarget> { discover_targets(self, every_mount_target) }
 
-    async fn fetch(&self, (): (), id: &str) -> Result<Option<Target>, ProviderError> {
-        PROVIDER.unique(id, targets(self, |client| mount_targets(client.describe_mount_targets().mount_target_id(id))).try_collect::<Vec<_>>().await?)
+    async fn find_by_id(&self, id: &str) -> Result<Option<Observation<MountTarget>>, ProviderError> {
+        PROVIDER.unique(id, discover_targets(self, |client| mount_targets(client.describe_mount_targets().mount_target_id(id))).try_collect::<Vec<_>>().await?)
     }
 
-    async fn erase<T: Sync>(&self, (): (), found: &Observation<T>, _: Uuid) -> Result<Operation, ProviderError> {
-        writer(self, &found.location).delete_mount_target().mount_target_id(&found.identity.id).send().await.map(|_| Operation::default()).map_err(write_error)
-    }
-}
-
-#[async_trait]
-impl Kind<Account> for MountTarget {
-    type Native = Target;
-
-    const ENDPOINT: () = ();
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
-
-    async fn complete(account: &Account, target: Target) -> Result<Target, ProviderError> {
-        let (client, native) = (Client::new(&account.at(&target.location)), &target.native);
-        let is_available = native.life_cycle_state == LifeCycleState::Available;
-        let groups = is_available.then(|| client.describe_mount_target_security_groups().mount_target_id(&native.mount_target_id).send());
-        let (filesystem, groups) = join(read_filesystem(&client, &native.file_system_id), OptionFuture::from(groups)).await;
-        let key = target_key(&native.subnet_id);
-        let owner = filesystem?.and_then(|filesystem| filesystem.tags.iter().find(|tag| tag.key() == key).and_then(|tag| Owner::parse(tag.value())));
-        let groups = groups.map(|answer| present(answer.map_err(read_error))).transpose()?.flatten();
-        Ok(Target { owner, security_groups: groups.map(|answer| answer.security_groups.into_iter().collect()), ..target })
-    }
-
-    fn observe(_: &Account, Target { location, native, owner, security_groups }: Target, (): &()) -> Result<Observation<Self>, ProviderError> {
-        let id = native.mount_target_id;
-        let observed = Self {
-            filesystem: native.file_system_id,
-            subnet: Some(native.subnet_id),
-            network: native.vpc_id,
-            zone_name: native.availability_zone_name,
-            address: [native.ip_address, native.ipv6_address].into_iter().flatten().find_map(|address| address.parse().ok()),
-            security_groups,
-        };
-        Ok(Observation { location, ..Observation::new(&id, &id, owner, condition(&native.life_cycle_state, native.status_message), observed) })
-    }
-
-    fn check(_: &Account, MountTargetRequest { filesystem, .. }: &MountTargetRequest<'_>) -> Result<(), ProviderError> {
+    fn check(&self, MountTargetRequest { filesystem, .. }: &MountTargetRequest<'_>) -> Result<(), ProviderError> {
         let is_guarded = filesystem.owner.is_none() || filesystem.observed.tls == Tls::Required;
         is_guarded.ok_or_else(|| PROVIDER.refuse(&filesystem.identity.id, Refusal::State("it takes connections without TLS until its change is applied")))
     }
 
-    async fn find_order(account: &Account, request: &MountTargetRequest<'_>, _: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
-        Ok(account.mount_targets(request.filesystem).await?.into_iter().find(|target| target.observed.subnet.as_deref() == Some(request.subnet)))
+    async fn find_order(&self, request: &MountTargetRequest<'_>, _: Uuid) -> Result<Option<Observation<MountTarget>>, ProviderError> {
+        Ok(self.mount_targets(request.filesystem).await?.into_iter().find(|target| target.observed.subnet.as_deref() == Some(request.subnet)))
     }
 
-    async fn create(account: &Account, MountTargetRequest { filesystem, subnet, security_groups }: MountTargetRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(&self, MountTargetRequest { filesystem, subnet, security_groups }: MountTargetRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let (id, location) = (&filesystem.identity.id, &filesystem.location);
         let mark = tag(&target_key(subnet), owner)?;
-        let is_marked = read_filesystem(&Client::new(&account.at(location)), id).await?.is_some_and(|native| native.tags.contains(&mark));
-        OptionFuture::from((!is_marked).then(|| put_tag(account, location, id, mark))).await.transpose()?;
+        let is_marked = read_filesystem(&Client::new(&self.at(location)), id).await?.is_some_and(|native| native.tags.contains(&mark));
+        OptionFuture::from((!is_marked).then(|| put_tag(self, location, id, mark))).await.transpose()?;
         let groups = security_groups.map(|groups| groups.iter().cloned().collect());
-        let created = writer(account, location).create_mount_target().file_system_id(id).subnet_id(subnet).set_security_groups(groups).send().await.map_err(write_error);
+        let created = writer(self, location).create_mount_target().file_system_id(id).subnet_id(subnet).set_security_groups(groups).send().await.map_err(write_error);
         created.map(|native| Submission::new(native.mount_target_id, ())).map_err(|error| if is_marked { error } else { error.unconfirmed() })
     }
 
-    async fn mark(account: &Account, target: &Observation<Self>, owner: Uuid) -> Result<Operation, ProviderError> {
+    async fn mark(&self, target: &Observation<MountTarget>, owner: Uuid) -> Result<Operation, ProviderError> {
         let subnet = target.observed.subnet.as_deref().ok_or_else(|| ProviderError::incomplete(PROVIDER, &target.identity.id))?;
-        put_tag(account, &target.location, &target.observed.filesystem, tag(&target_key(subnet), owner)?).await
+        put_tag(self, &target.location, &target.observed.filesystem, tag(&target_key(subnet), owner)?).await
     }
 
-    async fn apply(account: &Account, target: &Observation<Self>, security_groups: &&BTreeSet<String>, _: Uuid) -> Result<Operation, ProviderError> {
+    async fn apply(&self, target: &Observation<MountTarget>, security_groups: &&BTreeSet<String>, _: Uuid) -> Result<Operation, ProviderError> {
         let groups = security_groups.iter().cloned().collect();
-        let call = writer(account, &target.location).modify_mount_target_security_groups().mount_target_id(&target.identity.id).set_security_groups(Some(groups));
+        let call = writer(self, &target.location).modify_mount_target_security_groups().mount_target_id(&target.identity.id).set_security_groups(Some(groups));
         call.send().await.map(|_| Operation::default()).map_err(write_error)
+    }
+
+    async fn delete(&self, target: &Observation<MountTarget>, _: Uuid) -> Result<Operation, ProviderError> {
+        writer(self, &target.location).delete_mount_target().mount_target_id(&target.identity.id).send().await.map(|_| Operation::default()).map_err(write_error)
     }
 }
 
 fn target_key(subnet: &str) -> String { format!("{}/{subnet}", Owner::KEY) }
 
-fn targets<'scope>(
-    account: &'scope Account,
-    list: impl Fn(&Client) -> BoxStream<'static, Result<MountTargetDescription, ProviderError>> + Send + 'scope,
-) -> BoxStream<'scope, Result<Target, ProviderError>> {
-    let placed = move |Regional { region, native, .. }: Regional<MountTargetDescription>| {
-        let zone = account.zone(AvailabilityZone { id: native.availability_zone_id(), name: native.availability_zone_name() });
-        Target { location: Location { region: Some(region), zone }, native, owner: None, security_groups: None }
+fn discover_targets<'scope>(account: &'scope Account, list: impl Fn(&Client) -> BoxStream<'static, Result<MountTargetDescription, ProviderError>> + Send + 'scope) -> Discovery<'scope, MountTarget> {
+    let rows = account.regional(move |config| list(&Client::new(&config)));
+    rows.map_ok(move |row| observe_target(account, row)).try_buffered(account.limits().concurrency.get()).boxed()
+}
+
+async fn observe_target(account: &Account, Regional { region, native, .. }: Regional<MountTargetDescription>) -> Result<Observation<MountTarget>, ProviderError> {
+    let location = Location { zone: account.zone(native.availability_zone_id(), native.availability_zone_name()), region: Some(region) };
+    let (client, id) = (Client::new(&account.at(&location)), native.mount_target_id);
+    let is_available = native.life_cycle_state == LifeCycleState::Available;
+    let groups = is_available.then(|| client.describe_mount_target_security_groups().mount_target_id(&id).send().map_err(read_error));
+    let (filesystem, groups) = join(read_filesystem(&client, &native.file_system_id), OptionFuture::from(groups)).await;
+    let key = target_key(&native.subnet_id);
+    let owner = filesystem?.and_then(|filesystem| filesystem.tags.iter().find(|tag| tag.key() == key).and_then(|tag| Owner::parse(tag.value())));
+    let observed = MountTarget {
+        filesystem: native.file_system_id,
+        subnet: Some(native.subnet_id),
+        network: native.vpc_id,
+        zone_name: native.availability_zone_name,
+        address: [native.ip_address, native.ipv6_address].into_iter().flatten().find_map(|address| address.parse().ok()),
+        security_groups: groups.and_then(|answer| present(answer).transpose()).transpose()?.map(|answer| answer.security_groups.into_iter().collect()),
     };
-    account.regional(move |config| list(&Client::new(&config))).map_ok(placed).boxed()
+    Ok(Observation { location, ..Observation::new(&id, &id, owner, condition(&native.life_cycle_state, native.status_message), observed) })
 }
 
 pub(crate) fn mount_targets(call: DescribeMountTargetsFluentBuilder) -> BoxStream<'static, Result<MountTargetDescription, ProviderError>> {
@@ -367,8 +290,7 @@ impl Files for Account {
     async fn mount_targets(&self, filesystem: &Observation<SharedFilesystem>) -> Result<Vec<Observation<MountTarget>>, ProviderError> {
         let id = &filesystem.identity.id;
         let account = &Self::new(self.config(), Location { region: filesystem.location.region.clone(), ..self.location().clone() });
-        let targets = targets(account, |client| mount_targets(client.describe_mount_targets().file_system_id(id)));
-        targets.map_ok(|native| read::<MountTarget>(account, native)).try_buffered(account.limits().concurrency.get()).try_collect().await
+        discover_targets(account, |client| mount_targets(client.describe_mount_targets().file_system_id(id))).try_collect().await
     }
 }
 
@@ -376,7 +298,7 @@ impl Files for Account {
 
 #[async_trait]
 impl Supplier<Snapshot> for Account {
-    fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name } }
+    fn guarantees(&self) -> Guarantees { Guarantees { .. } }
 
     fn list(&self) -> Discovery<'_, Snapshot> { stream::empty().boxed() }
 

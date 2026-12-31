@@ -1,8 +1,4 @@
-"""Builders of a definition, and the types they accept.
-
-`zirbana-bindings` writes this file from the schema of the definition. Change a type or a description
-where the schema declares it, and the form of this file in the generator's `python.rs`.
-"""
+"""Builders of a definition and the types they take, written by `cargo xtask generate` from the schema of the definition."""
 
 from zirbana import _values
 lazy import zirbana
@@ -34,6 +30,7 @@ __all__ = [
 ]
 
 
+
 class Launch(TypedDict, closed=True):
     """Image and network of an EC2 instance to create."""
 
@@ -50,7 +47,8 @@ class Launch(TypedDict, closed=True):
 
 
 type Throughput = Literal["elastic", "bursting"] | ThroughputProvisioned
-"""Throughput mode of an EFS filesystem."""
+"""Throughput mode of a shared filesystem."""
+
 
 
 class ThroughputProvisioned(TypedDict, closed=True):
@@ -63,6 +61,7 @@ class Ec2(_values.Declaration):
     """An EC2 instance in an AWS region. Without `launch`, the plan prices the offering and creates nothing."""
 
     __slots__ = ()
+
 
 
 def ec2(
@@ -93,6 +92,7 @@ class Efs(_values.Declaration):
     """Amazon EFS filesystem in an AWS region. It grows and shrinks with its files."""
 
     __slots__ = ()
+
 
 
 def efs(
@@ -146,6 +146,7 @@ class Rds(_values.Declaration):
     __slots__ = ()
 
 
+
 def rds(*, region: str, class_: str, credential: str | None = None, security_groups: ListOf[str] | None = None) -> Rds:
     """Amazon RDS for PostgreSQL in an AWS region. New servers take the extensions RDS lists for their version, queues and streams from PostgreSQL 19, and require databases without schema files.
 
@@ -167,6 +168,7 @@ class ObjectStorage(_values.Declaration):
     __slots__ = ()
 
 
+
 def object_storage(*, region: str, credential: str | None = None) -> ObjectStorage:
     """Amazon S3 for app object storage. Provisioning is unavailable.
 
@@ -183,6 +185,7 @@ class Vpc(_values.Declaration):
     __slots__ = ()
 
 
+
 def vpc(region: str, /, *, credential: str | None = None) -> Vpc:
     """Amazon VPC in one region."""
     return _values.build(Vpc, {"region": region, "credential": credential}, tag="aws.vpc")
@@ -192,6 +195,7 @@ class SecretsManager(_values.Declaration):
     """An AWS Secrets Manager secret holding a JSON object of string values."""
 
     __slots__ = ()
+
 
 
 def secrets_manager(
@@ -223,6 +227,7 @@ class S3(_values.Declaration):
     __slots__ = ()
 
 
+
 def s3(bucket: str, /, *, credential: str | None = None, region: str | None = None) -> S3:
     """An existing Amazon S3 bucket.
 
@@ -237,6 +242,7 @@ class Route53(_values.Declaration):
     """Amazon Route 53 public hosted zone. State its hosted zone ID as `existing` or `adopt` when the account holds several zones of the domain."""
 
     __slots__ = ()
+
 
 
 def route53(

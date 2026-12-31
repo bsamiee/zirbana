@@ -1,6 +1,5 @@
 use core::fmt::Display;
 use core::time::Duration;
-use std::collections::BTreeMap;
 use std::error::Report;
 use std::io::ErrorKind;
 
@@ -41,7 +40,7 @@ impl Enrollment<'_> {
     pub(super) async fn order(&self, names: Option<&NEBTreeSet<SubjectName>>, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Certificate, DeploymentError> {
         let request = names.map(|names| self.request(names, step)).transpose()?;
         let first = OrderProgress { order: request.clone(), outcome: request.is_none().then_some(OrderOutcome::Obsolete), .. };
-        if step.secrets().is_none() {
+        if step.request.secrets().is_none() {
             let key = PrivateKey::generate()?;
             step.keep_secrets(CertificateRequest::into_secrets(KeyMaterial::Ordered(key))).await?;
         }
@@ -61,7 +60,7 @@ impl Enrollment<'_> {
     fn replaced(&self, step: &Step<'_, Infrastructure, DeploymentError>) -> Option<CertificateId> {
         let state = self.claimed.state();
         let CertificateRequest { issuer: Issuer::Public { .. } } = state.work_of::<CertificateRequest>(&step.change.address)? else { return None };
-        CertificateId::try_from(step.secrets_of::<CertificateRequest>()?.certificate()?).ok()
+        CertificateId::try_from(step.record.secrets_of::<CertificateRequest>()?.try_as_issued_ref()?).ok()
     }
 
     async fn advance(&self, step: &mut Step<'_, Infrastructure, DeploymentError>, progress: OrderProgress, request: Option<&Order>) -> Result<Next<OrderProgress, Certificate>, DeploymentError> {
@@ -92,8 +91,7 @@ impl Enrollment<'_> {
             return obstacle.at(progress);
         }
         let account = self.account().await?;
-        step.admit().await?;
-        Ok(match step.bounded(account.advance(order, key, Duration::ZERO)).await? {
+        Ok(match step.perform(account.advance(order, key, Duration::ZERO)).await? {
             Ok(acme::Progress::Next(order)) => match self.proofs(&order, step).await {
                 Ok(proofs) => Next::Stage(OrderProgress { order: Some(order), proofs, .. }),
                 Err(obstacle) => return obstacle.at(progress),
@@ -111,17 +109,13 @@ impl Enrollment<'_> {
 
     // --- [PROOFS]
 
-    fn zones(&self) -> BTreeMap<String, &DnsZone> {
-        let proven = self.claimed.environment.certificates(self.routes).into_iter().filter_map(|(hostname, issuance)| match issuance {
-            Ok(Issuance::Dns(_, zone)) => Some((hostname.as_ref().parse::<Domain>().ok()?.validation_name(), zone)),
-            Ok(Issuance::Http(_) | Issuance::Private) | Err(_) => None,
-        });
-        proven.collect()
-    }
-
     async fn located(&self, domain: &Domain, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<(&DnsZone, ZoneClient, ChallengeLocation), Obstacle<DeploymentError>> {
         let record = domain.validation_name();
-        let declared = self.zones().remove(&record).ok_or_else(|| DeploymentError::reported(FailureClass::Refused, format!("no zone of the environment takes the proof for {domain}")))?;
+        let mut proven = self.claimed.issuances().filter_map(|(hostname, issuance)| match issuance {
+            Issuance::Dns(_, zone) => hostname.as_ref().parse::<Domain>().is_ok_and(|own| own.validation_name() == record).then_some(zone),
+            Issuance::Http(_) | Issuance::Private => None,
+        });
+        let declared = proven.next().ok_or_else(|| DeploymentError::reported(FailureClass::Refused, format!("no zone of the environment takes the proof for {domain}")))?;
         let state = self.claimed.claim.current().await.map_err(DeploymentError::from)?;
         let zone = self.claimed.zone_authority(&state, declared).await?.zone;
         let own = &zone.zone().observed;
@@ -151,10 +145,10 @@ impl Enrollment<'_> {
             let present = self.claimed.environment.zones().map(|(_, zone)| zone).find(|zone| zone.id() == declared.id());
             let declared = present.unwrap_or(declared);
             let zone = self.claimed.zone_authority(&state, declared).await?.zone;
-            let (publication, progress) = zone.advance(zone.carried(publication.clone())).await?;
+            let (publication, progress) = zone.advance(publication.clone().carried(zone.zone())).await?;
             Ok::<_, DeploymentError>((Proof { declared: declared.clone(), publication }, progress))
         });
-        let (proofs, advanced): (Vec<_>, Vec<_>) = DeploymentError::collected(step.bounded(join_all(advancing)).await?)?.into_iter().unzip();
+        let (proofs, advanced): (Vec<_>, Vec<_>) = DeploymentError::collected(step.bounded(join_all(advancing)).await?)?;
         let progress = OrderProgress { proofs, ..progress };
         Ok(match advanced.into_iter().collect::<Progress>() {
             Progress::Wait { after, reason, .. } if !progress.is_published() => waiting(step, progress, after.and_then(|after| Timestamp::now().checked_add(after).ok()), Report::new(reason)),

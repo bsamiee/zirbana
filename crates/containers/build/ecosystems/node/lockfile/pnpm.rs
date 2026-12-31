@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
+use serde_with::{As, FromInto, PickFirst, Same};
 
 use super::{Entry, Groups, Package, Reference, located, split_name};
 use crate::ecosystems::node::package_manager::PackageManager;
@@ -46,12 +47,13 @@ struct Resolution {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Settings {
+    #[serde(with = "As::<BTreeMap<Same, BTreeMap<Same, PickFirst<(Same, FromInto<String>)>>>>")]
     catalogs: BTreeMap<String, BTreeMap<String, Reference>>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn read(root: &str, lock: &Marker<'_, PackageManager>) -> Result<(Option<String>, Vec<Entry>), EcosystemError> {
+pub(super) fn read(root: &str, lock: &Marker<'_, PackageManager>) -> Result<(Option<String>, BTreeMap<String, Entry>), EcosystemError> {
     let mut documents = lock.read(|text| serde_saphyr::from_multiple_with_options::<Document>(text, serde_saphyr::options! { budget: None }))?;
     let Document { projects, packages, snapshots, settings: Settings { catalogs } } = documents.pop().unwrap_or_default();
     let pinning = documents.first().and_then(|first| first.projects.get(".")).or_else(|| projects.get("."));
@@ -69,23 +71,22 @@ pub(super) fn read(root: &str, lock: &Marker<'_, PackageManager>) -> Result<(Opt
         Some(path) => Some(link(&located(folder, path))),
         None => [reference.to_owned(), format!("{alias}@{reference}")].into_iter().find(|key| packages.contains_key(key) || snapshots.contains_key(key)),
     };
-    let bound = |reference: &Reference| reference.bindings().filter_map(|(peer, version)| installed(root, peer, version)).collect::<Vec<_>>();
-    let declared = |folder: &str, alias: &str, reference: &Reference| match (reference.version(), reference.specifier()?.split_once(':')) {
+    let bound = |reference: &Reference| reference.with.iter().filter_map(|(peer, version)| installed(root, peer, version)).collect::<Vec<_>>();
+    let declared = |folder: &str, alias: &str, reference: &Reference| match (reference.version.as_deref(), reference.specifier.as_deref()?.split_once(':')) {
         (Some(version), _) => installed(folder, alias, version),
         (None, Some(("workspace", range))) => names.get(split_name(range).map_or(alias, |(name, _)| name)).cloned(),
         (None, Some(("catalog", catalog))) => {
             let entry = catalogs.get(if catalog.is_empty() { "default" } else { catalog })?.get(alias)?;
-            let target = entry.specifier()?.strip_prefix("npm:");
-            installed(folder, target.map_or(alias, |target| split_name(target).map_or(target, |(name, _)| name)), entry.version().or(target).or(entry.specifier())?)
+            let target = entry.specifier.as_deref()?.strip_prefix("npm:");
+            installed(folder, target.map_or(alias, |target| split_name(target).map_or(target, |(name, _)| name)), entry.version.as_deref().or(target).or(entry.specifier.as_deref())?)
         }
         (None, Some(("npm", target))) => installed(folder, alias, target),
-        (None, Some(_) | None) => installed(folder, alias, reference.specifier()?),
+        (None, Some(_) | None) => installed(folder, alias, reference.specifier.as_deref()?),
     };
 
-    let members = importers.iter().map(|(folder, project)| Entry {
-        key: format!("link:{folder}"),
-        package: Package::Member { folder: folder.clone(), name: project.name.clone() },
-        dependencies: project.groups.installed().flat_map(|(group, alias, reference)| declared(folder, alias, reference).into_iter().chain(bound(reference)).map(move |key| (group, key))).collect(),
+    let members = importers.iter().map(|(folder, project)| {
+        let dependencies = project.groups.installed().flat_map(|(group, alias, reference)| declared(folder, alias, reference).into_iter().chain(bound(reference)).map(move |key| (group, key)));
+        (format!("link:{folder}"), Entry { package: Package::Member { folder: folder.clone(), name: project.name.clone() }, dependencies: dependencies.collect() })
     });
     let shared = packages.iter().map(|(key, package)| (key, package.groups.installed().chain(package.groups.peers()).chain(package.snapshots.iter().flat_map(Groups::installed)).collect::<Vec<_>>()));
     let references = shared.chain(snapshots.iter().map(|(key, groups)| (key, groups.installed().collect()))).collect::<BTreeMap<_, _>>();
@@ -101,11 +102,11 @@ pub(super) fn read(root: &str, lock: &Marker<'_, PackageManager>) -> Result<(Opt
             let own = reference.resolved().and_then(|version| installed(root, alias, version));
             own.into_iter().chain(bound(reference)).map(move |key| (group, key))
         });
-        Entry { key: key.clone(), package, dependencies: dependencies.collect() }
+        (key.clone(), Entry { package, dependencies: dependencies.collect() })
     });
 
-    let entries = members.chain(dependencies).collect::<Vec<_>>();
-    let folders = entries.iter().flat_map(|entry| &entry.dependencies).filter_map(|(_, key)| key.strip_prefix("link:")).filter(|folder| !importers.contains_key(*folder));
-    let outside = folders.map(|folder| Entry { key: format!("link:{folder}"), package: Package::Linked(folder.to_owned()), dependencies: Vec::new() }).collect::<Vec<_>>();
+    let entries = members.chain(dependencies).collect::<BTreeMap<_, _>>();
+    let links = entries.values().flat_map(|entry| &entry.dependencies).filter_map(|(_, key)| Some((key, key.strip_prefix("link:")?))).filter(|(key, _)| !entries.contains_key(*key));
+    let outside = links.map(|(key, folder)| (key.clone(), Entry { package: Package::Linked(folder.to_owned()), dependencies: Vec::new() })).collect::<Vec<_>>();
     Ok((release, entries.into_iter().chain(outside).collect()))
 }

@@ -1,5 +1,6 @@
 use core::{num::NonZero, time::Duration};
-use std::{borrow::Cow, io, path::Path};
+use std::io::{self, ErrorKind};
+use std::{borrow::Cow, path::Path};
 
 use fs_err::File;
 use itertools::{Itertools, chain};
@@ -10,10 +11,10 @@ use url::Url;
 #[cfg(feature = "accounts")]
 use zirbana_accounts::{
     Login, Provider, ProviderError, Refusal,
-    object_store::{Bucket, Service},
+    object_store::{self, Bucket},
 };
 
-use crate::errors::{Cause, PostgresError};
+use crate::errors::PostgresError;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -57,7 +58,8 @@ impl Archiving {
     pub fn restore_command(&self) -> String { format!("pgbackrest --stanza={} archive-get %f \"%p\" || exit $(($? == 1 ? 1 : 255))", self.stanza) }
 
     pub fn files(&self, data_directory: &str) -> Result<[(&'static str, SecretString); 3], PostgresError> {
-        let Self { stanza, repository: Repository { store, path, authority, passphrase }, policy, processes } = self;
+        let Self { stanza, repository, policy, processes } = self;
+        let Repository { service, path, authority, passphrase, .. } = repository;
         let (processes, days) = (processes.to_string(), (policy.retention().as_secs() / Policy::DAY.as_secs()).to_string());
         let general = [
             ("archive-async", "y"),
@@ -70,8 +72,8 @@ impl Archiving {
             ("spool-path", "/tmp/pgbackrest-spool"),
             ("start-fast", "y"),
         ];
-        let repository = chain!(
-            store.options()?,
+        let options = chain!(
+            repository.store_options()?,
             [("path", format!("/{}", path.trim_matches('/')).into())],
             authority.iter().map(|_| ("storage-ca-file", AUTHORITY.into())),
             passphrase.iter().flat_map(|passphrase| [("cipher-type", "aes-256-cbc".into()), ("cipher-pass", passphrase.expose_secret().into())]),
@@ -79,16 +81,13 @@ impl Archiving {
         )
         .collect_vec();
         let is_unusable = |value: &str| value.is_empty() || value.trim() != value || value.contains(char::is_control);
-        PostgresError::unless("archive repository", repository.iter().filter(|(_, value)| is_unusable(value)).map(|(name, _)| format!("has no usable `{name}`")))?;
+        PostgresError::unless("archive repository", options.iter().filter(|(_, value)| is_unusable(value)).map(|(name, _)| format!("has no usable `{name}`")))?;
         let configuration = format!(
             "[global]\n{}{}\n[{stanza}]\npg1-path={data_directory}\n",
             general.iter().format_with("", |(name, value), line| line(&format_args!("{name}={value}\n"))),
-            repository.iter().format_with("", |(name, value), line| line(&format_args!("repo1-{name}={value}\n"))),
+            options.iter().format_with("", |(name, value), line| line(&format_args!("repo1-{name}={value}\n"))),
         );
-        let service_account = match store {
-            Store::Google { login: GoogleLogin::ServiceAccount(key), .. } => key.clone(),
-            Store::Google { login: GoogleLogin::Instance, .. } | Store::S3 { .. } | Store::Azure { .. } => String::new().into(),
-        };
+        let service_account = if let Service::Google { service_account: Some(key) } = service { key.clone() } else { String::new().into() };
         Ok([(CONFIGURATION, configuration.into()), (AUTHORITY, authority.clone().unwrap_or_default().into()), (SERVICE_ACCOUNT, service_account)])
     }
 
@@ -165,7 +164,9 @@ impl Policy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Repository<Secret = SecretString> {
-    pub store: Store<Secret>,
+    pub endpoint: Url,
+    pub bucket: String,
+    pub service: Service<Secret>,
     pub path: String,
     pub authority: Option<String>,
     pub passphrase: Option<Secret>,
@@ -173,108 +174,56 @@ pub struct Repository<Secret = SecretString> {
 
 impl<Secret> Repository<Secret> {
     pub fn try_map<Resolved, E>(self, mut resolve: impl FnMut(Secret) -> Result<Resolved, E>) -> Result<Repository<Resolved>, E> {
-        let Self { store, path, authority, passphrase } = self;
-        Ok(Repository { store: store.try_map(&mut resolve)?, path, authority, passphrase: passphrase.map(resolve).transpose()? })
+        let Self { endpoint, bucket, service, path, authority, passphrase } = self;
+        let service = match service {
+            Service::S3 { region, uri_style, key } => {
+                let key = key.map(|AccessKey { id, secret, token }| Ok::<_, E>(AccessKey { id: resolve(id)?, secret: resolve(secret)?, token: token.map(&mut resolve).transpose()? }));
+                Service::S3 { region, uri_style, key: key.transpose()? }
+            }
+            Service::Google { service_account } => Service::Google { service_account: service_account.map(&mut resolve).transpose()? },
+            Service::Azure { account, key } => Service::Azure { account, key: key.map(|AzureKey { kind, secret }| resolve(secret).map(|secret| AzureKey { kind, secret })).transpose()? },
+        };
+        Ok(Repository { endpoint, bucket, service, path, authority, passphrase: passphrase.map(resolve).transpose()? })
+    }
+}
+
+impl Repository {
+    fn store_options(&self) -> Result<Vec<(&'static str, Cow<'_, str>)>, PostgresError> {
+        let (address, bucket) = (origin(&self.endpoint)?, Cow::from(&self.bucket));
+        Ok(match &self.service {
+            Service::S3 { region, uri_style, key } => chain!(
+                [("type", "s3".into()), ("s3-endpoint", address.into()), ("s3-region", region.into()), ("s3-bucket", bucket), ("s3-uri-style", uri_style.to_string().into())],
+                [("s3-key-type", key.as_ref().map_or("auto", |_| "shared").into())],
+                key.iter().flat_map(|AccessKey { id, secret, token }| chain!([("s3-key", id), ("s3-key-secret", secret)], token.iter().map(|token| ("s3-token", token)))).map(exposed),
+            )
+            .collect(),
+            Service::Google { service_account } => chain!(
+                [("type", "gcs".into()), ("gcs-endpoint", address.into()), ("gcs-bucket", bucket), ("gcs-key-type", service_account.as_ref().map_or("auto", |_| "service").into())],
+                service_account.iter().map(|_| ("gcs-key", SERVICE_ACCOUNT.into())),
+            )
+            .collect(),
+            Service::Azure { account, key } => {
+                let (endpoint, uri_style) = match address.split_once(&format!("//{account}.")) {
+                    Some((scheme, service)) => (format!("{scheme}//{service}"), UriStyle::Host),
+                    None => (address, UriStyle::Path),
+                };
+                chain!(
+                    [("type", "azure".into()), ("azure-endpoint", endpoint.into()), ("azure-account", account.into()), ("azure-container", bucket), ("azure-uri-style", uri_style.to_string().into())],
+                    [("azure-key-type", key.as_ref().map_or_else(|| "auto".into(), |key| key.kind.to_string().into()))],
+                    key.iter().map(|key| ("azure-key", &key.secret)).map(exposed),
+                )
+                .collect()
+            }
+        })
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
-pub enum Store<Secret = SecretString> {
-    S3 { endpoint: Url, region: String, bucket: String, uri_style: UriStyle, login: S3Login<Secret> },
-    Google { endpoint: Url, bucket: String, login: GoogleLogin<Secret> },
-    Azure { endpoint: Url, account: String, container: String, login: AzureLogin<Secret> },
-}
-
-impl<Secret> Store<Secret> {
-    fn try_map<Resolved, E>(self, resolve: &mut impl FnMut(Secret) -> Result<Resolved, E>) -> Result<Store<Resolved>, E> {
-        Ok(match self {
-            Self::S3 { endpoint, region, bucket, uri_style, login } => Store::S3 {
-                endpoint,
-                region,
-                bucket,
-                uri_style,
-                login: match login {
-                    S3Login::AccessKey { id, secret, token } => S3Login::AccessKey { id: resolve(id)?, secret: resolve(secret)?, token: token.map(resolve).transpose()? },
-                    S3Login::InstanceRole => S3Login::InstanceRole,
-                },
-            },
-            Self::Google { endpoint, bucket, login } => Store::Google {
-                endpoint,
-                bucket,
-                login: match login {
-                    GoogleLogin::ServiceAccount(key) => GoogleLogin::ServiceAccount(resolve(key)?),
-                    GoogleLogin::Instance => GoogleLogin::Instance,
-                },
-            },
-            Self::Azure { endpoint, account, container, login } => Store::Azure {
-                endpoint,
-                account,
-                container,
-                login: match login {
-                    AzureLogin::SharedKey(key) => AzureLogin::SharedKey(resolve(key)?),
-                    AzureLogin::SharedAccessSignature(signature) => AzureLogin::SharedAccessSignature(resolve(signature)?),
-                    AzureLogin::ManagedIdentity => AzureLogin::ManagedIdentity,
-                },
-            },
-        })
-    }
-}
-
-impl Store {
-    fn options(&self) -> Result<Vec<(&'static str, Cow<'_, str>)>, PostgresError> {
-        let (location, login) = match self {
-            Self::S3 { endpoint, region, bucket, uri_style, login } => (
-                vec![("type", "s3".into()), ("s3-endpoint", origin(endpoint)?.into()), ("s3-region", region.into()), ("s3-bucket", bucket.into()), ("s3-uri-style", uri_style.to_string().into())],
-                match login {
-                    S3Login::AccessKey { id, secret, token } => chain!(
-                        [("s3-key-type", "shared".into()), ("s3-key", id.expose_secret().into()), ("s3-key-secret", secret.expose_secret().into())],
-                        token.iter().map(|token| ("s3-token", token.expose_secret().into())),
-                    )
-                    .collect(),
-                    S3Login::InstanceRole => vec![("s3-key-type", "auto".into())],
-                },
-            ),
-            Self::Google { endpoint, bucket, login } => (vec![("type", "gcs".into()), ("gcs-endpoint", origin(endpoint)?.into()), ("gcs-bucket", bucket.into())], match login {
-                GoogleLogin::ServiceAccount(_) => vec![("gcs-key-type", "service".into()), ("gcs-key", SERVICE_ACCOUNT.into())],
-                GoogleLogin::Instance => vec![("gcs-key-type", "auto".into())],
-            }),
-            Self::Azure { endpoint, account, container, login } => {
-                let address = origin(endpoint)?;
-                let (endpoint, uri_style) = match address.split_once(&format!("//{account}.")) {
-                    Some((scheme, service)) => (format!("{scheme}//{service}"), UriStyle::Host),
-                    None => (address, UriStyle::Path),
-                };
-                let location = [("type", "azure".into()), ("azure-endpoint", endpoint.into()), ("azure-account", account.into()), ("azure-container", container.into())];
-                (chain!(location, [("azure-uri-style", uri_style.to_string().into())]).collect(), match login {
-                    AzureLogin::SharedKey(key) => vec![("azure-key-type", "shared".into()), ("azure-key", key.expose_secret().into())],
-                    AzureLogin::SharedAccessSignature(signature) => vec![("azure-key-type", "sas".into()), ("azure-key", signature.expose_secret().into())],
-                    AzureLogin::ManagedIdentity => vec![("azure-key-type", "auto".into())],
-                })
-            }
-        };
-        Ok(location.into_iter().chain(login).collect())
-    }
-}
-
-#[cfg(feature = "accounts")]
-impl TryFrom<&Bucket> for Store {
-    type Error = ProviderError;
-
-    fn try_from(bucket: &Bucket) -> Result<Self, ProviderError> {
-        let (provider, name) = (bucket.provider, bucket.name.clone());
-        let endpoint = Url::parse(&bucket.endpoint).map_err(ProviderError::sdk(provider, "address the bucket"))?;
-        let uri_style = if provider == Provider::Aws && !name.contains('.') { UriStyle::Host } else { UriStyle::Path };
-        match (&bucket.service, bucket.login.clone().map_err(|refusal| provider.refuse(&name, refusal))?) {
-            (Service::S3 { region, .. }, Login::AccessKey { id, secret }) =>
-                Ok(Self::S3 { endpoint, region: region.clone(), bucket: name, uri_style, login: S3Login::AccessKey { id: id.into(), secret, token: None } }),
-            (Service::S3 { region, .. }, Login::Machine) => Ok(Self::S3 { endpoint, region: region.clone(), bucket: name, uri_style, login: S3Login::InstanceRole }),
-            (Service::Azure { account, .. }, Login::Machine) => Ok(Self::Azure { endpoint, account: account.clone(), container: name, login: AzureLogin::ManagedIdentity }),
-            (Service::Google(_), Login::ServiceAccount(key)) => Ok(Self::Google { endpoint, bucket: name, login: GoogleLogin::ServiceAccount(key) }),
-            (Service::Google(_), Login::Machine) => Ok(Self::Google { endpoint, bucket: name, login: GoogleLogin::Instance }),
-            _ => Err(provider.refuse(&name, Refusal::Unsupported("pgBackRest signs in there in another way"))),
-        }
-    }
+pub enum Service<Secret = SecretString> {
+    S3 { region: String, uri_style: UriStyle, key: Option<AccessKey<Secret>> },
+    Google { service_account: Option<Secret> },
+    Azure { account: String, key: Option<AzureKey<Secret>> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
@@ -286,25 +235,46 @@ pub enum UriStyle {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub enum S3Login<Secret = SecretString> {
-    AccessKey { id: Secret, secret: Secret, token: Option<Secret> },
-    InstanceRole,
+#[serde(deny_unknown_fields)]
+pub struct AccessKey<Secret = SecretString> {
+    pub id: Secret,
+    pub secret: Secret,
+    pub token: Option<Secret>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum GoogleLogin<Secret = SecretString> {
-    ServiceAccount(Secret),
-    Instance,
+#[serde(deny_unknown_fields)]
+pub struct AzureKey<Secret = SecretString> {
+    pub kind: AzureKeyKind,
+    pub secret: Secret,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
 #[serde(rename_all = "camelCase")]
-pub enum AzureLogin<Secret = SecretString> {
-    SharedKey(Secret),
-    SharedAccessSignature(Secret),
-    ManagedIdentity,
+pub enum AzureKeyKind {
+    #[display("shared")]
+    Shared,
+    #[display("sas")]
+    SharedAccessSignature,
+}
+
+#[cfg(feature = "accounts")]
+impl Repository {
+    pub fn in_bucket(bucket: &Bucket, path: String) -> Result<Self, ProviderError> {
+        let Bucket { name, provider, .. } = bucket;
+        let endpoint = Url::parse(&bucket.endpoint).map_err(ProviderError::sdk(*provider, "address the bucket"))?;
+        let uri_style = if *provider == Provider::Aws && !name.contains('.') { UriStyle::Host } else { UriStyle::Path };
+        let service = match (&bucket.service, bucket.login.clone().map_err(|refusal| provider.refuse(name, refusal))?) {
+            (object_store::Service::S3 { region, .. }, Login::AccessKey { id, secret }) =>
+                Service::S3 { region: region.clone(), uri_style, key: Some(AccessKey { id: id.into(), secret, token: None }) },
+            (object_store::Service::S3 { region, .. }, Login::Machine) => Service::S3 { region: region.clone(), uri_style, key: None },
+            (object_store::Service::Azure { account, .. }, Login::Machine) => Service::Azure { account: account.clone(), key: None },
+            (object_store::Service::Google(_), Login::ServiceAccount(key)) => Service::Google { service_account: Some(key) },
+            (object_store::Service::Google(_), Login::Machine) => Service::Google { service_account: None },
+            _ => return Err(provider.refuse(name, Refusal::Unsupported("pgBackRest signs in there in another way"))),
+        };
+        Ok(Self { endpoint, bucket: name.clone(), service, path, authority: None, passphrase: None })
+    }
 }
 
 // --- [FAILURES]
@@ -320,8 +290,7 @@ pub struct ArchiveError {
 
 impl ArchiveError {
     pub fn new(stanza: &Stanza, command: &'static str, code: Option<u32>, output: String) -> Self {
-        let error = code.and_then(ErrorType::from_repr).or_else(|| ErrorType::reported(&output));
-        Self { stanza: stanza.clone(), command, fault: error.map_or(Fault::Other, Fault::from), source: Diagnostic(output) }
+        Self { stanza: stanza.clone(), command, fault: Fault::reported(code, &output), source: Diagnostic(output) }
     }
 
     pub fn damaged(stanza: &Stanza, command: &'static str, report: String) -> Self { Self { stanza: stanza.clone(), command, fault: Fault::Damaged, source: Diagnostic(report) } }
@@ -356,65 +325,48 @@ pub enum Fault {
     Other,
 }
 
-impl From<ErrorType> for Fault {
-    fn from(error: ErrorType) -> Self {
-        match error {
-            ErrorType::Checksum | ErrorType::FileInvalid | ErrorType::Format | ErrorType::Crypto => Self::Damaged,
-            ErrorType::Protocol | ErrorType::Access => Self::StoreRefused,
-            ErrorType::HostConnect | ErrorType::Service => Self::StoreUnreachable,
-            ErrorType::ArchiveMismatch | ErrorType::BackupMismatch | ErrorType::DbMismatch => Self::OtherCluster,
-            ErrorType::ArchiveDuplicate => Self::WalDiverged,
-            ErrorType::ArchiveTimeout => Self::WalDelayed,
-            ErrorType::LockAcquire => Self::Locked,
-            ErrorType::DbConnect => Self::WriterUnreachable,
-            ErrorType::BackupSetInvalid => Self::NoBaseBackup,
-        }
+impl Fault {
+    const ERRORS: [(u32, &str, Self); 16] = [
+        (26, "ChecksumError", Self::Damaged),
+        (28, "FileInvalidError", Self::Damaged),
+        (29, "FormatError", Self::Damaged),
+        (39, "ProtocolError", Self::StoreRefused),
+        (44, "ArchiveMismatchError", Self::OtherCluster),
+        (45, "ArchiveDuplicateError", Self::WalDiverged),
+        (49, "HostConnectError", Self::StoreUnreachable),
+        (50, "LockAcquireError", Self::Locked),
+        (51, "BackupMismatchError", Self::OtherCluster),
+        (56, "DbConnectError", Self::WriterUnreachable),
+        (58, "DbMismatchError", Self::OtherCluster),
+        (75, "BackupSetInvalidError", Self::NoBaseBackup),
+        (82, "ArchiveTimeoutError", Self::WalDelayed),
+        (95, "CryptoError", Self::Damaged),
+        (101, "ServiceError", Self::StoreUnreachable),
+        (105, "AccessError", Self::StoreRefused),
+    ];
+
+    fn reported(code: Option<u32>, output: &str) -> Self {
+        let find = |is_reported: &dyn Fn(u32, &str) -> bool| Self::ERRORS.into_iter().find(|&(code, name, _)| is_reported(code, name));
+        let mut bracketed = output.split('[').skip(1).filter_map(|rest| Some(rest.split_once(']')?.0));
+        let error = find(&|known, _| Some(known) == code).or_else(|| bracketed.find_map(|word| find(&|known, name| word == name || word.parse() == Ok(known))));
+        error.map_or(Self::Other, |(.., fault)| fault)
     }
 }
 
-impl From<Fault> for Cause {
+impl From<Fault> for ErrorKind {
     fn from(fault: Fault) -> Self {
         match fault {
-            Fault::Locked | Fault::WalDelayed => Self::Busy,
-            Fault::StoreUnreachable | Fault::WriterUnreachable => Self::Unreachable,
-            Fault::StoreRefused => Self::Forbidden,
-            Fault::WalDiverged | Fault::OtherCluster | Fault::NoBaseBackup | Fault::Damaged | Fault::Other => Self::Refused,
+            Fault::Locked | Fault::WalDelayed => Self::ResourceBusy,
+            Fault::StoreUnreachable | Fault::WriterUnreachable => Self::HostUnreachable,
+            Fault::StoreRefused => Self::PermissionDenied,
+            Fault::WalDiverged | Fault::OtherCluster | Fault::NoBaseBackup | Fault::Damaged | Fault::Other => Self::InvalidInput,
         }
-    }
-}
-
-#[derive(Clone, Copy, strum::EnumString, strum::FromRepr)]
-#[repr(u32)]
-enum ErrorType {
-    Checksum = 26,
-    FileInvalid = 28,
-    Format = 29,
-    Protocol = 39,
-    ArchiveMismatch = 44,
-    ArchiveDuplicate = 45,
-    HostConnect = 49,
-    LockAcquire = 50,
-    BackupMismatch = 51,
-    DbConnect = 56,
-    DbMismatch = 58,
-    BackupSetInvalid = 75,
-    ArchiveTimeout = 82,
-    Crypto = 95,
-    Service = 101,
-    Access = 105,
-}
-
-impl ErrorType {
-    fn reported(output: &str) -> Option<Self> {
-        let bracketed = output.split('[').skip(1).filter_map(|rest| rest.split_once(']'));
-        bracketed.map(|(word, _)| word).find_map(|word| match word.parse() {
-            Ok(code) => Self::from_repr(code),
-            Err(_) => word.strip_suffix("Error")?.parse().ok(),
-        })
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn exposed<'secret>((name, secret): (&'static str, &'secret SecretString)) -> (&'static str, Cow<'secret, str>) { (name, secret.expose_secret().into()) }
 
 fn origin(endpoint: &Url) -> Result<String, PostgresError> {
     let origin = endpoint.origin().ascii_serialization();

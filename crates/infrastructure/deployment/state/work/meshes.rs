@@ -1,16 +1,14 @@
 use core::net::{IpAddr, Ipv4Addr};
 use core::{mem, num::NonZero};
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use ipnet::Ipv4Net;
+use ipnet::{IpNet, Ipv4Net};
 use itertools::Itertools;
-use jiff::Timestamp;
 use nonempty_collections::NEBTreeSet;
 use uuid::Uuid;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
-use zirbana::network::{Mesh, Wireguard};
+use zirbana::network::Mesh;
 use zirbana::reference::{Address, Id, Kind, Rewriter, Segment};
 use zirbana_mesh_networks::Membership;
 use zirbana_provisioning::record::{Record, Request};
@@ -19,15 +17,16 @@ use zirbana_reachability::networks::Host;
 use super::steps::StepKind;
 use super::{Infrastructure, stored};
 use crate::state::Snapshot;
+use crate::state::availability::Availability;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [MEMBERSHIPS]
 
 #[stored]
-pub enum MembershipRequest {
-    Account(Mesh),
-    Wireguard { range: Ipv4Net, address: Ipv4Addr },
+pub struct MembershipRequest {
+    pub mesh: Mesh,
+    pub address: Option<Ipv4Addr> = None,
 }
 
 #[stored]
@@ -68,18 +67,6 @@ pub struct WireguardNetwork {
 }
 
 #[stored]
-pub enum ConnectedMesh {
-    Rules(BTreeMap<Id<{ Kind::Machine }>, MeshOpening>),
-    Peers(BTreeMap<Id<{ Kind::Machine }>, MeshHost>),
-}
-
-#[stored(Default)]
-pub struct MeshOpening {
-    pub ports: BTreeSet<NonZero<u16>> = BTreeSet::new(),
-    pub consumers: BTreeSet<IpAddr> = BTreeSet::new(),
-}
-
-#[stored]
 pub struct MeshHost {
     pub host: Host<Address>,
     pub public: BTreeSet<IpAddr> = BTreeSet::new(),
@@ -100,21 +87,9 @@ impl zirbana::reference::Rewrite<Infrastructure> for Host<Address> {
 }
 
 impl MembershipRequest {
-    pub(crate) fn mesh(&self) -> Cow<'_, Mesh> {
-        match self {
-            Self::Account(mesh) => Cow::Borrowed(mesh),
-            Self::Wireguard { range, .. } => Cow::Owned(Wireguard { range: Some(*range), .. }.into()),
-        }
-    }
-
     pub(crate) fn addresses(&self, membership: &Membership) -> BTreeSet<IpAddr> {
-        let is_requested = |held: &IpAddr| if let Self::Wireguard { address, .. } = self { *held == IpAddr::V4(*address) } else { true };
-        membership.addresses.iter().copied().filter(is_requested).collect()
+        membership.addresses.iter().copied().filter(|held| self.address.is_none_or(|address| *held == IpAddr::V4(address))).collect()
     }
-}
-
-impl MeshOpening {
-    pub(crate) fn joined(&self, other: &Self) -> Self { Self { ports: &self.ports | &other.ports, consumers: &self.consumers | &other.consumers } }
 }
 
 impl Snapshot {
@@ -142,22 +117,15 @@ impl Snapshot {
     }
 
     pub(crate) fn displaced(&self, machine: &Name, mesh: Uuid, request: &MembershipRequest, id: Uuid) -> impl Iterator<Item = MeshEnrollment<'_>> {
-        let client = mem::discriminant(&*request.mesh());
-        self.enrollments(machine).filter(move |former| if former.mesh == mesh { former.id != id } else { mem::discriminant(&*former.request.mesh()) == client })
+        let client = mem::discriminant(&request.mesh);
+        self.enrollments(machine).filter(move |former| if former.mesh == mesh { former.id != id } else { mem::discriminant(&former.request.mesh) == client })
     }
-
-    pub(crate) fn memberships(&self) -> impl Iterator<Item = (&Name, Uuid, &JoinedMesh)> { self.joined_meshes().map(|(machine, mesh, _, joined)| (machine, mesh, joined)) }
 
     pub(crate) const fn mesh(&self, id: Uuid) -> RecordedMesh<'_> { RecordedMesh { id, state: self } }
 
     pub(crate) fn mesh_address(&self, machine: &Name) -> Option<IpAddr> {
-        let latest = self.joined_meshes().filter(|(member, ..)| *member == machine).max_by_key(|&(_, mesh, ..)| self.mesh(mesh).connected_at());
+        let latest = self.joined_meshes().filter(|(member, ..)| *member == machine).max_by_key(|&(_, mesh, ..)| self.mesh(mesh).current().map(|request| request.at));
         latest.and_then(|(.., request, joined)| request.addresses(&joined.membership).pop_first())
-    }
-
-    pub(crate) fn is_former_address(&self, machine: &Name, host: &str) -> bool {
-        let is_own = |address: &IpAddr| self.joined_meshes().any(|(member, _, _, joined)| member == machine && joined.membership.addresses.contains(address));
-        host.parse().ok().filter(is_own).is_some_and(|address| self.mesh_address(machine) != Some(address))
     }
 }
 
@@ -169,10 +137,15 @@ impl<'state> RecordedMesh<'state> {
     }
 
     pub(crate) fn members(self) -> impl Iterator<Item = (&'state Name, &'state JoinedMesh)> {
-        self.state.memberships().filter(move |(_, mesh, _)| *mesh == self.id).map(|(machine, _, joined)| (machine, joined))
+        self.state.joined_meshes().filter(move |(_, mesh, ..)| *mesh == self.id).map(|(machine, .., joined)| (machine, joined))
     }
 
-    pub(crate) fn present(self) -> impl Iterator<Item = (&'state Name, &'state JoinedMesh)> { self.members().filter(move |(machine, _)| !self.state.is_down(machine)) }
+    pub(crate) fn present(self) -> impl Iterator<Item = (&'state Name, &'state JoinedMesh)> { self.members().filter(move |(machine, _)| !self.state.target(*machine).is_down()) }
+
+    pub(crate) fn behind(self, range: IpNet) -> impl Iterator<Item = (&'state Name, &'state JoinedMesh)> {
+        let is_off = move |machine: &Name| matches!(self.state.target(machine).availability, Availability::Off { .. });
+        self.members().filter(move |(machine, joined)| is_off(machine) && !joined.membership.ranges.contains(&range))
+    }
 
     pub(crate) fn member(self, machine: &Name) -> Option<&'state JoinedMesh> { self.state.outputs::<MembershipRequest>(&StepKind::Membership(machine, &self.id).into()) }
 
@@ -182,7 +155,7 @@ impl<'state> RecordedMesh<'state> {
     }
 
     pub(crate) fn assigned_addresses(self) -> BTreeMap<String, NEBTreeSet<Ipv4Addr>> {
-        let requested = self.requests().filter_map(|(machine, request)| if let MembershipRequest::Wireguard { address, .. } = request { Some((machine, IpAddr::V4(*address))) } else { None });
+        let requested = self.requests().filter_map(|(machine, request)| Some((machine, IpAddr::V4(request.address?))));
         let joined = self.members().flat_map(|(machine, joined)| joined.membership.addresses.iter().map(move |address| (machine, *address)));
         let numbered = requested.chain(joined).filter_map(|(machine, address)| if let IpAddr::V4(address) = address { Some((machine.to_string(), Some(address))) } else { None });
         grouped::<_, _, BTreeSet<_>>(numbered).into_iter().filter_map(|(machine, addresses)| Some((machine, NEBTreeSet::try_from_set(addresses)?))).collect()
@@ -190,14 +163,10 @@ impl<'state> RecordedMesh<'state> {
 
     // --- [NETWORK]
 
-    fn current(self) -> Option<&'state Request<Infrastructure>> { self.state.record(&Segment::Mesh(self.id).into())?.current.as_ref() }
+    fn current(self) -> Option<&'state Request<Infrastructure>> { self.state.current(&Segment::Mesh(self.id).into()) }
 
-    fn connected_at(self) -> Option<Timestamp> { Some(self.current()?.at) }
-
-    pub(crate) fn connected(self) -> Option<(&'state MeshConfiguration, &'state ConnectedMesh)> {
+    pub(crate) fn connected(self) -> Option<(&'state MeshConfiguration, &'state BTreeMap<Id<{ Kind::Machine }>, MeshHost>)> {
         let current = self.current()?;
         Some((current.work_of::<MeshConfiguration>()?, current.outputs_of::<MeshConfiguration>()?))
     }
-
-    pub(crate) fn openings(self) -> Option<&'state BTreeMap<Id<{ Kind::Machine }>, MeshOpening>> { if let (_, ConnectedMesh::Rules(openings)) = self.connected()? { Some(openings) } else { None } }
 }

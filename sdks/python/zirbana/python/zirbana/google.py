@@ -1,8 +1,4 @@
-"""Builders of a definition, and the types they accept.
-
-`zirbana-bindings` writes this file from the schema of the definition. Change a type or a description
-where the schema declares it, and the form of this file in the generator's `python.rs`.
-"""
+"""Builders of a definition and the types they take, written by `cargo xtask generate` from the schema of the definition."""
 
 from zirbana import _values
 lazy import zirbana
@@ -33,6 +29,7 @@ __all__ = [
 ]
 
 
+
 class Launch(TypedDict, closed=True):
     """Image and network of a Compute Engine instance to create."""
 
@@ -50,10 +47,12 @@ type Location = LocationRegion | LocationZone
 """Region or zone that keeps the files of a Filestore instance."""
 
 
+
 class LocationRegion(TypedDict, closed=True):
     """Keep the files in several zones of a region, such as `europe-west3`."""
 
     region: str
+
 
 
 class LocationZone(TypedDict, closed=True):
@@ -66,6 +65,7 @@ class Compute(_values.Declaration):
     """A Compute Engine instance in a Google Cloud project and zone. Without `launch`, the plan prices the offering and creates nothing."""
 
     __slots__ = ()
+
 
 
 def compute(
@@ -96,6 +96,7 @@ class Filestore(_values.Declaration):
     """Filestore instance in a Google Cloud project."""
 
     __slots__ = ()
+
 
 
 def filestore(
@@ -152,6 +153,7 @@ class CloudSql(_values.Declaration):
     __slots__ = ()
 
 
+
 def cloud_sql(
     *,
     project: str,
@@ -181,6 +183,7 @@ class Vpc(_values.Declaration):
     __slots__ = ()
 
 
+
 def vpc(project: str, /, *, credential: str | None = None) -> Vpc:
     """Google Cloud VPC network of a project. Each of its subnets states a region."""
     return _values.build(Vpc, {"project": project, "credential": credential}, tag="google.vpc")
@@ -190,6 +193,7 @@ class SecretManager(_values.Declaration):
     """A Google Secret Manager version holding a JSON object of string values."""
 
     __slots__ = ()
+
 
 
 def secret_manager(
@@ -221,6 +225,7 @@ class Storage(_values.Declaration):
     __slots__ = ()
 
 
+
 def storage(bucket: str, /, *, credential: str | None = None) -> Storage:
     """Existing Google Cloud Storage bucket.
 
@@ -235,6 +240,7 @@ class Dns(_values.Declaration):
     """Cloud DNS public managed zone in its Google Cloud project. State its name or ID as `existing` or `adopt` when the project holds several zones of the domain."""
 
     __slots__ = ()
+
 
 
 def dns(

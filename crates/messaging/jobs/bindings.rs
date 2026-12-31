@@ -11,13 +11,13 @@ use schemars::schema_for;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
 use tokio::sync::mpsc;
-use tokio::time::{self, Instant};
+use tokio::time;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zirbana_resources::DatabaseUrl;
 
 use crate::configuration::WorkerConfig;
-use crate::errors::{self, ErrorCode, JobsError, Pause};
+use crate::errors::JobsError;
 use crate::job::{CancellationReason, Envelope, InitialPosition, Outcome};
 use crate::postgres::Postgres;
 use crate::worker::{Revocation, Worker, delivery::Delivery};
@@ -72,19 +72,6 @@ pub enum Request {
     End { delivery: Uuid, request: u32, failure: Option<Failure> },
     Complete { delivery: Uuid, outcome: Outcome },
     Shutdown,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
-#[serde(default, deny_unknown_fields)]
-pub struct Failure {
-    pub reason: Option<String>,
-    #[serde(deserialize_with = "ErrorCode::deserialize_state")]
-    #[schemars(with = "Option<String>")]
-    pub code: Option<ErrorCode>,
-}
-
-impl From<Failure> for errors::Failure {
-    fn from(Failure { reason, code }: Failure) -> Self { Self { reason, code } }
 }
 
 #[derive(Deserialize)]
@@ -162,14 +149,9 @@ pub async fn serve(
             } => Ok(()),
         }
     });
-    let opened = tokio::select! {
-        biased;
-        ended = &mut connected => return ended,
-        opened = stop.run_until_cancelled(open(source, config)) => opened.transpose()?,
-    };
     let mut working = pin!(async move {
-        match opened {
-            Some(worker) => worker.run(slots, stop.cancelled(), async |delivery| handle_delivery(delivery, &starting, &lines).await).await,
+        match stop.run_until_cancelled(open(source, config)).await {
+            Some(worker) => worker?.run(slots, stop.cancelled(), async |delivery| handle_delivery(delivery, &starting, &lines).await).await,
             None => Ok(()),
         }
     });
@@ -250,13 +232,12 @@ async fn handle_delivery(
             biased;
             Some((request, answer)) = asked.next() => match answer {
                 Ok(value) => respond(Response::Answer { delivery: lease.delivery, request, value }),
-                Err(Pause::Suspended) => {}
-                Err(Pause::Failed(failure)) if failure.code() == Some(ErrorCode::LeaseExpired) => {}
-                Err(Pause::Failed(failure)) => respond(Response::Refused { delivery: lease.delivery, request, reason: Report::new(failure).to_string() }),
+                Err(JobsError::Revoked { .. }) => {}
+                Err(failure) => respond(Response::Refused { delivery: lease.delivery, request, reason: Report::new(failure).to_string() }),
             },
             line = requests.recv() => match line {
                 Some(Ok(Request::Call { request, action, .. })) => asked.push(guard.ask(request, action).map(move |answer| (request, answer))),
-                Some(Ok(Request::End { request, failure, .. })) => guard.end(request, failure.map(errors::Failure::from)),
+                Some(Ok(Request::End { request, failure, .. })) => guard.end(request, failure),
                 Some(Ok(Request::Complete { outcome, .. })) => {
                     let _revocation = DropGuard::dismiss(revoking);
                     break outcome;
@@ -269,12 +250,11 @@ async fn handle_delivery(
                 Some(Ok(Request::Shutdown)) | None => break ServeError::from(Error::from(ErrorKind::ConnectionAborted)).into(),
             },
             Ok(()) = revocation.changed() => {
-                let latest = *revocation.borrow();
-                match latest {
-                    Some(Revocation { reason: reason @ (CancellationReason::Timeout | CancellationReason::Expired), until }) if until > Instant::now() =>
-                        respond(Response::Cancel { delivery: lease.delivery, reason }),
-                    Some(Revocation { reason: CancellationReason::Lost | CancellationReason::Suspended, .. }) => break Outcome::Completed,
-                    Some(Revocation { reason: CancellationReason::Timeout | CancellationReason::Expired | CancellationReason::Shutdown, .. }) | None => {}
+                let Some(Revocation { reason, is_final }) = *revocation.borrow() else { continue };
+                match (reason, is_final) {
+                    (CancellationReason::Timeout | CancellationReason::Expired, false) => respond(Response::Cancel { delivery: lease.delivery, reason }),
+                    (CancellationReason::Lost | CancellationReason::Suspended, _) => break Outcome::Completed,
+                    (CancellationReason::Timeout | CancellationReason::Expired, true) | (CancellationReason::Shutdown, _) => {}
                 }
             }
         }
@@ -290,4 +270,4 @@ fn decode<T: DeserializeOwned>(line: &str) -> Result<T, JobsError> {
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use crate::operation::{Action, Answer, Reservation};
+pub use crate::operation::{Action, Answer, Failure, Reservation};

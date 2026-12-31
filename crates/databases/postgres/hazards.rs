@@ -33,7 +33,7 @@ pub struct Hazard {
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(with = "BTreeMap<String, Renamed>", extend("propertyNames" = { "pattern": r#"^(?:[^"(]|"[^"]*")*\."# })))]
 #[serde(try_from = "BTreeMap<String, Renamed>")]
-pub struct Renames(BTreeMap<String, Renamed>);
+pub struct Renames(pub(crate) BTreeMap<String, Renamed>);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

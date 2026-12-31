@@ -1,9 +1,9 @@
 use core::{num::NonZero, ops::ControlFlow, time::Duration};
 
-use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
+use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder, Retryable};
 use tokio::time::{Instant, sleep, timeout_at};
 
-use crate::errors::ProviderError;
+use crate::errors::{ProviderError, Status};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -11,6 +11,7 @@ use crate::errors::ProviderError;
 pub struct Limits {
     pub concurrency: NonZero<usize> = NonZero::new(16).unwrap(),
     pub pauses: ExponentialBuilder = ExponentialBuilder::new().with_jitter().with_max_delay(Duration::from_secs(15)).without_max_times(),
+    pub throttling: Duration = Duration::from_mins(1),
     pub contention: Duration = Duration::from_mins(4),
     pub propagation: Duration = Duration::from_mins(5),
     pub step: Duration = Duration::from_mins(10),
@@ -24,8 +25,6 @@ impl From<ExponentialBuilder> for PollingBackoff {
 }
 
 impl PollingBackoff {
-    pub fn after(&mut self, asked: Option<Duration>) -> Duration { self.within(asked, Duration::MAX) }
-
     pub fn within(&mut self, asked: Option<Duration>, left: Duration) -> Duration {
         let own = || self.0.next().unwrap_or_default().min((left / 2).max(Duration::from_secs(1)));
         asked.filter(|asked| !asked.is_zero()).unwrap_or_else(own)
@@ -83,22 +82,9 @@ impl Deadline {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn uncontended<T, Sent>(limits: Limits, is_contended: fn(&ProviderError) -> bool, mut send: impl FnMut() -> Sent + Send) -> Result<T, ProviderError>
+pub async fn uncontended<T, Sent>(limits: Limits, contention: Status, send: impl FnMut() -> Sent + Send) -> Result<T, ProviderError>
 where Sent: Future<Output = Result<T, ProviderError>> + Send {
-    let (deadline, mut backoff) = (Deadline::with(limits.contention, limits.pauses), PollingBackoff::from(limits.pauses));
-    loop {
-        let refusal = match deadline.run(async { send().await }).await {
-            Some(Err(error)) if is_contended(&error) => error,
-            Some(result) => return result,
-            None => return Err(ProviderError::TimedOut.unconfirmed()),
-        };
-        let delay = backoff.after(refusal.retry_after());
-        if delay >= deadline.left() {
-            return Err(refusal);
-        }
-        sleep(delay).await;
-        if deadline.left().is_zero() {
-            return Err(refusal);
-        }
-    }
+    let deadline = Deadline::after(limits.contention);
+    let pause = |refusal: &ProviderError, planned: Option<Duration>| refusal.retry_after().filter(|asked| !asked.is_zero()).or(planned).filter(|pause| *pause < deadline.left());
+    send.retry(limits.pauses).when(|refusal: &ProviderError| refusal.status() == contention).adjust(pause).await
 }

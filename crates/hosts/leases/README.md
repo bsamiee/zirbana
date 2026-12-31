@@ -60,8 +60,8 @@ async fn work(folder: &Path) -> Result<(), Box<dyn Error>> {
 async fn serve(folder: &Path) -> Result<(), Box<dyn Error>> {
     let listener = endpoint(folder).claim()?.bind(io::stdout())?;
     let folders = Folders { root: folder.to_owned() };
-    let stopped = listener.serve(&folders, Duration::from_mins(1), pending()).await;
-    stopped.drain().await.into_iter().next().map_or(Ok(()), |failure| Err(failure.into()))
+    let _claim = listener.serve(&folders, Duration::from_mins(1), pending()).await;
+    folders.drain().await.into_iter().next().map_or(Ok(()), |failure| Err(failure.into()))
 }
 ```
 
@@ -75,7 +75,8 @@ async fn serve(folder: &Path) -> Result<(), Box<dyn Error>> {
 - To lend more than one kind of thing, make `Request` an enum and call `offer.lend` in each arm, with the resource and the values of that kind
 - When a caller leaves before its request is answered, the server lets it finish and then releases the resource
 - To end long work early, watch the token of `Offer::departed`
-- Implement `Resource` for what its holder can act on. `Action` is what the holder can ask, such as a restart
+- Implement `Resource` for what its holder can act on
+- `Action` is what the holder can ask, such as a restart, and `Answer` the reply, by default nothing
 - Callers get the error of a release that failed
 - What `Resource::release` returns in `Unreleased::left` stays leased, and the server tries again when the connection closes
 - When the resource is a closure that failed, nothing is left, and its lease ends
@@ -100,7 +101,7 @@ Use a `Pool` in the server for what leases need at the same time, such as one da
 |  [08]   | `recycle` answers `None`         | Closes the resource and opens another for whoever joins                              |
 |  [09]   | `recycle` fails                  | Refuses the join and leaves the resource with its members                            |
 
-Your implementation of `Shared` closes a resource by its key alone, so derive names from the key and accept that part of it is absent. Leave `close` out when dropping the value closes it. `recycle` runs before each join of an open resource. Return `None` only when you know that it is lost, as its members lose it then. Name each pool in `Broker::pools`, which is empty by default. `serve` closes what their grace periods end and stays until all of them are settled. A close that keeps failing does not keep the server alive. `drain` of the `Stopped` that `serve` returns tries what is left once more, pool by pool in your order, and returns the failures. Until you drop it, no other server of the endpoint starts.
+Your implementation of `Shared` closes a resource by its key and by the value that opening it gave, which each further attempt gets too. After an opening that failed or was dropped there is no value, so derive names from the key and accept that part of the resource is absent. Leave `close` out when dropping the value closes it. `recycle` runs before each join of an open resource. Return `None` only when you know that it is lost, as its members lose it then. Name each pool in `Broker::pools`, which is empty by default. `serve` closes what their grace periods end and stays until all of them are settled. A close that keeps failing does not keep the server alive. `Broker::drain` tries what is left once more, pool by pool in your order, and returns the failures. Call it while you hold the `Claim` that `serve` returns, as no other server of the endpoint starts before you drop that.
 
 ## [03]-[WHAT_CAN_STAY_BEHIND]
 
@@ -108,12 +109,12 @@ Killed servers forget their leases and remove nothing. `closed` returns to each 
 
 ## [04]-[PROTOCOL]
 
-Clients in other languages exchange JSON-RPC 2.0, one message per line. `server::answer` serves one connection of any kind, for instance the standard streams of a process. It leaves the pools of the broker to you: run `Drain::expire` of each beside it, and `Drain::drain` at the end.
+Clients in other languages exchange JSON-RPC 2.0, one message per line. `server::answer` serves one connection of any kind, for instance the standard streams of a process. It leaves the pools of the broker to you: run `Drain::expire` of each beside it, and `Broker::drain` at the end.
 
 | [INDEX] | [METHOD]  | [PARAMETERS]       | [RESULT]           |
 | :-----: | :-------- | :----------------- | :----------------- |
 |  [01]   | `acquire` | Your `Request`     | `handle`, `values` |
-|  [02]   | `perform` | `handle`, `action` | `null`             |
+|  [02]   | `perform` | `handle`, `action` | Your `Answer`      |
 |  [03]   | `release` | `handle`           | `null`             |
 |  [04]   | `status`  | None               | Your `Status`      |
 

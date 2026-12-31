@@ -62,11 +62,11 @@ Edits change what depends on them:
 
 Release tasks also run again after a failure or interruption, and when their process definition, settings, resolved environment or data identities change. Recreating a database changes its identity and makes its seeds due.
 
-When a build, start or release task fails, the earlier version of each process it concerns keeps serving. The processes of an app that compile and those with a `develop` command build apart from each other. A development server takes an edit without waiting for the compiler, also when the edit does not compile. When a release task of the app has to run for the edit, it runs first, unless it does not compile. A compile that fails touches no container, and `up` prints what the compiler said at `app:<name>/artifacts`. A definition that does not evaluate leaves everything as it is. `up` prints the failure, and `recovered` once a later edit or the end of an install puts it right. `up` tries a refused change again when its inputs change, and one that failed on a timeout or an unreachable service at the next edit. A [committed schema change](postgresql.md#035-order_and_failure) affects the earlier version too. Detected losses require [`structure.allow`](postgresql.md#034-losses), just as in deployment.
+When a build, start or release task fails, the earlier version of each process it concerns keeps serving. The processes of an app that compile and those with a `develop` command build apart from each other. A development server takes an edit without waiting for the compiler, also when the edit does not compile. When a release task of the app has to run for the edit, it runs first. If the task does not compile, its last successful run counts, also one of an earlier session. A compile that fails touches no container, and `up` prints what the compiler said at `app:<name>/artifacts`. A definition that does not evaluate leaves everything as it is. `up` prints the failure, and `recovered` once a later edit or the end of an install puts it right. `up` tries a refused change again when its inputs change, and one that failed on a timeout or an unreachable service at the next edit. A [committed schema change](postgresql.md#035-order_and_failure) affects the earlier version too. Detected losses require [`structure.allow`](postgresql.md#034-losses), just as in deployment.
 
 Processes that [wait for another](definition.md#042-start_order) start once the app of that one builds and serves. All others start without it, also those that only name its address.
 
-Docker starts a process again when it exits. `up` prints its status and last lines, and the address leads to the new run. A container that somebody else removes starts again too. One that somebody else stopped starts with the next edit that changes something here.
+Docker starts a process again when it exits. `up` prints its status and last lines, and the address leads to the new run. A container that somebody else removes starts again too. One that somebody else stopped starts with the next edit that changes something here. When the connection to Docker breaks, `up` compares what runs once Docker answers and tells what ended or restarted meanwhile in the same way.
 
 `up` refuses to reload a definition with a different backend name and keeps watching the original [checkout](#03-checkouts). Restore the original name to resume there or restart `up` to use the new checkout.
 
@@ -89,8 +89,10 @@ Each component holds what runs under `current` and what an edit still does to it
 - `current` names the container, its ports, its URLs and the digest of the source it runs from. A process that an edit did not reach keeps its digest
 - For a release task, `current` names the source it last ran for
 - For a process that ended, `current` has its status, the cause when Docker names one, and the last lines it wrote
-- `update` names the step in progress and what it waits for. After a failure it holds the cause until a later edit succeeds
-- `activity` says what the step is doing at the moment, with the bytes of a transfer
+- `since` is the time from which `current` holds
+- `update` has the `status` of the step in progress, what it waits for and `since` when
+- `activity` of an `advanced` step says what it is doing, with the bytes of a transfer
+- After a failure, `update` holds the cause until a later edit succeeds
 - `exception` is the last one the process raised, with a link to its trace
 - Components without `update` are up to date
 
@@ -102,7 +104,7 @@ When the last `up` or `exec` disconnects from a checkout's Docker session, a 10-
 
 PostgreSQL, key-value and object storage volumes reopen with their recorded credentials. Removed containers lose cache data and writable layers. Cleanup removes unused app images and leaves Docker's build cache. Compiled files stand in the checkout's folder below `~/.zirbana/checkouts` and go with the last container, session and scheduled or requested run that uses them. A later `up` on the same sources takes the compiled steps from Docker's build cache.
 
-Local `apply` installs services that outlast a session. `up` reuses those services. Stable declared containers and daemons keep running. Expiring containers keep their deadlines. If `apply` reports a session conflict with status 75, end the holders and retry after cleanup. A session of an earlier engine version can cause the same conflict.
+Local `apply` installs services that outlast a session. `up` reuses those services. Stable declared containers and daemons keep running. Expiring containers keep their deadlines. Containers that left the definition go with the next `up` or `apply`. `apply` removes them once the new ones are ready, and none while it cannot describe each part of the definition. If `apply` reports a session conflict with status 75, end the holders and retry after cleanup. A session of an earlier engine version can cause the same conflict.
 
 Docker restarts can end a session. Start `up` again after Docker returns. After power loss or a killed session process, the reaper, a new session or `zirbana prune` can remove remaining session objects.
 
@@ -273,7 +275,7 @@ zirbana telemetry query errors --checkout f1a2b3c4
 
 Fixtures share a server when its image, startup settings and preloaded libraries match, whichever test process asks. It works in memory without `fsync`, and goes 10 seconds after its last lease. PostgreSQL copies each database from a template of its declaration, so the schema is installed once.
 
-Ask for servers of your own (`instance: 'own'`, `instance="own"`, `OwnFixtureAsync`, `own()` in Rust) to test what a program does when they go away, to count connections or to change logins. `pg_cron` and `pg_net` need one too.
+Ask for servers of your own (`instance: 'own'`, `instance="own"`, `OwnFixtureAsync`, `own_fixture` in Rust) to test what a program does when they go away, to count connections or to change logins. `pg_cron` and `pg_net` need one too.
 
 - `stop` asks the server to end, as `docker stop` does
 - `crash` kills it, so it finishes and saves nothing
@@ -293,7 +295,7 @@ Zirbana records the Docker socket in `~/.zirbana/session` even when only fixture
 
 ## [06]-[DOCKER]
 
-`up`, `exec`, local `apply`, scheduled tasks and fixtures start Docker when it does not answer. `plan` lists what a start would change. Commands that read, such as `logs` and `connect`, leave a stopped engine alone, and so does an [`exec`](#04-commands) that needs nothing from it.
+`up`, `exec`, local `apply`, scheduled tasks and fixtures start Docker when it does not answer. `plan` lists what a start would change. If the start is left to you and the checkout has used that engine before, `plan` withholds what needs its containers until it answers. Commands that read, such as `logs` and `connect`, leave a stopped engine alone, and so does an [`exec`](#04-commands) that needs nothing from it.
 
 `DOCKER_HOST` or a Docker context selects an engine by its Unix socket. SSH and TCP endpoints have no effect on development. Without a selection, Zirbana takes the first engine your computer has:
 

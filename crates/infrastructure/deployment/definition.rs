@@ -7,7 +7,6 @@ use std::sync::{Arc, nonpoison::Mutex};
 use clap::ValueEnum;
 use itertools::Itertools;
 use jiff::Timestamp;
-use nonempty_collections::NEVec;
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::io::stderr;
@@ -15,7 +14,7 @@ use tokio::task::spawn_blocking;
 use tokio_util::io::InspectWriter;
 use zirbana::decoding;
 use zirbana::diagnostics::{Diagnostic, Position, SourceMap};
-use zirbana::local::Local;
+use zirbana::errors::grouped;
 use zirbana::overrides::{Binding, DataOwner, ExternalEndpoint, Override, SchemaAuthority};
 use zirbana::reference::{Address, EnvironmentAddress, Id, Kind, Segment};
 use zirbana::resource::connection::Property;
@@ -27,13 +26,12 @@ use zirbana_terminal::console::Console;
 use zirbana_terminal::process::{self, ExitStatus};
 
 use self::reads::Reads;
-use crate::errors::Recovery;
 use crate::host::ownership::checkout;
 use crate::host::paths::EngineHome;
 use crate::host::{DefinitionSource, Host, Run};
 use crate::state::Snapshot;
 use crate::state::checkouts::{BranchedDatabase, recorded};
-use crate::{DeploymentError, FailureClass};
+use crate::{Classified, DeploymentError, FailureClass, during};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -71,18 +69,18 @@ impl Definition {
     pub async fn load(run: &Run, host: &Host) -> Result<Self, DeploymentError> {
         match &host.definition {
             DefinitionSource::Project => Self::evaluate(run, host).await,
-            DefinitionSource::Document(bytes) => Ok(Self::compile(Arc::clone(bytes), SourceMap::default(), None)?),
+            DefinitionSource::Document(bytes) => Self::compile(Arc::clone(bytes), SourceMap::default(), None),
         }
     }
 
     async fn evaluate(run: &Run, host: &Host) -> Result<Self, DeploymentError> {
         let language = run.bounded(async || Language::detect(&host.root).await).await?;
-        let output = TempDir::new().map_err(|source| DeploymentError::from(source).during("create a folder for the definition's output"))?;
+        let output = TempDir::new().map_err(during("create a folder for the definition's output"))?;
         let ended = Self::start(run, host, language, output.path()).await;
         let host = host.clone();
         let reading = spawn_blocking(move || {
             let definition = ended.and_then(|()| Self::read(&host, language, output.path()));
-            DeploymentError::cleaned(definition, output.close().map_err(|source| DeploymentError::from(source).during("remove the definition's output folder")))
+            DeploymentError::cleaned(definition, output.close().map_err(during("remove the definition's output folder")))
         });
         reading.await.map_err(io::Error::from)?
     }
@@ -90,14 +88,14 @@ impl Definition {
     async fn start(run: &Run, host: &Host, language: Language, output: &Path) -> Result<(), DeploymentError> {
         let runtime = language.runtime();
         let _building = run.bounded(async || runtime.ready(host).await).await?;
-        let mut evaluator = runtime.evaluator(output);
+        let mut evaluator = (runtime.evaluator)(output);
         evaluator.current_dir(&host.root).env("PATH", &host.path);
         let faults = Mutex::new(Capture::default());
         let record = |bytes: &[u8]| faults.lock().push(bytes);
         let console = Console::new(InspectWriter::new(stderr(), record), InspectWriter::new(stderr(), record));
         let status = process::run(evaluator, Some(console), Duration::ZERO, run.interrupted())
             .await
-            .map_err(|source| DeploymentError::foreign(FailureClass::Unavailable, source).during("evaluate the definition"))?
+            .map_err(|source| DeploymentError::reported(FailureClass::Unavailable, source).during("evaluate the definition"))?
             .map_err(|cancel| run.ended(cancel))?;
         match status {
             ExitStatus::Exited(0) => Ok(()),
@@ -109,13 +107,13 @@ impl Definition {
         let document = read_output(language, output, "document.json", Ok)?;
         let positions = read_output(language, output, "positions.json", |bytes| decoding::read::<SourceMap>(&bytes))?;
         let reads = read_output(language, output, "reads.json", |bytes| decoding::read::<Reads>(&bytes))?;
-        Ok(Self::compile(document.into(), positions, Some(reads.with_packages(host, language)))?)
+        Self::compile(document.into(), positions, Some(reads.with_packages(host, language)))
     }
 
-    fn compile(bytes: Arc<[u8]>, positions: SourceMap, reads: Option<Reads>) -> Result<Self, EvaluationError> {
+    fn compile(bytes: Arc<[u8]>, positions: SourceMap, reads: Option<Reads>) -> Result<Self, DeploymentError> {
         let project = Project::from_json(&bytes).map_err(|error| match error {
-            DocumentError::Shape(source) => EvaluationError::Malformed { position: positions.shape(&source).cloned(), source },
-            DocumentError::Rules { document, refusals } => EvaluationError::Refused(positions.locate(&document, None, refusals)),
+            DocumentError::Shape(source) => EvaluationError::Malformed { position: positions.shape(&source).cloned(), source }.into(),
+            DocumentError::Rules { document, refusals } => DeploymentError::from(positions.locate(&document, None, refusals)),
         })?;
         Ok(Self { bytes, project, positions, reads })
     }
@@ -135,8 +133,8 @@ impl Definition {
     pub(crate) async fn bound(&self, host: &Host) -> Result<Option<Self>, DeploymentError> {
         let document = self.document();
         let state = recorded(EngineHome::User(&host.home), &checkout(&document.backend, &host.root).name).await?;
-        let Some(bound) = branched(document, &state)? else { return Ok(None) };
-        Ok(Some(Self::compile(serde_json::to_vec(&bound)?.into(), self.positions.clone(), self.reads.clone())?))
+        let Some(bound) = branched(document, &state) else { return Ok(None) };
+        Self::compile(serde_json::to_vec(&bound)?.into(), self.positions.clone(), self.reads.clone()).map(Some)
     }
 
     // --- [EDITS]
@@ -162,7 +160,7 @@ pub enum EvaluationError {
     Missing,
     #[error("`{}` holds both {}. Keep the definition in one file", folder.display(), languages.iter().format(" and "))]
     Ambiguous { folder: PathBuf, languages: Vec<Language> },
-    #[error("definition {language} failed: `{}` {status}", language.runtime().program())]
+    #[error("definition {language} failed: `{}` {status}", language.runtime().program)]
     Failed { language: Language, status: ExitStatus, stderr: String },
     #[error("definition {language} ended before its evaluator wrote `{file}`")]
     Unwritten { language: Language, file: &'static str },
@@ -170,46 +168,43 @@ pub enum EvaluationError {
     Unreadable { language: Language, file: &'static str, source: serde_path_to_error::Error<serde_json::Error> },
     #[error("this engine refuses the document of the definition{}", position.iter().format_with("", |site, out| out(&format_args!(", written at {site}"))))]
     Malformed { source: serde_path_to_error::Error<serde_json::Error>, position: Option<Position> },
-    #[error("{}", _0.iter().format("\n"))]
-    Refused(NEVec<Diagnostic>),
 }
 
-impl From<EvaluationError> for DeploymentError {
-    fn from(error: EvaluationError) -> Self {
-        let diagnostics = match &error {
-            EvaluationError::Failed { stderr, .. } if !stderr.is_empty() => vec![Diagnostic { message: stderr.trim_end().to_owned(), position: None, related: Vec::new() }],
-            EvaluationError::Malformed { source, position } => vec![Diagnostic { message: source.to_string(), position: position.clone(), related: Vec::new() }],
-            EvaluationError::Refused(refusals) => refusals.iter().map(|refusal| Diagnostic { message: refusal.message.to_string(), ..refusal.clone() }).collect(),
-            EvaluationError::Missing | EvaluationError::Ambiguous { .. } | EvaluationError::Failed { .. } | EvaluationError::Unwritten { .. } | EvaluationError::Unreadable { .. } => Vec::new(),
-        };
-        Self::raised(Recovery { class: FailureClass::Refused, diagnostics, .. }, error)
+impl Classified for EvaluationError {
+    fn class(&self) -> FailureClass { FailureClass::Refused }
+
+    fn diagnostics(&self) -> Vec<Diagnostic<String>> {
+        match self {
+            Self::Failed { stderr, .. } if !stderr.is_empty() => vec![Diagnostic { message: stderr.trim_end().to_owned(), position: None, related: Vec::new() }],
+            Self::Malformed { source, position } => vec![Diagnostic { message: source.to_string(), position: position.clone(), related: Vec::new() }],
+            Self::Missing | Self::Ambiguous { .. } | Self::Failed { .. } | Self::Unwritten { .. } | Self::Unreadable { .. } => Vec::new(),
+        }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn branched(document: &Document, state: &Snapshot) -> Result<Option<Document>, DeploymentError> {
+pub(crate) fn branched(document: &Document, state: &Snapshot) -> Option<Document> {
     let now = Timestamp::now();
     let (current, ended): (Vec<_>, Vec<_>) = state.branched_databases().partition(|(_, database)| database.expires.is_none_or(|expires| expires > now));
     ended.into_iter().for_each(|(owner, BranchedDatabase { environment, .. })| {
         tracing::warn!(%owner, "its branch has ended, so a server of this checkout holds it. `zirbana copy {environment} --replace` starts it from another");
     });
-    (!current.is_empty()).then(|| bind(document, current)).transpose()
+    (!current.is_empty()).then(|| bind(document, current))
 }
 
-pub(crate) fn bind<'bound>(document: &Document, databases: impl IntoIterator<Item = (&'bound Address, &'bound BranchedDatabase)>) -> Result<Document, DeploymentError> {
-    let extended = |overrides: Vec<Override>, (owner, BranchedDatabase { url, environment, .. }): (&Address, &BranchedDatabase)| {
-        let [Segment::App(app), Segment::Database(key)] = owner.segments() else { return Ok(overrides) };
-        let (app, environment) = (Id::<{ Kind::App }>::try_from(app.clone())?, Id::try_from(environment.0.clone())?);
-        let owner = DataOwner::Environment(EnvironmentAddress { backend: document.backend.clone(), environment });
+pub(crate) fn bind<'bound>(document: &Document, databases: impl IntoIterator<Item = (&'bound Address, &'bound BranchedDatabase)>) -> Document {
+    let bindings = databases.into_iter().filter_map(|(owner, BranchedDatabase { url, environment, .. })| {
+        let [Segment::App(app), Segment::Database(key)] = owner.segments() else { return None };
+        let owner = DataOwner::Environment(EnvironmentAddress { backend: document.backend.clone(), environment: environment.0.clone().into() });
         let endpoint = ExternalEndpoint { fields: BTreeMap::from([(Property::Url, url.clone().into())]), owner, schema: SchemaAuthority::Reconcile, .. };
-        let (own, others) = overrides.into_iter().partition::<Vec<_>, _>(|stated| stated.app == app);
-        let own = own.into_iter().next().unwrap_or(Override { app, .. });
-        let resources = own.resources.into_iter().chain([(key.clone(), Binding::Endpoint(endpoint))]).collect();
-        Ok::<_, DeploymentError>(others.into_iter().chain([Override { resources, ..own }]).collect())
-    };
-    let overrides = databases.into_iter().try_fold(document.local.overrides.clone(), extended)?;
-    Ok(Document { local: Local { overrides, ..document.local.clone() }, ..document.clone() })
+        Some((Id::<{ Kind::App }>::from(app.clone()), [(key.clone(), Binding::Endpoint(endpoint))]))
+    });
+    let (mut bindings, mut bound) = (grouped::<_, _, BTreeMap<_, _>>(bindings), document.clone());
+    let overrides = &mut bound.local.environment.overrides;
+    overrides.iter_mut().for_each(|stated| stated.resources.extend(bindings.remove(&stated.app).unwrap_or_default()));
+    overrides.extend(bindings.into_iter().map(|(app, resources)| Override { app, resources, .. }));
+    bound
 }
 
 fn unread(source: io::Error) -> DeploymentError { DeploymentError::from(source).during("read the definition") }

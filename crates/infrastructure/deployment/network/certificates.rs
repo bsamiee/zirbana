@@ -12,7 +12,7 @@ use zirbana::errors::grouped;
 use zirbana::names::Hostname;
 use zirbana::provider::DnsZone;
 use zirbana::reference::{Address, Id, Kind, Segment};
-use zirbana::route::{Addressed, Issuance, Visibility};
+use zirbana::route::Issuance;
 use zirbana_certificates::acme::Account;
 use zirbana_certificates::{Authority, AuthorityError, Certificate, Domain, Scope, SubjectName, Trust};
 use zirbana_placement::catalog::ServiceEngine;
@@ -70,12 +70,11 @@ impl Alias {
 
 pub(crate) struct Enrollment<'run> {
     claimed: Claimed<'run>,
-    routes: &'run [Addressed],
     account: OnceCell<Account>,
 }
 
 impl<'run> Claimed<'run> {
-    pub(crate) const fn enrollment(self, routes: &'run [Addressed]) -> Enrollment<'run> { Enrollment { claimed: self, routes, account: OnceCell::const_new() } }
+    pub(crate) const fn enrollment(self) -> Enrollment<'run> { Enrollment { claimed: self, account: OnceCell::const_new() } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -100,18 +99,19 @@ impl Connectivity<'_> {
             let names = NEBTreeSet::try_from_set(names).or_else(|| Some(self.state.outputs::<CertificateRequest>(&address)?.names.clone()));
             (address, EndEntity { issuer: Issuer::Environment, names })
         });
-        servers.chain(self.route_certificates(&self.placement.routes)).collect()
+        let declared = self.route_certificates();
+        let placed = self.placement.routes.iter().filter_map(|routed| answering(&declared, &routed.hostname).cloned()).collect::<BTreeSet<_>>();
+        servers.chain(declared.into_iter().filter(|(address, _)| placed.contains(address))).collect()
     }
 }
 
-impl<'run> Operator<'run> {
-    pub(crate) fn issuances<'routes>(&self, routes: impl IntoIterator<Item = &'routes Addressed>) -> BTreeMap<&'routes Hostname, Issuance<'routes>>
-    where 'run: 'routes {
-        self.environment.certificates(routes).into_iter().filter_map(|(hostname, issuance)| Some((hostname, issuance.ok()?))).collect()
+impl Operator<'_> {
+    pub(super) fn issuances(&self) -> impl Iterator<Item = (&Hostname, Issuance<'_>)> {
+        self.view.routes().map(|routed| &routed.hostname).unique().filter_map(move |hostname| Some((hostname, self.issuance(hostname)?)))
     }
 
-    pub(crate) fn route_certificates(&self, routes: &[Addressed]) -> BTreeMap<Address, EndEntity> {
-        let issued = self.issuances(routes).into_iter().filter_map(|(hostname, issuance)| match issuance {
+    pub(crate) fn route_certificates(&self) -> BTreeMap<Address, EndEntity> {
+        let issued = self.issuances().filter_map(|(hostname, issuance)| match issuance {
             Issuance::Http(_) => None,
             Issuance::Dns(account, _) => Some((Issuer::from(account), hostname)),
             Issuance::Private => Some((Issuer::Environment, hostname)),
@@ -126,12 +126,10 @@ impl<'run> Operator<'run> {
         certified.collect()
     }
 
-    pub(crate) fn delegated_names<'routes>(&self, routes: &'routes [Addressed]) -> BTreeMap<&'routes Hostname, Vec<Alias>>
-    where 'run: 'routes {
-        let public = || routes.iter().filter(|routed| routed.route.visibility == Visibility::Public && routed.route.edge.is_none());
-        let issuances = self.issuances(public());
+    pub(crate) fn delegated_names(&self) -> BTreeMap<&Hostname, Vec<Alias>> {
+        let public = || self.view.routes().filter(|routed| routed.route.is_direct());
         let leading = public().filter(|routed| routed.zone.managed().is_none()).filter_map(|routed| {
-            let Issuance::Dns(_, zone) = issuances.get(&routed.hostname)? else { return None };
+            let Issuance::Dns(_, zone) = self.issuance(&routed.hostname)? else { return None };
             let own = public().filter(|other| other.zone.managed().is_some() && other.hostname.wildcard_domain().is_none());
             let entrance = own.min_by_key(|other| (other.route.target != routed.route.target, &other.hostname));
             let entrance = entrance.map(|other| Alias { name: routed.hostname.to_string(), target: other.hostname.to_string() });
@@ -141,26 +139,8 @@ impl<'run> Operator<'run> {
         leading.collect()
     }
 
-    pub(crate) fn undeclared_certificates<'state>(&self, state: &'state Snapshot, routes: Option<&[Addressed]>) -> impl Iterator<Item = (&'state Address, String)> + use<'state> {
-        let declared = routes.map_or_default(|routes| self.route_certificates(routes));
-        let is_public = declared.values().any(|entity| entity.issuer.is_public());
-        state.records.iter().filter(|(_, record)| record.current.is_some() || record.open().is_some()).filter_map(move |(address, record)| match address.segments() {
-            [Segment::Route(_), Segment::Certificate] if !declared.contains_key(address) => {
-                let issued = record.outputs_of::<CertificateRequest>();
-                let issued = issued.map(|IssuedCertificate { names, expires, .. }| format!("the certificate for {}, valid until {expires}", names.into_iter().format(", ")));
-                Some((address, issued.unwrap_or_else(|| "an unfinished order for a certificate, with its proofs in DNS".to_owned())))
-            }
-            [Segment::Ingress, Segment::Certificate] if !is_public => {
-                let AuthorityAccount { directory, .. } = record.work_of::<AuthorityAccount>()?;
-                Some((address, format!("the account at {directory}")))
-            }
-            _ => None,
-        })
-    }
-
-    fn authority_scope(&self, routes: &[Addressed]) -> Result<NEBTreeSet<Scope>, DeploymentError> {
-        let issuances = self.issuances(routes);
-        let private = routes.iter().filter(|routed| matches!(issuances.get(&routed.hostname), Some(Issuance::Private)));
+    fn authority_scope(&self) -> Result<NEBTreeSet<Scope>, DeploymentError> {
+        let private = self.view.routes().filter(|routed| self.issuance(&routed.hostname) == Some(Issuance::Private));
         let zones = private.map(|routed| {
             let zone = routed.zone.id();
             zone.domain().to_string().parse::<Domain>().map(Scope::from).map_err(|error| refused(&zone.into(), error.to_string()))
@@ -178,12 +158,12 @@ pub(crate) fn answering<'declared>(entities: &'declared BTreeMap<Address, EndEnt
 // --- [OBSERVATION]
 
 impl Snapshot {
-    pub(crate) fn certificate(&self, subject: &Address) -> Option<&Certificate> { self.secrets::<CertificateRequest>(&subject.child(Segment::Certificate))?.certificate() }
+    pub(crate) fn certificate(&self, subject: &Address) -> Option<&Certificate> { self.secrets::<CertificateRequest>(&subject.child(Segment::Certificate))?.try_as_issued_ref() }
 
     pub(crate) fn issued(&self) -> impl Iterator<Item = (&Hostname, &Certificate)> {
         self.records.iter().filter_map(|(address, record)| {
             let [Segment::Route(subject), Segment::Certificate] = address.segments() else { return None };
-            Some((subject, record.secrets_of::<CertificateRequest>()?.certificate()?))
+            Some((subject, record.secrets_of::<CertificateRequest>()?.try_as_issued_ref()?))
         })
     }
 
@@ -200,6 +180,22 @@ impl Snapshot {
         self.led().any(|host| self.issued_for(host).any(|(subject, _)| address.segments() == [Segment::Route(subject.clone()), Segment::Certificate]))
     }
 
+    pub(crate) fn undeclared_certificates(&self, declared: &BTreeMap<Address, EndEntity>) -> impl Iterator<Item = (&Address, String)> {
+        let is_public = declared.values().any(|entity| entity.issuer.is_public());
+        self.records.iter().filter(|(_, record)| record.current.is_some() || record.open().is_some()).filter_map(move |(address, record)| match address.segments() {
+            [Segment::Route(_), Segment::Certificate] if !declared.contains_key(address) => {
+                let issued = record.outputs_of::<CertificateRequest>();
+                let issued = issued.map(|IssuedCertificate { names, expires, .. }| format!("the certificate for {}, valid until {expires}", names.into_iter().format(", ")));
+                Some((address, issued.unwrap_or_else(|| "an unfinished order for a certificate, with its proofs in DNS".to_owned())))
+            }
+            [Segment::Ingress, Segment::Certificate] if !is_public => {
+                let AuthorityAccount { directory, .. } = record.work_of::<AuthorityAccount>()?;
+                Some((address, format!("the account at {directory}")))
+            }
+            _ => None,
+        })
+    }
+
     pub(crate) fn authority(&self) -> Option<paths::Trust> { self.trust.as_ref().map(|trust| paths::Trust::Authority(trust.bundle())) }
 
     pub(crate) fn permits(&self, EndEntity { issuer, names }: &EndEntity, now: Timestamp) -> bool {
@@ -207,7 +203,7 @@ impl Snapshot {
     }
 
     pub(crate) fn observe_certificate(&self, address: &Address, EndEntity { issuer, names }: &EndEntity, now: Timestamp) -> ObservedState {
-        let recorded = self.outputs::<CertificateRequest>(address).zip(self.secrets::<CertificateRequest>(address).and_then(KeyMaterial::certificate));
+        let recorded = self.outputs::<CertificateRequest>(address).zip(self.secrets::<CertificateRequest>(address).and_then(KeyMaterial::try_as_issued_ref));
         recorded.map_or(ObservedState::Absent, |(issued, certificate)| {
             let names = names.as_ref().unwrap_or(&issued.names);
             let is_issued = match issuer {
@@ -231,7 +227,7 @@ impl Snapshot {
         let mut issued = self
             .records
             .values()
-            .filter_map(|record| Some((record.work_of::<CertificateRequest>()?, record.outputs_of::<CertificateRequest>()?, record.secrets_of::<CertificateRequest>()?.certificate()?)));
+            .filter_map(|record| Some((record.work_of::<CertificateRequest>()?, record.outputs_of::<CertificateRequest>()?, record.secrets_of::<CertificateRequest>()?.try_as_issued_ref()?)));
         match &self.trust {
             None | Some(Trust { former: None, next: None, .. }) => false,
             Some(Trust { current, next: Some(next), .. }) => {
@@ -248,11 +244,11 @@ impl Snapshot {
 impl Enrollment<'_> {
     pub(crate) async fn issue(&self, entity: Option<EndEntity>, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let (change, state, now) = (step.change, self.claimed.state(), Timestamp::now());
-        let (address, is_open) = (&change.address, step.receipt().is_some());
-        let CertificateRequest { issuer } = change.work_of::<CertificateRequest>().ok_or_else(|| refused(address, "asks for no certificate"))?;
+        let (address, is_open) = (&change.address, step.request.receipt.is_some());
+        let CertificateRequest { issuer } = step.work::<CertificateRequest>()?;
         let entity = entity.filter(|entity| entity.issuer == *issuer);
         let is_current = !is_open && entity.as_ref().is_some_and(|entity| state.observe_certificate(address, entity, now) == ObservedState::Current);
-        if let Some(outputs) = step.current().filter(|_| is_current) {
+        if let Some(outputs) = step.record.outputs().filter(|_| is_current) {
             return Ok(outputs.clone());
         }
         let nameless = || refused(address, "has no name yet, as no machine of it reported an address that others reach");
@@ -260,14 +256,15 @@ impl Enrollment<'_> {
         let certificate = match (issuer, &names) {
             (Issuer::Environment, Some(names)) => {
                 step.admit().await?;
-                let trust = self.claimed.trust(&self.claimed.authority_scope(self.routes)?, names, now).await?;
+                let trust = self.claimed.trust(&self.claimed.authority_scope()?, names, now).await?;
                 trust.issue(names, &(now - CLOCK_SKEW..=now + LIFETIME)).map_err(|error| unissued(address, error))?
             }
             (Issuer::Public { .. }, names) if names.is_some() || is_open => self.order(names.as_ref(), step).await?,
             (Issuer::Environment | Issuer::Public { .. }, _) => return Err(refused(address, "belongs to nothing that answers with a certificate")),
         };
         let names = names.or_else(|| NEBTreeSet::try_from_set(certificate.names.clone())).ok_or_else(|| refused(address, "names nothing in its certificate"))?;
-        Ok(Outputs::confidential::<CertificateRequest>(IssuedCertificate::new(names, &certificate), KeyMaterial::Issued(certificate)))
+        let issued = IssuedCertificate { names, fingerprint: certificate.fingerprint(), expires: *certificate.validity.end() };
+        Ok(Outputs::confidential::<CertificateRequest>(issued, KeyMaterial::Issued(certificate)))
     }
 }
 
@@ -287,9 +284,9 @@ impl Claimed<'_> {
                         Some(trust) => trust.introduce(next),
                     };
                     state.trust = Some(trust.clone());
-                    Ok::<_, DeploymentError>(trust)
+                    trust
                 });
-                introducing.await
+                Ok(introducing.await?)
             }
         }
     }
@@ -307,9 +304,8 @@ impl Claim {
             introduced.into_iter().for_each(|rotation| state.reissue_leases(rotation));
             let follows = state.follows_trust(now);
             state.trust = state.trust.take().map(|trust| if follows { trust.advance() } else { trust });
-            Ok::<_, DeploymentError>(())
         });
-        advancing.await
+        Ok(advancing.await?)
     }
 }
 
@@ -317,7 +313,7 @@ fn unissued(address: &Address, error: AuthorityError) -> DeploymentError {
     match error {
         AuthorityError::OutOfScope { .. } | AuthorityError::Expired { .. } =>
             refused(address, format!("{error}. The authority of the environment is being replaced, which ends with an `apply` of the whole environment. The one after it can issue this")),
-        AuthorityError::Unsigned(_) | AuthorityError::Unusable(_) => DeploymentError::foreign(FailureClass::Defect, error),
+        AuthorityError::Unsigned(_) | AuthorityError::Unusable(_) => DeploymentError::reported(FailureClass::Defect, error),
     }
 }
 

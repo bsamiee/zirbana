@@ -8,10 +8,10 @@ use rstest::rstest;
 use serde_json::Deserializer;
 use tempfile::TempDir;
 use tokio::time::sleep;
-use zirbana_build::{ArchivedTree, BuildError, Capture, Content, Dockerfile, Ecosystem, Edit, Evaluation, Image, Refusal, SourceError, WorkingTree};
+use zirbana_build::{ArchivedTree, BuildError, Capture, Content, Dockerfile, Ecosystem, Edit, Image, Refusal, SourceError, WorkingTree};
 use zirbana_filesystem::existing;
 
-use crate::shell;
+use crate::{shell, unasked};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -87,7 +87,7 @@ async fn handed_over(working: &WorkingTree) -> Result<TempDir, Box<dyn Error>> {
 
 async fn captured_context(working: &WorkingTree, dockerfile: Dockerfile, generated: BTreeMap<String, String>) -> Result<Capture, BuildError> {
     let image = Image { content: Content::Dockerfile(dockerfile), generated, .. };
-    working.capture(&image, async |_: Evaluation<'_>| Ok(Vec::new())).await
+    working.capture(&image, unasked).await
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -186,6 +186,14 @@ async fn a_checkout_holds_what_a_compiler_reads_and_its_tree_refuses_what_could_
     assert_eq!(written, [true, true, false, false], "a manifest, a link, the file without content and one no Node compiler reads");
     assert_matches!(captured_paths(&readable, &["apps/web"]).await, Err(SourceError::Refused { paths }) if paths == nev![("apps/web/index.js".into(), Refusal::Unreadable)]);
     assert_eq!(captured_paths(&readable, &["apps/api"]).await?, api);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_checkout_for_a_member_holds_the_lockfile_above_it() -> Result<(), Box<dyn Error>> {
+    let (_home, folder) = checkout(&["echo > uv.lock"]).await?;
+    let (_, view) = WorkingTree::read(&folder, None).await?.checkout(vec![Ecosystem::Python { folder: "apps/api".into() }]).await?;
+    assert!(fs_err::exists(view.path().join("uv.lock"))?, "its packages decide which reader the app gets");
     Ok(())
 }
 

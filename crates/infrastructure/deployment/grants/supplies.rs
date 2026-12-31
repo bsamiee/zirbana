@@ -4,25 +4,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use ipnet::IpNet;
 use secrecy::SecretString;
 use url::Host;
+use zirbana::declaration::Lookup;
 use zirbana::machine::Capacity;
 use zirbana::names::Name;
 use zirbana::reference::{Address, EnvironmentAddress, Id, Kind, RecordedAddress, Segment};
 use zirbana::resource::connection::Property;
-use zirbana::route::Visibility;
 use zirbana_placement::connection::{self, DatabaseEndpoint, Endpoint, Serving, unbracketed};
 use zirbana_placement::postgres::{EngineRole, engine_role};
-use zirbana_placement::services::{Hosting, ShareKind};
+use zirbana_placement::services::Hosting;
 use zirbana_postgres::connection::Pool;
 use zirbana_reachability::paths::{Path, Server};
 use zirbana_state::exchange::{Connection, Home};
 
 use crate::DeploymentError;
-use crate::definition::values::public_url;
 use crate::machines::storage;
 use crate::network::connectivity::Connectivity;
 use crate::state::Snapshot;
-use crate::state::grants::{Backends, Content, Credential, Login, ServedObject, Supply};
-use crate::state::record::BucketKey;
+use crate::state::grants::{Backends, Content, Credential, LentService, ServedObject, Supply};
 use crate::state::work::databases::Share;
 use crate::state::work::servers::HostedServer;
 use crate::state::work::storage::ReservedAddress;
@@ -39,7 +37,7 @@ impl ProgramConnection {
     pub(super) fn new(contract: &RecordedAddress, connection: &Connection<Backends>, path: Option<&Path<String>>, authorities: &str) -> Result<Self, DeploymentError> {
         let Connection { terms, supply, credential, .. } = connection;
         let (kind, object) = match supply {
-            Supply::Service { kind, name, .. } => (*kind, name),
+            Supply::Service(LentService { kind, name, .. }) => (*kind, name),
             Supply::PublicUrl(url) => return Ok(Self { values: BTreeMap::from([(Property::PublicUrl, url.as_str().into())]), certificate: None }),
             Supply::Host(host) => return Ok(Self { values: BTreeMap::from([(Property::Host, unbracketed(host).into())]), certificate: None }),
         };
@@ -78,17 +76,13 @@ pub(super) fn homes(connectivity: &Connectivity<'_>, objects: BTreeSet<&Address>
 }
 
 fn published(connectivity: &Connectivity<'_>, object: &Address) -> Option<Supply> {
-    let (environment, placement) = (connectivity.environment, connectivity.placement);
-    let routes = placement.routes.iter().filter(|routed| routed.hostname.wildcard_domain().is_none());
-    let mut answering = routes.filter(|routed| routed.route.visibility == Visibility::Public && routed.route.target.declared() == Some(object));
-    let route = answering.next()?;
-    let path = route.route.path.as_ref().map_or_default(ToString::to_string);
-    [public_url(environment, route).ok()?, path].concat().parse().ok().map(Supply::PublicUrl)
+    connectivity.placement.routes.iter().find(|routed| routed.publishes(object))?;
+    connectivity.public_url(object).ok()?.parse().ok().map(Supply::PublicUrl)
 }
 
 fn located(connectivity: &Connectivity<'_>, object: &Address) -> Option<Supply> {
     let (environment, state, hosts) = (connectivity.environment, connectivity.state, &connectivity.hosts);
-    let machine = environment.machines.iter().find(|machine| Address::from(&machine.id) == *object)?;
+    let machine = environment.machines.find(object)?;
     if let Capacity::Ssh(server) = &machine.capacity {
         return Host::parse(server.host.as_ref()).ok().map(Supply::Host);
     }
@@ -96,7 +90,7 @@ fn located(connectivity: &Connectivity<'_>, object: &Address) -> Option<Supply> 
         Some(reserved) => state.outputs::<ReservedAddress>(&reserved)?.details?,
         None => {
             let host = hosts.host(object)?;
-            let is_translated = environment.subnets_for(&machine.id).any(|(_, subnet)| subnet.nat.is_some());
+            let is_translated = environment.subnets_for(machine).any(|(_, subnet)| subnet.nat.is_some());
             let seen = host.egress.iter().flatten().filter(|_| !is_translated).map(IpNet::addr);
             let public = host.addresses.iter().copied().filter(IpAddr::is_global).chain(seen);
             public.chain(host.addresses.iter().copied()).next()?
@@ -116,15 +110,8 @@ fn served(Connectivity { placement, state, .. }: &Connectivity<'_>, object: &Add
 }
 
 pub(super) fn recorded(state: &Snapshot, object: &Address) -> Option<ServedObject> {
-    let (instance, share) = state.services.home(object)?;
-    let recorded = state.work_of::<Share>(object)?;
-    let content = match recorded.kind {
-        ShareKind::Database { .. } => Content::Database(recorded.object().to_owned()),
-        ShareKind::Bucket(_) => Content::Bucket(recorded.object().to_owned()),
-        ShareKind::Prefix => Content::KeyValue,
-        ShareKind::Identity(_) => return None,
-    };
-    Some(state.served(instance, share, content))
+    let (instance, _) = state.services.home(object)?;
+    ServedObject::new(instance, &state.work_of::<Share>(object)?.declared, state)
 }
 
 fn supplied(connectivity: &Connectivity<'_>, ServedObject { instance, share, content, has_certificate, .. }: &ServedObject) -> Option<Supply> {
@@ -132,8 +119,7 @@ fn supplied(connectivity: &Connectivity<'_>, ServedObject { instance, share, con
     let on = |machine: &Id<{ Kind::Machine }>| {
         let server = connectivity.state.services.member(instance.name(), Some(machine.name())).ok()?;
         let is_settled = [server.member.has_certificate, connectivity.certificate(instance, machine).is_some()] == [*has_certificate; 2];
-        let applied = connectivity.state.managed(machine.name()).applied.unwrap_or(const { &zirbana_firewall::Policy::NONE });
-        connectivity.lending(instance, machine, &applied.published).filter(|_| is_settled)
+        connectivity.lending(instance, machine, &connectivity.state.host_rules(machine.name()).published).filter(|_| is_settled)
     };
     let (writer, standbys, is_hosted) = match (&instance.hosting, content) {
         (Hosting::Machines { .. }, _) => {
@@ -147,7 +133,7 @@ fn supplied(connectivity: &Connectivity<'_>, ServedObject { instance, share, con
         Content::Database(name) | Content::Bucket(name) => name,
         Content::KeyValue => share,
     };
-    Some(Supply::Service { kind: instance.category, name: name.clone(), writer, standbys, is_hosted })
+    Some(Supply::Service(LentService { kind: instance.category, name: name.clone(), writer, standbys, is_hosted }))
 }
 
 // --- [CONSUMER]
@@ -155,7 +141,7 @@ fn supplied(connectivity: &Connectivity<'_>, ServedObject { instance, share, con
 impl Supply {
     pub(crate) const fn server(&self) -> Option<&Server<String, EnvironmentAddress>> {
         match self {
-            Self::Service { writer, .. } => Some(writer),
+            Self::Service(LentService { writer, .. }) => Some(writer),
             Self::PublicUrl(_) | Self::Host(_) => None,
         }
     }
@@ -166,11 +152,7 @@ impl Credential {
         match self {
             Self::Database { login, reader: reading, .. } => BTreeMap::from([(object, login.into()), (reader, reading.as_ref().unwrap_or(login).into())]),
             Self::KeyValue(login) => BTreeMap::from([(object, login.into())]),
-            Self::Bucket { key: BucketKey { id, secret }, .. } => BTreeMap::from([(object, connection::Credential::Key { id, secret })]),
+            Self::Bucket { key, .. } => BTreeMap::from([(object, key.into())]),
         }
     }
-}
-
-impl<'login> From<&'login Login> for connection::Credential<'login> {
-    fn from(Login { user, password }: &'login Login) -> Self { Self::Login { user, password } }
 }

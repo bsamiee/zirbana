@@ -1,4 +1,4 @@
-use core::{fmt, iter, net::IpAddr, num::NonZero, str::FromStr, time::Duration};
+use core::{fmt, net::IpAddr, num::NonZero, str::FromStr, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
 use hickory_resolver::proto::rr::rdata::HTTPS;
@@ -46,10 +46,9 @@ pub struct RecordKey {
 }
 
 impl RecordKey {
-    pub(crate) fn related(&self) -> impl Iterator<Item = Self> {
-        let kinds = [RecordType::A, RecordType::AAAA, RecordType::CNAME];
-        let beside = kinds.contains(&self.kind).then_some(kinds).into_iter().flatten();
-        iter::once(self.kind).chain(beside).map(|kind| Self { name: self.name.clone(), kind })
+    pub(crate) fn concerns(&self, other: &Self) -> bool {
+        let kinds = [self.kind, other.kind];
+        self.name == other.name && (self.kind == other.kind || kinds.contains(&RecordType::CNAME) || kinds.into_iter().all(RecordType::is_ip_addr))
     }
 
     pub(crate) fn from_provider(apex: &Name, name: &str, kind: &str, form: PresentationFormat) -> Result<Self, DnsError> {
@@ -159,6 +158,7 @@ impl RecordSet {
     pub const fn ttl(&self) -> Ttl { self.ttl }
     pub const fn is_proxied(&self) -> bool { matches!(self.ttl, Ttl::Proxied) }
     pub const fn values(&self) -> &BTreeSet<RData> { &self.values }
+    pub(crate) fn rows(&self) -> impl Iterator<Item = (Ttl, &RData)> { self.values.iter().map(|value| (self.ttl, value)) }
 
     pub fn ips(&self) -> impl Iterator<Item = IpAddr> { self.values.iter().filter_map(RData::ip_addr) }
 

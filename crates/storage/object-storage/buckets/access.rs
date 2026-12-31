@@ -1,61 +1,56 @@
+use std::collections::BTreeSet;
+
 use aws_sdk_s3::types::PublicAccessBlockConfiguration;
-use futures::future::OptionFuture;
-use http::StatusCode;
+use serde::Serialize;
 use serde_json::json;
 use zirbana_accounts::aws_sdk::policies::{Policy, Statement};
 use zirbana_accounts::{Provider, ProviderError, Refusal, http::parse};
 
-use super::changes::{Change, Setting};
+use super::Document;
 use super::rules::{ManagedRule, replace_managed};
-use super::settings::BucketSettings;
-use super::{Bucket, BucketSpec, Document, Need, revise};
-use crate::s3::{ObjectStorage, is_unsupported};
+use crate::s3::ObjectStorage;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const CONTESTED: Refusal = Refusal::State("another statement of its policy already decides anonymous access");
+pub(super) const CONTESTED: Refusal = Refusal::State("another statement of its policy already decides anonymous access");
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Access {
+#[derive(Debug)]
+pub(crate) enum PublicAccess {
     Policy(Option<Policy>),
     Switch(bool),
     Served(String),
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum PublicAccessBlock {
+    BlockPublicAcls,
+    BlockPublicPolicy,
+    IgnorePublicAcls,
+    RestrictPublicBuckets,
+}
 
-// --- [CHANGES]
-
-impl Bucket {
-    pub(super) fn access_changes(&self, name: &str, spec: Option<&BucketSpec>, settings: &BucketSettings<'_>) -> Result<[Option<Change>; 2], Refusal> {
-        let public = spec.is_some_and(|spec| spec.public);
-        let is_private = spec.is_some() && !public;
-        let access = self.access.read(if public { Need::Support } else { Need::Read })?;
-        let block = match (spec, access) {
-            (Some(_), Some(Access::Policy(_))) => self.public_access_block.read(Need::Read)?,
-            (Some(_), Some(Access::Switch(_) | Access::Served(_)) | None) => None,
-            (None, _) => self.public_access_block.known(),
-        };
-        let is_switched = match access {
-            Some(Access::Served(_)) if is_private => return Err(Refusal::State("the custom domain serves it to everyone. Disable the domain first")),
-            Some(Access::Served(_)) | None => false,
-            Some(Access::Switch(is_public)) => *is_public != public,
-            Some(Access::Policy(policy)) => {
-                let merged = merge_public_read(policy.as_ref(), name, public)?;
-                let is_contested = is_private && merged.as_ref().or(policy.as_ref()).is_some_and(Policy::admits_everyone);
-                (!is_contested).ok_or(CONTESTED)?;
-                merged.is_some() || public && block.is_some_and(|block| merge_public_access_block(block.as_ref(), false).is_some())
-            }
-        };
-        let is_ignoring = spec.is_some() && block.is_some_and(|block| merge_public_acls(block.as_ref()).is_some());
-        let ignored = block.map(|block| block.as_ref().is_some_and(|block| block.ignore_public_acls == Some(true)));
-        Ok([is_switched.then(|| Change::new("public", public, settings.public, Setting::Public(public))), is_ignoring.then(|| Change::new("ignorePublicAcls", true, ignored, Setting::IgnoredAcls))])
+impl PublicAccessBlock {
+    pub(super) fn among(configuration: Option<&PublicAccessBlockConfiguration>) -> BTreeSet<Self> {
+        let flags = configuration.into_iter().flat_map(|flags| {
+            [
+                (Self::BlockPublicAcls, flags.block_public_acls),
+                (Self::BlockPublicPolicy, flags.block_public_policy),
+                (Self::IgnorePublicAcls, flags.ignore_public_acls),
+                (Self::RestrictPublicBuckets, flags.restrict_public_buckets),
+            ]
+        });
+        flags.filter(|(_, is_set)| *is_set == Some(true)).map(|(block, _)| block).collect()
     }
 }
 
-fn merge_public_read(current: Option<&Policy>, bucket: &str, public: bool) -> Result<Option<Policy>, Refusal> {
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [POLICIES]
+
+pub(super) fn merge_public_read(current: Option<&Policy>, bucket: &str, public: bool) -> Result<Option<Policy>, Refusal> {
     let listed = current.map_or_default(|policy| policy.statement.as_slice());
     let is_owned = |statement: &Statement| ManagedRule::PublicRead.names(statement.sid.as_deref());
     let is_contested = public && listed.iter().any(|statement| !is_owned(statement) && statement.names_everyone());
@@ -70,19 +65,6 @@ fn merge_public_read(current: Option<&Policy>, bucket: &str, public: bool) -> Re
     let merged = replace_managed(listed, is_owned, desired, PartialEq::eq);
     Ok(merged.map(|statement| Policy { statement, ..current.cloned().unwrap_or_else(|| Vec::new().into()) }))
 }
-
-fn merge_public_access_block(current: Option<&PublicAccessBlockConfiguration>, are_blocked: bool) -> Option<PublicAccessBlockConfiguration> {
-    let current = current.filter(|block| [block.block_public_policy, block.restrict_public_buckets].iter().any(|flag| flag.unwrap_or_default() != are_blocked))?;
-    let desired = PublicAccessBlockConfiguration::builder().block_public_policy(are_blocked).restrict_public_buckets(are_blocked);
-    Some(desired.set_block_public_acls(current.block_public_acls).set_ignore_public_acls(current.ignore_public_acls).build())
-}
-
-pub(super) fn merge_public_acls(current: Option<&PublicAccessBlockConfiguration>) -> Option<PublicAccessBlockConfiguration> {
-    let mut block = current.cloned().unwrap_or_else(|| PublicAccessBlockConfiguration::builder().build());
-    (block.ignore_public_acls.replace(true) != Some(true)).then_some(block)
-}
-
-// --- [REQUESTS]
 
 impl Document<ObjectStorage> for Option<Policy> {
     async fn read(store: &ObjectStorage, bucket: &str) -> Result<Self, ProviderError> {
@@ -101,6 +83,14 @@ impl Document<ObjectStorage> for Option<Policy> {
     }
 }
 
+// --- [ACCESS_BLOCK]
+
+pub(super) fn merge_block(current: Option<&PublicAccessBlockConfiguration>, public: bool) -> Option<PublicAccessBlockConfiguration> {
+    let kept = current.and_then(PublicAccessBlockConfiguration::block_public_acls).unwrap_or_default();
+    let desired = PublicAccessBlockConfiguration::builder().block_public_acls(kept).ignore_public_acls(true).block_public_policy(!public).restrict_public_buckets(!public).build();
+    (PublicAccessBlock::among(Some(&desired)) != PublicAccessBlock::among(current)).then_some(desired)
+}
+
 impl Document<ObjectStorage> for Option<PublicAccessBlockConfiguration> {
     async fn read(store: &ObjectStorage, bucket: &str) -> Result<Self, ProviderError> {
         Ok(store.read(store.s3.get_public_access_block().bucket(bucket).send()).await?.and_then(|answer| answer.public_access_block_configuration))
@@ -108,19 +98,5 @@ impl Document<ObjectStorage> for Option<PublicAccessBlockConfiguration> {
 
     async fn write(self, store: &ObjectStorage, bucket: &str) -> Result<(), ProviderError> {
         store.write(store.s3.put_public_access_block().bucket(bucket).set_public_access_block_configuration(self).send()).await
-    }
-}
-
-impl ObjectStorage {
-    pub(super) async fn set_public(&self, bucket: &str, public: bool) -> Result<bool, ProviderError> {
-        let merged = |policy: &Option<Policy>| merge_public_read(policy.as_ref(), bucket, public).map(|merged| merged.map(Some));
-        let remaining = if public { None } else { self.require(bucket, merged(&Option::<Policy>::read(self, bucket).await?))? };
-        let is_switching = public || remaining.is_some_and(|remaining| !remaining.as_ref().is_some_and(Policy::admits_everyone));
-        let blocked = |block: &Option<PublicAccessBlockConfiguration>| Ok(merge_public_access_block(block.as_ref(), !public).map(Some));
-        let is_switched = match OptionFuture::from(is_switching.then(|| revise(self, bucket, blocked))).await {
-            Some(Err(error)) if is_unsupported(&error) || !public && error.status() == Some(StatusCode::FORBIDDEN) => false,
-            switched => switched.transpose()?.unwrap_or_default(),
-        };
-        revise(self, bucket, merged).await.map_err(|error| if is_switched { error.unconfirmed() } else { error })
     }
 }

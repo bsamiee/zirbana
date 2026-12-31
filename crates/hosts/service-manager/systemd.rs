@@ -9,7 +9,7 @@ use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde::Deserialize;
 use tokio::time::sleep;
-use zirbana_machine::files::Entry;
+use zirbana_machine::files::Content;
 
 use crate::errors::ServiceError;
 use crate::manager::ServiceManager;
@@ -20,7 +20,7 @@ use crate::supervision::{Attempts, Field, Limits, Reload, Restart, Scope, Servic
 use crate::supervisor::{Control, Ending, Supervisor};
 use crate::units::{
     EnvironmentFile, Exec, IoSchedulingClass, Job, JobMode, Limit, Percent, ServiceType, ServiceUnit, StandardOutput, TimerUnit, Unit, UnitFile, UnitName, UnitOptions, UnitProperties, UnitType,
-    Units, bus_error, command_line, ignore_absence, install_target, wants_link,
+    Units, bus_error, command_line, ignore_absence,
 };
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -150,7 +150,7 @@ impl Supervisor for Units {
             Control::Thaw => self.manager.thaw_unit(service.to_string()).await.map_err(bus_error(format!("thaw {service}"))),
             Control::Enable => {
                 let unit = self.activation_unit(name).await?;
-                let target = format!("{}.target", install_target(Path::new(&unit.to_string()), self.scope));
+                let target = unit.install_target(self.scope).to_string();
                 self.manager.add_dependency_unit_files(vec![unit.to_string()], target, "Wants".to_owned(), false, true).await.map_err(bus_error(format!("enable {unit}")))?;
                 self.reload_units().await
             }
@@ -163,13 +163,16 @@ fn units(name: &str) -> [UnitName; 2] { [UnitType::Service, UnitType::Timer].map
 
 // --- [UNITS]
 
-pub(crate) fn render_units(manager: &ServiceManager, service: &Service) -> Result<BTreeMap<PathBuf, Entry>, ServiceError> {
+pub(crate) fn render_units(manager: &ServiceManager, service: &Service) -> Result<BTreeMap<PathBuf, Content>, ServiceError> {
     const PERCENT_PER_CPU: NonZero<u32> = NonZero::new(100).unwrap();
     let Service { id, user, limits: Limits { memory, cpus, files }, after, start, trigger, background, stop, .. } = service;
     let unsupported = |field, value| manager.unsupported(&id.name, field, value);
     let shortest = Duration::from_micros(1);
     let bounded = |within: Duration| Limit::At(within.max(shortest));
-    let environment = manager.variables(service).map(|variables| (manager.state_path(id, "env"), Entry::File(environment_file(variables).into_bytes())));
+    let environment = manager.variables(service).map(|variables| {
+        let assignments = variables.iter().format_with("", |(key, value), write| write(&format_args!("{key}=\"{}\"\n", value.replace('\\', r"\\").replace('"', r#"\""#))));
+        (manager.state_path(id, "env"), Content::file(assignments.to_string(), 0o600))
+    });
     let host_environment = service.environment_file.iter().map(|path| path.is_absolute().ok_or_else(|| unsupported(Field::EnvironmentFile, path.display().to_string())).map(|()| path));
     let environment_files = environment.iter().map(|(path, _)| Ok(path)).chain(host_environment).map_ok(|path| EnvironmentFile { path: path.clone(), .. });
     let (command, folder) = manager.execution(service)?;
@@ -227,19 +230,14 @@ pub(crate) fn render_units(manager: &ServiceManager, service: &Service) -> Resul
         Attempts::Count(count) => (Some(count), Limit::Infinity),
     };
     let options = UnitOptions { wants: earlier.clone(), after: earlier, start_limit_interval: Some(start_limit_interval), start_limit_burst, .. };
-    let path = manager.unit_path(id, *start);
-    let activated = trigger.schedule().map_or_else(|| path.clone(), |_| path.with_extension(UnitType::Timer.to_string()));
-    let link = (*start == Activation::Automatic).then(|| wants_link(&activated, id.scope));
-    let wanted_by = link.iter().map(|_| UnitName::new(install_target(&activated, id.scope), UnitType::Target)).collect();
+    let activated = UnitName::new(&id.name, trigger.schedule().map_or(UnitType::Service, |_| UnitType::Timer));
+    let wanted_by = (*start == Activation::Automatic).then(|| activated.install_target(id.scope)).into_iter().collect();
     let units = match trigger.schedule() {
-        Some(schedule) => {
-            let timer = Unit { definition: timer_unit(manager, id, &schedule.timing)?.into(), wanted_by, .. };
-            vec![(path, Unit { definition: program.into(), options, .. }), (activated.clone(), timer)]
-        }
-        None => vec![(path, Unit { definition: program.into(), options, wanted_by })],
+        Some(schedule) => vec![Unit { definition: program.into(), options, .. }, Unit { definition: timer_unit(manager, id, &schedule.timing)?.into(), wanted_by, .. }],
+        None => vec![Unit { definition: program.into(), options, wanted_by }],
     };
-    let written = units.into_iter().map(|(path, unit)| Ok((path, Entry::File(unit.file().map_err(|value| unsupported(Field::Text, value))?.to_string().into_bytes()))));
-    written.chain(environment.map(Ok)).chain(link.map(|link| Ok((link, Entry::Link(activated))))).collect()
+    let folder = manager.unit_folder(id.scope);
+    units.iter().map(|unit| unit.files(&folder)).flatten_ok().chain(environment.map(Ok)).collect()
 }
 
 fn timer_unit(manager: &ServiceManager, id: &ServiceId, timing: &Timing) -> Result<TimerUnit, ServiceError> {
@@ -271,24 +269,15 @@ fn calendar_event(Recurrence { years, months, days, from_end, weekdays, hours, m
     iter::chain(weekdays.as_deref(), [clock.as_str()]).chain(zone).join(" ")
 }
 
-// --- [ENVIRONMENT]
-
-fn environment_file(variables: BTreeMap<impl AsRef<str>, impl AsRef<str>>) -> String {
-    variables.into_iter().format_with("", |(key, value), write| write(&format_args!("{}=\"{}\"\n", key.as_ref(), value.as_ref().replace('\\', r"\\").replace('"', r#"\""#)))).to_string()
-}
-
 // --- [DECODING]
 
 pub(crate) fn command_words(unit: &[u8]) -> Option<BTreeSet<String>> {
     let UnitFile(directives) = str::from_utf8(unit).ok()?.into();
-    let commands = directives.iter().filter(|directive| directive.name.starts_with("Exec")).map(|directive| command_arguments(&directive.value));
+    let commands = directives.iter().filter(|directive| directive.name.starts_with("Exec")).map(|directive| {
+        let mut reader = serde_json::Deserializer::from_str(directive.value.strip_prefix(':')?);
+        let words = iter::from_fn(|| reader.end().is_err().then(|| Some(String::deserialize(&mut reader).ok()?.replace("%%", "%")))).collect::<Option<Vec<_>>>()?;
+        (command_line(&words) == directive.value).then_some(words)
+    });
     let words = commands.collect::<Option<Vec<_>>>()?.into_iter().flatten().collect::<BTreeSet<_>>();
     (!words.is_empty()).then_some(words)
-}
-
-fn command_arguments(value: &str) -> Option<Vec<String>> {
-    let mut reader = serde_json::Deserializer::from_str(value.strip_prefix(':')?);
-    let words = iter::from_fn(|| reader.end().is_err().then(|| String::deserialize(&mut reader)));
-    let words = words.map(|word| Some(word.ok()?.replace("%%", "%"))).collect::<Option<Vec<_>>>()?;
-    (command_line(&words) == value).then_some(words)
 }

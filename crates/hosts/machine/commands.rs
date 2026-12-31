@@ -13,7 +13,7 @@ use itertools::Itertools;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, empty};
 use tokio::process::Command;
-use zirbana_terminal::process::{CommandError, CommandOutput, ExitStatus, Process, line};
+use zirbana_terminal::process::{CommandOutput, ExitStatus, Process, line};
 
 use crate::errors::MachineError;
 use crate::machine::{Machine, Privilege};
@@ -56,19 +56,13 @@ pub fn detached(script: &str) -> Shell {
 
 impl Machine {
     pub async fn open(&self, command: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<Process<MachineError>, MachineError> {
-        let (name, invocation) = self.invocation(command);
-        match &self.connection {
-            Some(connection) => connection.open(name, invocation).await,
-            None => self.spawn(name, invocation).await,
-        }
+        let (name, invocation) = self.invocation(command).await;
+        self.connection().open(name, invocation).await
     }
 
     pub async fn hold(&self, command: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<Process<MachineError>, MachineError> {
-        let (name, invocation) = self.invocation(command);
-        match &self.connection {
-            Some(connection) => connection.hold(name, invocation).await,
-            None => self.spawn(name, invocation).await,
-        }
+        let (name, invocation) = self.invocation(command).await;
+        self.connection().hold(name, invocation).await
     }
 
     pub async fn run(&self, command: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<CommandOutput, MachineError> { self.open(command).await?.output(empty()).await }
@@ -85,7 +79,7 @@ impl Machine {
         Ok(stream::try_unfold(BufReader::new(process).split(b'\n'), async |mut lines| Ok(lines.next_segment().await?.map(|line| (line, lines)))).boxed())
     }
 
-    fn invocation(&self, command: impl IntoIterator<Item: AsRef<OsStr>>) -> (String, Vec<OsString>) {
+    async fn invocation(&self, command: impl IntoIterator<Item: AsRef<OsStr>>) -> (String, Vec<OsString>) {
         const ELEVATED: &str = r#"
             test "$(id -u)" -eq 0 && exec "$@"
             trap 'trap "" TERM; sudo -n sh -c "kill -TERM 0"' TERM
@@ -96,25 +90,15 @@ impl Machine {
         let command = command.into_iter().map(|word| word.as_ref().to_owned()).collect::<Vec<_>>();
         let elevation: &[&str] = match self.privilege {
             Privilege::User => &[],
-            Privilege::Root if self.is_local() => &["sudo", "-n"],
+            Privilege::Root if self.is_local() => {
+                if io::stdin().is_terminal() {
+                    drop(Command::new("sudo").arg("-v").status().await);
+                }
+                &["sudo", "-n"]
+            }
             Privilege::Root => &["sh", "-c", ELEVATED, "sh"],
         };
         (line(&command), elevation.iter().map(OsString::from).chain(command).collect())
-    }
-
-    async fn spawn(&self, name: String, invocation: Vec<OsString>) -> Result<Process<MachineError>, MachineError> {
-        let machine = self.clone();
-        let failed = move |source: io::Error| match source.downcast::<CommandError>() {
-            Ok(source) => MachineError::Command { host: machine.host().into_owned(), source: CommandError { command: name.clone(), ..source } },
-            Err(source) => machine.failed(format!("run `{name}`"), Some(source.into())),
-        };
-        if self.privilege == Privilege::Root && io::stdin().is_terminal() {
-            let _authenticated = Command::new("sudo").arg("-v").status().await.map_err(&failed)?;
-        }
-        let [program, arguments @ ..] = invocation.as_slice() else { return Err(failed(ErrorKind::InvalidInput.into())) };
-        let mut command = Command::new(program);
-        command.args(arguments);
-        Ok(Process::<io::Error>::spawn(command).map_err(&failed)?.map_err(failed))
     }
 
     pub fn require_success(&self, output: CommandOutput, command: impl Display) -> Result<Vec<u8>, MachineError> {
@@ -147,17 +131,15 @@ impl Machine {
 
     pub async fn find_programs(&self, folders: &OsStr, programs: impl IntoIterator<Item: AsRef<str>>) -> Result<BTreeMap<String, PathBuf>, MachineError> {
         const SEARCH: &str = r#"
-            by=$1 folders=$2:
+            by=$1 folders=$2: IFS=:
             shift 2
+            set -f
             runs() { test -x "$1" || { test "$by" = root && test -n "$(find -L "$1" -prune \( -perm -100 -o -perm -010 -o -perm -001 \) 2>/dev/null)"; }; }
             for program do
-                remaining=$folders path=
-                while test -n "$remaining" && test -z "$path"; do
-                    folder=${remaining%%:*}
-                    remaining=${remaining#*:}
+                path=
+                for folder in $folders; do
                     case $folder in /*) ;; *) folder=$PWD/$folder;; esac
-                    path=$folder/$program
-                    test -f "$path" && runs "$path" || path=
+                    test ! -f "$folder/$program" || ! runs "$folder/$program" || { path=$folder/$program; break; }
                 done
                 printf '%s\0' "$path"
             done"#;
@@ -175,7 +157,7 @@ impl Machine {
 // --- [REPLIES]
 
 impl Machine {
-    pub async fn batch<const N: usize>(&self, commands: [&str; N]) -> Result<[CommandOutput; N], MachineError> {
+    pub async fn batch<const N: usize>(&self, commands: [&str; N]) -> Result<[Result<Vec<u8>, MachineError>; N], MachineError> {
         const BATCH: &str = r#"
             run() {
                 failure=$(eval "$1" 2>&1 >&4 4>&-)
@@ -191,11 +173,13 @@ impl Machine {
             each "$@""#;
         let malformed = |source| self.malformed("command batch", source);
         let records: [[Vec<u8>; 1]; N] = self.records::<1>("command batch", shell(BATCH).args(commands)).await?.try_into().map_err(|_| malformed(None))?;
+        let mut names = commands.into_iter();
         records.try_map(|[encoded]| {
             let output = decode_base64(&encoded).map_err(|source| malformed(Some(source.into())))?;
             let [status, stderr, stdout] = output.rsplitn(3, |&byte| byte == 0).collect_array().ok_or_else(|| malformed(None))?;
             let status = str::from_utf8(status).ok().and_then(|status| status.parse().ok()).ok_or_else(|| malformed(None))?;
-            Ok(CommandOutput { status: ExitStatus::Exited(status), stdout: stdout.to_vec(), stderr: stderr.to_vec() })
+            let output = CommandOutput { status: ExitStatus::Exited(status), stdout: stdout.to_vec(), stderr: stderr.to_vec() };
+            Ok(self.require_success(output, names.next().unwrap_or_default()))
         })
     }
 

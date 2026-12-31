@@ -1,6 +1,5 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, HashMap};
-use std::error::Report;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -14,6 +13,7 @@ use sqlx::{ConnectOptions, postgres::PgConnectOptions};
 use tokio::sync::OnceCell;
 use validated::Validated;
 use zirbana::app::{App, api::Api};
+use zirbana::declaration::Lookup;
 use zirbana::errors::Site;
 use zirbana::literal;
 use zirbana::names::{Key, Name, VariableName};
@@ -33,14 +33,14 @@ use super::fixtures::{Isolation, LocalServices, ResourceRequest};
 use super::sessions::{LeaseRequest, ResourceValues, SessionProcess};
 use super::settings::Settings;
 use crate::accounts::Secrets;
-use crate::application::generated_files::{discovery_secrets, place, source_tree};
+use crate::application::sources::{discovery_secrets, place, source_tree};
 use crate::definition::values::{Program, Unstarted, Values};
 use crate::errors::both;
 use crate::host::Host;
 use crate::host::docker::LocalEngine;
 use crate::host::paths::{EngineHome, Location};
 use crate::operator::Context;
-use crate::{DeploymentError, FailureClass};
+use crate::{DeploymentError, FailureClass, during};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -50,7 +50,7 @@ impl Context<'_> {
     pub async fn generate<'app>(&self, apps: impl IntoIterator<Item = &'app App>) -> Result<Written, DeploymentError> {
         let apps = apps.into_iter().collect::<Vec<_>>();
         let generating = async || {
-            let secrets = Secrets::application_if(self.document, None, self.host, apps.iter().copied().any(discovery_secrets)).await?;
+            let secrets = Secrets::application_if(self, self.run, self.host, apps.iter().copied().any(discovery_secrets)).await?;
             let context = self.clone().with_secrets(secrets);
             let refreshed = self.refresh(&apps).await;
             let described = interfaces(self.document, self.host, self.run.parallel, |process| apps.iter().any(|app| app.id == process.app || app.calls(process))).await;
@@ -66,20 +66,15 @@ impl Context<'_> {
         self.run.bounded(generating).await
     }
 
-    pub(super) async fn application_secrets(&self, is_read: bool) -> Result<Secrets, DeploymentError> {
-        let shell = Secrets::application_if(self.document, None, self.host, is_read).await?;
-        let settings = Settings::read(self.home(), &self.project.name).await?;
-        Ok(settings.resolve(self.document, &shell, Timestamp::MAX).1)
+    pub(super) async fn with_settings(&self, needs_shell: bool) -> Result<Self, DeploymentError> {
+        let shell = Secrets::application_if(self, self.run, self.host, needs_shell).await?;
+        let (_, secrets) = Settings::read(self.home(), &self.project.name).await?.resolve(self.document, &shell, Timestamp::MAX);
+        Ok(self.clone().with_secrets(secrets))
     }
 
     async fn refresh(&self, apps: &[&App]) -> Result<Vec<PathBuf>, DeploymentError> {
-        let programs = printing(apps, self.values());
-        if programs.is_empty() {
-            return Ok(Vec::new());
-        }
-        let secrets = self.application_secrets(programs.iter().any(|(_, program)| program.requirements().next().is_some())).await?;
-        let supplied = self.clone().with_secrets(secrets);
-        let variables = printing(apps, supplied.values()).into_iter().map(|(process, program)| {
+        let supplied = self.with_settings(printing(apps, self.values()).any(|(_, program)| program.requirements().next().is_some())).await?;
+        let variables = printing(apps, supplied.values()).map(|(process, program)| {
             let read = program.inputs().iter().map(|input| program.content(input, &Unstarted).map(|content| (input.name(), content)).map_err(|_| input.name()));
             let (known, missing): (Vec<_>, _) = read.partition_result();
             let supplied = known.into_iter().filter_map(|(name, content)| Some((name, str::from_utf8(content?.expose_secret()).ok()?.to_owned()))).collect();
@@ -87,8 +82,8 @@ impl Context<'_> {
         });
         let variables = variables.collect::<BTreeMap<_, _>>();
         let printed = source_tree(self.host, self.run.parallel).refresh_interfaces(apps.iter().copied(), |process| variables.get(process).cloned().unwrap_or_default()).await;
-        let refreshed = printed.into_iter().map(|(process, printed)| printed.map_err(|error| DeploymentError::from((process.app.name().clone(), error))));
-        DeploymentError::collected(refreshed).map(|refreshed| refreshed.into_iter().flatten().collect())
+        let refreshed = printed.into_iter().map(|(process, printed)| printed.map_err(|error| DeploymentError::from(error).at(&process)));
+        DeploymentError::collected(refreshed.flatten_ok())
     }
 
     pub(super) async fn write_readers(&self, apps: &[&App], described: Vec<Result<(ProcessReference, Interface), DeploymentError>>, advise: impl Fn(&App, &Path)) -> Result<Written, DeploymentError> {
@@ -100,7 +95,7 @@ impl Context<'_> {
         let mounts = mounts.collect::<Result<BTreeMap<_, _>, _>>()?;
         let secret = |app: &App, id: &VariableName| mounts.get(app.id.name())?.get(id.as_ref()).map(ExposeSecret::expose_secret);
         let located = source_tree(self.host, self.run.parallel).locate(apps.iter().copied(), secret).await?.into_iter();
-        let located = located.map(|(app, reader)| reader.map(|reader| (app, reader)).map_err(|error| DeploymentError::from((app.id.name().clone(), error))));
+        let located = located.map(|(app, reader)| reader.map(|reader| (app, reader)).map_err(DeploymentError::from));
         let (located, unlocated): (Vec<_>, Vec<_>) = located.partition_result();
         let readers = located.iter().map(|(app, reader)| (*app, reader)).collect_vec();
         readers.iter().for_each(|(app, reader)| reader.incomplete_config.iter().for_each(|config| advise(app, config)));
@@ -114,9 +109,9 @@ impl Context<'_> {
     }
 }
 
-fn printing<'held>(apps: &[&App], values: Values<'held>) -> Vec<(ProcessReference, Program<'held>)> {
-    let printed = apps.iter().flat_map(|app| app.processes().map(move |process| (*app, process))).filter(|(_, (_, process))| matches!(process.api, Some(Api::Openapi { print: Some(_), .. })));
-    printed.map(|(app, (name, process))| (ProcessReference { app: app.id.clone(), process: name.clone() }, values.command(app, Some((name, process))))).collect()
+fn printing<'held>(apps: &[&App], values: Values<'held>) -> impl Iterator<Item = (ProcessReference, Program<'held>)> {
+    let printed = apps.iter().flat_map(|&app| app.processes().map(move |process| (app, process))).filter(|(_, (_, process))| matches!(process.api, Some(Api::Openapi { print: Some(_), .. })));
+    printed.map(move |(app, (name, _))| (ProcessReference { app: app.id.clone(), process: name.clone() }, values.command(app, Some(name))))
 }
 
 // --- [READERS]
@@ -126,7 +121,7 @@ pub(crate) async fn interfaces(document: &Document, host: &Host, bound: NonZero<
     let described = source_tree(host, bound).interfaces(document.apps.iter().filter(is_described)).await.into_iter();
     let described = described.filter(|(process, _)| is_read(process)).map(|(process, interface)| match interface {
         Ok(interface) => Ok((process, interface)),
-        Err(error) => Err(DeploymentError::foreign(FailureClass::Refused, error).at(&process)),
+        Err(error) => Err(DeploymentError::from(error).at(&process)),
     });
     described.collect()
 }
@@ -144,7 +139,7 @@ pub(crate) async fn render<'app, 'secret>(
     let ((queries, unread), stubs) = tokio::join!(queries(host, readers, bound), tree.stubs(readers, &interfaces, secret));
     let stubs = stubs.into_iter().map(|(app, process, files)| match files {
         Ok(files) => Ok((app.id.name(), (process, files))),
-        Err(error) => Err(DeploymentError::from((app.id.name().clone(), error))),
+        Err(error) => Err(DeploymentError::from(error)),
     });
     let (stubs, ungenerated): (Vec<_>, Vec<_>) = stubs.partition_result();
     let stubs = stubs.into_iter().into_group_map();
@@ -152,7 +147,7 @@ pub(crate) async fn render<'app, 'secret>(
         let name = app.id.name();
         let inputs = Inputs { queries: queries.get(name).map_or(&[][..], Vec::as_slice), interfaces: &interfaces, stubs: stubs.get(name).map_or(&[][..], Vec::as_slice) };
         let files = reader.render(document, app, inputs).map_err(|refusals| {
-            let failures = refusals.into_nonempty_iter().map(|refusal| DeploymentError::foreign(FailureClass::Refused, refusal));
+            let failures = refusals.into_nonempty_iter().map(|refusal| DeploymentError::reported(FailureClass::Refused, refusal));
             DeploymentError::from(failures.collect::<NEVec<_>>()).at(Segment::App(name.clone()))
         });
         files.map(|files| files.into_iter().map(move |(path, text)| (app, path, text)))
@@ -167,7 +162,7 @@ async fn queries<'app>(host: &Host, readers: &[(&'app App, &Reader)], bound: Non
     let (home, opened) = (EngineHome::User(&host.home), OnceCell::new());
     let connect = async || {
         let connecting = async { Ok::<_, DeploymentError>(SessionProcess::connect(&host.home, &host.engine, &LocalEngine::find(home)?.connect().await?).await?) };
-        connecting.await.map_err(|failure| Arc::new(failure.during("open a session for describing the queries")))
+        connecting.await.map_err(during("open a session for describing the queries"))
     };
     let readings = Cache::new(home.path(Location::Descriptions), host.root.clone());
     let databases = readers.iter().flat_map(|&(app, _)| {
@@ -182,7 +177,7 @@ async fn queries<'app>(host: &Host, readers: &[(&'app App, &Reader)], bound: Non
         let structure = OptionFuture::from(database.structure.as_ref().map(|structure| host.read_sql(&structure.folder))).await.transpose()?;
         let stated = Fingerprint::of(&(&host.engine.version, &database, structure.as_deref(), &statements))?;
         let produce = async || {
-            let process = opened.get_or_init(connect).await.as_ref().map_err(|unopened| DeploymentError::from(Arc::clone(unopened)))?;
+            let process = opened.get_or_init(connect).await.as_ref().map_err(DeploymentError::clone)?;
             let described = describe(process, host, database, statements).await;
             described.map_err(|failure| failure.during(format!("describe the queries for `{key}` in `{}`", directory.display())).at(Segment::App(app.id.name().clone())))
         };
@@ -191,7 +186,7 @@ async fn queries<'app>(host: &Host, readers: &[(&'app App, &Reader)], bound: Non
         Ok::<_, DeploymentError>(descriptions.into_iter().map(|description| (app.id.name(), Query { resource: key.as_ref(), description })).collect::<Vec<_>>())
     });
     let (queries, failures): (Vec<_>, Vec<_>) = described.buffered(bound.get()).collect::<Vec<_>>().await.into_iter().partition_result();
-    (queries.into_iter().flatten().into_group_map(), failures.into_iter().unique_by(|failure| Report::new(failure).to_string()).collect())
+    (queries.into_iter().flatten().into_group_map(), failures.into_iter().unique_by(ToString::to_string).collect())
 }
 
 fn statements(files: BTreeMap<PathBuf, Vec<u8>>) -> Result<BTreeMap<String, String>, String> {
@@ -209,10 +204,11 @@ async fn describe(process: &SessionProcess<'_>, host: &Host, database: Postgres,
     let (app, key) = (literal!(Name, "queries"), literal!(Key, "described"));
     let resources = BTreeMap::from([(app.clone(), BTreeMap::from([(key.clone(), Request::Postgres(database))]))]);
     let request = LeaseRequest::Fixture(ResourceRequest::new(host.root.clone(), resources, Isolation::Shared, LocalServices::default())?);
-    let (lease, ResourceValues { connections, .. }) = process.lease(&request, "lease a database").await?;
+    let (lease, ResourceValues { servers, .. }) = process.lease(&request, "lease a database").await?;
     let describing = async {
-        let url = connections.get(&app, &key).and_then(|connection| connection.loopback.get(&Property::Url));
-        let url = url.ok_or(DeploymentError::Unresolved("the address of the database that describes the queries"))?;
+        let view = servers.view();
+        let connection = servers.values(&view).connection(servers.document.apps.require(&app)?, &key)?;
+        let url = connection.and_then(|(_, mut connection)| connection.remove(&Property::Url)).ok_or(DeploymentError::unresolved("the address of the database that describes the queries"))?;
         let options = url.parse::<PgConnectOptions>().map_err(PostgresError::from)?.options([("statement_timeout", LIMIT), ("lock_timeout", LIMIT)]);
         let mut connection = options.connect().await.map_err(PostgresError::from)?;
         let Descriptions { statements, rejections } = zirbana_postgres::statements::describe(&mut connection, statements).await?;

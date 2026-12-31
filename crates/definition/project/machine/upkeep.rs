@@ -80,10 +80,8 @@ pub struct AutomaticRecovery {
 }
 
 text! {
-    Package(named "a native package name, beginning with an ASCII letter or digit", "[a-zA-Z0-9][a-zA-Z0-9._+-]*");
+    Package(named "a native package name such as `libpq-dev`, beginning with an ASCII letter or digit", "[a-zA-Z0-9][a-zA-Z0-9._+-]*");
     KernelSetting(named "a kernel setting such as `vm.swappiness` or `net/ipv4/ip_forward`", "[a-zA-Z0-9_][a-zA-Z0-9_./-]*")
         where |key: &str| key.split('/').all(|part| !matches!(part, "" | "." | ".."));
-    KernelValue(named "a kernel setting's single-line value", r"[^\x00-\x1f]+");
+    KernelValue(named "a kernel setting's single-line value, such as `4096 87380 6291456`", r"[^\x00-\x1f]+");
 }
-
-crate::Rewrite! { Package, KernelSetting, KernelValue }

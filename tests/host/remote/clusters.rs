@@ -1,30 +1,37 @@
 use core::cell::Cell;
 use core::error::Error;
 use core::fmt::Display;
-use core::iter;
+use core::slice;
 use core::time::Duration;
 use std::collections::BTreeSet;
 use std::io;
-use std::process::Output;
 
 use itertools::Itertools;
-use serde_json::{Value, json};
+use rustix::process::Signal;
 use tokio::time::{Instant, timeout};
-use uuid::Uuid;
+use url::Url;
 use zirbana_accounts_tests::Outcome;
-use zirbana_deployment::requests::clusters::TakenSnapshot;
+use zirbana_backup::Archive;
+use zirbana_backup_tests::ArchiveStore;
+use zirbana_declarations::{
+    Backend, Cluster, Lifecycle, Machine, PlaceOnItem, Process, ProcessRun, Ready, ResourceKind, Stop, Visibility, app, backups, cluster, environment, external_zone, image, ingress, instance, k3s,
+    kubernetes, place, postgres, route, volume,
+};
+use zirbana_deployment::requests::machines::TakenSnapshot;
 use zirbana_docker_tests::SystemContainer;
 use zirbana_k3s_tests::{Hosts, MODULES, NEWER, OLDER};
+use zirbana_object_storage::servers::Engine;
 use zirbana_placement::catalog::ServiceEngine;
+use zirbana_postgres::installation::PORT;
 
-use super::backups::{archived_at, archives, finished, in_an_hour, run_in};
-use super::lost_machines::copies;
-use crate::support::checkout::with;
-use crate::support::deployment::{APPLY, Deployment, answering, app, eventually, internet, undisturbed};
-use crate::support::machines::Machine;
-use crate::support::stores::{Archives, archive_store};
+use super::paths::published;
+use crate::support::deployment::{APPLY, Deployment, HOST};
+use crate::support::fixtures::{eventually, eventually_within, settles, undisturbed};
+use crate::support::machines::copies;
+use crate::support::programs::{client, idle, kill_on_stop, site};
+use crate::support::stores::{WRITER, bucket_of};
 use crate::support::suppliers::Incus;
-use crate::support::{BUSYBOX, Invocation, Report, succeeded};
+use crate::support::{BUSYBOX, Invocation, succeeded};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -32,25 +39,12 @@ const MOVING: Duration = Duration::from_mins(6);
 
 const PATIENCE: Duration = Duration::from_secs(15);
 
-const TOLD: &str = "told";
-
-const HOST: &str = "example.org";
-
-const SELL: &str = "app:shop/process:sell";
-
-const COUNT: &str = "app:shop/process:count";
-
-const LEND: &str = "app:books/process:lend";
-
-const READ: &str = "app:reader/process:read";
-
-const SERVE: &str = "app:web/process:serve";
-
-const KEEP: &str = "app:notes/process:keep";
-
-const NOTES: &str = "volume:notes";
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn converge<const MACHINES: usize>(shop: &Deployment<MACHINES>, backend: &Backend) -> Outcome {
+    shop.declare(backend)?;
+    shop.applied(&mut shop.engine(APPLY), MOVING).await?.whole()
+}
 
 // --- [KUBERNETES]
 
@@ -74,76 +68,46 @@ fn neighbor(server: &SystemContainer, namespace: &str) -> io::Result<()> {
     kubectl(server, &format!("rollout status deployment neighbor --namespace={namespace} --timeout=60s")).map(drop)
 }
 
-fn nodes(server: &SystemContainer) -> io::Result<BTreeSet<String>> {
-    const STATES: &str =
-        r#"get nodes --output=jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.nodeInfo.kubeletVersion}{range .status.conditions[?(@.status=="True")]}{" "}{.type}{end}{"\n"}{end}'"#;
-    let state = |line: &str| {
-        let mut words = line.split_ascii_whitespace();
-        let [name, version] = words.next_array()?;
-        Some(format!("{name} {version} {}", words.sorted_unstable().format(" ")))
-    };
-    Ok(kubectl(server, STATES)?.lines().filter_map(state).collect())
-}
-
-fn behind(server: &SystemContainer, program: &str) -> String {
-    const ENDPOINTS: &str = r#"{range .items[*].endpoints[*]}{.nodeName}{" ready="}{.conditions.ready}{" terminating="}{.conditions.terminating}{"\n"}{end}"#;
-    let of_program = format!("--all-namespaces --selector=app.kubernetes.io/name={program}");
-    let asked = [
-        ("Nodes", "get nodes --output=wide".to_owned()),
-        ("Pods", format!("get pods {of_program} --output=wide")),
-        ("Behind the service", format!("get endpointslices {of_program} --output=jsonpath='{ENDPOINTS}'")),
-    ];
-    let told = asked.map(|(subject, question)| {
-        let answer = kubectl(server, &format!("{question} --request-timeout=10s")).unwrap_or_else(|error| error.to_string());
-        format!("{subject}:\n{answer}")
-    });
-    told.join("\n")
-}
-
 async fn vote(server: &SystemContainer, names: [&str; 3], version: &impl Display) -> Outcome {
-    let expected = BTreeSet::from(names.map(|name| format!("{name} {version} EtcdIsVoter Ready")));
-    let reported = eventually(async || {
-        let found = nodes(server)?;
-        Ok((found == expected).ok_or_else(|| format!("the cluster reports {found:?} in place of {expected:?}"))?)
-    });
-    reported.await
-}
-
-// --- [RELEASES]
-
-async fn applied<const MACHINES: usize>(shop: &Deployment<MACHINES>) -> Outcome<Report> {
-    let applied = shop.engine(APPLY).within(MOVING).await.map_err(|error| format!("{}: {error}", shop.project.name))?;
-    fs_err::write(shop.path(TOLD), &applied.stderr)?;
-    Report::read(&applied)
-}
-
-async fn explained<const MACHINES: usize>(shop: &Deployment<MACHINES>, failure: Box<dyn Error>) -> Box<dyn Error> {
-    let told = fs_err::read_to_string(shop.path(TOLD)).unwrap_or_else(|error| error.to_string());
-    let status = shop.engine(&["release", "status", "production"]).output().await.map_or_else(|error| error.to_string(), |status| String::from_utf8_lossy(&status.stdout).into_owned());
-    format!("{failure}\n{status}\nThe last apply told:\n{told}").into()
-}
-
-async fn page(entrance: &Machine, expected: &str) -> Outcome {
-    let page = entrance.served(HOST).await?;
-    Ok((page.trim() == expected).ok_or_else(|| format!("a visitor got {page:?}"))?)
+    let condition = |kind: &str| format!(r#"{{.status.conditions[?(@.type=="{kind}")].status}}"#);
+    let node = ["{.metadata.name}", "{.status.nodeInfo.kubeletVersion}", &condition("EtcdIsVoter"), &condition("Ready"), "{.spec.unschedulable}"].join(" ");
+    let nodes = format!(r#"get nodes --output=jsonpath='{{range .items[*]}}{node}{{"\n"}}{{end}}'"#);
+    let expected = names.map(|name| format!("{name} {version} True True")).to_vec();
+    settles(async || Ok(kubectl(server, &nodes)?.lines().map(|line| line.trim_end().to_owned()).collect_vec()), expected, "release of each member, whether it votes, is ready and takes no pods").await
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-async fn team() -> Outcome<(Hosts, String)> {
+async fn beside_a_cluster<const MACHINES: usize>(purpose: &str, machines: [&str; MACHINES]) -> Outcome<(Deployment<MACHINES>, SystemContainer, Cluster)> {
     let installing = async {
         let hosts = Hosts::launch(["team"], &[NEWER]).await?;
-        let (kubeconfig, server) = (hosts.kubeconfig("team").await?, hosts.system("team")?);
-        ["coredns", "local-path-provisioner"].iter().try_for_each(|component| {
-            kubectl(server, &format!("wait --for=create deployment/{component} --namespace=kube-system --timeout=60s"))?;
-            kubectl(server, &format!("rollout status deployment {component} --namespace=kube-system --timeout=60s")).map(drop)
-        })?;
-        Ok::<_, Box<dyn Error + Send + Sync>>((hosts, kubeconfig))
+        Ok::<_, Box<dyn Error + Send + Sync>>((hosts.kubeconfig("team").await?, hosts))
     };
-    installing.await.map_err(|failure| -> Box<dyn Error> { failure })
+    let (kubeconfig, hosts) = installing.await.map_err(|failure| -> Box<dyn Error> { failure })?;
+    let team = hosts.system("team")?.clone();
+    for component in ["coredns", "local-path-provisioner"] {
+        kubectl(&team, &format!("wait --for=create deployment/{component} --namespace=kube-system --timeout=60s"))?;
+        kubectl(&team, &format!("rollout status deployment {component} --namespace=kube-system --timeout=60s"))?;
+    }
+    let shop = Deployment::over(hosts.network.clone(), purpose, machines).await?.with_credentials([("ZIRBANA_CLUSTER_MAIN_KUBECONFIG", kubeconfig.as_str())]);
+    let main = cluster("main", kubernetes().egress(format!("{}/32", team.address)));
+    Ok((shop, team, main))
 }
 
-fn seller(sell: &Value) -> Value {
+fn clustered<const MACHINES: usize>(shop: &Deployment<MACHINES>, version: &impl Display, members: &[Machine], entrance: &Machine) -> Backend {
+    let (web, own) = (site("web", "page"), cluster("own", k3s(version.to_string(), members)));
+    let production = environment("production").machines(members).networks(shop.office_of(members)).zone(external_zone(HOST)).ingress(ingress(entrance));
+    shop.backend().apps(&web).environments(production.clusters(&own).routes(route(&web).visibility(Visibility::Private)).place(place(&web).on(&own).replicas(2)))
+}
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_app_moves_into_the_cluster_of_its_team_and_back_while_it_serves_and_leaves_what_others_have_there() -> Outcome {
+    const SELL: &str = "app:shop/process:sell";
+    const COUNT: &str = "app:shop/process:count";
+    const LEND: &str = "app:books/process:lend";
+    const READ: &str = "app:reader/process:read";
     const MIGRATE: &str = r#"psql "$ZIRBANA_DB_URL" -X --set=ON_ERROR_STOP=1 -c "
         create table if not exists task (number bigint generated always as identity, place inet not null default inet_client_addr());
         create table if not exists answer (number bigint generated always as identity, word text not null, failures integer not null, place inet not null default inet_client_addr());
@@ -155,16 +119,6 @@ fn seller(sell: &Value) -> Value {
                 psql "$ZIRBANA_DB_URL" -Xqc "insert into answer (word, failures) values ('$word', $failures)" && failures=0 || failures=$((failures + 1))
             sleep 0.1
         done"#;
-    let processes = json!({
-        "migrate": { "entry": ["sh", "-c", MIGRATE], "run": "release" },
-        "sell": sell,
-        "count": { "entry": ["sh", "-c", COUNTS], "keep": { "stop": { "signal": "KILL" } } }
-    });
-    let resources = json!({ "db": { "postgres": {} }, "books": { "process": LEND } });
-    json!({ "id": "app:shop", "source": { "image": { "reference": ServiceEngine::Postgres.image().to_string() } }, "resources": resources, "processes": processes })
-}
-
-fn selling() -> Value {
     const SELLS: &str = r#"exec /nix/store/*-perl-5*[0-9]/bin/perl -MIO::Socket::INET -e '
         my $listener = IO::Socket::INET->new(LocalPort => 8080, Listen => 64, ReuseAddr => 1) or die $!;
         $SIG{TERM} = sub { exit };
@@ -175,293 +129,234 @@ fn selling() -> Value {
             print $client "HTTP/1.1 $status\r\nConnection: close\r\nContent-Length: ", length($page), "\r\n\r\n", $page;
             close $client;
         }'"#;
-    json!({ "entry": ["sh", "-c", SELLS], "port": 8080, "keep": { "ready": { "http": "/" }, "drain": "5s", "stop": { "within": "5s" } } })
-}
-
-fn beside() -> [Value; 2] {
     const LENDS: &str = "mkdir -p /www && cat /proc/sys/kernel/random/uuid >/www/index.html && exec httpd -f -p 8080 -h /www";
     const READS: &str = r#"while :; do
             word=$(wget -q -T 5 -O - "$ZIRBANA_SHOP_URL" 2>/dev/null) || word=nobody
             echo "$word" >>/journal/answers
             sleep 0.2
         done"#;
-    let read = json!({ "entry": ["sh", "-c", READS], "mounts": { "/journal": "volume:journal" }, "keep": { "stop": { "signal": "KILL" } } });
-    let lend = with(answering("lent"), &json!({ "entry": ["sh", "-c", LENDS] }));
-    [app("books", &json!({}), &json!({ "lend": lend })), app("reader", &json!({ "shop": { "process": SELL } }), &json!({ "read": read }))]
-}
-
-fn identities(machines: &[&str]) -> Vec<String> { machines.iter().map(|machine| format!("machine:{machine}")).collect() }
-
-fn office<const MACHINES: usize>(shop: &Deployment<MACHINES>, machines: &[&str]) -> Value {
-    let subnet = shop.network.subnet().to_string();
-    json!([{ "id": "network:office", "blocks": [subnet], "subnets": [{ "cidr": subnet, "machines": identities(machines) }] }])
-}
-
-fn routed(target: &str) -> Value {
-    json!({ "zone": { "externalZone": { "id": format!("zone:{HOST}") } }, "ingress": { "entrances": "machine:web" }, "routes": [{ "target": target, "visibility": "private" }] })
-}
-
-fn installed(version: &impl Display, servers: &[&str]) -> Value {
-    json!({
-        "clusters": [{ "id": "cluster:own", "distribution": { "k3s": { "version": version.to_string(), "servers": identities(servers) } } }],
-        "place": [{ "workload": SERVE, "on": "cluster:own", "replicas": 2 }]
-    })
-}
-
-// --- [TESTS] ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn an_app_moves_into_the_cluster_of_its_team_and_back_while_it_serves_and_leaves_what_others_have_there() -> Outcome {
-    let (hosts, kubeconfig) = team().await?;
-    let team = hosts.system("team")?;
-    let postgres = ServiceEngine::Postgres.image().to_string();
-    team.exec(&["k3s", "crictl", "pull", &postgres], "")?;
+    let (shop, team, main) = &beside_a_cluster("clusters", ["web", "data"]).await?;
+    let [web, data] = &shop.machines;
+    team.exec(&["k3s", "crictl", "pull", &ServiceEngine::Postgres.image().to_string()], "")?;
     kubectl(team, "create namespace neighbors")?;
     neighbor(team, "neighbors")?;
     let before = objects(team)?;
-    let mut shop = Deployment::over(hosts.network.clone(), "clusters", ["web", "data"]).await?;
-    shop.author.credentials.insert("ZIRBANA_CLUSTER_MAIN_KUBECONFIG".to_owned(), kubeconfig);
-    let [web, data] = &shop.machines;
-    let define = |place: &str, sell: &Value| {
-        let environment = json!({
-            "networks": office(&shop, &["web", "data"]),
-            "clusters": [{ "id": "cluster:main", "distribution": { "kubernetes": { "egress": [format!("{}/32", team.address)] } } }],
-            "instances": [{ "id": "instance:rows", "service": "postgres", "serves": ["app:shop"] }],
-            "volumes": [{ "id": "volume:journal" }],
-            "place": [
-                { "workload": "instance:rows", "on": "machine:data" },
-                { "workload": "app:books", "on": "machine:web" },
-                { "workload": "app:reader", "on": "machine:web" },
-                { "workload": "app:shop", "on": place },
-                { "workload": SELL, "on": place, "replicas": 2 }
-            ]
-        });
-        shop.define(&Value::from_iter(iter::once(seller(sell)).chain(beside())), &with(environment, &routed(SELL)))
+
+    let script = |script: &str| Process::new().entry(["sh", "-c", script]);
+    let books = app("books", image(BUSYBOX)).processes("lend", script(LENDS).port(8080).keep(kill_on_stop().ready(Ready::tcp(8080))));
+    let selling = script(SELLS).port(8080).keep(Lifecycle::new().ready(Ready::http("/")).drain("5s").stop(Stop::new().within("5s")));
+    let silent = |within: &str| idle().port(8080).keep(kill_on_stop().ready(Ready::http("/").within(within)));
+    let placed = |on: PlaceOnItem, sell: &Process| {
+        let till = client("shop", ServiceEngine::Postgres).resources("db", postgres()).resources("books", &books);
+        let till = till.processes("migrate", script(MIGRATE).run(ProcessRun::release())).processes("sell", sell).processes("count", script(COUNTS).keep(kill_on_stop()));
+        let (sell, journal, rows) = (till.select("sell"), volume("journal"), instance(ResourceKind::Postgres, "rows").serves(&till));
+        let reader = app("reader", image(BUSYBOX)).resources("shop", &sell).processes("read", script(READS).mounts("/journal", &journal).keep(kill_on_stop()));
+        let places = [place(&rows).on(data), place(&books).on(web), place(&reader).on(web), place(&till).on(&on), place(&sell).on(&on).replicas(2)];
+        let production = shop.with_entrance(web).clusters(main).instances(&rows).volumes(&journal).routes(route(&sell).visibility(Visibility::Private)).place(places);
+        shop.backend().apps([&till, &books, &reader]).environments(production)
     };
-    let on_machines = async || -> Outcome<[usize; 2]> { Ok([copies(&[web, data], SELL).await?.into_iter().sum(), copies(&[web, data], COUNT).await?.into_iter().sum()]) };
-    let in_cluster = || -> Outcome<[usize; 2]> { Ok([pods(team, "shop--sell-")?.len(), pods(team, "shop--count-")?.len()]) };
-    let stands = async |machines: [usize; 2], cluster: [usize; 2]| {
-        let found = eventually(async || {
-            let found = (on_machines().await?, in_cluster()?);
-            Ok((found == (machines, cluster)).ok_or_else(|| format!("the copies stand at {found:?} in place of {:?}", (machines, cluster)))?)
-        });
-        match found.await {
-            Err(failure) => Err(explained(&shop, failure).await),
-            found => found,
-        }
-    };
-    let answers = async || -> Outcome<Vec<String>> { Ok(data.query("shop_db", "select concat_ws('|', word, failures) from answer order by number").await?.lines().map(str::to_owned).collect()) };
+    let standing = async || -> Outcome<_> { Ok((copies(&[web, data], SELL).await?, copies(&[web, data], COUNT).await?, [pods(team, "shop--sell-")?.len(), pods(team, "shop--count-")?.len()])) };
+    let (on_machine, in_cluster) = ((vec![2, 0], vec![1, 0], [0, 0]), (vec![0, 0], vec![0, 0], [2, 1]));
+    let lines = async |query: &str| -> Outcome<Vec<String>> { Ok(data.query("shop_db", query).await?.lines().map(str::to_owned).collect()) };
+    let answers = async || lines("select concat_ws('|', word, failures) from answer order by number").await;
+    let tasks = async || lines("select host(place) from task order by number").await;
+    let heard = async || -> Outcome<Vec<String>> { Ok(web.inside(READ, "cat /journal/answers").await?.lines().map(str::to_owned).collect()) };
     let further = async || {
-        let (before, place) = (answers().await?.len(), "select host(place) from answer order by number desc limit 1");
-        eventually(async || Ok((answers().await?.len() > before + 10).ok_or("the app gets no further answers")?)).await?;
-        data.query("shop_db", place).await
+        let known = answers().await?.len();
+        eventually(async || Ok((answers().await?.len() > known + 10).ok_or("the app gets no further answers")?)).await?;
+        data.query("shop_db", "select host(place) from answer order by number desc limit 1").await
     };
-    let journal = async || -> Outcome<Vec<String>> { Ok(run_in(web, READ, "cat /journal/answers").await?.lines().map(str::to_owned).collect()) };
-    let tasks = async || -> Outcome<Vec<String>> { Ok(data.query("shop_db", "select host(place) from task order by number").await?.lines().map(str::to_owned).collect()) };
     let [at_web, at_team] = [web.address(), team.address].map(|address| address.to_string());
 
-    define("machine:web", &selling())?;
-    applied(&shop).await?.whole()?;
-    stands([2, 1], [0, 0]).await?;
-    let database = run_in(web, COUNT, "printenv ZIRBANA_DB_URL").await?;
-    eventually(async || Ok((journal().await?.last().map(String::as_str) == Some("sold")).ok_or("the reader hears nothing")?)).await?;
+    converge(shop, &placed(web.into(), &selling)).await?;
+    settles(&standing, on_machine.clone(), "copies on machines and in the cluster").await?;
+    let database = web.inside(COUNT, "printenv ZIRBANA_DB_URL").await?.parse::<Url>()?;
+    assert_eq!(database.host_str(), Some("rows-pgbouncer"), "the app begins at the PgBouncer of its machine");
+    eventually(async || Ok((heard().await?.last().map(String::as_str) == Some("sold")).ok_or("the reader hears nothing")?)).await?;
     assert_eq!(further().await?, at_web, "the caller begins on the machine");
-    let (lent, begun) = (run_in(web, LEND, "cat /www/index.html").await?, [answers().await?.len(), journal().await?.len()]);
+    let (lent, begun) = (web.inside(LEND, "cat /www/index.html").await?, [answers().await?.len(), heard().await?.len()]);
 
     let moving = async {
-        define("cluster:main", &with(selling(), &json!({ "entry": ["sleep", "infinity"], "keep": { "ready": { "http": "/", "within": "20s" } } })))?;
-        let refused = applied(&shop).await?;
-        assert!(refused.failures.iter().any(|failure| failure.contains("app:shop")), "a version that never gets ready is named: {refused:?}");
-        assert_eq!(on_machines().await?, [2, 1], "the version on the machine stays when the next one never gets ready");
-        eventually(async || Ok((in_cluster()? == [0, 0]).ok_or("the failed version stays in the cluster")?)).await?;
+        for within in ["20s", "15s"] {
+            shop.declare(&placed(main.into(), &silent(within)))?;
+            let refused = shop.applied(&mut shop.engine(APPLY), MOVING).await?;
+            assert!(refused.failures().iter().any(|failure| failure.contains("app:shop")), "a version that never gets ready is named: {refused:?}");
+            settles(&standing, on_machine.clone(), &format!("copies once a version that never got ready within {within} has left the cluster")).await?;
+        }
 
-        define("cluster:main", &selling())?;
-        applied(&shop).await?.whole()?;
-        stands([0, 0], [2, 1]).await?;
+        converge(shop, &placed(main.into(), &selling)).await?;
+        settles(&standing, in_cluster.clone(), "copies after the move").await?;
         let [namespace, pod] = pods(team, "shop--count-")?.into_iter().next().ok_or("the caller does not run in the cluster")?;
-        assert_eq!(kubectl(team, &format!("exec --namespace={namespace} {pod} -- printenv ZIRBANA_DB_URL"))?, database, "the address and login of the database stay");
+        let given = kubectl(team, &format!("exec --namespace={namespace} {pod} -- printenv ZIRBANA_DB_URL"))?.parse::<Url>()?;
+        let login = |url: &Url| [url.username(), url.password().unwrap_or_default(), url.path()].map(str::to_owned);
+        assert_eq!(login(&given), login(&database), "the login and the database stay");
+        let server = published(data, "instance:rows", PORT, data.address()).await?;
+        let is_verified = given.query_pairs().any(|parameter| parameter == ("sslmode".into(), "verify-full".into()));
+        let address = (given.host_str(), given.port(), is_verified);
+        assert_eq!(address, (Some(server.ip().to_string().as_str()), Some(server.port()), true), "no PgBouncer is beside a program in a cluster, so it is led to the server itself");
         assert_eq!(further().await?, at_team, "the caller goes on from the cluster");
-        let ran = tasks().await?;
-        let settled = objects(team)?;
-        applied(&shop).await?.whole()?;
+        let (ran, settled) = (tasks().await?, objects(team)?);
+        converge(shop, &placed(main.into(), &selling)).await?;
         assert_eq!(objects(team)?, settled, "a second apply changes nothing in the cluster");
 
         neighbor(team, &namespace)?;
-        define("machine:web", &selling())?;
-        applied(&shop).await?.whole()?;
-        stands([2, 1], [0, 0]).await?;
+        converge(shop, &placed(web.into(), &selling)).await?;
+        settles(&standing, on_machine.clone(), "copies after the return").await?;
         assert_eq!(further().await?, at_web, "the caller is back on the machine");
-        define("cluster:main", &selling())?;
-        applied(&shop).await?.whole()?;
-        stands([0, 0], [2, 1]).await?;
-        Ok::<_, Box<dyn Error>>((namespace, ran))
+        assert_eq!(web.inside(COUNT, "printenv ZIRBANA_DB_URL").await?.parse::<Url>()?, database, "back on the machine, the app has the address it began with");
+        converge(shop, &placed(main.into(), &selling)).await?;
+        settles(&standing, in_cluster.clone(), "copies after another move").await?;
+        Outcome::Ok((namespace, ran))
     };
-    let (namespace, ran) = undisturbed(async || page(web, "sold").await, moving).await?;
-    assert_eq!(ran.iter().dedup().collect::<Vec<_>>(), [&at_web, &at_team], "each version ran its task where it was released");
+    let (namespace, ran) = undisturbed(async || Ok((web.served(HOST).await? == "sold\n").ok_or("a visitor got another page")?), moving).await?;
+    assert_eq!(ran.iter().dedup().collect_vec(), [&at_web, &at_team], "each version ran its task where it was released");
     assert_eq!(tasks().await?, ran, "a move alone repeats no release task");
-    let [called, read] = [answers().await?.split_off(begun[0]), journal().await?.split_off(begun[1])];
-    assert_eq!(called.into_iter().unique().collect::<Vec<_>>(), [format!("{lent}|0")], "no call of the app to a machine failed");
-    assert_eq!(read.into_iter().unique().collect::<Vec<_>>(), ["sold"], "no call from a machine to the app failed");
+    let [called, read] = [answers().await?.split_off(begun[0]), heard().await?.split_off(begun[1])];
+    assert_eq!(called.into_iter().unique().collect_vec(), [format!("{lent}|0")], "no call of the app to a machine failed");
+    assert_eq!(read.into_iter().unique().collect_vec(), ["sold"], "no call from a machine to the app failed");
 
     let neighbors = objects(team)?.into_iter().filter(|object| object.split(' ').nth(2).is_some_and(|name| name.starts_with("neighbor"))).collect::<BTreeSet<_>>();
-    let destroy = async || -> Outcome<Output> { Ok(timeout(MOVING, shop.engine(&["destroy", "production", "--workloads", "--apply", "--json"]).output()).await??) };
-    let holds = async |expected: &BTreeSet<String>| {
-        let left = eventually(async || {
-            let found = objects(team)?;
-            Ok((found == *expected).ok_or_else(|| format!("the cluster still holds {:?} and lacks {:?}", &found - expected, expected - &found))?)
-        });
-        left.await
-    };
+    let destroy = async || shop.engine(&["destroy", "production", "--workloads", "--apply", "--json"]).within(MOVING).await;
     let removed = destroy().await?;
-    holds(&(&before | &neighbors)).await?;
+    settles(async || Ok(objects(team)?), &before | &neighbors, "objects while a neighbor stands in the namespace of the app").await?;
     assert!(String::from_utf8_lossy(&removed.stdout).contains("neighbor"), "the answer names who keeps the namespace: {removed:?}");
     kubectl(team, &format!("delete deployment,service neighbor --namespace={namespace} --cascade=foreground --timeout=60s"))?;
     succeeded(destroy().await?)?;
-    holds(&before).await?;
+    settles(async || Ok(objects(team)?), before, "objects after the neighbor went as well").await?;
     assert_eq!(kubectl(team, &format!("get namespace {namespace} --ignore-not-found"))?, "", "the namespace goes once nobody else is in it");
     Ok(())
 }
 
 #[tokio::test]
-async fn the_engine_installs_a_cluster_upgrades_it_and_replaces_a_member_while_its_app_serves() -> Outcome {
+async fn the_engine_installs_a_cluster_upgrades_it_takes_two_members_back_at_once_and_replaces_one_while_its_app_serves() -> Outcome {
     const SERVERS: [&str; 3] = ["other", "third", "web"];
+    const FOUNDED: &str = "sha256sum </var/lib/rancher/k3s/server/token && k3s kubectl get node web --output=jsonpath='{.metadata.uid}'";
     let shop = Deployment::on("k3s", ["web", "other"]).await?;
-    let [web, _] = &shop.machines;
+    let [web, other] = &shop.machines;
     web.exec(&["bash", "-ec", MODULES])?;
     let incus = Incus::serve(&shop).await?;
-    let define = |version| {
-        let machines = shop.machines.each_ref().map(Machine::declaration).into_iter().chain([incus.order("third")]).collect::<Vec<_>>();
-        let environment = with(json!({ "machines": machines, "networks": office(&shop, &SERVERS) }), &routed(SERVE));
-        shop.define(&json!([app("web", &json!({}), &json!({ "serve": answering("page") }))]), &with(environment, &installed(version, &SERVERS)))
-    };
-    define(&OLDER)?;
-    applied(&shop).await?.whole()?;
+    let (founder, members) = (web.handle(), [other.handle(), incus.ordered("third", Incus::IMAGE), web.handle()]);
+    shop.declare(&clustered(&shop, &OLDER, slice::from_ref(&founder), &founder))?;
+    let founding = shop.engine(APPLY).start()?;
+    eventually_within(MOVING, async || Ok(web.exec(&["systemctl", "is-active", "--quiet", "k3s"])?)).await?;
+    founding.signal_worker(Signal::KILL)?;
+    founding.ended(MOVING).await?;
+    let founded = eventually_within(MOVING, async || Ok(web.exec(&["sh", "-ec", FOUNDED])?)).await?;
+    converge(&shop, &clustered(&shop, &OLDER, &members, &founder)).await?;
+    assert_eq!(web.exec(&["sh", "-ec", FOUNDED])?, founded, "the cluster keeps its token and its first node, though the command that founded it died before it recorded either");
+
     let step = Cell::new(("the first release", Instant::now()));
     let begin = |name| step.set((name, Instant::now()));
     let visit = async || -> Outcome {
         let last = Cell::new(String::new());
-        let visiting = eventually(async || page(web, "page").await.inspect_err(|failure| last.set(format!("{failure:?}"))));
+        let page = async || -> Outcome { Ok((web.served(HOST).await? == "page").ok_or("a visitor got another page")?) };
+        let visiting = eventually(async || page().await.inspect_err(|failure| last.set(format!("{failure:?}"))));
         timeout(PATIENCE, visiting).await.map_err(|_| {
-            let (name, since) = step.get();
-            let (elapsed, failure, found) = (since.elapsed(), last.take(), behind(&web.system, "web--serve"));
-            format!("a visitor who tries again for {PATIENCE:?} gets no page, {elapsed:?} after {name}: {failure}\n{found}")
+            let ((name, since), found) = (step.get(), kubectl(&web.system, "get nodes,pods,endpointslices --all-namespaces --output=wide --request-timeout=10s"));
+            format!("a visitor who tries again for {PATIENCE:?} gets no page, {:?} after {name}: {}\n{}", since.elapsed(), last.take(), found.unwrap_or_else(|error| error.to_string()))
         })?
     };
     visit().await?;
     vote(&web.system, SERVERS, &OLDER).await?;
-    assert_eq!(copies(&[web], SERVE).await?, [0], "the app runs in the cluster");
+    assert_eq!(copies(&[web], "app:web/process:web").await?, [0], "the app runs in the cluster");
 
     let changing = async {
         begin("the start of the upgrade");
-        define(&NEWER)?;
-        applied(&shop).await?.whole()?;
+        converge(&shop, &clustered(&shop, &NEWER, &members, &founder)).await?;
+        vote(&web.system, SERVERS, &NEWER).await?;
+        let machine = async |operation: &str, options: &[&str]| succeeded(shop.engine(&[&["machine", operation, "production"][..], options].concat()).within(MOVING).await?);
+        begin("the drain of two members");
+        machine("drain", &["machine:other"]).await?;
+        machine("drain", &["machine:third"]).await?;
+        begin("the return of both at once");
+        let (one, another) = tokio::join!(machine("return", &["machine:other"]), machine("return", &["machine:third"]));
+        one.and(another)?;
         vote(&web.system, SERVERS, &NEWER).await?;
         begin("the loss of `third`");
         incus.lose("third").await?;
-        let mut replacing = shop.engine(&["machine", "replace", "production", "machine:third", "--apply", "--json"]);
-        succeeded(timeout(MOVING, replacing.envs(internet()).output()).await??)?;
+        machine("replace", &["machine:third", "--apply"]).await?;
         begin("the replacement of `third`");
         vote(&web.system, SERVERS, &NEWER).await?;
-        applied(&shop).await?.whole()
+        shop.applied(&mut shop.engine(APPLY), MOVING).await?.whole()
     };
     undisturbed(visit, changing).await
 }
 
 #[tokio::test]
-async fn a_cluster_of_the_engine_returns_to_a_snapshot_with_its_app() -> Outcome {
+async fn a_cluster_of_the_engine_returns_to_a_snapshot_with_its_app_and_keeps_its_node_when_the_machine_is_renamed() -> Outcome {
     let shop = Deployment::start("recovered").await?;
     let [web] = &shop.machines;
     web.exec(&["bash", "-ec", MODULES])?;
-    let environment = with(json!({ "networks": office(&shop, &["web"]) }), &routed(SERVE));
-    shop.define(&json!([app("web", &json!({}), &json!({ "serve": answering("page") }))]), &with(environment, &installed(&NEWER, &["web"])))?;
-    applied(&shop).await?.whole()?;
-    eventually(async || page(web, "page").await).await?;
-    let server = &web.system;
+    let (server, machine, renamed) = (&web.system, web.handle(), web.called("edge").aliases("machine:web"));
+    converge(&shop, &clustered(&shop, &NEWER, slice::from_ref(&machine), &machine)).await?;
+    let serving = async || -> Outcome<_> {
+        let marks = kubectl(server, "get configmaps --namespace=default --no-headers --output=custom-columns=:metadata.name")?;
+        Ok((web.served(HOST).await?, marks.lines().filter(|mark| ["kept", "late"].contains(mark)).join(" "), pods(server, "web--web-")?.len()))
+    };
+    let expected = |marks: &str| ("page".to_owned(), marks.to_owned(), 2);
+    settles(&serving, expected(""), "page, marks and pods after the first release").await?;
     kubectl(server, "create configmap kept")?;
     let TakenSnapshot { name, .. } = shop.answer(&["cluster", "snapshot", "production", "cluster:own"]).await?;
     kubectl(server, "create configmap late")?;
-    let [namespace, _] = pods(server, "web--serve-")?.into_iter().next().ok_or("the app does not run in the cluster")?;
-    kubectl(server, &format!("delete namespace {namespace} --timeout=60s"))?;
 
-    let recover = async |applying: &[&str]| succeeded(timeout(MOVING, shop.engine(&[&["cluster", "recover", "production", "cluster:own", &name, "--json"][..], applying].concat()).output()).await??);
-    let marks = || {
-        kubectl(server, "get configmaps --namespace=default --no-headers --output=custom-columns=:metadata.name").map(|marks| marks.lines().filter(|mark| ["kept", "late"].contains(mark)).join(" "))
-    };
+    let recover = async |applying: &[&str]| succeeded(shop.engine(&[&["cluster", "recover", "production", "cluster:own", &name][..], applying].concat()).within(MOVING).await?);
     recover(&[]).await?;
-    assert_eq!(marks()?, "kept late", "the command shows what it does and changes nothing without `--apply`");
+    assert_eq!(serving().await?, expected("kept late"), "the command shows what it does and changes nothing without `--apply`");
+    let [namespace, _] = pods(server, "web--web-")?.into_iter().next().ok_or("the app does not run in the cluster")?;
+    kubectl(server, &format!("delete namespace {namespace} --timeout=60s"))?;
     recover(&["--apply"]).await?;
-    let returned = eventually(async || {
-        page(web, "page").await?;
-        let found = (marks()?, pods(server, "web--serve-")?.len());
-        Ok((found == ("kept".to_owned(), 2)).ok_or_else(|| format!("the cluster is not as it was at the snapshot: {found:?}"))?)
-    });
-    returned.await?;
-    applied(&shop).await?.whole()
+    settles(&serving, expected("kept"), "page, marks and pods as they were at the snapshot").await?;
+
+    let nodes = || kubectl(server, "get nodes --output=jsonpath='{range .items[*]}{.metadata.name} {.metadata.uid}{end}'");
+    converge(&shop, &clustered(&shop, &NEWER, slice::from_ref(&machine), &machine)).await?;
+    let before = nodes()?;
+    converge(&shop, &clustered(&shop, &NEWER, slice::from_ref(&renamed), &renamed)).await?;
+    assert_eq!(nodes()?, before, "a renamed machine keeps its node");
+    Ok(())
 }
 
 #[tokio::test]
 async fn files_archived_on_a_machine_come_back_in_a_cluster_and_those_of_the_cluster_on_a_machine() -> Outcome {
-    const MACHINE: &str = "machine:web";
-    const CLUSTER: &str = "cluster:main";
-    let (hosts, kubeconfig) = team().await?;
-    let team = hosts.system("team")?;
-    let Archives { endpoint, writer, .. } = archive_store("archives", false).await?;
-    let mut shop = Deployment::over(hosts.network.clone(), "notes", ["web"]).await?;
-    shop.author.credentials.insert("ZIRBANA_CLUSTER_MAIN_KUBECONFIG".to_owned(), kubeconfig);
-    let [web] = &shop.machines;
-    let define = |on: Option<&str>| {
-        let keep = json!({ "keep": { "entry": ["sleep", "infinity"], "mounts": { "/notes": NOTES }, "keep": { "stop": { "signal": "KILL" } } } });
-        let apps = iter::chain([app("books", &json!({}), &json!({ "lend": answering("lent") }))], on.map(|_| app("notes", &json!({}), &keep)));
-        let places = iter::chain([json!({ "workload": "app:books", "on": MACHINE })], on.map(|on| json!({ "workload": "app:notes", "on": on })));
-        let environment = json!({
-            "clusters": [{ "id": CLUSTER, "distribution": { "kubernetes": { "egress": [format!("{}/32", team.address)] } } }],
-            "volumes": on.iter().map(|_| json!({ "id": NOTES, "size": "64MiB" })).collect::<Vec<_>>(),
-            "place": places.collect::<Vec<_>>(),
-            "backup": archived_at(&endpoint)
-        });
-        shop.define(&Value::from_iter(apps), &environment)
-    };
-    let stand = async |on: &str| -> Outcome {
-        define(None)?;
-        applied(&shop).await?.whole()?;
-        succeeded(finished(shop.engine(&["destroy", "production", "--delete", NOTES, "--apply"]), writer).await?)?;
-        define(Some(on))?;
-        applied(&shop).await?.whole()?;
-        Ok(())
-    };
-    let run = async |on: &str, script: &str| -> Outcome<String> {
-        if on == MACHINE {
-            return run_in(web, KEEP, script).await;
+    let ((shop, team, main), stored) = (beside_a_cluster("notes", ["web"]).await?, ArchiveStore::start(Engine::Seaweedfs).await?);
+    let (shop, team, main) = (&shop.with_credentials(WRITER), &team, &main);
+    let ([web], files) = (&shop.machines, volume("notes").size("64MiB"));
+    let notes = app("notes", image(BUSYBOX)).processes("keep", idle().mounts("/notes", &files));
+    let books = site("books", "lent");
+    let declaring = |on: Option<PlaceOnItem>| {
+        let production = environment("production").machines(web).clusters(main).place(place(&books).on(web)).backup(backups(bucket_of(&stored)));
+        match on {
+            Some(on) => shop.backend().apps([&books, &notes]).environments(production.volumes(&files).place(place(&notes).on(on))),
+            None => shop.backend().apps(&books).environments(production),
         }
-        let [namespace, pod] = pods(team, "notes--keep-")?.into_iter().next().ok_or("the app does not run in the cluster")?;
-        Ok(kubectl(team, &format!("exec --namespace={namespace} {pod} -- sh -c '{script}'"))?.trim().to_owned())
     };
-    let archive = async || -> Outcome<Uuid> { Ok(archives(shop.engine(&["backup", "create", "--json", "production", NOTES]), writer).await?.into_iter().exactly_one()?.id) };
-    let restore = async |archive: Uuid| -> Outcome {
-        let (archive, until) = (archive.to_string(), in_an_hour());
-        succeeded(finished(shop.engine(&["backup", "restore", "production", NOTES, &archive, "--keep-until", &until, "--apply"]), writer).await?).map(drop)
+    let run = async |script: &str| -> Outcome<(&'static str, String)> {
+        match pods(team, "notes--keep-")?.as_slice() {
+            [] => Ok(("machine", web.inside(notes.address(), script).await?)),
+            [[namespace, pod], ..] => Ok(("cluster", kubectl(team, &format!("exec --namespace={namespace} {pod} -- sh -c '{script}'"))?.trim().to_owned())),
+        }
     };
-    let holds = async |on: &str, expected: &str| {
-        let read = async || {
-            let found = run(on, "cd /notes && for file in $(find * -type f | sort); do echo $file $(cat $file); done").await?;
-            Ok((found == expected).ok_or_else(|| format!("{on} holds {found:?}"))?)
-        };
-        eventually(read).await
+    let held = async || run("cd /notes && for file in $(find * -type f | sort); do echo $file $(cat $file); done").await;
+    let place_anew = async |on: PlaceOnItem| -> Outcome {
+        converge(shop, &declaring(None)).await?;
+        shop.engine(&["destroy", "production", "--delete", &files.address(), "--apply"]).text().await?;
+        converge(shop, &declaring(Some(on))).await
     };
+    let archive = async || -> Outcome<Archive> { Ok(shop.back_up(&[&files.address()]).await?.into_iter().exactly_one()?) };
+    let restore = async |archive: &Archive| shop.restore(&[&files.address(), &archive.id.to_string()]).text().await;
+    let holding = |place: &'static str, contents: &str| (place, contents.to_owned());
 
-    define(Some(MACHINE))?;
-    applied(&shop).await?.whole()?;
-    run(MACHINE, "mkdir /notes/kept && echo first >/notes/kept/mark").await?;
+    converge(shop, &declaring(Some(web.into()))).await?;
+    run("mkdir /notes/kept && echo first >/notes/kept/mark").await?;
     let first = archive().await?;
 
-    stand(CLUSTER).await?;
-    holds(CLUSTER, "").await?;
-    run(CLUSTER, "echo second >/notes/later").await?;
+    place_anew(main.into()).await?;
+    settles(&held, holding("cluster", ""), "files of a new volume").await?;
+    run("echo second >/notes/later").await?;
     let second = archive().await?;
-    restore(first).await?;
-    holds(CLUSTER, "kept/mark first").await?;
+    restore(&first).await?;
+    settles(&held, holding("cluster", "kept/mark first"), "files from the machine").await?;
 
-    stand(MACHINE).await?;
-    restore(second).await?;
-    holds(MACHINE, "later second").await
+    place_anew(web.into()).await?;
+    restore(&second).await?;
+    settles(&held, holding("machine", "later second"), "files from the cluster").await
 }

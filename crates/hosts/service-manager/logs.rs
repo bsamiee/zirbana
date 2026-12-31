@@ -17,7 +17,7 @@ use tokio::task::spawn_blocking;
 use validated::Validated;
 use zirbana_filesystem::existing;
 use zirbana_machine::Privilege;
-use zirbana_machine::{Machine, MachineError, files::Entry};
+use zirbana_machine::{Machine, MachineError, files::Content};
 
 use crate::collections::grouped;
 use crate::service::{FileKind, ServiceId};
@@ -227,9 +227,9 @@ impl ServiceManager {
         let installed = units.keys().filter(|path| matches!(FileKind::of(path), Some(FileKind::Plist | FileKind::Journal))).filter_map(|path| path.file_stem()?.to_str());
         let limits = installed.map(|name| {
             let id = ServiceId::new(name.to_owned(), scope);
-            let rotation = match units.get(&self.state_path(&id, "logs")) {
-                Some(Entry::File(bytes)) => self.machine.decode(&format!("log limits of {id}"), bytes)?,
-                _ => Logs::default(),
+            let rotation = match units.get(&self.state_path(&id, "logs")).and_then(Content::bytes) {
+                Some(bytes) => self.machine.decode(&format!("log limits of {id}"), bytes)?,
+                None => Logs::default(),
             };
             Ok((self.log_path(&id), rotation))
         });

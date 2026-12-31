@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS monitoring_evaluation (
     definition TEXT PRIMARY KEY,
     through INTEGER NOT NULL DEFAULT 0,
     continued INTEGER NOT NULL DEFAULT 1,
-    series TEXT NOT NULL DEFAULT '[]'
+    series TEXT NOT NULL DEFAULT '[]',
+    forwarded TEXT
 ) STRICT, WITHOUT ROWID;
 
 -- --- [OCCURRENCES]
@@ -35,7 +36,6 @@ CREATE TABLE IF NOT EXISTS monitoring_occurrence (
     opened INTEGER NOT NULL,
     through INTEGER NOT NULL,
     transition TEXT NOT NULL,
-    delay INTEGER NOT NULL DEFAULT 0,
     record TEXT NOT NULL,
     definition TEXT GENERATED ALWAYS AS (record ->> '$.alert.definition') VIRTUAL,
     rule TEXT GENERATED ALWAYS AS (record ->> '$.alert.rule') VIRTUAL,
@@ -49,10 +49,14 @@ CREATE INDEX IF NOT EXISTS monitoring_occurrence_history ON monitoring_occurrenc
 
 CREATE TABLE IF NOT EXISTS monitoring_queue (
     occurrence TEXT NOT NULL REFERENCES monitoring_occurrence ON DELETE CASCADE,
+    delivery TEXT NOT NULL,
     receiver TEXT NOT NULL,
-    permitted INTEGER NOT NULL DEFAULT 0,
-    due INTEGER NOT NULL,
-    PRIMARY KEY (occurrence, receiver)
+    notification TEXT NOT NULL,
+    permitted INTEGER NOT NULL,
+    attempt INTEGER NOT NULL,
+    hold INTEGER NOT NULL,
+    due INTEGER GENERATED ALWAYS AS (max(permitted, attempt)) VIRTUAL,
+    PRIMARY KEY (occurrence, delivery)
 ) STRICT, WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS monitoring_queue_due ON monitoring_queue (receiver, due);

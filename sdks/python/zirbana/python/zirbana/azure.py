@@ -1,8 +1,4 @@
-"""Builders of a definition, and the types they accept.
-
-`zirbana-bindings` writes this file from the schema of the definition. Change a type or a description
-where the schema declares it, and the form of this file in the generator's `python.rs`.
-"""
+"""Builders of a definition and the types they take, written by `cargo xtask generate` from the schema of the definition."""
 
 from zirbana import _values
 lazy import zirbana
@@ -40,12 +36,15 @@ type Image = ImageId | ImageMarketplace
 """An Azure image resource ID or a version of a platform image."""
 
 
+
 class ImageId(TypedDict, closed=True):
     id: str
 
 
+
 class ImageMarketplace(TypedDict, closed=True):
     marketplace: ImageMarketplaceFields
+
 
 
 class ImageMarketplaceFields(TypedDict, closed=True):
@@ -53,6 +52,7 @@ class ImageMarketplaceFields(TypedDict, closed=True):
     offer: str
     sku: str
     version: str
+
 
 
 class Launch(TypedDict, closed=True):
@@ -77,6 +77,7 @@ class VirtualMachine(_values.Declaration):
     """An Azure virtual machine in a subscription and location. Without `launch`, the plan prices the offering and creates nothing."""
 
     __slots__ = ()
+
 
 
 def virtual_machine(
@@ -119,6 +120,7 @@ class Files(_values.Declaration):
     """Azure Files share with NFS in a subscription and location."""
 
     __slots__ = ()
+
 
 
 def files(
@@ -178,6 +180,7 @@ class FlexibleServer(_values.Declaration):
     __slots__ = ()
 
 
+
 def flexible_server(
     *,
     subscription: str,
@@ -219,6 +222,7 @@ class VirtualNetwork(_values.Declaration):
     __slots__ = ()
 
 
+
 def virtual_network(
     subscription: str,
     resource_group: str,
@@ -241,6 +245,7 @@ class KeyVault(_values.Declaration):
     __slots__ = ()
 
 
+
 def key_vault(vault: str, secret: str, /, *, credential: str | None = None, version: str | None = None) -> KeyVault:
     """An Azure Key Vault secret holding a JSON object of string values.
 
@@ -261,6 +266,7 @@ class Blob(_values.Declaration):
     __slots__ = ()
 
 
+
 def blob(account: str, container: str, /, *, credential: str | None = None) -> Blob:
     """Existing Azure Blob Storage container.
 
@@ -268,17 +274,14 @@ def blob(account: str, container: str, /, *, credential: str | None = None) -> B
         account: Storage account name.
         credential: Credential variable prefix for Azure.
     """
-    return _values.build(
-        Blob,
-        {"account": account, "container": container, "credential": credential},
-        tag="azure.blob",
-    )
+    return _values.build(Blob, {"account": account, "container": container, "credential": credential}, tag="azure.blob")
 
 
 class Dns(_values.Declaration):
     """A public Azure DNS zone in its subscription and resource group."""
 
     __slots__ = ()
+
 
 
 def dns(

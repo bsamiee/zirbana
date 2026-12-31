@@ -1,101 +1,47 @@
-use std::collections::BTreeMap;
-
 use genco::lang::csharp;
 use genco::quote;
 use heck::ToUpperCamelCase;
 use itertools::Itertools;
 
-use crate::csharp::{JSON, Naming, Spelling, literal};
+use crate::csharp::{JSON, Spelling, UNIONS, block, literal};
+use crate::operations::Module;
 use crate::source::format_source;
-use crate::types::{Shape, Type, Types};
+use crate::types::{Shape, Types};
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-pub(super) const RESERVED: &[&str] = &[
-    "AlternativeClassifier",
-    "CaseClassifier",
-    "Dictionary",
-    "Engine",
-    "Guid",
-    "IDictionary",
-    "IReadOnlyDictionary",
-    "IReadOnlyList",
-    "IWord",
-    JSON,
-    "JsonException",
-    "JsonExtensions",
-    "JsonSerializer",
-    "JsonSerializerContext",
-    "JsonValueKind",
-    "Operation",
-    "OperationJson",
-    "Operations",
-    "Optional",
-    "Requests",
-    "System",
-    "Utf8JsonReader",
-    "Utf8JsonWriter",
-    "WordConverter",
-];
 
 const FORMATS: &[(&str, &str)] = &[("microseconds", "TimeSpan"), ("uuid", "Guid")];
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn operations(types: &Types, operations: &BTreeMap<&str, (Type, Type)>, progress_prefix: &str) -> String {
+pub(super) fn operations(Module { header, constant: [constant, value], types, operations }: &Module<'_>) -> String {
     let spelling = spelling(types, "OperationJson");
-    let rows = operations.iter().map(|(name, (input, output))| (spelling.annotation(input).to_string(), spelling.annotation(output).to_string(), *name)).collect_vec();
-    let roots = rows.iter().flat_map(|(input, output, _)| [input.clone(), format!("OperationResult<{output}>")]).chain(["Progress".to_owned(), format!("OperationResult<{JSON}>")]).collect_vec();
-    let rows = rows.iter().map(|(input, output, name)| format!("public static Operation<{input}, {output}> {} {{ get; }} = new({});", name.to_upper_camel_case(), literal(name)));
-    let body = quote! {
-        $(spelling.extensions())
-        $['\n']
-        $(spelling.declarations(|_| Some("public")))
-        $['\n']
-        public static class Requests
-        {
-            $(for row in rows => $row$['\r'])
-        }
-        $['\n']
-        $(context(spelling, "OperationJson", roots))
-        {
-            internal const string ProgressPrefix = $(literal(progress_prefix));
-        }
-    };
-    file("Inputs, results and progress of engine operations, written by `cargo xtask generate` from their Rust types.", "", "Zirbana.Operations", &body)
+    let rows = operations.iter().map(|(name, input, output)| (*name, spelling.annotation(input), spelling.annotation(output))).collect_vec();
+    let roots = rows.iter().flat_map(|(_, input, output)| [input.to_string(), format!("OperationResult<{output}>")]).chain(["Progress".to_owned(), format!("OperationResult<{JSON}>")]);
+    let context = context(spelling, "OperationJson", roots);
+    let rows = rows.iter().map(|(name, input, output)| format!("public static Operation<{input}, {output}> {} {{ get; }} = new({});", name.to_upper_camel_case(), literal(name)));
+    let declarations = [
+        spelling.declarations(|_| Some("public")),
+        block(&quote!(public static class Requests), [quote!($(for row in rows => $row$['\r']))]),
+        block(&context, [quote!(internal const string $(constant.to_upper_camel_case()) = $(literal(value));)]),
+    ];
+    file(header, "Zirbana.Operations", spelling, declarations)
 }
 
-pub(super) fn protocol(types: &Types, roots: &[&Type], published: &[&str], header: &str, identity: &str) -> String {
+pub(super) fn protocol(Module { header, constant: [_, identity], types, .. }: &Module<'_>, published: &[&str]) -> String {
     let spelling = spelling(types, "Protocol.Json");
-    let roots = roots.iter().map(|root| spelling.annotation(root).to_string()).collect_vec();
-    let body = quote! {
-        $(spelling.extensions())
-        $['\n']
-        $(spelling.declarations(|name| published.contains(&name).then_some("public")))
-        $['\n']
-        internal static partial class Protocol
-        {
-            internal const string Spoken = $(literal(identity));
-            $['\n']
-            $(spelling.declarations(|name| (!published.contains(&name)).then_some("internal")))
-            $['\n']
-            $(context(spelling, "Json", roots));
-        }
-    };
-    file(header, "using Zirbana.Operations;\n", "Zirbana", &body)
+    let roots = types.roots.iter().map(|root| spelling.annotation(root).to_string());
+    let members =
+        [quote!(internal const string Spoken = $(literal(identity));), spelling.declarations(|name| (!published.contains(&name)).then_some("internal")), quote!($(context(spelling, "Json", roots));)];
+    let declarations = [spelling.declarations(|name| published.contains(&name).then_some("public")), block(&quote!(internal static partial class Protocol), members)];
+    file(header, "Zirbana", spelling, declarations)
 }
 
-fn spelling<'types>(types: &'types Types, context: &'types str) -> Spelling<'types> {
-    let mut keys = types.declarations.values().filter_map(|declaration| declaration.body.fields()).flatten().map(|field| &field.key);
-    let naming = if keys.any(|key| key.contains('_')) { Naming::SnakeCaseLower } else { Naming::CamelCase };
-    Spelling { formats: FORMATS, naming, has_unions: true, ..Spelling::new(types, context) }
-}
+const fn spelling<'types>(types: &'types Types, context: &'types str) -> Spelling<'types> { Spelling { formats: FORMATS, dialect: UNIONS, ..Spelling::new(types, context) } }
 
-fn context(spelling: Spelling<'_>, name: &str, roots: Vec<String>) -> csharp::Tokens {
+fn context(spelling: Spelling<'_>, name: &str, roots: impl IntoIterator<Item = String>) -> csharp::Tokens {
     let has_durations = spelling.types.annotations().any(|annotation| matches!(&annotation.0, Shape::Formatted(format) if format == "microseconds"));
-    let naming = format!("PropertyNamingPolicy = JsonKnownNamingPolicy.{:?}", spelling.naming);
     let options = [
-        naming.as_str(),
         "AllowOutOfOrderMetadataProperties = true",
         "GenerationMode = JsonSourceGenerationMode.Metadata",
         "DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull",
@@ -110,8 +56,9 @@ fn context(spelling: Spelling<'_>, name: &str, roots: Vec<String>) -> csharp::To
     }
 }
 
-fn file(header: &str, imports: &str, namespace: &str, body: &csharp::Tokens) -> String {
-    let standard = ["System.Collections.Generic", "System.Linq", "System.Text.Json", "System.Text.Json.Serialization", "System.Text.Json.Serialization.Metadata"];
-    let standard = standard.into_iter().map(|name| format!("using {name};\n")).join("");
-    format!("// <auto-generated/>\n// {header}\n#nullable enable\n\n{standard}{imports}\nnamespace {namespace};\n\n{}", format_source(body))
+fn file(header: &str, namespace: &str, spelling: Spelling<'_>, declarations: impl IntoIterator<Item = csharp::Tokens>) -> String {
+    let imports = ["System.Collections.Generic", "System.Linq", "System.Text.Json", "System.Text.Json.Serialization", "System.Text.Json.Serialization.Metadata", "Zirbana.Operations"];
+    let imports = imports.into_iter().map(|name| format!("using {name};\n")).join("");
+    let body = quote!($(spelling.extensions())$(for declaration in declarations => $['\n']$declaration));
+    format!("// <auto-generated/>\n// {header}\n#nullable enable\n\n{imports}\nnamespace {namespace};\n\n{}", format_source(&body))
 }

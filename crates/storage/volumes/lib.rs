@@ -1,5 +1,5 @@
 #![feature(default_field_values)]
-#![cfg_attr(feature = "suppliers", feature(error_reporter))]
+#![cfg_attr(feature = "machine", feature(impl_restriction, map_try_insert, type_changing_struct_update))]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -10,10 +10,11 @@ pub mod filesystems;
 mod manifest;
 #[cfg(feature = "suppliers")]
 pub mod offers;
+mod throughput;
 
 cfg_select! {
     feature = "machine" => {
-        pub mod catalog;
+        mod catalog;
         mod data;
         mod directory;
         mod errors;
@@ -24,21 +25,23 @@ cfg_select! {
         mod obstacles;
         pub mod server;
         mod trees;
-        pub mod versions;
+        mod versions;
 
-        pub use data::{Data, Snapshots};
-        pub use directory::{Capture, Restoration};
+        pub use catalog::{Listing, Volume};
+        pub use directory::Use;
         pub use errors::{HandshakeError, Look, MountRefusal, ServerError, VolumeError, VolumeRefusal};
-        pub use folders::{Contents, DataFolders, Folders, Permissions, Restored, RestoredVersion, StoredVersion, VersionFolders, subpath};
+        pub use folders::{Contents, Data, Dataset, Kind, Permissions, Restored, StoredVersion, subpath};
         pub use obstacles::Obstacle;
-        pub use trees::{Attributes, Basis, Copied, Tree, Writers};
+        pub use trees::{Attribute, Basis, Copied, Tree, Writers};
+        pub use versions::Publication;
     }
     _ => {}
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use export::{Authentication, Export, Locality, Network, Transport, Version};
+pub use export::{Authentication, Export, Locality, Network, Transport, Tunnel, Version};
 #[cfg(feature = "archives")]
 pub use manifest::{Summary, VersionId};
+pub use throughput::Throughput;
 pub use url::Host;

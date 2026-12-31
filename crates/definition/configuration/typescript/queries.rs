@@ -6,28 +6,19 @@ use zirbana_bindings::typescript::{literal_key, text};
 use zirbana_postgres::statements::BuiltIn;
 
 use super::{exported, join, object};
-use crate::access::Access;
-use crate::queries::{Column, Database, Driver, Function, Parameter, QueryError, Scalar, Value, resolve};
+use crate::errors::RenderError;
+use crate::queries::{Database, Driver, Form, Function, Place, Query, Scalar, resolve};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct PostgresJs;
 
 impl Driver for PostgresJs {
-    type Text = String;
-    type Reading = u32;
+    type Codec = Codec;
 
     fn name(&self, file: &str) -> String { file.to_owned() }
 
-    fn parameter(&self, number: usize, value: Value<'_>) -> Result<Parameter<String>, Vec<&'static str>> {
-        let (annotation, oid) = Codec::from(&value.scalar).accepted.typed(&value);
-        Ok(Parameter { annotation: format!(", ${number}: {annotation}"), argument: format!("[{oid}, ${number}]") })
-    }
-
-    fn column(&self, _: usize, value: Value<'_>) -> Result<Column<String, u32>, Vec<&'static str>> {
-        let (annotation, reading) = Codec::from(&value.scalar).returned.typed(&value);
-        Ok(Column { annotation, reading })
-    }
+    fn codec(&self, _: &Place, scalar: &Scalar<'_>) -> Result<Codec, Vec<&'static str>> { Ok(scalar.into()) }
 }
 
 #[derive(Clone, Copy)]
@@ -36,26 +27,25 @@ struct Oids {
     array: u32,
 }
 
-struct Form {
+struct Encoding {
     annotation: String,
     oids: Oids,
 }
 
-impl Form {
-    fn typed(self, value: &Value<'_>) -> (String, u32) {
-        let annotation = value.annotation(self.annotation, |value| format!("{value} | null"), |item| format!("List<{item}>"));
-        (annotation, if value.items.is_some() { self.oids.array } else { self.oids.scalar })
-    }
+impl Encoding {
+    fn annotation(&self, form: Form) -> String { form.annotation(self.annotation.clone(), |value| format!("{value} | null"), |item| format!("List<{item}>")) }
+
+    const fn oid(&self, form: Form) -> u32 { if form.items.is_some() { self.oids.array } else { self.oids.scalar } }
 }
 
 struct Codec {
-    accepted: Form,
-    returned: Form,
+    accepted: Encoding,
+    returned: Encoding,
 }
 
 impl Codec {
     fn new([accepted, returned]: [&str; 2], [written, read]: [Oids; 2]) -> Self {
-        Self { accepted: Form { annotation: accepted.to_owned(), oids: written }, returned: Form { annotation: returned.to_owned(), oids: read } }
+        Self { accepted: Encoding { annotation: accepted.to_owned(), oids: written }, returned: Encoding { annotation: returned.to_owned(), oids: read } }
     }
 }
 
@@ -120,8 +110,8 @@ const TEXT: Oids = Oids { scalar: 25, array: 1009 };
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn render(access: &Access<'_>) -> Result<String, NEVec<QueryError>> {
-    let databases = resolve(&PostgresJs, access.queries)?;
+pub(super) fn render(queries: &[Query<'_>]) -> Result<String, NEVec<RenderError>> {
+    let databases = resolve(&PostgresJs, queries).ok()?;
     let types = format!("export interface Queries {}", object(databases.iter().map(|database| member("readonly ", database, signature, ";")), ""));
     let queries = object(databases.iter().map(|database| member("", database, function, ",")), "");
     let queries = exported(Some("Named SQL queries of each database, for a Postgres.js client or transaction."), "queries", "Queries", &queries);
@@ -132,26 +122,22 @@ fn member(modifier: &str, database: &Database<'_, PostgresJs>, render: fn(&Funct
     format!("{modifier}{}: {}{end}", literal_key(database.resource), object(database.functions.iter().map(render), "    "))
 }
 
-fn signature(function: &Function<'_, PostgresJs>) -> String {
-    let Function { query, name, parameters, columns } = function;
-    let columns = iter::zip(&query.description.columns, columns).map(|(column, typed)| format!("readonly {}: {};", literal_key(&column.name), typed.annotation));
+fn signature(Function { query, name, parameters, columns }: &Function<'_, PostgresJs>) -> String {
+    let parameters = iter::zip(1.., parameters).map(|(number, parameter)| format!(", ${number}: {}", parameter.codec.accepted.annotation(parameter.form)));
+    let columns = iter::zip(&query.description.columns, columns).map(|(column, value)| format!("readonly {}: {};", literal_key(&column.name), value.codec.returned.annotation(value.form)));
     format!(
         "/** SQL of `{name}.sql`. */
         readonly {}: (sql: postgres.ISql<{{}}>{}) => postgres.PendingQuery<{}[]>;",
         literal_key(name),
-        parameters.iter().map(|parameter| &parameter.annotation).join(""),
+        parameters.format(""),
         object(columns, "        ")
     )
 }
 
-fn function(function: &Function<'_, PostgresJs>) -> String {
-    let Function { query, name, parameters, columns } = function;
-    let names = (1..=parameters.len()).map(|number| format!(", ${number}")).join("");
+fn function(Function { query, name, parameters, columns }: &Function<'_, PostgresJs>) -> String {
+    let names = (1..=parameters.len()).map(|number| format!(", ${number}"));
+    let parameters = iter::zip(1.., parameters).map(|(number, parameter)| format!("[{}, ${number}]", parameter.codec.accepted.oid(parameter.form)));
+    let columns = columns.iter().map(|column| column.codec.returned.oid(column.form));
     let statement = query.description.sql.replace('\\', r"\\").replace('`', r"\`").replace("${", r"\${").replace('\r', r"\r");
-    format!(
-        "{}: (sql{names}) => driver.run(sql, `\\\n{statement}`, [{}], [{}]),",
-        literal_key(name),
-        parameters.iter().map(|parameter| &parameter.argument).join(", "),
-        columns.iter().map(|column| column.reading).join(", ")
-    )
+    format!("{}: (sql{}) => driver.run(sql, `\\\n{statement}`, [{}], [{}]),", literal_key(name), names.format(""), parameters.format(", "), columns.format(", "))
 }

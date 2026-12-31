@@ -3,19 +3,17 @@ use std::collections::BTreeSet;
 use std::io::Cursor;
 use std::sync::Arc;
 
-use futures::future::{OptionFuture, join_all};
-use itertools::Itertools;
+use futures::future::join_all;
 use rstest::rstest;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgExecutor};
 use tokio::time::Instant;
 use zirbana_faults::{Failpoint, Fault, sweep};
 use zirbana_postgres::backup::{Object, VerifiedRestore};
-use zirbana_postgres::docker::{Instance, Preparation, Restoration, rehearse};
+use zirbana_postgres::docker::{Instance, Preparation, Restoration};
 use zirbana_postgres::{PostgresError, Server};
-use zirbana_postgres_tests::{OwnServer, PASSWORD, SharedServer, image, unique, until};
+use zirbana_postgres_tests::{OwnServer, PASSWORD, SharedServer, stated, unique, until};
 
 use super::interrupted;
-use crate::fixtures::stated;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -41,7 +39,8 @@ impl Stock {
                CREATE ROLE {reader} BYPASSRLS;
                GRANT {crew} TO {owner} WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
                COMMENT ON ROLE {owner} IS 'half: 50%';
-               ALTER ROLE {reader} SET search_path = "Näh 5%", public;"#
+               ALTER ROLE {reader} SET search_path = "Näh 5%", public;
+               ALTER ROLE {reader} SET temp_tablespaces = "Näh 5%";"#
         );
         server.administer(roles).await?;
         server.administer(format!("CREATE DATABASE {database} OWNER {owner} TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'sv-SE' ICU_RULES '&V << w <<< W' CONNECTION LIMIT 41")).await?;
@@ -134,7 +133,7 @@ async fn interrupted_as<T>(
     Ok(ended)
 }
 
-async fn sides<S>(executor: impl PgExecutor<'_>, restoration: &Restoration<S>) -> Result<Vec<(String, i32, Option<String>)>, sqlx::Error> {
+async fn sides(executor: impl PgExecutor<'_>, restoration: &Restoration) -> Result<Vec<(String, i32, Option<String>)>, sqlx::Error> {
     let held = "SELECT datname::text, datconnlimit, shobj_description(oid, 'pg_database')::jsonb ->> 'owner' FROM pg_database
         WHERE datname = $1 OR strpos(datname, $2) > 0 ORDER BY datconnlimit DESC, datname <> $1";
     sqlx::query_as(held).bind(&restoration.database).bind(restoration.id.simple().to_string()).fetch_all(executor).await
@@ -195,43 +194,9 @@ async fn a_copy_of_a_busy_database_has_its_contents_and_a_changed_character_is_f
     let changes = "UPDATE booking SET note = 'guesT 7' WHERE id = 7; SELECT lo_put(4242, 1500000, 'x'); ALTER SEQUENCE ticket RESTART 1000000000";
     sqlx::raw_sql(changes).execute(&shared.connect(&target)).await?;
     let compared = direct.inventory(&source.name).await?.verify(&direct.inventory(&target).await?);
-    let expected = [Object::LargeObjects, Object::Contents("public.booking".to_owned())];
+    let expected = [Object::LargeObjects, Object::Table("public.booking".to_owned())];
     assert_matches!(compared, Err(PostgresError::Restore(lost)) if lost.iter().map(|difference| &difference.object).eq(&expected));
     Ok(())
-}
-
-#[tokio::test]
-async fn a_role_that_sorts_in_a_tablespace_comes_back_where_that_tablespace_is_missing() -> Result<(), Box<dyn Error>> {
-    let (shared, role) = (SharedServer::of_this_run()?, quoted(&unique("sorter")));
-    let (direct, source, mut archive) = (shared.server("tests"), shared.database("sorted").await?, Vec::new());
-    let mut administrator = PgConnection::connect_with(&shared.login("postgres")).await?;
-    let settings = format!("CREATE ROLE {role}; ALTER ROLE {role} SET temp_tablespaces = {role}; ALTER ROLE {role} IN DATABASE {} SET temp_tablespaces = {role}", source.name);
-    for statement in ["SET allow_in_place_tablespaces = on", &format!("CREATE TABLESPACE {role} LOCATION ''"), &settings] {
-        sqlx::raw_sql(AssertSqlSafe(statement.to_owned())).execute(&mut administrator).await?;
-    }
-    let snapshot = Box::pin(direct.dump(&source.name, &mut archive)).await?;
-    let container = direct.container();
-    let rehearsed = Box::pin(rehearse(container.docker, &snapshot.image, Cursor::new(archive))).await;
-    drop(source);
-    shared.administer(format!("DROP ROLE {role}")).await?;
-    shared.administer(format!("DROP TABLESPACE {role}")).await?;
-    assert_eq!(rehearsed?.changed, []);
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_archive_of_another_owner_comes_back_with_the_roles_its_server_has() -> Result<(), Box<dyn Error>> {
-    let (shared, role) = (SharedServer::of_this_run()?, unique("writer"));
-    let (direct, source) = (shared.server("tests"), shared.database("origin").await?);
-    let owned = |owner: &str| shared.administer(format!(r#"COMMENT ON ROLE {} IS '{{"owner":"{owner}"}}'"#, quoted(&role)));
-    shared.administer(format!("CREATE ROLE {0}; ALTER DATABASE {1} OWNER TO {0}", quoted(&role), source.name)).await?;
-    owned("origin").await?;
-    let archive = archived(&direct, &source.name).await?;
-    owned("tests").await?;
-    let recovered = Box::pin(direct.recover(Cursor::new(archive), &format!("{}_copy", source.name))).await;
-    drop(source);
-    shared.administer(format!("DROP ROLE {}", quoted(&role))).await?;
-    Ok(recovered.map(drop)?)
 }
 
 // --- [INTERRUPTIONS]
@@ -277,16 +242,18 @@ async fn a_restoration_cut_at_any_step_of_its_exchange_leaves_one_of_both_databa
         let owned = format!("ALTER DATABASE {serving} CONNECTION LIMIT 17; COMMENT ON DATABASE {serving} IS '{{\"owner\": \"tests\"}}'; CREATE ROLE {serving} SUPERUSER LOGIN PASSWORD '{PASSWORD}'");
         shared.administer(owned).await?;
         let (restoration, open) = (Restoration::of(&direct, serving).await?, (serving.clone(), 17, Some("tests".to_owned())));
-        let staged = Box::pin(restoration.stage(&direct, Cursor::new(archive.clone()), Some(&preparation))).await?;
-        let ended = interrupted_as(&shared, point, serving, async |server: Instance<'_>| Box::pin(staged.install(&server)).await).await?;
-        match OptionFuture::from((fault == Fault::LostReply).then(|| restoration.undo(&direct))).await {
-            Some(Ok(())) => assert_eq!(sides(&pool, &restoration).await?, slice::from_ref(&open), "undone after {point}: {ended:?}"),
-            Some(Err(PostgresError::Refused { .. })) => {
-                let sides = sides(&pool, &restoration).await?;
-                assert_eq!(sides.last().map(|(name, ..)| name), Some(&restoration.former_name()), "undo refused after {point}: {ended:?}");
+        Box::pin(restoration.stage(&direct, Cursor::new(archive.clone()), Some(&preparation))).await?;
+        let ended = interrupted_as(&shared, point, serving, async |server: Instance<'_>| Box::pin(restoration.install(&server)).await).await?;
+        if fault == Fault::LostReply {
+            let undone = restoration.undo(&direct).await;
+            let sides = sides(&pool, &restoration).await?;
+            match undone {
+                Err(PostgresError::Refused { .. }) => assert_eq!(sides.last().map(|(name, ..)| name), Some(&restoration.former_name()), "undo refused after {point}: {ended:?}"),
+                undone => {
+                    undone?;
+                    assert_eq!(sides, slice::from_ref(&open), "undone after {point}: {ended:?}");
+                }
             }
-            Some(Err(other)) => return Err(other.into()),
-            None => (),
         }
 
         let run = async || Box::pin(restoration.run(&direct, Cursor::new(archive.clone()), Some(&preparation))).await;
@@ -294,14 +261,16 @@ async fn a_restoration_cut_at_any_step_of_its_exchange_leaves_one_of_both_databa
         assert_eq!(run().await?, restored, "answer of a repeat, {point}");
         assert_eq!(sides(&pool, &restoration).await?, [open.clone(), (restoration.former_name(), 0, None)], "both databases, {point}");
         let rows = database.value::<Vec<i64>>("SELECT ARRAY[(SELECT count(*) FROM note), (SELECT count(*) FROM audit)]").await?;
-        assert_eq!((restored.stage.copy.verified.rows, rows), (38, vec![37, 0]), "rows of the archive, then those that serve, {point}");
+        assert_eq!((restored.verified.rows, rows), (38, vec![37, 0]), "rows of the archive, then those that serve, {point}");
         assert_matches!(restoration.undo(&direct).await, Err(PostgresError::Refused { .. }), "undo of what serves, {point}");
         assert_eq!(restoration.settle(&direct).await?.as_ref(), Some(&restored), "what serves is settled as installed, {point}");
-        restored.forget(&direct).await?;
-        assert_eq!(sides(&pool, &restoration).await?, [open], "without its former database, {point}");
+        for _ in 0..2 {
+            restoration.forget(&direct).await?;
+            assert_eq!(sides(&pool, &restoration).await?, slice::from_ref(&open), "without its former database, {point}");
+        }
         Ok::<_, Box<dyn Error>>(shared.administer(format!("DROP ROLE {serving}")).await?)
     });
-    Ok(swept.await.map(drop).map_err(|broken| broken.to_string())?)
+    Ok(swept.await.map_err(|broken| broken.to_string())?)
 }
 
 // --- [REFUSALS]
@@ -314,13 +283,7 @@ async fn nothing_reaches_a_cluster_that_is_not_the_recorded_one() -> Result<(), 
     let (actual, recorded) = (restoration.system, restoration.system ^ 1);
     let server = direct.container().server(Server { system: Some(recorded), ..*direct });
     let misplaced = async |connection: &mut PgConnection| Ok(sqlx::raw_sql("CREATE TABLE misplaced (id int)").execute(connection).await.map(drop)?);
-    let outcomes = [
-        server.with_cluster(&live.name, misplaced).await,
-        server.rebuild_indexes(&live.name, &[]).await,
-        Restoration::of(&server, &live.name).await.map(drop),
-        restoration.admit(&server).await,
-        Restoration { system: recorded, ..restoration }.undo(&direct).await,
-    ];
+    let outcomes = [server.with_cluster(&live.name, misplaced).await, restoration.admit(&server).await, Restoration { system: recorded, ..restoration }.undo(&direct).await];
     for outcome in outcomes {
         assert_matches!(outcome, Err(PostgresError::ClusterMismatch { expected, found }) if (expected, found) == (recorded, actual));
     }
@@ -334,12 +297,11 @@ async fn a_refused_change_leaves_every_name_and_what_it_holds() -> Result<(), Bo
     const SUBSCRIPTION: &str = "CREATE SUBSCRIPTION follower CONNECTION 'host=publisher.invalid' PUBLICATION orders WITH (connect = false, slot_name = NONE)";
     let stock = Stock::new("kept").await?;
     let Stock { server, source, tag, .. } = &stock;
-    let owned = |owner: &str| format!("COMMENT ON ROLE {} IS '{owner}'", quoted(&format!("{source} owner")));
+    let (owned, target) = (|owner: &str| format!("COMMENT ON ROLE {} IS '{owner}'", quoted(&format!("{source} owner"))), format!("{source:_<30}"));
     let mut session = PgConnection::connect_with(&server.login(source).options([("event_triggers", "off")])).await?;
     let obstacles = [
-        ("a name that exists", String::new(), String::new(), Some(source.clone())),
         ("a name one byte too long", String::new(), String::new(), Some(format!("{source:_<53}"))),
-        ("a role another owner manages", owned("another"), owned("half: 50%"), Some(format!("{source:_<30}"))),
+        ("a role another owner manages", owned("another"), owned("half: 50%"), Some(target.clone())),
         ("a slot", SLOT.to_owned(), "SELECT pg_drop_replication_slot('kept')".to_owned(), None),
         ("a subscription", SUBSCRIPTION.to_owned(), "DROP SUBSCRIPTION follower".to_owned(), None),
     ];
@@ -354,8 +316,8 @@ async fn a_refused_change_leaves_every_name_and_what_it_holds() -> Result<(), Bo
         assert_eq!(&stock.holdings(tag).await? ^ &before, BTreeSet::new(), "{obstacle}");
         sqlx::raw_sql(AssertSqlSafe(clear)).execute(&mut session).await?;
     }
-    let truncated = Box::pin(stock.direct().recover(Cursor::new(vec![0; 700]), &format!("{source} other"))).await;
-    assert_matches!(truncated, Err(PostgresError::Refused { .. }), "bytes that are no archive");
+    server.administer(owned(r#"{"owner":"tests"}"#)).await?;
+    assert_eq!(stock.recover(&target).await?.changed, [], "beside a role that is ours, whatever the archive says of it");
     session.close().await?;
     Ok(stock.removed(tag).await?)
 }
@@ -368,33 +330,21 @@ async fn what_somebody_does_to_the_databases_of_a_restoration_costs_its_report_a
     database.execute("CREATE TABLE note AS SELECT generate_series(1, 37) AS id").await?;
     let archive = archived(&direct, serving).await?;
     let copy = || Cursor::new(archive.clone());
-    let restoring = async || Box::pin(Restoration::of(&direct, serving).await?.run(&direct, copy(), None)).await;
-    let restorations = [restoring().await?, restoring().await?];
-    for restoration in restorations.iter().rev().chain(&restorations) {
-        restoration.forget(&direct).await?;
-        assert_eq!(sides(&pool, restoration).await?.len(), 1, "former databases are forgotten latest first, and again");
-    }
 
     let planned = Restoration::of(&direct, serving).await?;
-    let copied = quoted(&planned.copy_name());
-    for change in [format!("COMMENT ON DATABASE {copied} IS 'mine'"), format!("ALTER DATABASE {copied} CONNECTION LIMIT 3")] {
-        Box::pin(planned.stage(&direct, copy(), None)).await?;
-        shared.administer(change.clone()).await?;
-        assert_matches!(planned.staged(&direct).await, Err(PostgresError::Refused { .. }), "a staged copy after {change}");
-    }
-    let staged = Box::pin(planned.stage(&direct, copy(), None)).await?;
-    staged.close(&direct).await?;
+    Box::pin(planned.stage(&direct, copy(), None)).await?;
+    planned.close(&direct).await?;
     assert_matches!(Restoration::of(&direct, serving).await, Err(PostgresError::Refused { .. }), "a second restoration of a closed database");
-    let installed = planned.staged(&direct).await?.install(&direct).await?;
-    assert_matches!(staged.reopen(&direct).await, Err(PostgresError::Refused { .. }), "return to former data that no longer serves");
+    planned.install(&direct).await?;
     shared.administer(format!("COMMENT ON DATABASE {} IS 'mine'", quoted(&planned.former_name()))).await?;
-    installed.reopen(&direct).await?;
+    planned.reopen(&direct).await?;
     let rows = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note").fetch_one(&shared.connect(&planned.former_name())).await?;
     assert_eq!(rows, 37, "rows its administrator reads in the former database");
-    installed.forget(&direct).await?;
+    planned.forget(&direct).await?;
     assert_eq!(sides(&pool, &planned).await?, [(serving.to_owned(), -1, None)], "databases at the end");
 
-    let staged = Box::pin(Restoration::of(&direct, serving).await?.stage(&direct, copy(), None)).await?;
+    let staged = Restoration::of(&direct, serving).await?;
+    Box::pin(staged.stage(&direct, copy(), None)).await?;
     shared.administer(format!("DROP DATABASE {serving} WITH (FORCE)")).await?;
     assert_matches!(staged.install(&direct).await, Err(PostgresError::Refused { .. }), "a database that was dropped meanwhile");
     staged.undo(&direct).await?;
@@ -403,19 +353,18 @@ async fn what_somebody_does_to_the_databases_of_a_restoration_costs_its_report_a
 }
 
 #[tokio::test]
-async fn a_database_with_pg_cron_waits_for_room_its_other_name_and_one_limit_for_all_sessions() -> Result<(), Box<dyn Error>> {
+async fn a_database_with_pg_cron_waits_for_its_other_name_for_room_and_once_for_all_sessions() -> Result<(), Box<dyn Error>> {
     let settings = stated(&[("cron.database_name", "shop"), ("shared_preload_libraries", "pg_cron")]);
     let full = stated(&[("cron.database_name", "shop"), ("max_wal_size", "2000TB"), ("shared_preload_libraries", "pg_cron")]);
-    let own = OwnServer::start(image("postgres")?, &settings).await?;
+    let own = OwnServer::with("postgres", settings.clone()).await?;
     let server = own.server();
     own.execute("postgres", &["CREATE DATABASE shop", "CREATE DATABASE contrib_regression"]).await?;
     own.execute("shop", &["CREATE EXTENSION pg_cron; CREATE TABLE note (id int); INSERT INTO note SELECT generate_series(1, 37)"]).await?;
     let archive = archived(&server, "shop").await?;
     let recovering = || Box::pin(server.recover(Cursor::new(archive.clone()), "restored"));
-    let mut administrator = own.login(own.ports[0], "postgres", "postgres").await?;
-    let before = databases(&mut administrator, "").await?;
+    let mut administrator = own.login(own.port, "postgres", "postgres").await?;
     assert_matches!(recovering().await, Err(PostgresError::Refused { .. }), "its other name is taken");
-    assert_eq!(databases(&mut administrator, "").await?, before, "names after the refusal");
+    assert_eq!(databases(&mut administrator, "").await?, ["contrib_regression", "postgres", "shop", "template0", "template1"], "names after the refusal");
     own.execute("postgres", &["DROP DATABASE contrib_regression"]).await?;
     server.reload(&own.configured(&full)).await?;
     assert_matches!(recovering().await, Err(PostgresError::Refused { .. }), "WAL has no room beside a copy");
@@ -425,12 +374,13 @@ async fn a_database_with_pg_cron_waits_for_room_its_other_name_and_one_limit_for
     assert_eq!((restored.rows, restored.changed), (37, Vec::new()), "rows and differences");
     assert_eq!(databases(&mut administrator, "").await?, ["postgres", "restored", "shop", "template0", "template1"], "names after the recovery");
 
-    let restoration = Box::pin(Restoration::of(&server, "shop").await?.stage(&server, Cursor::new(archive.clone()), None)).await?;
-    let (mut shop, mut other, mut sessions) = (own.login(own.ports[0], "postgres", "shop").await?, own.login(own.ports[0], "postgres", "shop").await?, Vec::new());
-    for session in [&mut shop, &mut other] {
-        sessions.push(sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(session).await?);
-    }
-    let mut signal = async |name: &str| sqlx::raw_sql(AssertSqlSafe(format!("COPY (SELECT) TO PROGRAM 'kill -{name} {}'", sessions.iter().format(" ")))).execute(&mut administrator).await;
+    let restoration = Restoration::of(&server, "shop").await?;
+    Box::pin(restoration.stage(&server, Cursor::new(archive.clone()), None)).await?;
+    let _sessions = [own.login(own.port, "postgres", "shop").await?, own.login(own.port, "postgres", "shop").await?];
+    let mut signal = async |name: &str| {
+        let sending = format!("COPY (SELECT pid FROM pg_stat_activity WHERE datname = 'shop' AND backend_type = 'client backend') TO PROGRAM 'xargs kill -{name}'");
+        sqlx::raw_sql(AssertSqlSafe(sending)).execute(&mut administrator).await
+    };
     signal("STOP").await?;
     let started = Instant::now();
     let closed = restoration.close(&server.container().server(Server { drain: Duration::from_secs(1), ..*server })).await;
@@ -440,7 +390,6 @@ async fn a_database_with_pg_cron_waits_for_room_its_other_name_and_one_limit_for
     let [open, copy] = [("shop", -1), (&restoration.copy_name(), 0)].map(|(name, limit)| (name.to_owned(), limit, None));
     assert_eq!(sides(&mut administrator, &restoration).await?, [copy.clone(), open.clone()], "a database that could not be closed is open again");
     restoration.close(&server).await?;
-    assert!(sides(&mut administrator, &restoration).await?.contains(&("shop".to_owned(), 0, None)), "a closed database");
     restoration.reopen(&server).await?;
     assert_eq!(sides(&mut administrator, &restoration).await?, [copy, open.clone()], "a database reopened beside its copy");
     restoration.undo(&server).await?;

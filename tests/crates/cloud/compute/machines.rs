@@ -1,11 +1,14 @@
+use core::num::NonZero;
+
 use jiff::Timestamp;
 use rstest::rstest;
 use zirbana_accounts::Condition::{self, Failed, Pending, Ready};
 use zirbana_accounts::SyncStatus::{self, OutOfSync, Progressing, Synced};
-use zirbana_accounts::{Identity, Location, Observation, Refusal, Resource};
+use zirbana_accounts::{Identity, Location, Observation, Provider, ProviderError, Refusal, Resource};
 use zirbana_compute::addresses::Address;
+use zirbana_compute::attachments::Position::{self, Elsewhere, Free, Source, Target};
 use zirbana_compute::attachments::{self, Attachment, Placement};
-use zirbana_compute::disks::{self, Detachment, Disk};
+use zirbana_compute::disks::{self, Disk, Snapshot};
 use zirbana_compute::fencing::{Evidence, Halted};
 use zirbana_compute::hardware::Hardware;
 use zirbana_compute::machines::PowerState::{self, Deleted, Deleting, Paused, Running, ShutDown, Starting, Stopped, Stopping, Suspended, Unknown};
@@ -41,10 +44,7 @@ fn web(condition: Condition, machine: Machine) -> Observation<Machine> { Observa
 
 fn on(machine: &str) -> Attachment { Attachment { machine: machine.to_owned(), .. } }
 
-fn disk(condition: Condition, machines: &[&str]) -> Observation<Disk> {
-    let attached = machines.iter().map(|machine| on(machine)).collect();
-    Observation::new("data", "data", None, condition, Disk { bytes: None, kind: None, attached, .. })
-}
+fn disk(condition: Condition, attached: Vec<Attachment>) -> Observation<Disk> { Observation::new("data", "data", None, condition, Disk { bytes: None, kind: None, attached, .. }) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -70,36 +70,42 @@ fn disk(condition: Condition, machines: &[&str]) -> Observation<Disk> {
 #[case::sold_by_the_term(Machine { lifecycle: Lifecycle::Prepaid, ..powered(Running) }, Ready, [Synced, OutOfSync, OutOfSync, NEVER, OutOfSync, OutOfSync], None)]
 fn a_server_takes_each_change_by_what_it_does_now(#[case] machine: Machine, #[case] condition: Condition, #[case] want: [SyncStatus; 6], #[case] evidence: Option<Evidence>) {
     let (web, large) = (web(condition, machine), Size::Named("large".to_owned()));
-    let kept = DiskDisposition { boot: DiskRetention::Delete, data: DiskRetention::Retain };
+    let kept = DiskDisposition { boot: DiskRetention::Delete, .. };
     let changes = [Change::Power(Power::On), Change::Power(Power::Off), Change::Power(Power::Cut), Change::Resize(&large), Change::Retain(kept)];
     let [on, off, cut, resized, retained] = changes.map(|change| answer(Machine::compare(&web, &change, ()).status()));
     assert_eq!([on, off, cut, resized, retained, answer(Machine::removal(&web))], want, "on, off, cut, another size, its data disk to keep, and its removal");
     assert_eq!(Halted::of(&web, Timestamp::UNIX_EPOCH).map(|halted| halted.evidence), evidence);
 }
 
+#[test]
+fn a_boot_disk_without_an_id_goes_with_its_server() {
+    let kept = DiskDisposition { boot: DiskRetention::Retain, .. };
+    assert_eq!(answer(Machine::compare(&web(Ready, powered(Stopped)), &Change::Retain(kept), ()).status()), NEVER);
+}
+
 #[rstest]
-#[case::off(&["web"], Ready, Stopped, |next: &Detachment| matches!(next, Detachment::Ready(_)))]
-#[case::off_and_stuck_there(&["web"], Pending, Stopped, |next: &Detachment| matches!(next, Detachment::Ready(_)))]
-#[case::suspended_with_the_disk_in_its_memory(&["web"], Ready, Suspended, |next: &Detachment| matches!(next, Detachment::Blocked))]
-#[case::running(&["web"], Ready, Running, |next: &Detachment| matches!(next, Detachment::Blocked))]
-#[case::running_beside_the_successor(&["web", "next"], Ready, Running, |next: &Detachment| matches!(next, Detachment::Blocked))]
-#[case::already_free(&[], Ready, Running, |next: &Detachment| matches!(next, Detachment::Complete(_)))]
-#[case::already_at_the_successor(&["next"], Ready, Running, |next: &Detachment| matches!(next, Detachment::Complete(_)))]
-#[case::on_its_way_there(&["next"], Pending, Running, |next: &Detachment| matches!(next, Detachment::Underway))]
-#[case::attached_by_somebody_else(&["other"], Ready, Stopped, |next: &Detachment| matches!(next, Detachment::Elsewhere))]
-#[case::shared_with_somebody_else(&["web", "other"], Ready, Stopped, |next: &Detachment| matches!(next, Detachment::Elsewhere))]
-fn a_disk_is_taken_from_a_server_only_while_that_server_executes_nothing(
-    #[case] machines: &[&str],
+#[case::off(&[("web", None)], Ready, Stopped, Source, OutOfSync)]
+#[case::off_and_stuck_there(&[("web", None)], Pending, Stopped, Source, OutOfSync)]
+#[case::suspended_with_the_disk_in_its_memory(&[("web", None)], Ready, Suspended, Source, LATER)]
+#[case::off_beside_the_successor_that_has_it_too(&[("web", None), ("next", None)], Ready, Stopped, Source, OutOfSync)]
+#[case::off_without_the_disk(&[], Ready, Stopped, Free, Synced)]
+#[case::off_while_its_successor_has_it(&[("next", None)], Ready, Stopped, Target, Synced)]
+#[case::off_while_somebody_else_has_it(&[("other", None)], Ready, Stopped, Elsewhere, Synced)]
+#[case::off_and_shared_with_somebody_else(&[("web", None), ("other", None)], Ready, Stopped, Elsewhere, OutOfSync)]
+#[case::off_under_another_name(&[("former", Some("web"))], Ready, Stopped, Source, OutOfSync)]
+#[case::off_while_its_namesake_has_it(&[("web", Some("another"))], Ready, Stopped, Elsewhere, Synced)]
+fn a_disk_is_taken_by_force_from_a_server_that_is(
+    #[case] machines: &[(&str, Option<&str>)],
     #[case] condition: Condition,
     #[case] power: PowerState,
-    #[case] is_expected: fn(&Detachment) -> bool,
+    #[case] position: Position,
+    #[case] want: SyncStatus,
 ) -> Result<(), &'static str> {
-    let disk = disk(condition, machines);
-    let next = Detachment::of(&disk, &on("web"), Some(&on("next")), Halted::of(&web(Ready, powered(power)), Timestamp::UNIX_EPOCH), Timestamp::UNIX_EPOCH);
-    assert!(is_expected(&next), "{next:?}");
-    let halted = Halted::of(&web(Ready, powered(Stopped)), Timestamp::UNIX_EPOCH).ok_or("a server that is off is halted")?;
-    let released = Disk::compare(&disk, &disks::Change::Attachment(attachments::Change::Release(&halted)), disks::Capabilities::default()).status();
-    assert_eq!(released == OutOfSync, machines.contains(&"web"), "a halted server gives up each disk it has, also one that is stuck: {released}");
+    let halted = Halted::of(&web(Ready, powered(power)), Timestamp::UNIX_EPOCH).ok_or("a server that executes nothing is halted")?;
+    let disk = disk(condition, machines.iter().map(|(name, immutable)| Attachment { immutable: immutable.map(str::to_owned), ..on(name) }).collect());
+    let forced = disks::Change::Attachment(attachments::Change::Detach { from: &halted.place, halted: Some(&halted) });
+    let status = answer(Disk::compare(&disk, &forced, disks::Capabilities::default()).status());
+    assert_eq!((Position::of(&disk.observed.attached, Some(&halted.place), Some(&on("next"))), status), (position, want));
     Ok(())
 }
 
@@ -109,10 +115,20 @@ fn a_disk_is_taken_from_a_server_only_while_that_server_executes_nothing(
 #[case::regional_disk_of_any_other_supplier(None, false, NEVER)]
 fn a_disk_is_forced_from_its_server_only_where_its_supplier_does_that(#[case] zone: Option<&str>, #[case] takes_over_regional_disks: bool, #[case] want: SyncStatus) {
     let next = Observation { identity: Identity { id: "next".to_owned(), immutable: "next".to_owned() }, ..web(Ready, powered(Running)) };
-    let disk = Observation { location: Location { region: None, zone: zone.map(str::to_owned) }, ..disk(Ready, &["web"]) };
+    let disk = Observation { location: Location { region: None, zone: zone.map(str::to_owned) }, ..disk(Ready, vec![on("web")]) };
     let former = on("web");
     let change = disks::Change::Attachment(attachments::Change::Attach { to: Placement { machine: &next, interface: None }, from: Some(&former) });
     assert_eq!(answer(Disk::compare(&disk, &change, disks::Capabilities { takes_over_regional_disks, .. }).status()), want);
+}
+
+#[rstest]
+#[case::that_is_still_taken(Pending, 10, |refusal| matches!(refusal, Refusal::State(_)))]
+#[case::larger_than_the_disk(Ready, 20, |refusal| matches!(refusal, Refusal::Unsupported(_)))]
+fn no_disk_is_ordered_from_a_snapshot(#[case] condition: Condition, #[case] gibibytes: u64, #[case] is_expected: fn(Refusal) -> bool) {
+    let snapshot = Observation::new("daily", "daily", None, condition, Snapshot { bytes: Some(gibibytes << 30), source: None, created_at: None, .. });
+    let request = disks::Request { bytes: const { NonZero::new(10 << 30).unwrap() }, kind: None, snapshot: Some(&snapshot) };
+    let reviewed = Disk::review(&request, Provider::Google, disks::Capabilities::default());
+    assert!(reviewed.as_ref().err().and_then(ProviderError::refusal).is_some_and(is_expected), "{reviewed:?}");
 }
 
 #[rstest]
@@ -124,18 +140,18 @@ fn an_address_is_at_one_interface_of_one_server(#[case] zone: &str, #[case] inte
     let zoned = |zone: &str| Location { region: Some("us-central1".to_owned()), zone: Some(format!("us-central1-{zone}")) };
     let interfaces = [("nic0", true), ("nic1", false)].map(|(id, primary)| NetworkInterface { id: id.to_owned(), primary }).into();
     let machine = Observation { location: zoned(zone), ..web(Ready, Machine { interfaces, ..powered(Running) }) };
-    let attached = vec![Attachment { location: Some(zoned("a")), interface: Some("nic0".to_owned()), ..on("web") }];
+    let attached = vec![Attachment { location: zoned("a"), interface: Some("nic0".to_owned()), ..on("web") }];
     let address = Observation::new("entry", "entry", None, Ready, Address { ip: None, attached, .. });
-    let (place, former) = (Placement { machine: &machine, interface }, from.map(|zone| Attachment { location: Some(zoned(zone)), ..on("web") }));
-    let changes = [attachments::Change::Attach { to: place, from: former.as_ref() }, attachments::Change::Detach(place)];
+    let (place, former) = (Placement { machine: &machine, interface }, from.map(|zone| Attachment { location: zoned(zone), ..on("web") }));
+    let changes = [attachments::Change::Attach { to: place, from: former.as_ref() }, attachments::Change::Detach { from: &place.into(), .. }];
     assert_eq!(changes.map(|change| answer(Address::compare(&address, &change, ()).status())), want, "to attach it there, and to take it away from there");
 }
 
 #[test]
 fn an_interrupted_change_stays_the_same_order_whatever_its_server_does_meanwhile() -> serde_json::Result<()> {
     let written = |web: &Observation<Machine>, read_at| {
-        let halted = Halted::of(web, read_at);
-        serde_json::to_value((attachments::Change::Detach(Placement { machine: web, interface: Some("1") }), halted.as_ref().map(attachments::Change::Release)))
+        let (from, halted) = (Placement { machine: web, interface: Some("1") }.into(), Halted::of(web, read_at));
+        serde_json::to_value(attachments::Change::Detach { from: &from, halted: halted.as_ref() })
     };
     let [stopped, suspended] = [Stopped, Suspended].map(|power| web(Ready, powered(power)));
     let another = Observation::new("next", "next", None, Ready, powered(Stopped));

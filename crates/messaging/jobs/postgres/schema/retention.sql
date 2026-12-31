@@ -9,22 +9,23 @@ begin
     select * into held from jobs.installation;
     ahead := greatest(held.clock_offset, jobs.duration(held.clock_read_at - clock)::interval);
     select array_agg(distinct l.virtualtransaction) filter (where ahead > held.clock_offset
-               or (l.relation, d.datname) = ('jobs.job'::regclass, current_database()) and l.mode in ('RowShareLock', 'RowExclusiveLock')),
+               or l.relation = any(array['jobs.job', 'jobs.stream_buffer']::regclass[]) and d.datname = current_database() and l.mode in ('RowShareLock', 'RowExclusiveLock')),
            coalesce(bool_or(l.virtualtransaction = any(held.floor_writers)), false) or current_setting('transaction_isolation') <> 'read committed'
         into writers, is_held from pg_locks l left join pg_database d on d.oid = l.database;
     if ahead > held.clock_offset then
-        update jobs.queue set visible_from = '-infinity';
+        update jobs.queue set visible_from = '-infinity', buffered_from = '-infinity';
     elsif is_held then
         update jobs.installation set clock_read_at = clock + ahead;
         return;
     else
-        update jobs.queue q set visible_from = f.at
+        update jobs.queue q set visible_from = greatest(q.visible_from, f.at), buffered_from = greatest(q.buffered_from, f.buffered)
             from (select f.name, least(held.floor_sampled_at, (
                       select min(w.visible_at) from (select '' as name union all select g.name from jobs.consumer_group g where g.stream = f.name) reader cross join lateral (
                           select j.visible_at from jobs.job j where j.queue = f.name and j.stream_group = reader.name and j.finished_at is null and j.visible_at >= f.visible_from
-                          order by j.visible_at limit 1) w)) as at
+                          order by j.visible_at limit 1) w)) as at,
+                         least(held.floor_sampled_at, (select b.buffered_at from jobs.stream_buffer b where b.stream = f.name and b.buffered_at >= f.buffered_from order by b.buffered_at limit 1)) as buffered
                   from jobs.queue f where f.name = any(advance_visibility_floor.queues)) f
-            where held.floor_sampled_at is not null and q.name = f.name and q.visible_from < f.at;
+            where held.floor_sampled_at is not null and q.name = f.name and (q.visible_from < f.at or q.buffered_from < f.buffered);
     end if;
     update jobs.installation set clock_offset = ahead, clock_read_at = clock + ahead, floor_sampled_at = clock + ahead, floor_writers = writers;
 end $$;
@@ -49,14 +50,14 @@ create or replace function jobs.delete_expired(queues text[], most int) returns 
         and not exists (select from jobs.worker w where (w.process, w.release) = (o.process, o.release));
     with clock as materialized (select jobs.now() as at), claim as (
         delete from jobs.key_claim c using (
-            select c.queue, c.key from clock join jobs.key_claim c on c.expires_at <= clock.at where c.queue = any(queues) order by c.expires_at limit most for update of c skip locked) d
+            select c.queue, c.key from jobs.key_claim c where c.expires_at <= (select clock.at from clock) and c.queue = any(queues) order by c.expires_at limit most for update of c skip locked) d
             where (c.queue, c.key) = (d.queue, d.key) returning c.key
     ), finished as (
         delete from jobs.job j where j.id = any(array(
             select e.id from jobs.queue q cross join lateral (
                 select e.id from jobs.job e where e.queue = q.name and jobs.is_expired(e, q) order by e.finished_at limit most for update skip locked) e where q.name = any(queues) limit most)) returning j.id
     ), due as (
-        select s.queue, s.name, s.sent_at from clock join jobs.signal s on s.expires_at < clock.at where s.queue = any(queues) order by s.expires_at limit most for update of s skip locked
+        select s.queue, s.name, s.sent_at from jobs.signal s where s.expires_at < (select clock.at from clock) and s.queue = any(queues) order by s.expires_at limit most for update of s skip locked
     ), oldest as materialized (
         select q.name as queue, q.retention, least((select min(j.enqueued_at) from jobs.job j where j.queue = q.name and j.finished_at is null),
                                                    (select min(j.enqueued_at) from jobs.job j where j.queue = q.name and j.outcome >= 'failed' and not jobs.is_expired(j, q))) as enqueued_at
@@ -72,8 +73,10 @@ create or replace function jobs.delete_expired(queues text[], most int) returns 
                 select o.id from jobs.outbox o where o.queue = q.name
                     and q.retention is not null and o.acknowledged_at < least(statement_timestamp() - q.retention, i.recoverable_since, (
                         select l.acknowledged_at from jobs.outbox l where l.queue = q.name and l.accepted_position >= jobs.microseconds(q.recoverable_since - timestamptz 'epoch') order by l.accepted_position limit 1))
-                order by o.acknowledged_at limit most for update skip locked) o where not q.stored and q.name = any(queues) limit most) d
-            where o.id = d.id returning o.queue, o.position, o.accepted_position
+                order by o.acknowledged_at limit most for update skip locked) o where q.name = any(queues) limit most) d
+            where o.id = d.id returning o.id, o.queue, o.position, o.accepted_position
+    ), receipt as (
+        delete from jobs.inbox r using message m, jobs.installation i where r.id = m.id and r.origin = i.origin
     ), pruned as (
         update jobs.queue q set pruned_through = greatest(q.pruned_through, g.position), pruned_accepted_position = greatest(q.pruned_accepted_position, g.accepted)
             from (select queue, max(position) as position, max(accepted_position) as accepted from message group by queue) g where q.name = g.queue
@@ -83,35 +86,24 @@ $$;
 
 create or replace function jobs.expire_records(named jobs.queue, most int) returns int language plpgsql set plan_cache_mode = force_custom_plan as $$
 declare
-    expired_before constant timestamptz := statement_timestamp() - named.retention;
-    part jobs.stream_partition;
-    next_position bigint;
-    kept_from bigint;
+    start jobs.stream_start;
+    held jobs.stream;
+    kept bigint;
     deleted int;
 begin
-    with sized as (
-        select p.*, h.next_position, h.max_bytes, sum(case when h.max_bytes is not null then pg_total_relation_size(p.relation) end) over (order by p.first_position desc) as newer_bytes
-        from jobs.stream_partition p join jobs.stream h on h.name = p.stream where p.stream = named.name and not p.retired
-    ), judged as (
-        select s.first_position, bool_and(s.end_position <= s.next_position and (s.newest_sent_at < expired_before or s.newer_bytes > s.max_bytes) is true) over (order by s.first_position) as is_over from sized s
-    )
-    update jobs.stream_partition p set retired = true from judged j where p.stream = named.name and p.first_position = j.first_position and j.is_over;
-    next_position := (select h.next_position from jobs.stream h where h.name = named.name);
-    select p.* into part from (select * from jobs.stream_partition p where p.stream = named.name and not p.retired order by p.first_position limit 1) p where p.end_position > next_position;
-    kept_from := (select r.position from jobs.stream_record r where r.stream = named.name and r.position >= part.first_position and r.position < part.first_position + most and r.sent_at >= expired_before
-                  order by r.position limit 1);
-    kept_from := least(kept_from, part.first_position + most, next_position);
-    with gone as (delete from jobs.stream_record r where r.stream = named.name and r.position >= part.first_position and r.position < kept_from returning r.position, r.stored_at)
-    update jobs.stream_partition p set first_position = kept_from, preceding_stored_at = g.stored_at from gone g
-        where p.stream = part.stream and p.first_position = part.first_position and g.position = kept_from - 1 returning kept_from - part.first_position into deleted;
+    select t.* into start from jobs.stream_start t where t.stream = named.name for update skip locked;
+    select h.* into held from jobs.stream h where h.name = start.stream;
+    kept := least(start.position + most, held.next_position);
+    kept := coalesce((select o.position from (select r.position, r.sent_at, start.bytes + sum(r.bytes) over (order by r.position) as gone
+                                              from jobs.stream_record r where r.stream = start.stream and r.position >= start.position and r.position < kept) o
+                      where o.sent_at >= statement_timestamp() - named.retention and (held.stored_bytes - o.gone >= held.max_bytes) is not true order by o.position limit 1), kept);
+    with gone as (delete from jobs.stream_record r where r.stream = start.stream and r.position >= start.position and r.position < kept returning r.stored_at, r.bytes)
+    update jobs.stream_start t set position = kept, stored_at = g.stored_at, bytes = t.bytes + g.bytes from (select count(*), max(g.stored_at) as stored_at, sum(g.bytes) as bytes from gone g) g
+        where t.stream = start.stream and g.count > 0 returning g.count into deleted;
     return coalesce(deleted, 0);
 end $$;
 
-create or replace function jobs.forget_partitions() returns void language sql as $$
-    delete from jobs.stream_partition p where p.retired and not exists (select from pg_class c where c.oid = p.relation)
-$$;
-
-create or replace function jobs.maintain() returns interval language plpgsql security definer set search_path = pg_catalog, pg_temp set lock_timeout = '1s' as $$
+create or replace function jobs.maintain() returns interval language plpgsql security definer set search_path = pg_catalog, pg_temp set lock_timeout = '1s' set enable_seqscan = off set enable_bitmapscan = off as $$
 declare
     idle constant interval := '30 seconds';
     batch constant int := 1000;
@@ -122,12 +114,13 @@ begin
     if not pg_try_advisory_xact_lock(hashtextextended('jobs.maintain', 0)) then
         return idle;
     end if;
-    queues := array(select q.name from jobs.queue q where q.moving is null order by q.name for no key update skip locked);
-    perform jobs.advance_visibility_floor(queues), jobs.forget_partitions();
-    appended := (select sum(jobs.append_records(b.stream)) from (select distinct b.stream from jobs.stream_buffer b where b.stream = any(queues)) b);
-    most := greatest(jobs.end_expired(queues, batch), jobs.delete_expired(queues, batch), (select max(jobs.expire_records(q, batch)) from jobs.queue q where q.stored and q.stream and q.name = any(queues)));
-    return case when most >= batch or appended > 0 and exists (select from jobs.stream_buffer) then interval '0'
+    queues := array(select q.name from jobs.queue q where q.stage in ('sending', 'serving') order by q.name for no key update skip locked);
+    perform jobs.advance_visibility_floor(queues);
+    most := greatest(jobs.end_expired(queues, batch), jobs.delete_expired(queues, batch), (select max(jobs.expire_records(q, batch * 10)) from jobs.queue q where q.stored and q.stream and q.name = any(queues)));
+    appended := (select sum(jobs.append_records(h.name)) from jobs.stream h where h.name = any(queues));
+    return case when most >= batch or appended > 0 and exists (select from jobs.queue q join jobs.stream_buffer b on b.stream = q.name and b.buffered_at >= q.buffered_from) then interval '0'
                 when exists (select from jobs.queue q cross join lateral (
-                    select from jobs.job j where j.queue = q.name and not jobs.is_unresolved(j) and j.finished_at > statement_timestamp() - idle limit 1) j) then interval '1 second'
+                    select from jobs.job j where j.queue = q.name and not jobs.is_unresolved(j) and j.finished_at > statement_timestamp() - idle limit 1) j)
+                  or exists (select from jobs.stream h where h.name = any(queues) and jobs.stored_before(h.name, h.next_position) > statement_timestamp() - idle) then interval '1 second'
                 else idle end;
 end $$;

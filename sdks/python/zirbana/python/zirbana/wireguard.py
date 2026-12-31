@@ -1,8 +1,4 @@
-"""Builders of a definition, and the types they accept.
-
-`zirbana-bindings` writes this file from the schema of the definition. Change a type or a description
-where the schema declares it, and the form of this file in the generator's `python.rs`.
-"""
+"""Builders of a definition and the types they take, written by `cargo xtask generate` from the schema of the definition."""
 
 from zirbana import _values
 lazy import zirbana
@@ -18,6 +14,7 @@ class Network(_values.Declaration):
     """WireGuard network between the machines themselves, without an account. Each machine makes its private key and keeps it."""
 
     __slots__ = ()
+
 
 
 def network(

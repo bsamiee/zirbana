@@ -1,11 +1,12 @@
-use core::{fmt, num::NonZero, slice};
+use core::{fmt, num::NonZero, slice, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
 use bollard::models::{ContainerUpdateBody, NetworkCreateRequest, Volume, VolumeCreateRequest};
-use futures::{StreamExt, stream::FuturesUnordered};
+use futures::{StreamExt, future::OptionFuture, stream::FuturesUnordered};
 use itertools::Itertools;
 use nonempty_collections::{NEVec, nev};
 use petgraph::unionfind::UnionFind;
+use uuid::Uuid;
 use zirbana_registry::PinnedImage;
 
 use self::planner::Planner;
@@ -16,11 +17,10 @@ use crate::errors::{DockerError, reject_conflicts};
 use crate::networks::Membership;
 use crate::ownership::{Conflict, ConflictReason, Project, Resource};
 use crate::projects::Observation;
-use crate::projects::replacement::{Handover, Member, Replacement};
+use crate::projects::replacement::{Handover, Member, Stage};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod conflicts;
 mod planner;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -34,7 +34,10 @@ pub struct Desired {
     pub removed_volumes: BTreeSet<String> = BTreeSet::new(),
     pub home: Option<String> = None,
     pub keeps_undeclared: bool = false,
-    pub admits_foreign_endpoints: bool = false,
+}
+
+impl Desired {
+    fn specs(&self) -> impl Iterator<Item = &ContainerSpec> { self.containers.iter().flatten() }
 }
 
 impl From<ContainerSpec> for Desired {
@@ -45,18 +48,14 @@ impl From<ContainerSpec> for Desired {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Change {
-    Provide(Provision),
+    Pull(PinnedImage),
+    CreateNetwork(Box<NetworkCreateRequest>),
+    CreateVolume(Box<VolumeCreateRequest>),
     Install(NEVec<Member>),
     Keep { id: String, spec: Box<ContainerSpec>, adjustments: Vec<Adjustment> },
-    Settle(BTreeMap<String, Handover>),
-    Remove(Removal),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Provision {
-    Image(PinnedImage),
-    Network(Box<NetworkCreateRequest>),
-    Volume(Box<VolumeCreateRequest>),
+    RemoveContainer(Box<Container>),
+    RemoveNetwork { name: String, id: String },
+    RemoveVolume(Box<Volume>),
 }
 
 #[derive(Debug, Clone, PartialEq, derive_more::Display)]
@@ -71,13 +70,6 @@ pub enum Adjustment {
     Start,
     #[display("wait until it is ready")]
     Probe,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Removal {
-    Container(Box<Container>),
-    Network { name: String, id: String },
-    Volume(Box<Volume>),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
@@ -105,16 +97,15 @@ impl From<Option<Order>> for Interruption {
 pub struct Step {
     pub resources: NEVec<Resource>,
     pub change: Change,
+    pub settles: BTreeMap<Uuid, Handover> = BTreeMap::new(),
     pub needs: BTreeSet<Resource> = BTreeSet::new(),
     pub interruption: Interruption = Interruption::None,
 }
 
 impl Step {
-    const fn is_provision(&self) -> bool { matches!(self.change, Change::Provide(_)) }
+    pub const fn is_removal(&self) -> bool { matches!(self.change, Change::RemoveContainer(_) | Change::RemoveNetwork { .. } | Change::RemoveVolume(_)) }
 
-    const fn is_removal(&self) -> bool { matches!(self.change, Change::Remove(_)) }
-
-    pub const fn is_unchanged(&self) -> bool { matches!(&self.change, Change::Keep { adjustments, .. } if adjustments.is_empty()) }
+    pub const fn is_unchanged(&self) -> bool { self.settles.is_empty() && matches!(&self.change, Change::Keep { adjustments, .. } if adjustments.is_empty()) }
 
     pub fn members(&self) -> &[Member] { if let Change::Install(members) = &self.change { members.as_ref() } else { &[] } }
 
@@ -125,21 +116,19 @@ impl Step {
 
 impl fmt::Display for Step {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let named = self.resources.iter().format(", ");
+        let named = self.resources.iter().format(", ").to_string();
+        self.settles.values().try_for_each(|handover| write!(out, "{handover} of {named}, then "))?;
+        let installed = |Member { spec, predecessor, reasons, .. }: &Member| match predecessor {
+            None => format!("create container `{}`", spec.name),
+            Some(_) => format!("replace container `{}` ({})", spec.name, reasons.iter().format(", ")),
+        };
         match &self.change {
-            Change::Provide(Provision::Image(_)) => write!(out, "pull {named}"),
-            Change::Provide(Provision::Network(_) | Provision::Volume(_)) => write!(out, "create {named}"),
-            Change::Install(members) => {
-                let installed = members.iter().format_with(", ", |Member { spec, predecessor, reasons, .. }, write| match predecessor {
-                    None => write(&format_args!("create container `{}`", spec.name)),
-                    Some(_) => write(&format_args!("replace container `{}` ({})", spec.name, reasons.iter().format(", "))),
-                });
-                write!(out, "{installed}")
-            }
-            Change::Keep { .. } if self.is_unchanged() => write!(out, "leave {named} as it is"),
+            Change::Pull(_) => write!(out, "pull {named}"),
+            Change::CreateNetwork(_) | Change::CreateVolume(_) => write!(out, "create {named}"),
+            Change::Install(members) => write!(out, "{}", members.iter().map(installed).format(", ")),
+            Change::Keep { adjustments, .. } if adjustments.is_empty() => write!(out, "leave {named} as it is"),
             Change::Keep { adjustments, .. } => write!(out, "{named}: {}", adjustments.iter().format(", ")),
-            Change::Settle(_) => write!(out, "settle {named}"),
-            Change::Remove(_) => write!(out, "remove {named}"),
+            Change::RemoveContainer(_) | Change::RemoveNetwork { .. } | Change::RemoveVolume(_) => write!(out, "remove {named}"),
         }
     }
 }
@@ -147,6 +136,7 @@ impl fmt::Display for Step {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Plan {
     pub steps: Vec<Step> = Vec::new(),
+    pub provisions: Vec<Step> = Vec::new(),
 }
 
 #[derive(Debug)]
@@ -163,66 +153,81 @@ impl Applied {
     }
 }
 
+impl<E> Applied<E> {
+    pub fn causes(&self, container: &str) -> impl Iterator<Item = &(Resource, E)> {
+        let (mut awaited, mut open) = (BTreeSet::new(), vec![Resource::Container(container.to_owned())]);
+        while let Some(resource) = open.pop() {
+            open.extend(self.withheld.get(&resource).into_iter().flatten().filter(|need| !awaited.contains(*need)).cloned());
+            awaited.insert(resource);
+        }
+        self.failed.iter().filter(move |(resource, _)| awaited.contains(resource))
+    }
+}
+
 impl Plan {
     pub fn new(project: &Project, desired: &Desired, observed: &Observation) -> Result<Self, DockerError> { Planner::new(project, desired, observed).plan() }
+
+    pub fn containers(&self) -> impl Iterator<Item = &str> { self.steps.iter().flat_map(|step| &step.resources).filter_map(Resource::container) }
 
     pub fn installed(&self) -> impl Iterator<Item = &Member> { self.steps.iter().flat_map(Step::members) }
 
     pub fn replacement(&self, name: &str) -> Option<&Member> { self.installed().find(|member| member.predecessor.is_some() && member.spec.name == name) }
 
-    pub fn step(&self, resource: &Resource) -> Option<&Step> { self.steps.iter().find(|step| step.resources.contains(resource)) }
+    pub fn with_provisions(&self) -> impl Iterator<Item = &Step> {
+        let needed = self.steps.iter().flat_map(|step| step.needs.iter().cloned()).collect::<BTreeSet<_>>();
+        self.provisions.iter().filter(move |provision| provision.provides(&needed)).chain(&self.steps)
+    }
+
+    pub fn step(&self, resource: &Resource) -> Option<&Step> { self.with_provisions().find(|step| step.resources.contains(resource)) }
 
     // --- [PARTS]
 
-    fn divided(self) -> (Vec<Step>, Vec<Step>) { self.steps.into_iter().partition(Step::is_provision) }
-
-    pub fn select(self, chosen: impl Fn(&Resource) -> bool) -> Result<Self, DockerError> {
-        let (provisions, mut steps) = self.divided();
-        let outside = steps.iter().flat_map(|step| &step.resources).filter(|resource| !chosen(resource)).cloned().collect::<BTreeSet<_>>();
-        steps.retain(|step| step.resources.iter().any(&chosen) && (!step.is_removal() || step.needs.is_disjoint(&outside)));
+    pub fn select(self, chosen: impl Fn(&str) -> bool) -> Result<Self, DockerError> {
+        let Self { mut steps, provisions } = self;
+        let is_chosen = |resource: &Resource| resource.container().is_none_or(&chosen);
+        let outside = steps.iter().flat_map(|step| &step.resources).filter(|resource| !is_chosen(resource)).cloned().collect::<BTreeSet<_>>();
+        steps.retain(|step| step.resources.iter().any(is_chosen) && (!step.is_removal() || step.needs.is_disjoint(&outside)));
         let refused = steps.iter().flat_map(|step| {
-            let subject = step.resources.iter().find(|resource| chosen(resource)).unwrap_or_else(|| step.resources.first());
+            let subject = step.resources.iter().find(|resource| is_chosen(resource)).unwrap_or_else(|| step.resources.first());
             let missing = step.resources.iter().chain(&step.needs).filter(|resource| outside.contains(resource));
             missing.map(move |needed| Conflict { resource: subject.clone(), reason: ConflictReason::Unselected(needed.clone()) })
         });
         reject_conflicts(refused.collect())?;
-        Ok(Self { steps: with_prerequisites(&provisions, steps) })
+        Ok(Self { steps, provisions })
     }
 
     fn split_removals(self) -> (Self, Vec<Step>) {
-        let needed = prerequisites(self.steps.iter().filter(|step| !step.is_removal()));
-        let (changing, removals) = self.steps.into_iter().partition(|step| !step.is_removal() || step.provides(&needed));
-        (Self { steps: changing }, removals)
+        let needed = self.steps.iter().filter(|step| !step.is_removal()).flat_map(|step| step.needs.iter().cloned()).collect::<BTreeSet<_>>();
+        let (steps, removals) = self.steps.into_iter().partition(|step| !step.is_removal() || step.provides(&needed));
+        (Self { steps, ..self }, removals)
     }
 
     pub fn without_removals(self) -> Self { self.split_removals().0 }
 
     pub fn removals(self) -> Self {
-        let (changing, mut removals) = self.split_removals();
-        let pending = changing.steps.into_iter().flat_map(|step| step.resources).collect::<BTreeSet<_>>();
-        removals.retain(|step| step.needs.is_disjoint(&pending));
-        Self { steps: removals }
+        let (changing, mut steps) = self.split_removals();
+        let pending = changing.with_provisions().flat_map(|step| step.resources.iter().cloned()).collect::<BTreeSet<_>>();
+        steps.retain(|step| step.needs.is_disjoint(&pending));
+        Self { steps, .. }
     }
 
-    pub fn separate<K: Ord>(self, owner: impl Fn(&Resource) -> Option<K>) -> Vec<(BTreeSet<K>, Self)> {
-        let (provisions, steps) = self.divided();
-        let provided = provisions.iter().flat_map(|step| &step.resources).collect::<BTreeSet<_>>();
-        let (mut parts, mut owned, mut touched) = (UnionFind::new(steps.len()), BTreeMap::new(), BTreeMap::new());
+    pub fn separate(self) -> Vec<Self> {
+        let Self { steps, provisions } = self;
+        let (mut parts, mut touched) = (UnionFind::new(steps.len()), BTreeMap::new());
         for (position, step) in steps.iter().enumerate() {
-            let by_owner = step.resources.iter().filter_map(&owner).filter_map(|owner| owned.insert(owner, position)).collect::<Vec<_>>();
-            let by_resource = step.resources.iter().chain(step.needs.iter().filter(|need| !provided.contains(need))).filter_map(|resource| touched.insert(resource, position));
-            by_owner.into_iter().chain(by_resource).for_each(|earlier| _ = parts.union(earlier, position));
+            let awaited = step.needs.iter().filter(|need| need.container().is_some());
+            step.resources.iter().chain(awaited).filter_map(|resource| touched.insert(resource, position)).for_each(|earlier| _ = parts.union(earlier, position));
         }
         let labels = parts.into_labeling();
         let grouped = steps.into_iter().zip(labels).map(|(step, part)| (part, step)).into_group_map().into_iter().collect::<BTreeMap<_, _>>();
-        grouped.into_values().map(|part| (part.iter().flat_map(|step| &step.resources).filter_map(&owner).collect(), Self { steps: with_prerequisites(&provisions, part) })).collect()
+        grouped.into_values().map(|steps| Self { steps, provisions: provisions.clone() }).collect()
     }
 
     // --- [EXECUTION]
 
     pub async fn execute<E>(self, bound: NonZero<usize>, apply: impl AsyncFn(Step) -> Result<Vec<String>, NEVec<E>>) -> Applied<E> {
-        let mut outstanding = self.steps.iter().flat_map(|step| &step.resources).cloned().collect::<BTreeSet<_>>();
-        let (mut waiting, mut running) = (self.steps, FuturesUnordered::new());
+        let (mut waiting, mut running) = (self.with_provisions().cloned().collect::<Vec<_>>(), FuturesUnordered::new());
+        let mut outstanding = waiting.iter().flat_map(|step| &step.resources).cloned().collect::<BTreeSet<_>>();
         let (mut completed, mut failed, mut withheld) = (BTreeMap::new(), Vec::new(), BTreeMap::new());
         loop {
             let free = bound.get().saturating_sub(running.len());
@@ -252,19 +257,11 @@ impl Plan {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn prerequisites<'step>(steps: impl IntoIterator<Item = &'step Step>) -> BTreeSet<Resource> { steps.into_iter().flat_map(|step| step.needs.iter().cloned()).collect() }
-
-fn with_prerequisites(provisions: &[Step], steps: Vec<Step>) -> Vec<Step> {
-    let needed = prerequisites(&steps);
-    provisions.iter().filter(|provision| provision.provides(&needed)).cloned().chain(steps).collect()
-}
-
 // --- [CONVERGENCE]
 
 impl ProjectClient {
     pub async fn converge(&self, desired: &Desired) -> Result<BTreeMap<Resource, String>, DockerError> {
-        let is_desired = |unit: &str| desired.containers.iter().flatten().flat_map(ContainerSpec::names).any(|name| name == unit);
-        self.recover_each(|replacement| is_desired(replacement.name())).await?;
+        self.settle_each(|replacement| replacement.stage != Stage::Kept && desired.specs().any(|spec| replacement.concerns(spec)), None).await?;
         let observed = Box::pin(self.observe()).await?;
         Box::pin(self.apply(self.plan(desired, &observed)?, at_once)).await.into_result()
     }
@@ -282,36 +279,30 @@ impl ProjectClient {
     }
 
     async fn change<E: From<DockerError>>(&self, step: Step, before_stop: &impl AsyncFn(&[Container]) -> Result<(), E>) -> Result<Vec<String>, NEVec<E>> {
-        let changed = match step.change {
-            Change::Install(members) => return self.replace(members, before_stop).await,
-            Change::Keep { id, adjustments, .. } if adjustments.is_empty() && step.needs.is_empty() => Ok(vec![id]),
-            Change::Keep { id, spec, adjustments } => return self.adjust(id, *spec, adjustments, before_stop).await,
-            Change::Provide(provision) => self.provide(provision).await.map(|id| vec![id]),
-            Change::Settle(transactions) => {
-                let asked = |replacement: &Replacement| transactions.get(&replacement.id).copied();
-                self.settle_each(|replacement| asked(replacement).is_some(), asked).await.map(|_| Vec::new())
-            }
-            Change::Remove(removal) => {
-                if let Removal::Container(container) = &removal
-                    && container.is_active()
-                {
-                    before_stop(slice::from_ref(container)).await.map_err(NEVec::new)?;
-                }
-                self.remove_object(removal).await.map(|id| vec![id])
-            }
-        };
-        changed.map_err(|failure| NEVec::new(failure.into()))
-    }
-
-    async fn provide(&self, provision: Provision) -> Result<String, DockerError> {
-        match provision {
-            Provision::Image(image) => self.acquire(&image, None).await.map(|image| image.id.to_string()),
-            Provision::Network(request) => {
-                let client = self.clone();
-                self.finishing(Box::pin(async move { client.ensure_network(*request).await })).await
-            }
-            Provision::Volume(request) => self.ensure_volume(*request).await.map(|volume| volume.name),
+        let is_settled = step.is_unchanged() && step.needs.is_empty();
+        for (transaction, handover) in &step.settles {
+            self.settle_each(|replacement| replacement.id == *transaction, Some(*handover)).await.map_err(|failure| NEVec::new(E::from(failure)))?;
         }
+        let changed = match step.change {
+            Change::Pull(image) => self.acquire(&image, None).await.map(|image| image.id.to_string()),
+            Change::CreateNetwork(request) => self.ensure_network(*request).await,
+            Change::CreateVolume(request) => self.ensure_volume(*request).await.map(|volume| volume.name),
+            Change::Install(members) => return self.replace(members, before_stop).await,
+            Change::Keep { id, .. } if is_settled => Ok(id),
+            Change::Keep { id, spec, adjustments } => return self.adjust(id, *spec, adjustments, before_stop).await,
+            Change::RemoveContainer(container) => {
+                let running = container.is_active().then(|| before_stop(slice::from_ref(&container)));
+                OptionFuture::from(running).await.transpose().map_err(NEVec::new)?;
+                let removing = async {
+                    self.drain_and_stop(&container.id, Duration::MAX).await?;
+                    self.stop_and_remove(&container.id).await
+                };
+                removing.await.map(|()| container.id)
+            }
+            Change::RemoveNetwork { name, id } => self.remove_network(&name, &id).await.map(|()| id),
+            Change::RemoveVolume(volume) => self.remove_observed_volume(&volume).await.map(|()| volume.name),
+        };
+        changed.map(|id| vec![id]).map_err(|failure| NEVec::new(failure.into()))
     }
 
     async fn adjust<E: From<DockerError>>(
@@ -339,7 +330,8 @@ impl ProjectClient {
             Ok(running) => Ok(vec![running]),
             Err(EditError::Undone(failure)) => Err(NEVec::new(failure.into())),
             Err(EditError::Stranded { failure, former }) => {
-                let restored = self.replace(nev![Member { spec: *former, predecessor: Some(id), reasons: vec![Difference::Files], .. }], before_stop).await;
+                let former = ContainerSpec { keeps_predecessor: false, ..*former };
+                let restored = self.replace(nev![Member { spec: former, predecessor: Some(id), reasons: vec![Difference::Files], .. }], before_stop).await;
                 let mut failures = NEVec::new(E::from(failure));
                 failures.extend(restored.err().into_iter().flatten());
                 Err(failures)

@@ -1,18 +1,15 @@
-use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_with::{hex::Hex, serde_as};
 use uuid::Uuid;
-use zirbana::daemon::{self, Supervision};
-use zirbana::file::{FileMode, FilePath};
-use zirbana::machine::upkeep::{KernelSetting, KernelValue, Maintenance, Package};
+use zirbana::daemon;
+use zirbana::machine::upkeep::{Maintenance, Upkeep};
 use zirbana::machine::{BootDisk, Capacity, Machine, ServerConnection};
-use zirbana::names::PrivateText;
 use zirbana::reference::{Origin, RecordedAddress};
 use zirbana_firewall::Policy;
 use zirbana_placement::candidates::Assignment;
-use zirbana_service_manager::supervision::{Restart, Scope, Start};
+use zirbana_service_manager::supervision::Scope;
 use zirbana_state::exchange::Receipt;
 
 use super::registration::Registration;
@@ -55,25 +52,11 @@ pub enum Engine {
     Running { id: Option<String>, registries: BTreeSet<String> },
 }
 
-#[stored]
+#[stored(flattened)]
 pub struct HostUpkeep {
-    pub packages: BTreeSet<Package> = BTreeSet::new(),
-    pub files: BTreeMap<FilePath, HostFile> = BTreeMap::new(),
-    pub sysctls: BTreeMap<KernelSetting, KernelValue> = BTreeMap::new(),
-    pub firewall: bool = false,
+    #[serde(flatten)]
+    pub declared: Upkeep,
     pub maintenance: Option<Maintenance> = None,
-}
-
-#[stored]
-pub struct HostFile {
-    pub mode: FileMode,
-    pub sha256: PrivateText,
-}
-
-#[stored(Default)]
-pub struct HostRuntime {
-    pub engine: Option<String> = None,
-    pub firewall: Option<Policy> = None,
 }
 
 #[stored]
@@ -89,7 +72,7 @@ pub(crate) struct InstalledRules {
 pub struct Daemon {
     pub on: Assignment,
     #[serde(flatten)]
-    pub declared: daemon::Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>,
+    pub declared: daemon::Daemon<Scope>,
     pub platform: Option<String> = None,
     #[serde_as(as = "Option<Hex>")]
     pub binary_sha256: Option<[u8; 32]> = None,

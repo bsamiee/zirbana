@@ -7,16 +7,14 @@ use std::io;
 use std::path::Path;
 use std::process::Output;
 
-use bollard::models::ContainerCreateBody;
+use bollard::models::{ContainerCreateBody, ImageSummary};
 use futures::future::{Either, select};
 use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
 use tempfile::TempDir;
-use zirbana_build::{Application, BuildError, Content, Ecosystem, Evaluation, Evaluator, Purpose, WorkingTree};
-use zirbana_docker::containers::exec::Limits;
+use zirbana_build::{Application, BuildError, Content, Ecosystem, Evaluation, Evaluator, Purpose, Variable, WorkingTree};
 use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::containers::temporary::IMAGES;
-use zirbana_docker::images::Image;
 use zirbana_docker::{ContainerSpec, DockerError, Label, Namespace, Project};
 use zirbana_docker_tests::{Object, own};
 use zirbana_filesystem::{Cache, existing};
@@ -184,7 +182,7 @@ async fn a_failed_msbuild_import_reports_the_error_without_the_password_from_nug
         <Import Condition="'$({name})' != ''" Project="{feed}/$([System.Text.RegularExpressions.Regex]::Replace('$({name})', '^.*Password=', '')).props"/>
     </Project>"#
     );
-    let app = Application { secrets: [name.parse()?].into(), ..application(Ecosystem::Dotnet { project: "Api.csproj".into() }) };
+    let app = Application { variables: [(name.parse()?, Variable::Secret)].into(), ..application(Ecosystem::Dotnet { project: "Api.csproj".into() }) };
     let files = BTreeMap::from([("Api.csproj".to_owned(), project.into_bytes())]);
     let result = app.recipe(Purpose::Release, &files, evaluating(&docker, &docker.daemon().await?.platform, credentials)?).await;
     assert_matches!(result, Err(BuildError::Docker(DockerError::Exited { source, .. })) if source.diagnostic.contains(&feed) && !source.diagnostic.contains(&password));
@@ -211,7 +209,7 @@ async fn a_folder_is_served_with_each_byte_mode_and_link_and_nothing_beside_it()
     let project = Project::new(NAMESPACE, unique("files"));
     let docker = engine()?.project(&project, NonZero::<usize>::MIN);
     own(None, &[Object::Labelled(&NAMESPACE.key(Label::Project), &project.name)])?;
-    let content = Content::Files { folder: SITE.into(), from: None };
+    let content = Content::Files(SITE.into());
     let image = Box::pin(built(&docker, "files", content, &[])).await?;
     let probe = Probe { check: Some(Check::Http { port: const { NonZero::new(80).unwrap() }, path: "/index.html".to_owned() }), .. };
     let body = ContainerCreateBody { env: Some(vec!["SERVER_ROOT=/public".to_owned()]), ..ContainerCreateBody::default() };
@@ -219,7 +217,7 @@ async fn a_folder_is_served_with_each_byte_mode_and_link_and_nothing_beside_it()
     let spec = ContainerSpec { identity: "files".to_owned(), name: name.clone(), image, body: body.into(), probe, .. };
     docker.converge(&spec.into()).await?;
     let words = fs_err::read(checkout("files").join(SITE).join("words.bin"))?;
-    assert_eq!(docker.read_file(&name, "/public/words.bin", Limits { .. }).await?.as_deref(), Some(words.as_slice()), "a file longer than one chunk of the transfer");
+    assert_eq!(docker.read_file(&name, "/public/words.bin").await?.as_deref(), Some(words.as_slice()), "a file longer than one chunk of the transfer");
     let mode = async |path: &str| docker.file_status(&name, path).await.map(|held| held.map(|held| (held.file_mode & 0o777, held.link_target.is_empty())));
     assert_eq!((mode("/public/index.html").await?, mode("/public/words.bin").await?), (Some((0o644, true)), Some((0o755, true))));
     assert_eq!((mode("/public/home.html").await?.map(|(_, plain)| plain), mode("/public/notes.txt").await?), (Some(false), None));
@@ -231,7 +229,7 @@ async fn a_folder_of_thousands_of_small_files_is_built() -> Outcome<()> {
     let (docker, run) = (engine()?, unique("page"));
     let pages = (0..8_000).map(|page| (format!("{SITE}/pages/{page}.html"), format!("{run} {page}"))).collect::<Vec<_>>();
     let pages = pages.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect::<Vec<_>>();
-    let image = Box::pin(built(&docker, "files", Content::Files { folder: SITE.into(), from: None }, &pages)).await?;
+    let image = Box::pin(built(&docker, "files", Content::Files(SITE.into()), &pages)).await?;
     assert!(docker.acquire(&image, None).await?.has_digest(&image.digest));
     Ok(())
 }
@@ -286,8 +284,8 @@ async fn a_build_ends_with_its_image_while_another_home_removes_images_without_a
     let (docker, bound, key) = (engine()?, const { NonZero::new(4).unwrap() }, NAMESPACE.key("build"));
     for _ in 0..4 {
         let repository = repository()?;
-        let capture = captured(&docker, "files", Content::Files { folder: SITE.into(), from: None }, &[], repository.repository()).await?;
-        let is_needed = |held: &Image, _: &str| held.label(&key) != Some(repository.repository()) || !held.names.is_empty();
+        let capture = captured(&docker, "files", Content::Files(SITE.into()), &[], repository.repository()).await?;
+        let is_needed = |held: &ImageSummary, _: &str| held.labels.get(&key).map(String::as_str) != Some(repository.repository()) || !held.repo_tags.is_empty();
         let pruning = pin!(async {
             loop {
                 if let Err(failures) = docker.prune_images(is_needed, bound).await {

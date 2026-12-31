@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
 use jiff::Timestamp;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
 use serde_with::{As, SerializeAs};
 use tokio::sync::watch;
@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::configuration::WorkerConfig;
 use crate::errors::JobsError;
-use crate::job::{DeadLetterCause, Envelope, Lease};
+use crate::job::{CancellationReason, DeadLetterCause, Envelope, Lease};
 use crate::operation::{Answer, Operation, Reservation};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -24,12 +24,9 @@ pub(crate) trait Store: Send + Sync + 'static {
 
     fn enqueue_scheduled(&self, name: &str, due: Option<Timestamp>) -> impl Future<Output = Result<ScheduleState, JobsError>> + Send;
 
-    fn record_step(&self, step: &StepRequest) -> impl Future<Output = Result<StepRecord, JobsError>> + Send;
+    fn record_step(&self, step: &StepRequest) -> impl Future<Output = Result<Answer, JobsError>> + Send;
 
     fn observe(&self, worker: &WorkerRecord) -> impl Future<Output = ()> + Send;
-
-    #[cfg(feature = "postgres")]
-    fn postgres(&self) -> Option<&crate::Postgres> { None }
 }
 
 // --- [WORKERS]
@@ -56,7 +53,7 @@ impl WorkerActivity {
     pub fn handling_time(&self, now: Instant) -> Duration { self.handled + self.handling.values().map(|started| now.saturating_duration_since(*started)).sum::<Duration>() }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Draining {
     pub handling_until: Instant,
     pub until: Instant,
@@ -116,11 +113,10 @@ impl SerializeAs<String> for WithoutNul {
     fn serialize_as<S: Serializer>(text: &String, serializer: S) -> Result<S::Ok, S::Error> { serializer.serialize_str(&text.replace('\0', "\u{FFFD}")) }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "postgres", derive(serde::Deserialize), serde(rename_all = "lowercase"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum LeaseStatus {
     Applied,
-    #[cfg_attr(not(feature = "postgres"), expect(dead_code, reason = "Jobs in memory are locked by nobody else"))]
     Busy,
     Lost,
     Diverged,
@@ -128,8 +124,7 @@ pub(crate) enum LeaseStatus {
 
 // --- [SCHEDULES]
 
-#[derive(Debug, Clone, Copy)]
-#[cfg_attr(feature = "postgres", derive(serde::Deserialize))]
+#[derive(Debug, Clone, Copy, Deserialize)]
 pub(crate) struct ScheduleState {
     pub(crate) last: Option<Timestamp>,
     pub(crate) clock: Timestamp,
@@ -147,18 +142,12 @@ pub(crate) struct StepRequest {
     pub(crate) receipt: Option<String>,
 }
 
-#[derive(Debug)]
-pub(crate) enum StepRecord {
-    Answered(Answer),
-    Suspended,
-}
-
 impl StepRequest {
-    pub(crate) fn record(&self, result: Option<Box<RawValue>>, unknown: bool, receipt: Option<String>) -> StepRecord {
+    pub(crate) fn answer(&self, result: Option<Box<RawValue>>, unknown: bool, receipt: Option<String>) -> Result<Answer, JobsError> {
         match (result, self.operation.suspends()) {
-            (Some(result), _) => StepRecord::Answered(Answer::Recorded(result)),
-            (None, false) => StepRecord::Answered(Answer::Opened(Reservation { key: self.id, unknown, receipt })),
-            (None, true) => StepRecord::Suspended,
+            (Some(result), _) => Ok(Answer::Recorded(result)),
+            (None, false) => Ok(Answer::Opened(Reservation { key: self.id, unknown, receipt })),
+            (None, true) => Err(self.lease.revoked(CancellationReason::Suspended)),
         }
     }
 }

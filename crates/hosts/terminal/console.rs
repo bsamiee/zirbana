@@ -1,18 +1,26 @@
+use core::ops::ControlFlow;
 use core::pin::{Pin, pin};
-use core::{future::pending, ops::ControlFlow};
 use std::{error::Report, io, os::fd::AsFd};
 
-use futures::future::Either;
-use futures::{Stream, TryStreamExt};
+use futures::{Stream, TryStreamExt, future::OptionFuture};
 use rustix::termios::Winsize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, empty};
 
-use crate::process::ignore_closed;
+use crate::process::{ignore_closed, is_closed};
 use crate::raw_mode::{RawGuard, Terminal};
 use crate::standard_streams::{Reader, Writer};
 use crate::{TerminalError, during};
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, derive_more::Display)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize), serde(rename_all = "lowercase"))]
+#[display(rename_all = "lowercase")]
+pub enum OutputStream {
+    Stdout,
+    Stderr,
+}
 
 #[derive(derive_more::Debug)]
 pub struct Console<'caller> {
@@ -41,30 +49,29 @@ impl<'caller> Console<'caller> {
 
     // --- [OUTPUT]
 
-    pub const fn has_closed_stream(&self) -> bool { self.terminal.is_none() && (self.stdout.is_none() || self.stderr.is_none()) }
-
-    pub async fn write<Bytes: AsRef<[u8]>>(&mut self, frame: Either<Bytes, Bytes>) -> Result<(), TerminalError> {
-        let (stream, operation) = match &frame {
-            Either::Left(_) => (&mut self.stdout, "write standard output"),
-            Either::Right(_) => (&mut self.stderr, "write standard error"),
+    pub async fn write(&mut self, stream: OutputStream, bytes: impl AsRef<[u8]>) -> Result<(), TerminalError> {
+        let (output, operation) = match stream {
+            OutputStream::Stdout => (&mut self.stdout, "write standard output"),
+            OutputStream::Stderr => (&mut self.stderr, "write standard error"),
         };
-        let Some(writer) = stream else { return Ok(()) };
-        let written = write_and_flush(writer, frame.into_inner().as_ref()).await.inspect_err(|_| *stream = None);
-        match ignore_closed(written).map_err(during(operation)) {
-            Err(error) if self.terminal.is_some() => {
-                tracing::error!(error = %Report::new(error), "could not write to the terminal");
+        let Some(writer) = output else { return Ok(()) };
+        let written = write_and_flush(writer, bytes.as_ref()).await.inspect_err(|_| *output = None);
+        match self.terminal {
+            None => written.map_err(during(operation)),
+            Some(_) => {
+                let shown = ignore_closed(written).map_err(during(operation));
+                shown.unwrap_or_else(|error| tracing::error!(error = %Report::new(error), "could not write to the terminal"));
                 Ok(())
             }
-            written => written,
         }
     }
 
-    pub async fn relay<Bytes: AsRef<[u8]>, Error: From<TerminalError>>(&mut self, frames: impl Stream<Item = Result<Either<Bytes, Bytes>, Error>>) -> Result<ControlFlow<()>, Error> {
+    pub async fn relay<Bytes: AsRef<[u8]>, Error: From<TerminalError>>(&mut self, frames: impl Stream<Item = Result<(OutputStream, Bytes), Error>>) -> Result<ControlFlow<()>, Error> {
         let mut frames = pin!(frames);
-        while let Some(frame) = frames.try_next().await? {
-            self.write(frame).await?;
-            if self.has_closed_stream() {
-                return Ok(ControlFlow::Break(()));
+        while let Some((stream, bytes)) = frames.try_next().await? {
+            match self.write(stream, bytes).await {
+                Err(left) if is_closed(&left.source) => return Ok(ControlFlow::Break(())),
+                written => written?,
             }
         }
         Ok(ControlFlow::Continue(()))
@@ -72,38 +79,44 @@ impl<'caller> Console<'caller> {
 
     // --- [SESSIONS]
 
-    pub async fn interact<Value, Error>(
+    pub async fn interact<Value, Error: From<TerminalError>>(
         mut self,
         destination: impl AsyncWrite,
         receive: impl AsyncFnOnce(&mut Self) -> Result<Value, Error>,
-        mut resize: impl AsyncFnMut(Winsize) -> Result<(), Error>,
-        failed: impl Fn(TerminalError) -> Error,
+        mut resize: impl AsyncFnMut(Winsize),
     ) -> Result<Value, Error> {
-        let input = self.input.take().unwrap_or_else(|| Box::pin(empty()));
-        let mut raw = self.terminal.as_ref().map(Terminal::raw).transpose().map_err(&failed)?;
-        let sending = async {
-            copy_input(input, destination).await.map_err(&failed)?;
-            pending().await
-        };
+        let input = self.input.take();
+        let mut raw = self.terminal.as_ref().map(Terminal::raw).transpose()?;
         let resizing = async {
-            let Some(raw) = &mut raw else { return pending().await };
+            let Some(raw) = &mut raw else { return Ok::<_, TerminalError>(()) };
             loop {
-                resize(raw.resized().await.map_err(&failed)?).await?;
+                resize(raw.resized().await?).await;
             }
         };
-        let ended = tokio::select! {
-            biased;
-            result = receive(&mut self) => result,
-            result = sending => result,
-            result = resizing => result,
+        let attending = async {
+            tokio::select! {
+                biased;
+                ended = receive(&mut self) => ended,
+                Err(failure) = resizing => Err(failure.into()),
+            }
         };
-        ended.and_then(|value| raw.map_or(Ok(()), RawGuard::restore).map(|()| value).map_err(failed))
+        let value = while_sending(Some((input.unwrap_or_else(|| Box::pin(empty())), destination)), attending).await??;
+        raw.map_or(Ok(()), RawGuard::restore)?;
+        Ok(value)
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn copy_input(input: impl AsyncRead, destination: impl AsyncWrite) -> Result<(), TerminalError> {
+pub(crate) async fn while_sending<Received>(sent: Option<(impl AsyncRead, impl AsyncWrite)>, receiving: impl Future<Output = Received>) -> Result<Received, TerminalError> {
+    tokio::select! {
+        biased;
+        received = receiving => Ok(received),
+        Some(Err(failure)) = OptionFuture::from(sent.map(|(input, destination)| copy_input(input, destination))) => Err(failure),
+    }
+}
+
+async fn copy_input(input: impl AsyncRead, destination: impl AsyncWrite) -> Result<(), TerminalError> {
     let (mut input, mut destination) = (pin!(input), pin!(destination));
     let mut buffer = Vec::with_capacity(1 << 13);
     let sent = loop {

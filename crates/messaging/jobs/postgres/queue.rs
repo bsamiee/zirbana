@@ -75,16 +75,15 @@ impl DeadLetterEvent {
 
 // --- [CONFLICTS]
 
-#[derive(Debug, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ConflictingMessage {
     pub id: Uuid,
     pub queue: String,
     pub signal: Option<String>,
     pub key: Option<String>,
-    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    #[schemars(with = "String")]
     pub sent_at: Timestamp,
-    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    #[schemars(with = "String")]
     pub conflicted_at: Timestamp,
     pub refusal: Option<String>,
     pub payload: Box<RawValue>,
@@ -94,8 +93,7 @@ impl ConflictingMessage {
     pub const fn occurrence(&self) -> Occurrence { Occurrence { finished: self.conflicted_at, id: self.id } }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, derive_more::FromStr, sqlx::Type)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, derive_more::FromStr, sqlx::Type, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 #[from_str(rename_all = "lowercase")]
 #[sqlx(type_name = "text", rename_all = "lowercase")]
@@ -200,20 +198,9 @@ impl<M> Queue<'_, M> {
     }
 }
 
-impl InitialPosition {
-    pub(super) fn parameters(self) -> (bool, Option<i64>) {
-        match self {
-            Self::Start => (true, None),
-            Self::End => (false, None),
-            Self::At(position) => (false, Some(i64::try_from(position).unwrap_or(i64::MAX))),
-        }
-    }
-}
-
 impl<M> Stream<'_, M> {
     pub async fn seek_group(self, executor: impl PgExecutor<'_>, group: &str, target: InitialPosition) -> Result<GroupChange, JobsError> {
-        let (from_start, position) = target.parameters();
-        Ok(ask!(self.schema, executor, "jobs.move_group($1, $2, jobs.resolve_position($1, $3, $4))", self.name, group, from_start, position))
+        Ok(ask!(self.schema, executor, "jobs.move_group($1, $2, $3)", self.name, group, target.to_string()))
     }
 
     pub async fn delete_group(self, executor: impl PgExecutor<'_>, group: &str) -> Result<GroupChange, JobsError> { Ok(ask!(self.schema, executor, "jobs.move_group($1, $2, NULL)", self.name, group)) }

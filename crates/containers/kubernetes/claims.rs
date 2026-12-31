@@ -15,7 +15,8 @@ use tokio::time::Instant;
 
 use crate::client::Namespace;
 use crate::errors::{KubernetesError, ObjectName};
-use crate::obstacles::{is_ended, observed};
+use crate::objects::delete;
+use crate::pods::{Reading, observed};
 use crate::program::claims;
 use crate::quotas::Amount;
 
@@ -40,6 +41,11 @@ pub enum AccessMode {
 
 impl AccessMode {
     pub const fn is_shared(self) -> bool { matches!(self, Self::ReadWriteMany | Self::ReadOnlyMany) }
+
+    pub(crate) fn widest(claim: &PersistentVolumeClaim) -> Self {
+        let modes = claim.spec.iter().flat_map(|spec| spec.access_modes.iter().flatten());
+        modes.filter_map(|mode| mode.parse().ok()).max().unwrap_or(Self::ReadWriteOnce)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -85,11 +91,16 @@ impl Namespace {
         }
     }
 
-    pub async fn consumers(&self, claim: &str) -> Result<Vec<String>, KubernetesError> { Ok(names(&self.mounting(claim, |pod| !is_ended(pod)).await?)) }
+    pub async fn consumers(&self, claim: &str) -> Result<Vec<String>, KubernetesError> { Ok(names(&self.mounting(claim, |pod| !pod.is_ended).await?)) }
 
-    pub(crate) async fn mounting(&self, claim: &str, counts: impl Fn(&Pod) -> bool) -> Result<Vec<Pod>, KubernetesError> {
+    pub(crate) async fn mounting(&self, claim: &str, counts: impl Fn(Reading<'_>) -> bool) -> Result<Vec<Pod>, KubernetesError> {
         let mounts = |pod: &Pod| pod.spec.as_ref().is_some_and(|spec| claims(spec).any(|name| name == claim));
-        Ok(self.objects::<Pod>().list(&ListParams::default()).await?.into_iter().filter(|pod| mounts(pod) && counts(pod)).collect())
+        Ok(self.objects::<Pod>().list(&ListParams::default()).await?.into_iter().filter(|pod| mounts(pod) && counts(pod.into())).collect())
+    }
+
+    pub(crate) async fn require_unused(&self, claim: &str, counts: impl Fn(Reading<'_>) -> bool) -> Result<(), KubernetesError> {
+        let pods = names(&self.mounting(claim, counts).await?);
+        NEVec::try_from_vec(pods).map_or(Ok(()), |pods| Err(KubernetesError::InUse { claim: claim.to_owned(), pods }))
     }
 
     pub(crate) async fn identified(&self, name: &str, uid: &str) -> Result<Option<PersistentVolumeClaim>, KubernetesError> {
@@ -98,19 +109,14 @@ impl Namespace {
         is_same.then_some(claim).ok_or_else(|| KubernetesError::Replaced { object: ObjectName::of::<PersistentVolumeClaim>(name) })
     }
 
-    pub async fn delete_claim(&self, claim: &Claim, uid: &str, deadline: Instant) -> Result<(), KubernetesError> {
-        let name = &claim.name;
+    pub async fn delete_claim(&self, name: &str, uid: &str, deadline: Instant) -> Result<(), KubernetesError> {
         if self.identified(name, uid).await?.is_some() {
             self.release(name, deadline).await?;
-            let holds = |pod: &Pod| !is_ended(pod) || pod.spec.as_ref().is_some_and(|spec| spec.node_name.is_some());
-            NEVec::try_from_vec(names(&self.mounting(name, holds).await?)).map_or(Ok(()), |pods| Err(KubernetesError::InUse { claim: name.clone(), pods }))?;
-            self.delete::<PersistentVolumeClaim>(name, uid).await?;
+            self.require_unused(name, |pod| !pod.is_ended || pod.node.is_some()).await?;
+            delete(&self.objects::<PersistentVolumeClaim>(), name, uid).await?;
             self.vacated(name, deadline, |_: &PersistentVolumeClaim| "the cluster has not let go of it yet".to_owned()).await?;
         }
-        match self.volume(claim) {
-            Some(volume) => self.remove::<PersistentVolume>(&volume.name_any()).await,
-            None => Ok(()),
-        }
+        self.remove::<PersistentVolume>(&self.volume_name(name)).await.or_else(|failure| failure.denied().map(drop))
     }
 
     pub(crate) fn volume(&self, Claim { name, access, storage }: &Claim) -> Option<PersistentVolume> {

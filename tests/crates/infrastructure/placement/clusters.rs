@@ -6,10 +6,10 @@ use zirbana::literal;
 use zirbana::reference::Address;
 use zirbana_declarations::{Cluster, Place, PlaceOnItem, Process, ProcessRun, ResourceKind, Volume};
 use zirbana_declarations::{app, aws, cluster, instance, k3s, kubernetes, node, place, postgres, queue, receive, volume};
-use zirbana_placement::PlacementConflict;
 use zirbana_placement::candidates::Assignment;
 use zirbana_placement::inventory::{Availability, Resource};
 use zirbana_placement::scheduling::Unmet;
+use zirbana_placement::{Location, PlacementConflict, UnsuitableReason};
 
 use crate::{Failure, Fleet, copies, in_cluster, office, on, production, program, range, refusals, server, studio, waking, web};
 
@@ -29,16 +29,16 @@ fn stored() -> Address { Address::from(&literal!(Id<Volume>, "files")) }
 
 #[rstest]
 #[case::whose_volume_has_a_rule_of_its_own(vec![place(files()).on(outside())], None, PlacementConflict::Apart {
-    workload: web("notes"), cluster: None, volume: stored(), held: Some(literal!(Id<Cluster>, "main"))
+    workload: web("notes"), on: Location::Machine, volume: stored(), held: Location::Cluster(literal!(Id<Cluster>, "main"))
 })]
 #[case::that_enters_a_cluster_alone(vec![place(files()).on(server("web")), place(program("notes", Process::new())).on(outside())], None, PlacementConflict::Apart {
-    workload: web("notes"), cluster: Some(literal!(Id<Cluster>, "main")), volume: stored(), held: None
+    workload: web("notes"), on: Location::Cluster(literal!(Id<Cluster>, "main")), volume: stored(), held: Location::Machine
 })]
 #[case::that_shares_it_with_one_in_a_cluster(vec![place(program("notes", Process::new())).on(outside())], None, PlacementConflict::Apart {
-    workload: web("mail"), cluster: None, volume: stored(), held: Some(literal!(Id<Cluster>, "main"))
+    workload: web("mail"), on: Location::Machine, volume: stored(), held: Location::Cluster(literal!(Id<Cluster>, "main"))
 })]
 #[case::whose_files_are_in_a_cluster_that_no_rule_names(Vec::new(), Some(in_cluster(1)), PlacementConflict::Stored {
-    workload: stored(), at: Address::from(&literal!(Id<Cluster>, "main")), to: "a machine".to_owned()
+    workload: stored(), at: Address::from(&literal!(Id<Cluster>, "main")), to: Location::Machine
 })]
 fn a_program_stays_with_its_volume(#[case] rules: Vec<Place>, #[case] recorded: Option<Assignment>, #[case] want: PlacementConflict) -> Result<(), Failure> {
     let apps = ["notes", "mail"].map(|name| program(name, Process::new().mounts("/data", files())));
@@ -100,7 +100,7 @@ fn a_range_from_zero_that_reaches_nothing_gets_no_copy_and_says_why(#[case] plac
     let rules = [place(&mail).replicas(waking()).on(place_of), place(&main).on(server("box"))];
     let fleet = Fleet::new(&studio(production(["box", "web"]).clusters(installed(["web"])).instances(main).place(rules)).apps(mail))?;
     let placement = fleet.desiring(web("mail"), 3).placed()?;
-    let unreached = PlacementConflict::Unreachable { workload: web("mail"), machine: literal!(Name, "web"), destination: "instance:main".to_owned() };
+    let unreached = PlacementConflict::Unreachable { workload: web("mail"), machine: literal!(Name, "web"), destination: "instance:main".parse()?, is_running: true };
     assert_eq!((placement.refused, placement.unmet), (BTreeMap::new(), BTreeMap::from([(web("mail"), Unmet { desired: 3, placed: 0, limits: vec![unreached] })])));
     Ok(())
 }
@@ -167,9 +167,10 @@ fn a_member_of_a_cluster_holds_what_its_scheduler_leaves_and_no_more() -> Result
     let fleet = Fleet::new(&studio(production).apps(mail))?.desiring(web("mail"), 20).with("web", |limits| limits.availability = Availability::Cordoned);
     let placement = fleet.placed()?;
     assert_eq!(copies(&placement, "mail"), on(&[("box", 10)]));
-    let is_shared = |limit: &PlacementConflict| matches!(limit, PlacementConflict::Unsuitable { machine, .. } if *machine == literal!(Name, "box"));
+    let is_shared = |limit: &PlacementConflict| matches!(limit, PlacementConflict::Unsuitable { machine, reason: UnsuitableReason::Shared { copies: 10 }, .. } if *machine == literal!(Name, "box"));
     assert!(placement.unmet.values().flat_map(|unmet| &unmet.limits).any(is_shared), "{:?}", placement.unmet);
-    let budgets = placement.memory.get(&"instance:main".parse()?).into_iter().flat_map(BTreeMap::values).map(|budget| budget.0.get() >> 20);
+    let main = "instance:main".parse::<Address>()?;
+    let budgets = placement.memory.values().filter_map(|servers| servers.get(&main)).map(|budget| budget.0.get() >> 20);
     assert_eq!(budgets.collect_vec(), [512], "the rest belongs to the pods");
     Ok(())
 }

@@ -1,5 +1,5 @@
-use core::{assert_matches, error::Error, mem::DropGuard, num::NonZero, time::Duration};
-use std::path::Path;
+use core::{assert_matches, mem::DropGuard, num::NonZero, time::Duration};
+use std::path::{Path, PathBuf};
 
 use bollard::models::{ContainerCreateBody, HostConfig};
 use futures::future::join;
@@ -13,15 +13,14 @@ use zirbana::volume::{Storage, Volume};
 use zirbana_accounts::{Identity, Location, NativeScope, ObjectReference, Provider};
 use zirbana_accounts_tests::Outcome;
 use zirbana_deployment::DeploymentError;
-use zirbana_deployment::containers::volumes::Declaration;
+use zirbana_deployment::containers::volumes::{Declaration, Origin};
 use zirbana_deployment::host::ownership::{self, NAMESPACE};
 use zirbana_deployment::host::paths::EngineHome;
 use zirbana_deployment::state::Snapshot;
-use zirbana_deployment::state::volumes::NamedVolume;
+use zirbana_deployment::state::volumes::StoredVolume;
 use zirbana_deployment::state::work::storage;
-use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::temporary::{self, IMAGES};
-use zirbana_docker::{Docker, Host, Label, ProjectClient, projects::Observation};
+use zirbana_docker::{Docker, Host, Label, ProjectClient};
 use zirbana_docker_tests::{Object, engine_socket, own};
 use zirbana_machine::Machine;
 use zirbana_machine::files::Content;
@@ -29,7 +28,7 @@ use zirbana_placement::candidates::Assignment;
 use zirbana_ssh_tests::Container;
 use zirbana_volumes::mounts::{DiskFilesystem, Format, Mount, Source};
 
-use crate::environments::settled;
+use crate::environments::{is_refused, settled};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -69,32 +68,34 @@ async fn a_renamed_volume_and_its_namesake_recover_from_the_disk_alone_after_rea
         account: None,
         scope: Some(NativeScope { provider: Provider::Incus.name(), location: Location::default() }),
     };
-    let (docker, on) = (project("reattach")?, literal!(Id<Machine>, "web"));
-    let observe = async || docker.observe().await.map_err(DeploymentError::from);
-    let open = async |state: &Snapshot, (disk, mount): (&ObjectReference, &Mount), declared: &Volume, observed: &Observation| {
-        let declaration = Declaration { docker: &docker, observed, volume: declared, request: Uuid::new_v4(), on: Some(&on), machine: &machine, home: EngineHome::System };
-        declaration.open(state, Some((disk, mount))).await
+    let (docker, on, unknown) = (project("reattach")?, literal!(Id<Machine>, "web"), Snapshot::default());
+    let open = async |state: &Snapshot, (disk, mount): (&ObjectReference, &Mount), declared: &Volume| {
+        let observed = docker.observe().await.map_err(DeploymentError::from)?;
+        let declaration = Declaration { docker: &docker, observed: &observed, volume: declared, request: Uuid::new_v4(), on: Some(&on), machine: &machine, home: EngineHome::System };
+        declaration.open(state, Some((Origin::disk(disk, mount), mount))).await
     };
-    let entry = async |volume: &NamedVolume| {
+    let entry = async |volume: &StoredVolume| -> Outcome<PathBuf> {
         let source = volume.source();
         let held = docker.volume(&source.volume).await?.ok_or("the Docker volume is absent")?;
-        Ok::<_, Box<dyn Error>>(Path::new(held.options.get("device").ok_or("the Docker volume mounts no directory")?).join(source.subpath.unwrap_or_default()).join("entry"))
+        Ok(Path::new(held.options.get("device").ok_or("the Docker volume mounts no directory")?).join(source.subpath.unwrap_or_default()).join("entry"))
+    };
+    let mark = async |volume: &StoredVolume| -> Outcome<Uuid> {
+        let mark = Uuid::new_v4();
+        machine.root().place([(entry(volume).await?, Content::file(mark.as_bytes(), 0o600))]).await?;
+        Ok(mark)
     };
 
     let files = Volume { id: literal!(Id<Volume>, "files"), storage: Some(Storage::Disk(literal!(Id<Disk>, "data"))), on: (), .. };
     let archive = Volume { id: literal!(Id<Volume>, "archive"), ..files.clone() };
     let original = Address::from(&files.id);
     let rename = Volume { options: ResourceOptions { aliases: vec![original.clone().into()], .. }, ..archive.clone() };
-    let unknown = Snapshot::default();
-    let first = open(&unknown, (&disk, &mount), &files, &observe().await?).await?;
-    let before = Uuid::new_v4();
-    machine.root().place([(entry(&first).await?, Content::file(before.as_bytes(), 0o600))]).await?;
-    let renamed = open(&unknown, (&disk, &mount), &rename, &observe().await?).await?;
-    assert_eq!(renamed, NamedVolume { archive: Some((&files.id).into()), ..first.clone() }, "the rename preserves storage and archive identity");
-    let second = open(&unknown, (&disk, &mount), &files, &observe().await?).await?;
+    let first = open(&unknown, (&disk, &mount), &files).await?;
+    let before = mark(&first).await?;
+    let renamed = open(&unknown, (&disk, &mount), &rename).await?;
+    assert_eq!(renamed, StoredVolume { archive: Some((&files.id).into()), ..first.clone() }, "the rename preserves storage and archive identity");
+    let second = open(&unknown, (&disk, &mount), &files).await?;
     assert_ne!(second.place, first.place, "the former name needs separate storage");
-    let after = Uuid::new_v4();
-    machine.root().place([(entry(&second).await?, Content::file(after.as_bytes(), 0o600))]).await?;
+    let after = mark(&second).await?;
 
     let (remove_first, remove_second) = join(docker.remove_volume(&first.volume), docker.remove_volume(&second.volume)).await;
     remove_first.and(remove_second)?;
@@ -104,40 +105,36 @@ async fn a_renamed_volume_and_its_namesake_recover_from_the_disk_alone_after_rea
     let destination = Mount { path: target.as_str().into(), ..mount };
     let adopted = ObjectReference { owner: Some(Uuid::new_v4()), ..disk };
     let replacement = ObjectReference { identity: Identity { immutable: Uuid::new_v4().to_string(), ..adopted.identity.clone() }, ..adopted.clone() };
-    let refused = open(&unknown, (&replacement, &destination), &files, &observe().await?).await;
-    assert_matches!(refused, Err(DeploymentError::Resource { address, .. }) if *address == original, "a different disk with the same filesystem UUID must not inherit ownership");
-    let observed = observe().await?;
-    assert_matches!((observed.volumes_complete, observed.volumes.as_slice()), (true, []), "the refused disk must leave both Docker mounts absent");
+    let refused = open(&unknown, (&replacement, &destination), &files).await;
+    assert!(is_refused(&refused, &original), "a different disk with the same filesystem UUID must not inherit ownership");
+    let left = docker.observe().await?;
+    assert_matches!((left.volumes_complete, left.volumes.as_slice()), (true, []), "the refused disk must leave both Docker mounts absent");
 
-    let recover = async |volume: &Volume, inventory: &Observation| -> Outcome<_> {
-        let recovered = open(&unknown, (&adopted, &destination), volume, inventory).await?;
+    let recover = async |volume: &Volume| -> Outcome<_> {
+        let recovered = open(&unknown, (&adopted, &destination), volume).await?;
         let source = recovered.source();
         let entry = docker.read_volume_file(&source.volume, source.subpath.as_deref(), "entry").await?.ok_or("the mounted entry is absent")?;
         Ok((recovered, Uuid::from_slice(entry.expose_secret())?))
     };
-    assert_eq!(recover(&files, &observed).await?, (second.clone(), after), "the reused name must remain outside archive coverage before the original owner recovers");
-    assert_eq!(recover(&archive, &observed).await?, (renamed, before), "the renamed volume must keep the original directory and archive");
+    assert_eq!(recover(&files).await?, (second.clone(), after), "the reused name must remain outside archive coverage before the original owner recovers");
+    assert_eq!(recover(&archive).await?, (renamed, before), "the renamed volume must keep the original directory and archive");
 
     let another = Volume { id: literal!(Id<Volume>, "another"), ..files.clone() };
-    let rename_again = Volume { options: rename.options, ..another.clone() };
-    let expected = (NamedVolume { archive: Some((&another.id).into()), ..second }, after);
-    let standing = observe().await?;
-    assert_eq!(recover(&rename_again, &standing).await?, expected, "the second rename cannot claim the first volume's archives");
-    assert_eq!(recover(&another, &standing).await?, expected, "the second owner must keep its directory and archive after the alias is removed");
+    let expected = (StoredVolume { archive: Some((&another.id).into()), ..second }, after);
+    assert_eq!(recover(&Volume { options: rename.options, ..another.clone() }).await?, expected, "the second rename cannot claim the first volume's archives");
+    assert_eq!(recover(&another).await?, expected, "the second owner must keep its directory and archive after the alias is removed");
 
-    let unarchived = open(&unknown, (&adopted, &destination), &files, &observe().await?).await?;
+    let unarchived = open(&unknown, (&adopted, &destination), &files).await?;
     let notes = Volume { id: literal!(Id<Volume>, "notes"), ..files };
     let mut state = Snapshot::default();
-    state.volumes.named.insert(notes.id.clone(), unarchived.clone());
-    let kept = NamedVolume { archive: Some((&notes.id).into()), ..unarchived };
-    let reopened = open(&state, (&adopted, &destination), &notes, &observe().await?).await?;
-    assert_eq!(reopened, kept, "a volume without archives keeps its files when its alias goes before the disk learns its new name");
+    state.volumes.stored.insert(notes.id.clone().into(), unarchived.clone());
+    let reopened = open(&state, (&adopted, &destination), &notes).await?;
+    assert_eq!(reopened, StoredVolume { archive: Some((&notes.id).into()), ..unarchived }, "a volume without archives keeps its files when its alias goes before the disk learns its new name");
 
     let owned = Volume { owner: Some("1000:1001".parse()?), mode: Some("0770".parse()?), ..notes };
-    open(&state, (&adopted, &destination), &owned, &observe().await?).await?;
+    open(&state, (&adopted, &destination), &owned).await?;
     let page = entry(&reopened).await?;
-    let root = page.parent().ok_or("the entry stands in no folder")?;
-    let permissions = machine.root().exec([Path::new("stat"), Path::new("--format=%u:%g %a"), root]).await?;
+    let permissions = machine.root().exec([Path::new("stat"), Path::new("--format=%u:%g %a"), page.parent().ok_or("the entry stands in no folder")?]).await?;
     assert_eq!(permissions.trim_ascii(), b"1000:1001 770", "the root of a volume on a disk");
     container.exec(&["umount", &target])?;
     release(DropGuard::dismiss(unmount).0)?;
@@ -160,10 +157,7 @@ async fn the_root_of_a_volume_gets_what_it_declares_once_and_what_programs_chang
     let host = HostConfig { binds: Some(vec![format!("{}:/files", opened.volume)]), ..HostConfig::default() };
     let body = ContainerCreateBody { image: Some(image), user: Some("0".to_owned()), host_config: Some(host), ..ContainerCreateBody::default() };
     let program = temporary::Container::start(&docker, body, None).await?;
-    let run = async |script: &str| -> Outcome<String> {
-        let output = program.run(["sh", "-c", script].map(str::to_owned).into(), Limits { .. }).await?;
-        Ok(String::from_utf8(output.success(script)?)?)
-    };
+    let run = async |script: &str| -> Outcome<String> { Ok(String::from_utf8(program.commands().exec(["sh", "-c", script]).await?)?) };
     let created = run("umask 022 && touch /files/page && stat -c '%u:%g %a' /files /files/page").await?;
     let edited = Volume { owner: Some("1002".parse()?), mode: None, ..files };
     assert_eq!(open(&state, &edited).await?, opened, "another owner needs no other volume");
@@ -171,7 +165,7 @@ async fn the_root_of_a_volume_gets_what_it_declares_once_and_what_programs_chang
 
     let declared = storage::Volume { on: Assignment::default(), declared: edited.clone() };
     state.place(&(&edited.id).into(), settled(declared));
-    state.volumes.named.insert(edited.id.clone(), opened);
+    state.volumes.stored.insert(edited.id.clone().into(), opened);
     run("chown 1003:1003 /files").await?;
     open(&state, &edited).await?;
     let kept = run("stat -c '%u:%g %a' /files").await?;

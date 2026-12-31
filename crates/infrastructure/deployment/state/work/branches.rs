@@ -8,9 +8,7 @@ use zirbana::quantities::Duration;
 use zirbana::reference::{Address, RecordedName};
 use zirbana_accounts::ObjectReference;
 
-use super::servers::HostedServer;
 use super::stored;
-use crate::state::Snapshot;
 use crate::state::copies::{CopiedResource, CopySource};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -57,14 +55,5 @@ impl ServerBranch {
             let source = CopySource::Branch { name: self.environment.clone(), archive: *archive, server: self.archive.identity.id.clone() };
             (owner, CopiedResource { source, captured: *captured, cleared: None })
         })
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl Snapshot {
-    pub(crate) fn branched_copies(&self) -> BTreeMap<Address, CopiedResource> {
-        let servers = self.records.values().filter_map(|record| record.live().find_map(|request| request.work_of::<HostedServer>()));
-        servers.filter_map(|server| server.branch.as_ref()).flat_map(ServerBranch::copies).map(|(owner, copied)| (owner.clone(), copied)).collect()
     }
 }

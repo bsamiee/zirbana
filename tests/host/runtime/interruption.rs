@@ -1,38 +1,35 @@
 use core::assert_matches;
 use core::cell::RefCell;
 use core::error::Error;
+use core::iter;
 use core::num::NonZero;
-use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::io;
 use std::sync::Arc;
 
 use bollard::models::ContainerSummaryStateEnum;
-use hyper::Method;
+use itertools::Itertools;
 use rstest::rstest;
 use rustix::process::Signal;
 use serde::de::IgnoredAny;
 use sysexits::ExitCode;
-use tokio::process::Command;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use uuid::Uuid;
-use zirbana::reference::{Id, Kind};
 use zirbana_accounts_tests::Outcome;
 use zirbana_declarations::{Container, local};
-use zirbana_deployment::development::sessions::{ComponentKey, LeaseRequest, SessionKey, SessionProcess};
+use zirbana_deployment::development::sessions::{SessionAction, SessionKey, SessionProcess};
 use zirbana_deployment::host::engine::Engine;
-use zirbana_deployment::host::ownership::Component;
 use zirbana_deployment::host::paths::{EngineHome, Location};
-use zirbana_docker::containers::names;
 use zirbana_docker::{Docker, Host};
-use zirbana_faults::{Failpoint, Fault, Pause, SweepError, sweep, wire};
+use zirbana_docker_tests::{Call, Proxy};
+use zirbana_faults::{Fault, Pause, SweepError, sweep};
 use zirbana_filesystem::locks::LockFile;
 use zirbana_service_manager::supervision::Stop;
 
 use crate::support::checkout::{Checkout, Up};
 use crate::support::programs::{idle_container, site};
-use crate::support::{ENGINE, Invocation, interrupt_worker, session_on, signal_client, signal_worker};
+use crate::support::{ENGINE, Invocation, interrupt_worker, unique};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -40,37 +37,15 @@ const SOON: Duration = Duration::from_secs(20);
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-async fn inventory(trial: &Checkout) -> Outcome<BTreeMap<String, (Id<{ Kind::Container }>, ContainerSummaryStateEnum, String)>> {
-    let listed = trial.docker.summaries().await?.into_iter().map(|held| {
-        let name = names(&held).next().ok_or("Docker omitted the container name")?.to_owned();
-        let Some(Component::Container(address)) = Component::read(held.labels.as_ref()) else { return Err("the container belongs to no declared container".into()) };
-        Ok((name, (address, held.state.ok_or("no container state")?, held.id.ok_or("no container ID")?)))
-    });
-    listed.collect()
-}
-
 fn declare<const COUNT: usize>(trial: &Checkout, containers: [Container; COUNT]) -> io::Result<()> { trial.declare(&trial.backend().local(local().containers(containers))) }
 
 fn revised(name: &str, revision: Uuid) -> Container { idle_container(name).env("REVISION", revision.to_string()) }
 
-async fn revision(trial: &Checkout, container: &str) -> Outcome<Uuid> { Ok(trial.docker.run(container, &["printenv", "REVISION"]).await?.trim_end().parse()?) }
-
-async fn killed(trial: &Checkout, sibling: &str, point: &Arc<Failpoint>) -> Outcome {
-    let next = Uuid::new_v4();
-    declare(trial, [revised("web", next), idle_container("neighbor"), idle_container(sibling)])?;
-    let socket = trial.path("docker.sock");
-    let proxy = wire::http(&socket, trial.socket()?, point, |method, _| !matches!(*method, Method::GET | Method::HEAD))?;
-    timeout(SOON, interrupt_worker(point, trial.engine(&["apply"]).through(&socket), Signal::KILL)).await??;
-    drop(proxy);
-    fs_err::remove_file(socket)?;
-
-    trial.converge().await?;
-    let after = inventory(trial).await?;
-    trial.converge().await?;
-    assert_eq!(inventory(trial).await?, after, "a repeated apply after {point} changes nothing");
-    let wanted = ["web", "neighbor", sibling].map(|name| (trial.docker.project.container_name(name), ContainerSummaryStateEnum::RUNNING));
-    assert_eq!(after.into_iter().map(|(name, (_, state, _))| (name, state)).collect::<BTreeMap<_, _>>(), wanted.into(), "after {point}");
-    assert_eq!(revision(trial, &trial.docker.project.container_name("web")).await?, next, "after {point}");
+async fn serves(trial: &Checkout, revised: &str, beside: &[&str], revision: Uuid) -> Outcome {
+    let declared = iter::once(&revised).chain(beside).map(|name| idle_container(name).address()).sorted().collect_vec();
+    let listed = trial.docker.summaries().await?.len();
+    assert_eq!((listed, trial.docker.addresses().await?), (declared.len(), declared), "containers of the checkout, all of which run");
+    assert_eq!(trial.docker.inside(idle_container(revised).address(), "printenv REVISION").await?, revision.to_string(), "the revision of {revised}");
     Ok(())
 }
 
@@ -78,24 +53,34 @@ async fn killed(trial: &Checkout, sibling: &str, point: &Arc<Failpoint>) -> Outc
 
 #[tokio::test]
 async fn an_apply_killed_after_any_write_is_finished_by_the_next_one() -> Result<(), SweepError<Box<dyn Error>>> {
-    let reached = RefCell::new(Vec::new());
+    let finished = RefCell::new(Vec::new());
     sweep(Fault::CrashAfter, 4, async |point| {
-        let held = reached.borrow_mut().pop();
-        let (trial, [former, next]) = match held {
-            Some(held) => held,
+        let used = finished.borrow_mut().pop();
+        let trial = match used {
+            Some(trial) => trial,
             None => {
                 let trial = Checkout::new("cut").await?;
                 declare(&trial, [revised("web", Uuid::new_v4()), idle_container("neighbor"), idle_container("left")])?;
                 trial.converge().await?;
-                (trial, ["left", "right"])
+                trial
             }
         };
-        killed(&trial, next, point).await?;
-        reached.borrow_mut().push((trial, [next, former]));
+        let (next, sibling) = (Uuid::new_v4(), unique("beside"));
+        declare(&trial, [revised("web", next), idle_container("neighbor"), idle_container(&sibling)])?;
+        let proxy = trial.proxy()?;
+        let interception = proxy.intercept(point, Call::is_write)?;
+        timeout(SOON, interrupt_worker(point, trial.engine(&["apply"]).through(&proxy.socket), Signal::KILL)).await??;
+        drop(interception);
+
+        trial.converge().await?;
+        serves(&trial, "web", &["neighbor", &sibling], next).await?;
+        let after = trial.docker.components().await?;
+        trial.converge().await?;
+        assert_eq!(trial.docker.components().await?, after, "a repeated apply changes nothing");
+        finished.borrow_mut().push(trial);
         Ok(())
     })
     .await
-    .map(drop)
 }
 
 #[rstest]
@@ -103,87 +88,68 @@ async fn an_apply_killed_after_any_write_is_finished_by_the_next_one() -> Result
 #[case::twice(1, <Stop>::GRACE / 4)]
 #[tokio::test]
 async fn an_interrupted_apply_gives_the_checkout_back_though_docker_never_answers(#[case] ignored: usize, #[case] within: Duration) -> Outcome {
-    let (trial, worker, next) = (Checkout::new("stalled").await?, Id::<{ Kind::Container }>::parse_name("worker")?, Uuid::new_v4());
+    let (trial, next) = (Checkout::new("stalled").await?, Uuid::new_v4());
     declare(&trial, [revised("worker", Uuid::new_v4())])?;
     trial.converge().await?;
     let before = trial.docker.components().await?;
     declare(&trial, [revised("worker", next)])?;
 
-    let (socket, creating) = (trial.path("docker.sock"), Pause::after(0));
-    let _proxy = wire::http(&socket, trial.socket()?, &creating.point, |method, uri| *method == Method::POST && uri.path().ends_with("/containers/create"))?;
-    let mut applying = trial.engine(&["apply"]).through(&socket).spawn()?;
-    let _unanswered = timeout(SOON, creating.during(applying.wait())).await??;
-    let staged = inventory(&trial).await?;
-    assert!(staged.values().any(|(address, state, _)| address == &worker && *state == ContainerSummaryStateEnum::CREATED), "{staged:?}");
+    let (proxy, creating) = (trial.proxy()?, Pause::after(0));
+    let _interception = proxy.intercept(&creating.point, Call::is_create)?;
+    let mut applying = trial.engine(&["apply"]).through(&proxy.socket).start()?;
+    let _unanswered = applying.paused(creating).await?;
+    let staged = trial.docker.summaries().await?;
+    assert!(staged.iter().any(|container| container.state == Some(ContainerSummaryStateEnum::CREATED)), "{staged:?}");
     for _ in 0..ignored {
-        signal_worker(applying.id(), Signal::INT)?;
-        let early = timeout(<Stop>::GRACE / 20, applying.wait()).await;
-        assert!(early.is_err(), "the first interrupt waits for Docker: {early:?}");
+        applying.signal_worker(Signal::INT)?;
+        applying.until(sleep(<Stop>::GRACE / 20)).await.map_err(|ended| format!("the first interrupt waits for Docker: {ended}"))?;
     }
-    signal_worker(applying.id(), Signal::INT)?;
-    let ended = timeout(within, applying.wait()).await;
-    ended.is_err().then(|| signal_worker(applying.id(), Signal::KILL)).transpose()?;
-    assert_matches!(ExitCode::try_from(ended??), Ok(ExitCode::Unavailable | ExitCode::TempFail));
+    applying.signal_worker(Signal::INT)?;
+    let ended = applying.ended(within).await?;
+    assert_matches!(ExitCode::try_from(ended.status), Ok(ExitCode::Unavailable | ExitCode::TempFail), "{ended:?}");
     assert_eq!(trial.docker.components().await?, before, "what ran before the interrupted apply");
     timeout(SOON, trial.converge()).await??;
-    let recovered = inventory(&trial).await?.into_values().collect::<Vec<_>>();
-    assert_matches!(recovered.as_slice(), [(address, ContainerSummaryStateEnum::RUNNING, _)] if *address == worker, "{recovered:?}");
-    assert_eq!(revision(&trial, &trial.docker.project.container_name("worker")).await?, next);
-    Ok(())
+    serves(&trial, "worker", &[], next).await
 }
 
 #[tokio::test]
 async fn an_interrupted_session_keeps_its_checkout_until_the_previous_replacement_rolls_back() -> Outcome {
-    let trial = Checkout::new("rollback").await?;
-    let home = trial.home.path();
-    let (creates, stops) = (home.join("create.sock"), home.join("stop.sock"));
-    let (replacement, rollback) = (Fault::CrashAfter.at(0), Pause::before(0));
-    let is_serving = Arc::new(AtomicBool::new(false));
-    let replaces = Arc::clone(&is_serving);
-    let _creates = wire::http(&creates, trial.socket()?, &replacement, move |_, uri| {
-        replaces.load(Ordering::Relaxed) && uri.path().ends_with("/containers/create") && uri.query().is_some_and(|query| query.contains(".incoming."))
-    })?;
-    let incoming = Arc::clone(&replacement);
-    let _stops = wire::http(&stops, &creates, &rollback.point, move |method, uri| incoming.is_reached() && *method == Method::POST && uri.path().ends_with("/stop"))?;
-    let docker = Docker::connect(Host::socket(&stops))?;
-    let mut server = session_on(home, &docker, false).await?;
-    let engine = Engine::read(ENGINE.into())?;
-    let broker = SessionProcess::connect(home, &engine, &docker).await?;
-    let mut lease = broker.client().await?;
-    let session = SessionKey::Checkout(trial.docker.project.name.clone());
-    _ = lease.acquire::<IgnoredAny>(&LeaseRequest::Session(session.clone())).await?;
-    let process = ComponentKey { session, component: "app:site/process:web".parse()? };
-    _ = lease.acquire::<()>(&LeaseRequest::Component(process)).await?;
-    let owned = trial.docker.project(&trial.docker.project.clone().owned_by(broker.owner(&trial.docker.project.name)), NonZero::<usize>::MIN);
-    let up = || -> Command {
-        let mut command = trial.engine(&["up"]);
-        command.through(&stops);
-        command
-    };
+    let (trial, engine) = (Checkout::new("rollback").await?, Engine::read(ENGINE.into())?);
+    let creates = trial.proxy()?;
+    let stops = Proxy::new(&creates.socket)?;
+    let (replacement, rollback) = (Fault::CrashAfter.at(1), Pause::before(0));
+    let _creating = creates.intercept(&replacement, |call| matches!(call, Call::Create { name: Some(name) } if name.contains(".incoming.")))?;
+    let replaced = Arc::clone(&replacement);
+    let _stopping = stops.intercept(&rollback.point, move |call| replaced.is_reached() && call.is_stop())?;
+    let mut server = trial.session_through(&stops.socket).await?;
+    let broker = SessionProcess::connect(trial.home.path(), &engine, &Docker::connect(Host::socket(&stops.socket))?).await?;
+    let (mut lease, _) = broker.session(SessionKey::Checkout(trial.project.name.clone())).await?;
+    let web = site("site", "first").select("web").address().parse()?;
+    _ = lease.perform::<IgnoredAny>(&SessionAction::Hold(BTreeSet::from([web]))).await?;
+    let owned = trial.docker.project(&trial.project.clone().owned_by(broker.owner(&trial.project.name)), NonZero::<usize>::MIN);
     let declare = |word: &str| trial.declare(&trial.backend().apps(site("site", word)));
     declare("first")?;
-    let first = Up::start(&mut up()).await?;
+    let first = Up::start(trial.engine(&["up"]).through(&stops.socket)).await?;
     let before = trial.docker.components().await?;
     first.killed().await?;
-    is_serving.store(true, Ordering::Relaxed);
 
     declare("second")?;
-    let mut replacing = up().spawn()?;
-    assert_eq!(timeout(SOON, replacement.run(replacing.wait())).await?.transpose()?, None);
-    replacing.kill().await?;
-    assert!(!owned.replacements().await?.is_empty());
+    let mut replacing = trial.engine(&["up"]).through(&stops.socket).start()?;
+    replacing.until(replacement.reached()).await?;
+    replacing.killed().await?;
+    assert_ne!(owned.replacements().await?, BTreeSet::new(), "what the killed session was replacing");
 
-    let mut recovering = up().spawn()?;
-    let rollback = timeout(SOON, rollback.during(recovering.wait())).await??;
-    signal_client(&recovering, Signal::INT)?;
-    let lock = EngineHome::User(home).path(Location::CheckoutLock { project: &trial.docker.project.name });
-    let ended = timeout(<Stop>::GRACE / 4, recovering.wait()).await;
-    assert!(ended.is_err() && LockFile::new(lock).is_locked()?, "up released the checkout during rollback: {ended:?}");
+    let mut recovering = trial.engine(&["up"]).through(&stops.socket).start()?;
+    let rollback = recovering.paused(rollback).await?;
+    recovering.signal(Signal::INT)?;
+    recovering.until(sleep(<Stop>::GRACE / 4)).await?;
+    let lock = EngineHome::User(trial.home.path()).path(Location::CheckoutLock { project: &trial.project.name });
+    assert!(LockFile::new(lock).is_locked()?, "`up` released the checkout during rollback");
     rollback.resume();
-    let recovered = timeout(<Stop>::GRACE, recovering.wait()).await??;
-    assert_matches!(ExitCode::try_from(recovered), Ok(_), "`up` ended by itself after the rollback");
+    let recovered = recovering.ended(<Stop>::GRACE).await?;
+    assert_matches!(ExitCode::try_from(recovered.status), Ok(_), "`up` ended by itself after the rollback: {recovered:?}");
     assert_eq!(trial.docker.components().await?, before, "the process from before the replacement serves");
-    assert!(owned.replacements().await?.is_empty());
+    assert_eq!(owned.replacements().await?, BTreeSet::new(), "replacements after the rollback");
     drop(lease);
     timeout(SOON, server.wait()).await??.exit_ok()?;
     Ok(())

@@ -1,31 +1,31 @@
 use core::ops::ControlFlow;
-use std::io;
 
+use futures::StreamExt;
 use tokio::sync::watch;
 use tokio::time::timeout;
-use uuid::Uuid;
 use zirbana::reference::{Id, Kind};
 use zirbana_monitoring::contact::{Observations, StoreTime};
 use zirbana_state::{Document, StateFailure, StateKey};
 
-use super::{Controller, Exit, every, tell_systemd};
+use super::{Controller, Exit, tell_systemd};
 use crate::DeploymentError;
-use crate::accounts::Secrets;
 use crate::host::Run;
-use crate::state::controllers::{Enrollment, Fleet, Heartbeat, Member, Role};
+use crate::observation::ticks;
+use crate::state::controllers::{Enrollment, Fleet, Heartbeat, Member, RunningEngine};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Controller {
     pub(super) async fn announce(&self, run: &Run, enrollments: &watch::Sender<Option<Enrollment>>) -> Result<Exit, DeploymentError> {
-        let (mut clock, mut leading, mut trial) = (every(self.period()), self.leading.subscribe(), self.trial.subscribe());
+        let (mut clock, mut leading, mut trial) = (ticks(self.period()), self.leading.subscribe(), self.trial.subscribe());
+        let record = self.fleet.heartbeat(self.configuration.member);
         loop {
             tokio::select! {
-                _ = clock.tick() => (),
+                Some(_) = clock.next() => (),
                 Ok(()) = leading.changed() => (),
                 Ok(()) = trial.changed() => (),
             }
-            match (self.heartbeat(run, Fleet::heartbeat).await, self.is_superseded().await?) {
+            match (self.heartbeat(run, &record).await, self.is_superseded().await?) {
                 (Ok(ControlFlow::Break(Exit::Stop)), _) => {
                     tell_systemd("this machine is no longer enrolled");
                     break Ok(Exit::Stop);
@@ -36,18 +36,19 @@ impl Controller {
                     tell_systemd(&format!("{role} {}", self.configuration.environment));
                     enrollments.send_replace(Some(enrollment));
                 }
-                (Err(error), true) | (Err(error @ DeploymentError::Store(StateFailure::Moved { .. })), false) => break Err(error),
-                (missed, false) => drop(self.report("announce this controller", missed)),
+                (Err(error), is_superseded) if is_superseded || matches!(error.only(), Some(StateFailure::Moved { .. })) => break Err(error),
+                (missed, _) => drop(self.report("announce this controller", missed)),
             }
         }
     }
 
-    pub(super) async fn heartbeat(&self, run: &Run, record: fn(&Fleet, Uuid) -> Document<Heartbeat>) -> Result<ControlFlow<Exit, Enrollment>, DeploymentError> {
-        let within = self.period();
-        match timeout(within, self.record_heartbeat(record)).await {
-            Err(_) | Ok(Err(DeploymentError::Store(StateFailure::Store(_) | StateFailure::Key(_)))) => {
+    pub(super) async fn heartbeat(&self, run: &Run, record: &Document<Heartbeat>) -> Result<ControlFlow<Exit, Enrollment>, DeploymentError> {
+        let is_cut_off = |error: &DeploymentError| matches!(error.only(), Some(StateFailure::Store(_) | StateFailure::Key(_)));
+        match timeout(self.period(), self.record_heartbeat(record)).await {
+            Ok(recorded) if !recorded.as_ref().is_err_and(is_cut_off) => recorded,
+            Ok(_) | Err(_) => {
                 let reconnecting = async {
-                    let Fleet { main, location, .. } = Secrets::fresh(self.operator(run)?.controller_fleet()).await?;
+                    let Fleet { main, location, .. } = self.operator(&run.renewed())?.controller_fleet().await?;
                     (location == self.fleet.location).ok_or_else(|| StateFailure::conflict(&main, "is another store than the one this controller is enrolled at"))?;
                     let [own, next] = [&self.fleet.main, &main].map(|partition| partition.key.as_deref().map(StateKey::readers));
                     if next.is_some() && next != own {
@@ -57,20 +58,17 @@ impl Controller {
                     self.store.replace(main.store);
                     self.record_heartbeat(record).await
                 };
-                timeout(within, reconnecting).await.map_err(io::Error::from)?
+                self.within_period(reconnecting).await
             }
-            Ok(recorded) => recorded,
         }
     }
 
-    async fn record_heartbeat(&self, record: fn(&Fleet, Uuid) -> Document<Heartbeat>) -> Result<ControlFlow<Exit, Enrollment>, DeploymentError> {
+    async fn record_heartbeat(&self, record: &Document<Heartbeat>) -> Result<ControlFlow<Exit, Enrollment>, DeploymentError> {
         let fleet = &self.fleet;
         let (location, enrollment) = tokio::join!(fleet.main.location(), fleet.read());
         let (location, enrollment) = (location?, enrollment?);
         let Some((_, member)) = self.member(&enrollment).filter(|(_, member)| Some(member.location) == location) else { return Ok(ControlFlow::Break(Exit::Stop)) };
-        let version = self.configuration.bundle.version(&member.asset);
-        let version = version.ok_or_else(|| StateFailure::conflict(&self.revision.display(), "has no controller engine for this machine"))?.to_owned();
-        let record = record(fleet, member.id);
+        let engine = self.engine(member)?;
         let previous = match record.read_dated().await {
             Err(StateFailure::Unread { .. }) => {
                 record.remove().await?;
@@ -80,10 +78,15 @@ impl Controller {
         };
         let sequence = previous.as_ref().map_or(0, |(_, heartbeat)| heartbeat.sequence.wrapping_add(1));
         let observations = Observations::following(previous.map(|(at, heartbeat)| (StoreTime(at), heartbeat.observations)), self.observer.round(fleet.main.lease / 2));
-        let role = self.leading.borrow().as_ref().map_or(Role::Standby, |schedule| Role::Leader { failures: schedule.failures(), unmet: self.unmet.borrow().clone() });
-        let heartbeat = Heartbeat { sequence, version, bundle: self.bundle, role, trial: self.trial.borrow().clone(), observations };
-        record.revise(|_| Ok::<_, StateFailure>((heartbeat.clone(), ()))).await?;
+        let leadership = self.leading.borrow().as_ref().map(|schedule| schedule.leadership.clone());
+        record.write(&Heartbeat { sequence, engine, leadership, observations }).await?;
         Ok(ControlFlow::Continue(enrollment))
+    }
+
+    pub(super) fn engine(&self, member: &Member) -> Result<RunningEngine, StateFailure> {
+        let version = self.configuration.bundle.version(&member.asset);
+        let version = version.ok_or_else(|| StateFailure::conflict(&self.revision.display(), "has no controller engine for this machine"))?.to_owned();
+        Ok(RunningEngine { version, bundle: self.bundle, trial: self.trial.borrow().clone() })
     }
 
     pub(super) fn member<'fleet>(&self, enrollment: &'fleet Enrollment) -> Option<(&'fleet Id<{ Kind::Machine }>, &'fleet Member)> {

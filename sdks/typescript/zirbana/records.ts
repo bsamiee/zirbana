@@ -191,8 +191,7 @@ const joinFeed = (client: SessionClient, stream: string): Disposable & { readonl
  */
 const streamCursor = async (client: IdleClient, { name }: Pick<Stream, 'name'>, from: 'start' | 'end' | number | bigint = 'end'): Promise<string> => {
     assertIdle(client, 'Take the cursor of a stream before the transaction, as its readers wait for the end of one that took it');
-    const position = typeof from === 'string' ? null : encode(from);
-    return String(await ask(client, 'SELECT jobs.stream_cursor($1, $2::text::boolean, $3::text::bigint)', [name, String(from === 'start'), position]));
+    return String(await ask(client, 'SELECT jobs.stream_cursor($1, $2)', [name, typeof from === 'string' ? from : encode(from)]));
 };
 
 /** Whether this time passes before the signal aborts. */

@@ -11,8 +11,8 @@ use zirbana_docker_tests::Outage;
 use zirbana_kubernetes::nodes::{Drain, Loss, Occupancy, Occupant};
 use zirbana_kubernetes::program::{Exposure, Listener, Program, Workload};
 use zirbana_kubernetes::tasks::{Dispatch, Exit, ExitCause, Outcome, Progress, Task};
-use zirbana_kubernetes::{KubernetesError, Namespace};
-use zirbana_kubernetes_tests::{OwnNode, PORT, SharedCluster, deadline, eventually, get_page, on_node, pod, run_pod, wait_for, wait_ready};
+use zirbana_kubernetes::{KubernetesError, Namespace, Obstacle};
+use zirbana_kubernetes_tests::{OwnNode, PORT, SharedCluster, deadline, eventually, get_page, on_node, pod, run_pod, start, wait_for, wait_ready};
 
 use crate::host::{TASK, supervise};
 
@@ -33,13 +33,17 @@ impl Trial {
 
     async fn prepare(&self, name: &str, script: &str) -> Result<Task, KubernetesError> {
         let workload = self.shared.program(script).workload(name, &BTreeMap::new());
-        self.namespace.prepare_task(name, on_node(self.node.hostname(), workload)).await
+        self.namespace.prepare_task(on_node(self.node.hostname(), workload)).await
     }
 
-    async fn supervise<T>(&self, tasks: &[&Task], once_running: impl AsyncFnOnce() -> Result<T, Box<dyn Error + Send + Sync>>) -> Result<(Vec<Outcome>, T), Box<dyn Error + Send + Sync>> {
+    async fn supervise<T>(
+        &self,
+        tasks: &[&Task],
+        once_running: impl AsyncFnOnce() -> Result<T, Box<dyn Error + Send + Sync>>,
+    ) -> Result<(Vec<Outcome<(), Obstacle>>, T), Box<dyn Error + Send + Sync>> {
         let event = async {
             for task in tasks {
-                wait_ready(&self.namespace, &task.attempt().name).await?;
+                wait_ready(&self.namespace, &task.attempt.name).await?;
             }
             once_running().await
         };
@@ -50,7 +54,7 @@ impl Trial {
 
     async fn wait_evicted(&self, task: &Task) -> Result<(), Box<dyn Error + Send + Sync>> {
         let is_evicted = |pod: Option<&Pod>| pod.is_some_and(|pod| pod.metadata.deletion_timestamp.is_some());
-        wait_for(self.namespace.objects::<Pod>(), &task.attempt().name, is_evicted).await.map(drop)
+        wait_for(self.namespace.objects::<Pod>(), &task.attempt.name, is_evicted).await.map(drop)
     }
 }
 
@@ -101,7 +105,7 @@ async fn a_machine_behind_a_partition_tells_afterwards_which_task_ended_by_itsel
         Ok::<_, Box<dyn Error + Send + Sync>>(outage.end()?)
     };
     let (outcomes, ()) = trial.supervise(&[&ended, &evicted], parting).await?;
-    assert_matches!(&*outcomes, [Outcome::Exited(Exit { status: 7, cause: None, .. }), Outcome::Exited(Exit { status: 0, cause: Some(ExitCause::Disruption(_)), .. })]);
+    assert_matches!(&*outcomes, [Outcome::Exited { exit: Exit { status: 7, cause: None }, .. }, Outcome::Exited { exit: Exit { status: 0, cause: Some(ExitCause::Runtime(_)) }, .. }]);
     assert_eq!(trial.node.sh("cat runs")?, "ran\nended");
     Ok(())
 }
@@ -115,7 +119,7 @@ async fn a_drain_keeps_the_copy_a_budget_needs_and_lets_a_task_finish_while_othe
     let (task, version) = (trial.prepare(TASK, "sleep 3").await?, namespace.version("api", "r1"));
     let program = shared.web("r1");
     let listener = program.listener.map(|listener| Listener { exposure: Exposure::Nodes, ..listener });
-    version.start(on_node(node.hostname(), version.workload(&Program { listener, ..program })), 2, deadline()).await?;
+    start(&version, on_node(node.hostname(), version.workload(&Program { listener, ..program })), 2).await?;
     let nodes = async || Ok::<_, KubernetesError>(version.backends().await?.unwrap_or_default().nodes);
     let entrances = nodes().await?;
     let server = entrances.get("server").and_then(BTreeSet::first).ok_or("a node without a copy leads visitors too")?;
@@ -126,7 +130,7 @@ async fn a_drain_keeps_the_copy_a_budget_needs_and_lets_a_task_finish_while_othe
     let Workload { template, .. } = on_node(node.hostname(), lone.workload("lone", &BTreeMap::new()));
     run_pod(namespace, &Pod { spec: template.spec, ..pod("lone", &lone) }).await?;
     let (outcomes, left) = trial.supervise(&[&task], async || Ok(shared.cluster.drain(node.hostname(), &Drain { within: Duration::from_secs(8), .. }).await?)).await?;
-    assert_matches!(&*outcomes, [Outcome::Exited(Exit { status: 0, cause: None, .. })]);
+    assert_matches!(&*outcomes, [Outcome::Exited { exit: Exit { status: 0, cause: None }, .. }]);
     assert_matches!(
         &*left,
         [Occupant { occupancy: Occupancy::Postponed(_), .. }, Occupant { name, losses, occupancy: Occupancy::Running, .. }] if name == "lone" && *losses == BTreeSet::from([Loss::Unmanaged])

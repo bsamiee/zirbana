@@ -12,8 +12,8 @@
             { "id": "container:placed", "image": "busybox:1.37.0", "after": { "refused": ["container:gone", "daemon:net"] }, "mounts": { "/data/kept": "volume:kept" }, "files": { "/data": { "refused": { "refused": "x" } }, "/data/kept/key": { "refused": { "related": "x" } }, "/data/keys": "x" } },
             { "id": "container:relay", "image": "busybox:1.37.0", "after": { "refused": ["app:mail"] } },
             { "id": "container:many", "image": "busybox:1.37.0", "after": { "refused": ["app:pg"] } },
-            { "id": "container:told", "image": "busybox:1.37.0", "run": "manual", "keep": { "ready": { "refused": { "exec": ["true"] } }, "live": { "refused": { "exec": ["true"] } } } },
-            { "id": "container:silent", "image": "busybox:1.37.0", "after": { "refused": ["container:told"] }, "keep": { "ready": { "refused": { "http": "/health" } }, "live": { "refused": { "grpc": "/" } } } },
+            { "id": "container:told", "image": "busybox:1.37.0", "run": "manual", "timeout": "5m", "port": { "refused": 7701 }, "lifetime": { "refused": { "expiring": { "time": "10m" } } }, "keep": { "ready": { "refused": { "exec": ["true"] } }, "live": { "refused": { "exec": ["true"] } }, "reload": { "refused": { "signal": "HUP" } } } },
+            { "id": "container:silent", "image": "busybox:1.37.0", "timeout": { "refused": "5m" }, "after": { "refused": ["container:told"] }, "keep": { "ready": { "refused": { "http": "/health" } }, "live": { "refused": { "grpc": "/" } } } },
             {
                 "id": "container:apart",
                 "after": { "refused": ["app:shop/process:web", "container:probed"] },
@@ -21,6 +21,7 @@
                 "env": { "DATABASE_URL": { "join": { "parts": [{ "refused": { "output": { "from": "app:shop/cache:db", "field": "poolUrl" } } }, { "output": { "from": "app:shop/database:db", "field": "poolUrl" } }, "?sslmode=require"] } } },
                 "keep": { "ready": { "http": ":9100/health" }, "live": { "http": ":9100/live", "every": "5s", "failures": 2 } }
             },
+            { "id": "container:released", "image": "busybox:1.37.0", "run": { "refused": "release" } },
             { "id": "container:probed", "image": "busybox:1.37.0", "port": 7700, "after": { "refused": ["container:apart"] }, "keep": { "ready": { "http": "/health" } } }
         ],
         "daemons": [
@@ -32,11 +33,11 @@
             { "id": "daemon:renamed", "command": ["exporter"], "binary": { "file": "./bin/export" } },
             { "id": "daemon:rooted", "command": [{ "refused": "/opt/exporter" }], "binary": { "file": "./bin/exporter" } },
             { "id": "daemon:nameless", "command": ["exporter"], "binary": { "file": { "refused": "./bin/.." } } },
-            { "id": "daemon:signed", "command": ["signed"], "user": { "refused": "backup" }, "files": { "~/.signed": "x", "/etc/signed": { "content": "x", "owner": { "refused": "backup" } } }, "keep": { "start": { "refused": "boot" }, "ready": { "refused": { "http": "/metrics" } } } },
-            { "id": "daemon:rooting", "command": ["rooting"], "scope": "system", "user": "backup", "files": { "~/.rooting": { "refused": "x" }, "/etc/rooting": { "content": "x", "owner": "backup" } }, "keep": { "start": { "refused": "login" }, "ready": { "http": ":9100/metrics" } } },
+            { "id": "daemon:signed", "command": ["signed"], "user": { "refused": "backup" }, "files": { "~/.signed": "x", "/etc/signed": { "content": "x", "owner": { "refused": "backup" } } }, "keep": { "ready": { "refused": { "http": "/metrics" } } } },
+            { "id": "daemon:rooting", "command": ["rooting"], "scope": "system", "user": "backup", "files": { "~/.rooting": { "refused": "x" }, "/etc/rooting": { "content": "x", "owner": "backup" } }, "keep": { "ready": { "http": ":9100/metrics" } } },
             { "id": "daemon:shared", "command": ["shared"], "scope": "system", "after": { "refused": ["daemon:rooting", "daemon:net"] } },
-            { "id": "daemon:nightly", "command": ["nightly"], "schedule": { "cron": "0 3 * * *" }, "files": { "~/.nightly": { "content": "x", "change": { "refused": "reload" } } }, "keep": { "reload": { "refused": { "signal": "HUP" } }, "live": { "refused": { "notify": "30s" } } } },
-            { "id": "daemon:told", "command": ["told"], "keep": { "ready": "notify", "reload": "notify", "live": { "tcp": 9100 } } },
+            { "id": "daemon:nightly", "command": ["nightly"], "schedule": { "cron": "0 3 * * *" }, "timeout": "1h", "files": { "~/.nightly": { "content": "x", "change": { "refused": "reload" } } }, "keep": { "restart": { "refused": "always" }, "attempts": { "refused": 3 }, "reload": { "refused": { "signal": "HUP" } }, "live": { "refused": { "notify": "30s" } } } },
+            { "id": "daemon:told", "command": ["told"], "timeout": { "refused": "5m" }, "keep": { "ready": "notify", "reload": "notify", "live": { "tcp": 9100 } } },
             { "id": "daemon:untold", "command": ["untold"], "keep": { "ready": { "http": ":9100/health" }, "live": { "refused": { "http": "/health" } }, "reload": { "refused": "notify" } } },
             { "id": "daemon:once", "command": ["once"], "keep": { "restart": "never", "live": { "refused": { "notify": "30s" } } } },
             { "id": "daemon:net", "command": ["/opt/net"] }
@@ -52,9 +53,9 @@
                     "command": ["sync"],
                     "user": "sync",
                     "env": { "REGION": { "refused": { "output": { "from": "app:shop/setting:region", "field": "value" } } }, "KEY": { "refused": { "secret": {} } }, "LIMIT": { "output": { "from": "app:shop/setting:limit", "field": "value" } } },
-                    "keep": { "start": "boot", "ready": "notify" }
+                    "keep": { "start": "automatic", "ready": "notify" }
                 },
-                { "id": "daemon:agent", "command": ["agent"], "keep": { "start": { "refused": "login" }, "live": { "exec": ["agent", "ping"] } } },
+                { "id": "daemon:agent", "command": ["agent"], "keep": { "live": { "exec": ["agent", "ping"] } } },
                 { "id": "daemon:tray", "command": ["tray"], "scope": "user", "keep": { "live": { "refused": { "tcp": 7000 } } } },
                 { "id": "daemon:bar", "command": ["bar"], "scope": "user", "keep": { "live": { "notify": "30s" } } },
                 { "id": { "refused": "daemon:outbox-relay" }, "command": ["relay"] },

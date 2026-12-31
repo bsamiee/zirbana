@@ -6,7 +6,7 @@ use itertools::Itertools;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
-use crate::graph::Action;
+use crate::graph::{Action, Conflict};
 use crate::outputs::Outputs;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -38,16 +38,16 @@ pub trait Resources: Clone + Debug + PartialEq + Send + Sync + 'static {
         if names.is_empty() && work != former { BTreeSet::from(["its settings".to_owned()]) } else { names }
     }
 
-    fn supersedes(_: &Self::Address, _: Action, _: &Self::Work) -> bool { false }
+    fn conflict(_: &Self::Address, _: Action, _: &Self::Work) -> Conflict { Conflict::Refuse }
 
     fn within(_: &Self::Address) -> Option<Duration> { None }
 }
 
 #[diagnostic::on_unimplemented(message = "`{Self}` is no work of a kind of resource in `{R}`", note = "implement `Resource` for it, with the receipt, outputs and secrets that belong to this work")]
 pub trait Resource<R: Resources>: Into<R::Work> + 'static {
-    type Receipt;
-    type Outputs;
-    type Secrets;
+    type Receipt = ();
+    type Outputs = ();
+    type Secrets = ();
 
     fn work(work: &R::Work) -> Option<&Self>;
 

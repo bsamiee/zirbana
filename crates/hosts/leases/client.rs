@@ -29,19 +29,15 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
 
     pub async fn acquire<V: DeserializeOwned>(&mut self, request: &impl Serialize) -> Result<Lease<V>, LeaseError> { self.call(Method::Acquire, request).await }
 
-    pub async fn perform(&mut self, handle: &Handle, action: &impl Serialize) -> Result<(), LeaseError> { self.call(Method::Perform, &Performance { handle, action }).await }
+    pub async fn perform<V: DeserializeOwned>(&mut self, handle: &Handle, action: &impl Serialize) -> Result<V, LeaseError> { self.call(Method::Perform, &Performance { handle, action }).await }
 
     pub async fn release(&mut self, handle: Handle) -> Result<(), LeaseError> { self.call(Method::Release, &Release { handle }).await }
 
     pub async fn status<S: DeserializeOwned>(&mut self) -> Result<S, LeaseError> { self.call(Method::Status, &()).await }
 
     pub async fn closed(&mut self) -> LeaseError {
-        let mut passing = async || {
-            let line = self.receive().await?;
-            self.pass_over(&line).await
-        };
         loop {
-            if let Err(ended) = passing().await {
+            if let Err(ended) = self.answer(None).await {
                 break ended;
             }
         }
@@ -51,16 +47,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
 
     async fn call<V: DeserializeOwned>(&mut self, method: Method, params: &impl Serialize) -> Result<V, LeaseError> {
         let call = self.send(method, params).await?;
-        loop {
-            let line = self.receive().await?;
-            match protocol::outcome(&line)? {
-                (Id::Number(answered), _) if answered != call => self.pass_over(&line).await?,
-                (_, outcome) => {
-                    self.acquiring.remove(&call);
-                    break outcome;
-                }
-            }
-        }
+        let (_, outcome) = protocol::outcome(&self.answer(Some(call)).await?)?;
+        outcome
     }
 
     async fn send(&mut self, method: Method, params: &impl Serialize) -> Result<u64, LeaseError> {
@@ -72,15 +60,16 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
         Ok(call)
     }
 
-    async fn receive(&mut self) -> Result<String, LeaseError> { Ok(self.stream.next().await.ok_or(LeaseError::Closed)??) }
-
-    async fn pass_over(&mut self, line: &str) -> Result<(), LeaseError> {
-        match protocol::outcome::<Lease<IgnoredAny>>(line)? {
-            (Id::Number(call), acquired) if self.acquiring.remove(&call) => match acquired {
-                Ok(Lease { handle, .. }) => self.send(Method::Release, &Release { handle }).await.map(drop),
-                Err(_) => Ok(()),
-            },
-            _ => Ok(()),
+    async fn answer(&mut self, call: Option<u64>) -> Result<String, LeaseError> {
+        loop {
+            let line = self.stream.next().await.ok_or(LeaseError::Closed)??;
+            let (Id::Number(answered), lease) = protocol::outcome::<Lease<IgnoredAny>>(&line)? else { break Ok(line) };
+            let was_acquiring = self.acquiring.remove(&answered);
+            match lease {
+                _ if call == Some(answered) => break Ok(line),
+                Ok(Lease { handle, .. }) if was_acquiring => self.send(Method::Release, &Release { handle }).await.map(drop)?,
+                Ok(_) | Err(_) => (),
+            }
         }
     }
 }
@@ -93,7 +82,7 @@ pub struct Held<T> {
 }
 
 impl<T: AsyncRead + AsyncWrite + Unpin> Held<T> {
-    pub async fn perform(&mut self, action: &impl Serialize) -> Result<(), LeaseError> { self.client.perform(&self.handle, action).await }
+    pub async fn perform<V: DeserializeOwned>(&mut self, action: &impl Serialize) -> Result<V, LeaseError> { self.client.perform(&self.handle, action).await }
 
     pub async fn release(mut self) -> Result<(), LeaseError> { self.client.release(self.handle).await }
 

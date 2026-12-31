@@ -97,8 +97,8 @@ fn flexible_servers(objects: &mut Objects) {
 fn instances(objects: &mut Objects) {
     let tiers = [("db-perf-optimized-N-2", "17179869184"), ("db-n1-standard-2", "8053063680")];
     let tiers = tiers.map(|(name, bytes)| json!({ "tier": name, "RAM": bytes, "region": ["europe-west1"] }));
-    objects.stock("tiers", "v1/projects/shop/tiers", &json!({ "items": tiers }));
-    objects.stock("flags", "v1/flags", &json!({ "items": [{ "name": "autovacuum", "appliesTo": ["POSTGRES_18"] }] }));
+    objects.stock("v1/projects/shop/tiers", &json!({ "items": tiers }));
+    objects.stock("v1/flags", &json!({ "items": [{ "name": "autovacuum", "appliesTo": ["POSTGRES_18"] }] }));
     for (part, unit, nanos) in [
         ("Zonal - vCPU", "h", 48_200_000),
         ("Zonal - RAM", "GiBy.h", 8_200_000),
@@ -122,12 +122,13 @@ fn neon(plan: &'static str, prices: String) -> Shelf {
 
 #[track_caller]
 fn assert_priced(Offer { estimate, .. }: &Offer, want: &[(&str, Option<Measure>, Period)], is_complete: bool) {
-    let listed = estimate.prices.iter().map(|price| match price.charge {
-        Charge::Usage { rate, measure } => Some((rate.over(rate.per()).normalize().to_string(), measure, rate.per())),
-        Charge::Prepaid { .. } | Charge::Metered { .. } => None,
+    let listed = estimate.items.iter().map(|price| match &price.charge {
+        Charge::Usage { cost } => (Some(cost.hourly.round_dp(9).normalize().to_string()), None, Some(Hour)),
+        Charge::Metered { price } => (price.tiers.first().map(|tier| tier.amount.normalize().to_string()), price.measure, price.per),
+        Charge::Prepaid { .. } => (None, None, None),
     });
-    let want = want.iter().map(|&(amount, measure, period)| Some((amount.to_owned(), measure, period))).collect::<Vec<_>>();
-    assert_eq!((listed.collect::<Vec<_>>(), estimate.is_complete(), estimate.is_read()), (want, is_complete, true), "{estimate}");
+    let want = want.iter().map(|&(amount, measure, period)| (Some(amount.to_owned()), measure, Some(period))).collect::<Vec<_>>();
+    assert_eq!((listed.collect::<Vec<_>>(), estimate.gaps.is_empty(), estimate.is_read()), (want, is_complete, true), "{estimate}");
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -152,7 +153,7 @@ fn a_server_costs_what_its_supplier_lists_for_its_size(#[case] provider: Provide
 }
 
 #[rstest]
-#[case::free("free", "0.25-2", &[("0", None, Month)])]
+#[case::free("free", "0.25-2", &[("0", None, Hour)])]
 #[case::range("launch", "0.25-2", &[("0.212", None, Hour), ("0.35", Some(Gigabyte), Month), ("0.2", Some(Gigabyte), Month)])]
 #[case::one_size("scale", "4", &[("0.888", None, Hour), ("0.35", Some(Gigabyte), Month), ("0.2", Some(Gigabyte), Month)])]
 #[case::plan_of_no_price_list("agent", "4", &[], false)]
@@ -202,7 +203,7 @@ fn a_neon_plan_without_allowed_addresses_restricts_who_wants_them(#[case] plan: 
 fn neon_offers_the_extensions_of_the_version(#[case] major: Option<NonZero<u16>>, #[case] extensions: &[&str]) -> Outcome {
     online(neon("launch", PRICING.to_owned()), async |internet| {
         let offer = service(Provider::Neon, internet).await?.offer(&Terms { major, ..terms("1") }).await?;
-        assert_eq!((offer.default_major(), offer.extensions.iter().flatten().map(String::as_str).collect::<Vec<_>>().as_slice()), (Some(EIGHTEEN), extensions));
+        assert_eq!((offer.default_major, offer.extensions.iter().flatten().map(String::as_str).collect::<Vec<_>>().as_slice()), (Some(EIGHTEEN), extensions));
         Ok(())
     })
 }
@@ -212,9 +213,9 @@ fn neon_stays_on_offer_while_its_documents_cannot_be_read() -> Outcome {
     let shelf = Shelf::neon(|objects| ["pricing.md", "v2.json", "pg-extensions.md"].into_iter().for_each(|document| objects.hide(document, StatusCode::NOT_FOUND)));
     online(shelf, async |internet| {
         let offer = service(Provider::Neon, internet).await?.offer(&Terms { admits: true, ..terms("1") }).await?;
-        assert_eq!((offer.default_major(), &offer.versions, &offer.extensions), (None, &None, &None));
+        assert_eq!((offer.default_major, &offer.versions, &offer.extensions), (None, &None, &None));
         assert_matches!(offer.restrictions.as_slice(), [Restriction::Restricted { .. }], "the plan of the organization has no allowed addresses");
-        assert_matches!(offer.estimate.gaps.as_slice(), [Gap::Unread(_)], "a price nobody could read");
+        assert_matches!((offer.estimate.gaps.len(), offer.estimate.gaps.first()), (1, Some(Gap::Unread(_))), "a price nobody could read");
         Ok(())
     })
 }

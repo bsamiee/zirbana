@@ -2,27 +2,24 @@ use core::error::Error;
 use core::mem::DropGuard;
 use core::num::NonZero;
 use core::time::Duration;
-use std::collections::HashMap;
-use std::error::Report;
 use std::path::Path;
+use std::{error::Report, io};
 
 use backon::{BackoffBuilder, ExponentialBuilder};
-use bollard::models::{ExecConfig, ExecInspectResponse, RestartPolicyNameEnum};
-use futures::future::{LocalBoxFuture, OptionFuture, join_all};
-use futures::stream::{self, select_all};
-use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
-use jiff::Timestamp;
+use bollard::models::{ExecInspectResponse, RestartPolicyNameEnum};
+use futures::future::LocalBoxFuture;
+use futures::{FutureExt, Stream, StreamExt};
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use rustix::io::Errno;
 use rustix::process::{self, Pid, kill_process, kill_process_group};
 use serde::Deserialize;
 use serde::de::{IntoDeserializer, value};
+use tokio::io::{AsyncWriteExt, copy, sink};
 use tokio::time::{sleep, timeout};
 use zirbana_service_manager::supervision::Stop;
-use zirbana_terminal::process::{CommandOutput, ExitStatus, line};
+use zirbana_terminal::capture::Capture;
 
-use super::attachment::Attached;
-use super::events::Action;
+use super::events::{Action, Followed};
 use super::{Container, Signal, StartFailure, State, health};
 use crate::client::{Docker, ProjectClient};
 use crate::errors::{DockerError, decode};
@@ -51,30 +48,12 @@ impl<Hold: AsyncFn(&Path, LocalBoxFuture<'_, Result<(), DockerError>>) -> Result
         Self { projects: projects.into_nonempty_iter().map(|project| docker.project(&project, NonZero::<usize>::MIN)).collect(), hold }
     }
 
-    fn docker(&self) -> &Docker { self.projects.first() }
-
-    async fn listed(&self) -> Result<impl Stream<Item = Result<Change, DockerError>>, DockerError> {
-        let listed = join_all(self.projects.iter().map(ProjectClient::summaries)).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-        let ids = listed.into_iter().flatten().filter_map(|summary| summary.id).collect();
-        let events = select_all(self.projects.iter().map(|project| project.events(Timestamp::UNIX_EPOCH).boxed()));
-        let events = events.try_filter_map(async |event| {
-            Ok(match event.action {
-                Action::Started | Action::Updated | Action::Exited { .. } => Some(Change::Started(event.id)),
-                Action::Signalled => Some(Change::Stopped(event.id)),
-                Action::Removed => Some(Change::Removed(event.id)),
-                Action::Created | Action::OutOfMemory | Action::Healthy | Action::Unhealthy | Action::Paused | Action::Resumed => None,
-            })
-        });
-        Ok(stream::iter([Ok(Change::Listed(ids))]).chain(events))
-    }
+    fn docker(&self) -> &ProjectClient { self.projects.first() }
 
     async fn current(&self, id: &str) -> Result<Option<Container>, DockerError> {
-        let listed = self.docker().containers(HashMap::from([("id".to_owned(), vec![id.to_owned()])])).await?;
-        let current = listed.iter().find(|summary| self.projects.iter().any(|client| client.project.runs_currently(summary)));
-        let container = OptionFuture::from(current.map(|_| self.docker().container(id))).await.transpose()?.flatten();
-        Ok(container.filter(|container| {
-            let policy = container.inspection.host_config.as_ref().and_then(|host| host.restart_policy.as_ref()?.name);
-            matches!(policy, Some(RestartPolicyNameEnum::ALWAYS | RestartPolicyNameEnum::UNLESS_STOPPED))
+        Ok(self.docker().container(id).await?.filter(|container| {
+            let is_ours = self.projects.iter().any(|client| client.project.is_current(container.labels(), &container.name));
+            is_ours && matches!(container.restart_policy(), Some(RestartPolicyNameEnum::ALWAYS | RestartPolicyNameEnum::UNLESS_STOPPED))
         }))
     }
 }
@@ -85,12 +64,17 @@ impl<Hold: AsyncFn(&Path, LocalBoxFuture<'_, Result<(), DockerError>>) -> Result
     type Error = DockerError;
 
     fn changes(&self) -> impl Stream<Item = Change> {
-        let listings = stream::repeat(()).map(move |()| stream::once(self.listed()).try_flatten()).flatten();
-        listings.filter_map(async |change| match change {
-            Ok(change) => Some(change),
+        let projects = self.projects.iter().map(|client| client.project.clone()).collect();
+        self.docker().follow(projects, Watchdog::PAUSE).filter_map(async |followed| match followed {
+            Ok(Followed::Listed(listed)) => Some(Change::Listed(listed.into_iter().filter_map(|summary| summary.id).collect())),
+            Ok(Followed::Changed(event)) => match event.action {
+                Action::Started | Action::Updated | Action::Exited { .. } => Some(Change::Started(event.id)),
+                Action::Signalled => Some(Change::Stopped(event.id)),
+                Action::Removed => Some(Change::Removed(event.id)),
+                Action::Created | Action::OutOfMemory | Action::Healthy | Action::Unhealthy | Action::Paused | Action::Resumed => None,
+            },
             Err(error) => {
                 tracing::warn!(error = %Report::new(error), "Docker stopped telling which containers start and end, so they are listed again");
-                sleep(Watchdog::PAUSE).await;
                 None
             }
         })
@@ -128,17 +112,17 @@ impl<Hold: AsyncFn(&Path, LocalBoxFuture<'_, Result<(), DockerError>>) -> Result
         Ok(self.current(id).await?.filter(Container::is_running).and_then(|container| {
             let address = self.projects.iter().flat_map(|client| container.addresses(&client.project.network().name)).next();
             let labels = container.labels().cloned().unwrap_or_default();
-            Some(Process { start: Start::At(container.started?), name: container.name, address, labels })
+            Some(Process { start: Start { at: Some(container.started?), .. }, name: container.name, address, labels })
         }))
     }
 
     async fn execute(&self, id: &str, words: &NEVec<String>) -> Result<(), DockerError> {
-        let Attached { id: command, output, .. } = self.docker().attach_exec(id, ExecConfig { cmd: Some(words.iter().cloned().collect()), ..ExecConfig::default() }).await?;
-        let unattended = DropGuard::new((self.docker().clone(), command), |(docker, command)| drop(tokio::spawn(async move { kill_command(&docker, &command).await })));
-        output.for_each(async |_| ()).await;
-        let status = ExitStatus::Exited(self.docker().exit_status(&unattended.1).await?);
+        let (command, mut process) = self.docker().commands(id).start(words, Capture::default()).await?;
+        let unattended = self.docker().guard(command, "a liveness probe that took too long may go on in its container", kill_command);
+        process.shutdown().await?;
+        let ended = copy(&mut process, &mut sink()).await;
         drop(DropGuard::dismiss(unattended));
-        CommandOutput { status, stdout: Vec::new(), stderr: Vec::new() }.success(line(words)).map(drop).map_err(DockerError::exited(id))
+        Ok(ended.map(drop)?)
     }
 
     async fn restart(&self, id: &str) -> Result<(), DockerError> {
@@ -175,16 +159,14 @@ fn send(container: &Container, signal: Signal) -> Result<(), DockerError> {
     let process = container.inspection.state.as_ref().and_then(|state| Pid::from_raw(i32::try_from(state.pid?).ok()?));
     match process.zip(process::Signal::from_named_raw(signal as i32)).map(|(process, signal)| kill_process(process, signal)) {
         None | Some(Ok(()) | Err(Errno::SRCH)) => Ok(()),
-        Some(Err(error)) => Err(std::io::Error::from(error).into()),
+        Some(Err(error)) => Err(io::Error::from(error).into()),
     }
 }
 
-async fn kill_command(docker: &Docker, command: &str) {
-    let Ok(ExecInspectResponse { running: Some(true), pid: Some(leader), .. }) = docker.api().inspect_exec(command).await else { return };
+async fn kill_command(docker: Docker, command: String) -> Result<(), DockerError> {
+    let ExecInspectResponse { running: Some(true), pid: Some(leader), .. } = docker.api().inspect_exec(&command).await? else { return Ok(()) };
     let leader = i32::try_from(leader).ok().and_then(Pid::from_raw);
-    if let Some(Err(error)) = leader.map(|leader| kill_process_group(leader, process::Signal::KILL)) {
-        tracing::warn!(command, %error, "a liveness probe that took too long still runs");
-    }
+    Ok(leader.map_or(Ok(()), |leader| kill_process_group(leader, process::Signal::KILL)).map_err(io::Error::from)?)
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------

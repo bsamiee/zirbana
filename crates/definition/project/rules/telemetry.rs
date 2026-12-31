@@ -5,8 +5,8 @@ use crate::values::View;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn check(view: View<'_>, environment: &Environment) -> Vec<Refusal> {
-    let Environment { prometheus, alerts, objectives, monitoring, collection, backup, .. } = environment;
+pub(super) fn check(view: &View<'_>) -> Vec<Refusal> {
+    let Environment { prometheus, alerts, objectives, monitoring, collection, backup, .. } = view.environment;
     let site = view.site();
     let scrapes = site.rows("prometheus", prometheus);
     let endpoints = repeated(scrapes.clone().map(|(at, scrape)| (&scrape.endpoint, at.key("endpoint"))), |endpoint| format!("another entry already reads `{endpoint}`"));
@@ -25,10 +25,9 @@ pub(super) fn check(view: View<'_>, environment: &Environment) -> Vec<Refusal> {
     let probed = objectives.clone().filter_map(|(at, held)| Some((held.of.pinned()?, at.keys(&["of", "probe", "on"]))));
     let absent = stores.chain(probing).chain(rehearsing).chain(probed).filter_map(|(machine, at)| Some(at.refuse(view.server(machine).err()?)));
 
-    let (routes, _) = view.addressed_routes();
     let uncounted = objectives.filter_map(|(at, held)| {
         let Indicator::Requests { to, .. } = &held.of else { return None };
-        let is_routed = routes.iter().any(|(_, routed)| routed.route.target.declared() == Some(to));
+        let is_routed = view.routes().any(|routed| routed.route.target.declared() == Some(to));
         (!is_routed).then(|| at.keys(&["of", "requests", "to"]).refuse(format!("no route leads to `{to}`, so nothing counts its requests")))
     });
     endpoints.into_iter().chain(targets).chain(rules).chain(names).chain(shared).chain(unbacked).chain(absent).chain(uncounted).collect()

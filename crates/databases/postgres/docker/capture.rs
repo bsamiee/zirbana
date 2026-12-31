@@ -9,7 +9,7 @@ use sqlx::{Connection, PgConnection, Postgres, Transaction, types::Json};
 use tokio::io::AsyncWrite;
 
 use super::Instance;
-use super::manifest::{ArchiveReader, ArchivedDatabase, DIRECTORY, Replica, Scope, TRANSFER_SETTINGS, exclusions, transaction};
+use super::manifest::{ArchivedDatabase, DIRECTORY, Replica, Scope, TRANSFER_SETTINGS, exclusions, transaction};
 use super::programs::{Rights, Session, WORKING_DIRECTORY};
 use crate::backup::{Inventory, Snapshot};
 use crate::{configuration, errors::PostgresError, replication, schema::versions::LOCK};
@@ -97,8 +97,11 @@ impl Dump<'_> {
         let Self { snapshot, session, exported, jobs, sections, scope, available } = self;
         let exported = exported.as_deref();
         let Description { major, bytes, max_wal_size, replica } = session.describe(exported, scope).await?;
-        let excluded = available.map(|available| replica.excluded(available)).transpose()?.unwrap_or_default();
-        let omitted = exclusions(&excluded);
+        let (replica, missing) = match available {
+            Some(available) => replica.narrowed(available)?,
+            None => (replica, Vec::new()),
+        };
+        let omitted = exclusions(missing.iter().map(|extension| &extension.name));
         let arguments = exported.map_or_default(|identity| vec!["--snapshot", identity]).into_iter().chain(sections.iter().copied()).chain(omitted.iter().map(String::as_str)).collect_vec();
         let reserve = match session.rights {
             Rights::Superuser => max_wal_size,
@@ -107,10 +110,9 @@ impl Dump<'_> {
         let (inventory, dumped) = join(session.inventory(1, exported), session.pg_dump(jobs, reserve, &arguments)).await;
         dumped?;
         let compressed_bytes = session.archived_bytes().await?;
-        let (snapshot, inventory) = (Snapshot { excluded: &snapshot.excluded | &excluded, ..snapshot }, replica.included(inventory?, &excluded));
-        let manifest = ArchivedDatabase { snapshot, reader: ArchiveReader::PgRestoreDirectoryZstdStatistics { major }, bytes, compressed_bytes, replica, inventory };
+        let manifest = ArchivedDatabase { snapshot, major, bytes, compressed_bytes, replica, inventory: inventory? }.without(&missing);
         manifest.write(archive).await?;
-        session.docker.download_archive(session.container, DIRECTORY, archive).await?;
+        session.commands.client.download_archive(session.commands.container, DIRECTORY, archive).await?;
         Ok(manifest.snapshot)
     }
 }
@@ -127,18 +129,13 @@ impl Session<'_> {
     }
 
     async fn pg_dump(self, jobs: usize, reserve: u64, arguments: &[&str]) -> Result<(), PostgresError> {
-        const UNTIL_SHORT: &str = r#"while [ "$(df --output=avail --block-size=1 "$1" | tail --lines=1)" -ge "$2" ]; do sleep 0.5; done"#;
         self.require_space(WORKING_DIRECTORY, reserve).await?;
         let parallel = format!("--jobs={jobs}");
         let excluded = format!("--exclude-schema={}", replication::SCHEMA.name);
         let format = ["--format=directory", &parallel, "--compress=zstd", "--no-sync", "--statistics", &excluded, "--file", DIRECTORY];
-        let (command, reserved, settings) = ([&format, arguments].concat(), reserve.to_string(), [self.settings, &[TRANSFER_SETTINGS]].concat());
-        let watch = ["-c", UNTIL_SHORT, "sh", WORKING_DIRECTORY, &reserved];
-        tokio::select! {
-            biased;
-            dumped = Session { settings: &settings, ..self }.run("pg_dump", &command, None) => dumped.map(drop),
-            short = self.run("sh", &watch, None) => short.and_then(|_| Err(PostgresError::refused("archive", format_args!("would leave its host less than {} free", ByteSize(reserve))))),
-        }
+        let (command, settings) = ([&format, arguments].concat(), [self.settings, &[TRANSFER_SETTINGS]].concat());
+        let dumped = self.within_space(WORKING_DIRECTORY, Some(reserve), Session { settings: &settings, ..self }.run("pg_dump", &command, None)).await?;
+        dumped.map(drop).ok_or_else(|| PostgresError::refused("archive", format_args!("would leave its host less than {} free", ByteSize(reserve))))
     }
 
     async fn archived_bytes(self) -> Result<u64, PostgresError> {

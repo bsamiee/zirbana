@@ -44,6 +44,7 @@
             }
         },
         { "id": "app:idle", "source": { "node": { "path": "./idle" } } },
+        { "id": "app:kiosk", "source": { "node": { "path": "./kiosk" } }, "resources": { "store": { "process": "app:shop/process:web" } } },
         { "id": "app:pg", "source": { "node": { "path": "./pg" } }, "resources": { "views": { "cache": {} } } },
         {
             "id": "app:feed",
@@ -76,6 +77,11 @@
         ]
     },
     "environments": [
+        {
+            "id": "environment:fair",
+            "apps": ["app:kiosk"],
+            "overrides": [{ "app": "app:kiosk", "resources": { "store": { "endpoint": { "owner": "billing", "fields": { "url": "https://shop.example.com" } } } } }]
+        },
         {
             "id": "environment:production",
             "apps": ["app:shop", "app:mail", "app:press", "app:books"],

@@ -1,4 +1,4 @@
-#![feature(array_try_map, default_field_values, deref_patterns, nonpoison_mutex, sync_nonpoison)]
+#![feature(array_try_map, default_field_values, nonpoison_mutex, sync_nonpoison)]
 
 use core::error::Error;
 use core::fmt::Debug;
@@ -22,10 +22,10 @@ use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 use zirbana_docker::hosts::SYSTEM_SOCKET;
 use zirbana_docker::{Docker, DockerError, Host, Label, Namespace, Project, ProjectClient};
-use zirbana_docker_tests::{Object, Service, docker, own, prepare, run_id, unique_name};
-use zirbana_postgres::docker::{Configuration, Container, Evaluation, Instance};
-use zirbana_postgres::installation::ADMINISTRATOR;
-use zirbana_postgres::pgbackrest::{Archiving, Policy, Repository, S3Login, Store, UriStyle};
+use zirbana_docker_tests::{Object, docker, own, prepare, run_id, unique_name};
+use zirbana_postgres::docker::{Configuration, Container, Evaluation, Instance, PoolerConfiguration, ServerTls};
+use zirbana_postgres::installation::{ADMINISTRATOR, PORT};
+use zirbana_postgres::pgbouncer::{Pooler, PoolerLimits, Routes};
 use zirbana_postgres::schema::catalog::{Catalog, Scope};
 use zirbana_postgres::schema::changes::Step;
 use zirbana_postgres::schema::execution::{Limits, Session};
@@ -86,6 +86,7 @@ exec sleep infinity'
 
 #[derive(Debug, Clone)]
 pub struct SharedServer {
+    name: &'static str,
     pub port: NonZero<u16>,
     pub password: &'static SecretString,
     docker: ProjectClient,
@@ -93,20 +94,24 @@ pub struct SharedServer {
 }
 
 impl SharedServer {
-    pub fn of_this_run() -> Result<Self, Box<dyn Error>> {
-        let (project, image) = (Project::new(NAMESPACE, run_id()?), image(NAME)?);
-        let address = prepare(NAME, include_str!("server.sh"), [PASSWORD, &image.to_string()])?.parse::<SocketAddr>()?;
-        Ok(Self { port: address.port().try_into()?, password: &SECRET, docker: engine(&project)?, image })
+    pub fn of_this_run() -> Result<Self, Box<dyn Error>> { Self::prepared(NAME) }
+
+    pub fn of_the_oldest_version() -> Result<Self, Box<dyn Error>> { Self::prepared("postgres_18") }
+
+    fn prepared(name: &'static str) -> Result<Self, Box<dyn Error>> {
+        let (project, image) = (Project::new(NAMESPACE, run_id()?), image(name)?);
+        let address = prepare(name, include_str!("server.sh"), [PASSWORD, &image.to_string(), name])?.parse::<SocketAddr>()?;
+        Ok(Self { name, port: address.port().try_into()?, password: &SECRET, docker: engine(&project)?, image })
     }
 
-    pub fn container(&self) -> String { self.docker.project.container_name(NAME) }
+    pub fn container(&self) -> String { self.docker.project.container_name(self.name) }
 
     pub fn login(&self, database: &str) -> PgConnectOptions { options(self.port, ADMINISTRATOR, self.password, database) }
 
     pub const fn server<'server>(&'server self, owner: &'server str) -> Instance<'server> {
         let administrator = zirbana_postgres::Connection { port: self.port, password: self.password, .. };
-        let server = Server { administrator, hosting: Hosting::SelfHosted { pooler: None }, owner, reserved_schemas: &["observed"], concurrency: const { NonZero::new(4).unwrap() }, .. };
-        Container { docker: &self.docker, name: NAME, .. }.server(server)
+        let server = Server { administrator, hosting: Hosting::SelfHosted, owner, reserved_schemas: &["observed"], concurrency: const { NonZero::new(4).unwrap() }, .. };
+        Container { docker: &self.docker, name: self.name, .. }.server(server)
     }
 
     pub const fn evaluation(&self) -> Evaluation<'_> { Evaluation { docker: &self.docker, image: &self.image } }
@@ -136,8 +141,8 @@ impl SharedServer {
 
     pub async fn output(&self, database: &str, command: &[&str]) -> Result<String, Box<dyn Error>> {
         let environment = [("PGUSER", ADMINISTRATOR), ("PGPASSWORD", PASSWORD), ("PGDATABASE", database)].map(|(name, value)| format!("{name}={value}"));
-        let program = ExecConfig { cmd: Some(command.iter().map(|&word| word.to_owned()).collect()), env: Some(environment.into()), ..ExecConfig::default() };
-        Ok(String::from_utf8(self.docker.output(&self.container(), program).await?)?)
+        let environment = ExecConfig { env: Some(environment.into()), ..ExecConfig::default() };
+        Ok(String::from_utf8(self.docker.commands(&self.container()).with(environment).exec(command).await?)?)
     }
 }
 
@@ -174,7 +179,8 @@ impl Database {
 
     pub async fn definition(&self, schemas: &str) -> Result<BTreeSet<String>, Box<dyn Error>> {
         let dump = self.server.output(&self.name, &["pg_dump", "--schema-only", "--restrict-key=tests", "--schema", schemas]).await?.replace(&self.name, "declared");
-        Ok(dump.lines().filter(|line| !line.starts_with("COMMENT ON SCHEMA")).map(|line| line.trim_end_matches(',').to_owned()).collect())
+        let is_compared = |line: &&str| !["COMMENT ON SCHEMA", "CREATE STATISTICS"].iter().any(|former| line.starts_with(former));
+        Ok(dump.lines().filter(is_compared).map(|line| line.trim_end_matches(',').to_owned()).collect())
     }
 
     pub async fn run(&self, steps: impl IntoIterator<Item = &Step>, limits: Limits) -> Result<(), PostgresError> {
@@ -230,42 +236,48 @@ impl Drop for Database {
 
 #[derive(Debug)]
 pub struct OwnServer {
-    pub ports: [NonZero<u16>; 2],
+    pub port: NonZero<u16>,
     pub password: SecretString,
     pub docker: ProjectClient,
     pub configuration: Configuration,
 }
 
 impl OwnServer {
-    pub async fn start(image: PinnedImage, settings: &BTreeMap<String, String>) -> Result<Self, Box<dyn Error>> {
-        Self::of(Configuration { image, settings: settings.clone(), memory: const { NonZero::new(1 << 30) }, .. }).await
+    pub async fn start() -> Result<Self, Box<dyn Error>> { Self::with(NAME, BTreeMap::new()).await }
+
+    pub async fn with(name: &str, settings: BTreeMap<String, String>) -> Result<Self, Box<dyn Error>> {
+        Self::of(Configuration { image: image(name)?, settings, memory: const { NonZero::new(1 << 30) }, .. }).await
     }
 
     pub async fn of(configuration: Configuration) -> Result<Self, Box<dyn Error>> {
         let project = Project::new(NAMESPACE, unique("own"));
         own(None, &[Object::Labelled(&NAMESPACE.key(Label::Project), &project.name)])?;
-        let mut server = Self { ports: unused_ports()?, password: "zirbana\"trial".into(), docker: engine(&project)?, configuration };
+        let [port] = unused_ports()?;
+        let mut server = Self { port, password: "zirbana\"trial".into(), docker: engine(&project)?, configuration };
         loop {
             match Box::pin(server.server().run(&server.configuration)).await {
-                Err(PostgresError::Docker(deref!(DockerError::PortAllocated { .. }))) => server.ports = unused_ports()?,
+                Err(PostgresError::Docker(taken)) if taken.allocated_port().is_some() => [server.port] = unused_ports()?,
                 started => break Ok(started.map(|_| server)?),
             }
         }
     }
 
-    pub async fn archived(store: &Service, archiving: &Archiving) -> Result<Self, Box<dyn Error>> {
-        let server = Self::of(Configuration { image: image("postgres")?, archiving: Some(archiving.clone()), memory: const { NonZero::new(1 << 30) }, .. }).await?;
-        docker(&["network", "connect", &server.docker.project.network().name, &store.container], "")?;
-        Ok(server)
-    }
-
     pub fn container(&self) -> String { self.docker.project.container_name(NAME) }
 
     pub const fn server(&self) -> Instance<'_> {
-        let [port, pooler] = self.ports;
-        let administrator = zirbana_postgres::Connection { port, password: &self.password, .. };
-        let server = Server { administrator, hosting: Hosting::SelfHosted { pooler: Some(pooler) }, owner: "tests", concurrency: const { NonZero::new(2).unwrap() }, .. };
+        let administrator = zirbana_postgres::Connection { port: self.port, password: &self.password, .. };
+        let server = Server { administrator, hosting: Hosting::SelfHosted, owner: "tests", concurrency: const { NonZero::new(2).unwrap() }, .. };
         Container { docker: &self.docker, name: NAME, .. }.server(server)
+    }
+
+    pub fn beside<'own>(&'own self, name: &'own str) -> io::Result<Pooler<'own>> { unused_ports().map(|[port]| Container { docker: &self.docker, name, .. }.pooler(port, &self.password)) }
+
+    pub async fn pool(&self, pooler: &Pooler<'_>, databases: &[&str], limits: PoolerLimits, client_tls: Option<ServerTls>) -> Result<(), Box<dyn Error>> {
+        let logins = self.server().login_secrets(&limits.users.keys().map(String::as_str).collect::<Vec<_>>()).await?;
+        let routes = Routes::fixed(databases.iter().copied(), &url::Host::Domain(NAME.to_owned()), PORT);
+        let configuration = PoolerConfiguration { client_tls, logins, limits, routes, .. };
+        pooler.run(&configuration, pooler.spec(self.configuration.image.clone())?, const { Duration::from_mins(1) }).await?;
+        Ok(())
     }
 
     pub fn configured(&self, settings: &BTreeMap<String, String>) -> Configuration { Configuration { settings: settings.clone(), ..self.configuration.clone() } }
@@ -273,7 +285,7 @@ impl OwnServer {
     pub async fn login(&self, port: NonZero<u16>, role: &str, database: &str) -> Result<PgConnection, sqlx::Error> { login(port, role, &self.password, database).await }
 
     pub async fn execute(&self, database: &str, statements: &[&str]) -> Result<(), sqlx::Error> {
-        let mut session = self.login(self.ports[0], ADMINISTRATOR, database).await?;
+        let mut session = self.login(self.port, ADMINISTRATOR, database).await?;
         for statement in statements {
             sqlx::raw_sql(AssertSqlSafe((*statement).to_owned())).execute(&mut session).await?;
         }
@@ -282,7 +294,7 @@ impl OwnServer {
 
     pub async fn value<T>(&self, database: &str, query: &str) -> Result<T, sqlx::Error>
     where T: for<'row> Decode<'row, Postgres> + Type<Postgres> + Send + Unpin {
-        let mut session = self.login(self.ports[0], ADMINISTRATOR, database).await?;
+        let mut session = self.login(self.port, ADMINISTRATOR, database).await?;
         let value = sqlx::query_scalar(AssertSqlSafe(query.to_owned())).fetch_one(&mut session).await?;
         session.close().await.map(|()| value)
     }
@@ -296,20 +308,7 @@ impl OwnServer {
 
 pub fn image(name: &str) -> Result<PinnedImage, Box<dyn Error>> { Ok(zirbana_docker_tests::image(name)?.parse()?) }
 
-pub fn archive_in(start: fn(&str, &str) -> io::Result<Service>, objective: Duration) -> Result<(Service, Archiving), Box<dyn Error>> {
-    const BUCKET: &str = "archives";
-    const DAY: Duration = Duration::from_hours(24);
-    let (id, secret) = ("archiver", "archiver-secret");
-    let store = start(id, secret)?;
-    let (network, login, url) = (format!("container:{}", store.container), format!("{id}:{secret}"), format!("http://127.0.0.1:{}/{BUCKET}", store.port));
-    let request = ["--fail", "--silent", "--show-error", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", &login, "--request", "PUT", &url];
-    docker(&[&["run", "--rm", "--network", &network, "--entrypoint=curl", &zirbana_docker_tests::image("curl")?], &request[..]].concat(), "")?;
-    let login = S3Login::AccessKey { id: id.into(), secret: secret.into(), token: None };
-    let bucket = Store::S3 { endpoint: format!("http://{}:{}", store.container, store.port).parse()?, region: "us-east-1".to_owned(), bucket: BUCKET.to_owned(), uri_style: UriStyle::Path, login };
-    let repository = Repository { store: bucket, path: "production".to_owned(), authority: None, passphrase: Some("correct horse".into()) };
-    let policy = Policy { objective, every: DAY, full: 7 * DAY, keep: 14 * DAY };
-    Ok((store, Archiving { stanza: "shop.main".to_owned().try_into()?, repository, policy, .. }))
-}
+pub fn stated(settings: &[(&str, &str)]) -> BTreeMap<String, String> { settings.iter().map(|&(name, value)| (name.to_owned(), value.to_owned())).collect() }
 
 fn engine(project: &Project) -> Result<ProjectClient, DockerError> { Ok(Docker::connect(Host::socket(Path::new(SYSTEM_SOCKET)))?.project(project, const { NonZero::new(4).unwrap() })) }
 
@@ -318,13 +317,6 @@ pub fn unique(purpose: &str) -> String { format!("{purpose}-{:012x}", Uuid::new_
 pub fn unused_ports<const COUNT: usize>() -> io::Result<[NonZero<u16>; COUNT]> {
     let listeners = [(); COUNT].try_map(|()| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))?;
     listeners.each_ref().try_map(|listener| NonZero::try_from(listener.local_addr()?.port()).map_err(io::Error::other))
-}
-
-pub fn oldest_server() -> Result<NonZero<u16>, Box<dyn Error>> {
-    let (name, password) = (unique_name("zirbana-postgres")?, format!("--env=POSTGRES_PASSWORD={PASSWORD}"));
-    docker(&["run", "--detach", "--name", &name, "--publish=127.0.0.1::5432", "--tmpfs=/var/lib/postgresql", &password, &zirbana_docker_tests::image("postgres_18")?], "")?;
-    docker(&["exec", &name, "sh", "-c", "until pg_isready --quiet --host=127.0.0.1; do sleep 0.1; done"], "")?;
-    Ok(NonZero::try_from(docker(&["port", &name, "5432/tcp"], "")?.parse::<SocketAddr>()?.port())?)
 }
 
 pub fn replicated_server() -> Result<[NonZero<u16>; 2], Box<dyn Error>> {

@@ -1,42 +1,108 @@
-use core::{iter, slice};
+use core::{convert::identity, iter};
+use std::collections::{BTreeMap, BTreeSet};
 
-use itertools::{Itertools, chain};
+use itertools::{Either, EitherOrBoth, Itertools, chain};
 
-use super::pairs::{Arrival, Conversion, Leaving, Pair, Side};
-use super::{FormerView, Limitation, Located, Lookup, Transition, column_id};
-use crate::hazards::{Renamed, split_path};
+use super::{Entry, Transition, column_id, refusal};
+use crate::errors::PostgresError;
 use crate::schema::catalog::{Column, ColumnValue, Detail, Id, Key, Kind};
-use crate::schema::versions::{ColumnRename, State};
+use crate::schema::changes::reach;
+use crate::schema::versions::{ColumnRename, Conversion, RenamedColumns};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
-pub(super) struct ColumnEntry<'schema> {
-    pub(super) entry: &'schema str,
-    pub(super) table: &'schema Id,
-    path: &'schema str,
-    name: &'schema str,
-    target: (&'schema Id, &'schema Column),
-    conversion: Option<Conversion<'schema>>,
+// --- [NAMES]
+
+#[derive(Clone)]
+pub(super) struct Name<'schema> {
+    pub(super) columns: EitherOrBoth<&'schema Column>,
+    users: Vec<&'schema str>,
 }
 
-pub(super) struct Held<'schema> {
-    pub(super) side: Side<'schema>,
-    pub(super) names: Vec<Id>,
-    pub(super) users: Vec<&'schema str>,
-    pub(super) is_named: bool,
+impl<'schema> Name<'schema> {
+    pub(super) fn column(&self) -> &'schema Column { self.columns.into_left() }
+
+    pub(super) fn settled(&self) -> &'schema Column { self.columns.into_right() }
+
+    pub(super) fn as_str(&self) -> &'schema str { self.column().name.as_str() }
+
+    pub(super) fn is_declared(&self) -> bool { self.columns.has_right() }
+
+    fn is_used(&self) -> bool { self.is_declared() || !self.users.is_empty() }
 }
 
-impl Held<'_> {
-    pub(super) const fn is_used(&self) -> bool { self.side.declared.is_some() || !self.users.is_empty() }
+// --- [LINKS]
 
-    fn holders(&self) -> String { chain!(self.side.declared.map(|_| "the folder"), self.users.iter().copied()).join(", ") }
+#[derive(Clone)]
+pub(super) struct Link<'schema> {
+    pub(super) former: Name<'schema>,
+    pub(super) current: Name<'schema>,
+    pub(super) conversion: Option<Conversion>,
+    pub(super) is_filled: bool,
 }
 
-pub(super) enum Renaming<'schema> {
-    InPlace { former: &'schema str, current: &'schema str },
-    Opened(Pair<'schema>),
-    Computed { former: &'schema str, is_used: bool },
+impl<'schema> Link<'schema> {
+    pub(super) const fn ends(&self) -> [&Name<'schema>; 2] { [&self.former, &self.current] }
+
+    pub(super) fn up(&self) -> Option<&str> { self.conversion.as_ref().map(|conversion| conversion.up.as_str()) }
+
+    pub(super) fn down(&self) -> Option<&str> { self.conversion.as_ref().map(|conversion| conversion.down.as_str()) }
+
+    pub(super) fn is_computed(&self) -> bool { self.current.column().is_computed() }
+
+    pub(super) fn rename(&self) -> ColumnRename {
+        let [former, current] = self.ends().map(|name| name.as_str().to_owned());
+        ColumnRename { former, current, conversion: self.conversion.clone(), is_filled: self.is_filled }
+    }
+
+    fn opposite(&self, name: &str) -> Option<&'schema str> {
+        let [former, current] = self.ends().map(Name::as_str);
+        [(former, current), (current, former)].into_iter().find_map(|(end, other)| (end == name).then_some(other))
+    }
+}
+
+pub(super) fn depth<'name>(links: &'name [Link<'name>], name: &'name str) -> usize {
+    iter::successors(Some(name), |name| links.iter().find(|link| link.current.as_str() == *name).map(|link| link.former.as_str())).count()
+}
+
+pub(super) fn joined<'name>(links: &'name [Link<'name>], name: &'name str, beyond: Option<&'name str>) -> BTreeSet<&'name str> {
+    reach([name], |name| links.iter().filter_map(move |link| link.opposite(name)).filter(move |other| Some(*other) != beyond))
+}
+
+pub(super) fn side<'name, 'schema>(links: &'name [Link<'schema>], name: &'name str, beyond: Option<&'name str>) -> impl Iterator<Item = &'name Name<'schema>> {
+    let names = joined(links, name, beyond);
+    links.iter().flat_map(Link::ends).filter(move |name| names.contains(name.as_str()))
+}
+
+// --- [TABLES]
+
+pub(super) struct Table<'schema> {
+    pub(super) id: &'schema Id,
+    pub(super) path: &'schema str,
+    pub(super) recorded: RenamedColumns,
+    pub(super) links: Vec<Link<'schema>>,
+    pub(super) in_place: BTreeMap<&'schema str, &'schema str>,
+}
+
+impl<'schema> Table<'schema> {
+    pub(super) fn names(&self) -> impl Iterator<Item = &Name<'schema>> { self.links.iter().flat_map(Link::ends).unique_by(|name| name.as_str()) }
+
+    pub(super) fn is_shared(&self, link: &Link<'schema>) -> bool {
+        let [former, current] = link.ends();
+        let on_both = |is: &dyn Fn(&Name<'schema>) -> bool| [(former, current), (current, former)].into_iter().all(|(name, other)| side(&self.links, name.as_str(), Some(other.as_str())).any(is));
+        on_both(&Name::is_used) && (!on_both(&Name::is_declared) || link.ends().into_iter().any(|name| name.is_used() && !name.is_declared()))
+    }
+
+    pub(super) fn leaves(&self, name: &Name<'schema>) -> bool {
+        let links = || self.links.iter().filter(|link| link.opposite(name.as_str()).is_some());
+        let is_last = || !side(&self.links, name.as_str(), None).any(Name::is_used) && !links().any(|link| link.former.as_str() == name.as_str());
+        !name.is_used() && !is_last() && !links().any(|link| self.is_shared(link))
+    }
+
+    pub(super) fn declared_names(&self) -> BTreeMap<&'schema str, &'schema str> {
+        let undeclared = self.names().filter(|name| !name.is_declared() && !self.leaves(name));
+        undeclared.filter_map(|name| Some((name.as_str(), side(&self.links, name.as_str(), None).find(|name| name.is_declared())?.as_str()))).collect()
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -45,146 +111,110 @@ impl Column {
     const fn is_identity(&self) -> bool { matches!(self.value, ColumnValue::IdentityAlways | ColumnValue::IdentityByDefault) }
 }
 
-impl Renamed {
-    pub(super) fn conversion(&self) -> Option<Conversion<'_>> { if let Self::Converted { up, down, .. } = self { Some(Conversion { up, down }) } else { None } }
-}
-
-impl ColumnRename {
-    pub(super) fn conversion(&self) -> Option<Conversion<'_>> { self.up.as_deref().zip(self.down.as_deref()).map(|(up, down)| Conversion { up, down }) }
-
-    fn conversion_from(&self, name: &str) -> Option<Conversion<'_>> { if self.former == name { self.conversion() } else { self.conversion().map(Conversion::inverted) } }
-
-    fn joins(&self, one: &str, other: &str) -> bool { [(one, other), (other, one)].contains(&(&*self.former, &*self.current)) }
-}
+fn unless(entry: &Entry<'_>, reason: Option<String>) -> Result<(), PostgresError> { reason.map_or(Ok(()), |reason| Err(refusal(entry.path, reason))) }
 
 impl<'schema> Transition<'schema> {
-    pub(super) fn held(&self, table: &'schema Id, path: &str, name: &str) -> Option<Held<'schema>> {
-        let (id, column) = self.live.held_column(&table.path, name)?;
-        let views = self.undeclared_views().filter(|(.., view)| view.base.as_ref() == Some(table));
-        let shown = views.flat_map(|(id, _, view)| view.columns.iter().filter(|column| column.base.as_deref() == Some(name)).map(|column| column_id(&id.path, &column.name)));
-        let names = iter::once(id.clone()).chain(shown).collect_vec();
-        let declared = self.declared.held_column(path, name).map(|(_, column)| column);
-        let users = self.versions_naming(&names);
-        Some(Held { side: Side { column, declared }, names, users, is_named: !self.versions_naming(slice::from_ref(id)).is_empty() })
+    fn ids(&self, table: &Id, name: &str) -> Vec<Id> {
+        let views = self.undeclared_views().filter(|(.., view)| view.base.as_ref() == Some(table) && view.columns.iter().any(|column| column.base.as_deref() == Some(name)));
+        views.map(|(id, ..)| id.clone()).chain([column_id(&table.path, name)]).collect()
     }
 
-    pub(super) fn column(&self, entry: &'schema str, renamed: &'schema Renamed) -> Located<'schema, ColumnEntry<'schema>> {
-        let [table, name, _] = split_path(entry).unwrap_or_default();
-        let path = self.renames.target(table).unwrap_or_else(|| table.to_owned());
-        let target = renamed.path(entry).unwrap_or_default();
-        let [_, current, _] = split_path(&target).unwrap_or_default();
-        let declared = self.declared.held(Kind::Table, &path).zip(self.declared.held_column(&path, current));
-        let ((Id { path, .. }, _), target) = declared.ok_or_else(|| format!("leads to `{path}.{current}`, which the folder does not declare"))?;
-        if self.declared.held_column(path, name).is_some() {
-            return Err("names a column that the folder still declares".to_owned());
-        }
-        let conversion = renamed.conversion();
-        let direct = [path.as_str(), table].into_iter().find_map(|path| self.live.held(Kind::Table, path)).map(|(table, _)| (table, name));
-        let shown = || {
-            let mut views = self.former_views().filter(|view| view.id.path == table);
-            views.find_map(|FormerView { view, base, .. }| {
-                let held = view.columns.iter().find(|column| column.name == name)?.base.as_deref()?;
-                (conversion.is_none() || held == name).then_some((base, held))
-            })
-        };
-        let lookup = match direct.or_else(shown) {
-            _ if self.live.is_empty() => Lookup::Settled,
-            Some((table, name)) if self.live.held_column(&table.path, name).is_some() => Lookup::Held(ColumnEntry { entry, table, path, name, target, conversion }),
-            Some((table, _)) if self.live.held_column(&table.path, current).is_some() => Lookup::Settled,
-            _ => Lookup::Absent(Limitation::Absent { former: entry.to_owned(), current: format!("{path}.{current}") }),
-        };
-        Ok((target.0, lookup))
+    fn name(&self, table: &Id, path: &str, name: &str) -> Option<Name<'schema>> {
+        let (_, column) = self.live.held_column(&table.path, name)?;
+        let columns = self.declared.held_column(path, name).map_or(EitherOrBoth::Left(column), |(_, declared)| EitherOrBoth::Both(column, declared));
+        Some(Name { columns, users: self.versions_naming(&self.ids(table, name)) })
     }
 
-    fn leads(&self, entry: &ColumnEntry<'schema>, former: &Held<'schema>, entries: &[ColumnEntry<'schema>]) -> Result<bool, String> {
-        let ColumnEntry { table, path, name, target: (id, Column { name: current, .. }), conversion, .. } = *entry;
-        let records = self.records.columns(table);
-        let (same, rivals): (Vec<_>, Vec<_>) = entries.iter().copied().filter(|other| other.table == table && other.target.0 == id).partition(|other| other.name == name);
-        if same.first().is_some_and(|first| first.entry != entry.entry) {
-            return Ok(false);
-        }
-        let other = same.iter().find(|other| other.conversion != conversion);
-        other.map_or(Ok(()), |other| Err(format!("leads to `{current}` with other expressions than `{}`, which names the same column in this database", other.entry)))?;
-
-        let is_rival = |held: &Held<'schema>| rivals.iter().any(|other| other.name == held.side.name());
-        let older = records.iter().filter(|rename| rename.current == name && rename.former != *current).find_map(|rename| {
-            let is_unfinished = rename.state == State::Filling;
-            self.held(table, path, &rename.former).filter(|older| older.is_used() || is_unfinished)
+    pub(super) fn table(&self, id: &'schema Id, path: &'schema str, led: &[(&'schema Id, &[Entry<'schema>])]) -> Result<Table<'schema>, PostgresError> {
+        let recorded = self.records.renames.get(&id.path).cloned().unwrap_or_default();
+        let links = recorded.columns.iter().filter_map(|rename| {
+            let [former, current] = [self.name(id, path, &rename.former)?, self.name(id, path, &rename.current)?];
+            let is_written = || self.records.versions.values().any(|version| self.ids(id, &rename.current).iter().any(|id| version.interface.names(id)));
+            let is_filled = rename.is_filled && (recorded.body.is_some() || current.column().is_computed() || is_written());
+            Some(Link { former, current, conversion: rename.conversion.clone(), is_filled })
         });
-        let newer = records.iter().filter(|rename| rename.former == name && rename.current != *current).find_map(|rename| {
-            let is_finished = rename.state == State::Synchronized && !former.is_used();
-            self.held(table, path, &rename.current).filter(|newer| newer.is_used() || is_finished && is_rival(newer))
-        });
-        match (older, newer) {
-            (Some(older), _) if is_rival(&older) && !former.is_used() => return Ok(false),
-            (_, Some(newer)) if is_rival(&newer) => return Ok(false),
-            (Some(older), _) if older.is_used() => return Err(format!("has to wait until {} no longer use `{}`, as this column is its new name", older.holders(), older.side.name())),
-            (Some(older), _) => return Err(format!("still lacks values of `{}`, which is what has to lead to `{current}`", older.side.name())),
-            (None, Some(newer)) => return Err(format!("has to wait until {} no longer use `{}`, which is a new name of this column too", newer.holders(), newer.side.name())),
-            (None, None) => (),
-        }
-
-        let is_apart = |other: &&ColumnEntry<'schema>| !former.side.column.is_computed() && !records.iter().any(|rename| rename.joins(name, other.name));
-        match rivals.iter().find(is_apart) {
-            Some(other) if name < other.name => Err(format!("leads to `{current}`, as `{}` does, and the table holds both, each with values of its own", other.name)),
-            Some(_) => Ok(false),
-            None => Ok(true),
-        }
+        let links = links.collect_vec();
+        let opened = led.iter().filter_map(|&(current, entries)| self.opened(id, path, &links, self.declared.get(current)?.column()?, entries).transpose());
+        let (opened, refused): (Vec<_>, Vec<_>) = opened.partition_result();
+        PostgresError::all(refused)?;
+        let (in_place, opened): (BTreeMap<_, _>, Vec<_>) = opened.into_iter().partition_map(identity);
+        let standing = links.into_iter().filter(|link| !opened.iter().any(|other: &Link<'_>| other.current.as_str() == link.current.as_str())).collect_vec();
+        let links = standing.into_iter().chain(opened).collect_vec();
+        let stays = self.declared.held(Kind::Table, path).is_some() || links.iter().flat_map(Link::ends).any(Name::is_used);
+        let table = Table { id, path, recorded, links: links.into_iter().filter(|_| stays).collect(), in_place };
+        PostgresError::all(table.links.iter().filter_map(|link| Some(refusal(&format!("{path}.{}", link.former.as_str()), table.differing(link)?))))?;
+        Ok(table)
     }
 
-    pub(super) fn renaming(&self, entry: &ColumnEntry<'schema>, entries: &[ColumnEntry<'schema>]) -> Result<Option<Renaming<'schema>>, String> {
-        let ColumnEntry { table, path, name, target: (id, declared), conversion, .. } = *entry;
-        let (current_name, records) = (declared.name.as_str(), self.records.columns(table));
-        let [Some(former), current] = [name, current_name].map(|name| self.held(table, path, name)) else { return Ok(None) };
-        if !self.leads(entry, &former, entries)? {
-            return Ok(None);
+    // --- [OPENING]
+
+    fn opened(
+        &self,
+        id: &Id,
+        path: &str,
+        links: &[Link<'schema>],
+        declared: &'schema Column,
+        entries: &[Entry<'schema>],
+    ) -> Result<Option<Either<(&'schema str, &'schema str), Link<'schema>>>, PostgresError> {
+        let target = declared.name.as_str();
+        let candidates = entries.iter().filter_map(|entry| Some((entry, self.name(id, path, &entry.object.column()?.name)?)));
+        let candidates = candidates.filter(|(_, former)| former.as_str() != target).collect_vec();
+        let is_filled = |name: &Name<'_>| !links.iter().any(|link| link.current.as_str() == name.as_str() && !link.is_filled);
+        let leading = candidates.iter().max_by_key(|(_, former)| (is_filled(former), former.is_used(), depth(links, former.as_str())));
+        let Some((leading, former)) = leading else { return Ok(None) };
+        let (held, names) = (self.name(id, path, target), joined(links, former.as_str(), None));
+
+        let is_lost = declared.is_computed() && (leading.conversion.is_some() || !former.column().is_computed());
+        let lost = is_lost.then(|| format!("leads to `{target}`, which PostgreSQL computes, so it takes neither the values of `{}` nor `up` and `down`", former.as_str()));
+        let differing = candidates.iter().find(|(entry, name)| name.as_str() == former.as_str() && entry.conversion != leading.conversion);
+        let differing = differing.map(|(other, _)| format!("leads to `{target}` with other expressions than `{}`, which names the same column in this database", other.path));
+        let apart = chain!(candidates.iter().map(|(_, name)| name), &held).map(Name::as_str).find(|name| !names.contains(name));
+        let apart = apart.map(|other| format!("leads to `{target}`, and the table holds `{other}` beside it, each with values of its own"));
+        unless(leading, lost.or(differing).or(apart))?;
+        let is_beside = path == id.path && !self.versions_naming(&[column_id(path, former.as_str())]).is_empty();
+        if names.len() == 1 && leading.conversion.is_none() && !is_beside {
+            return Ok(Some(Either::Left((former.as_str(), target))));
         }
-        let is_shared = entries.iter().any(|other| other.table == table && other.target.0 == id && other.name != name);
-        let is_beside = former.is_named && (conversion.is_some() || table.path == path);
-        let waiting = |reason: &str| match former.users.as_slice() {
+
+        let added = Name { columns: EitherOrBoth::Right(declared), users: Vec::new() };
+        let linked = candidates.iter().find_map(|(entry, former)| Some((entry, former, links.iter().find(|link| link.opposite(former.as_str()) == Some(target))?)));
+        let (entry, former, current) = match (held, linked) {
+            (None, _) => {
+                unless(leading, (!is_filled(former)).then(|| format!("is not filled yet, so the column it was renamed from has to lead to `{target}`")))?;
+                (leading, former, added)
+            }
+            (Some(_), None) => return Ok(None),
+            (Some(held), Some((entry, former, link))) => {
+                let is_forward = link.current.as_str() == target;
+                let conversion = if is_forward { link.conversion.clone() } else { link.conversion.clone().map(Conversion::inverted) };
+                let keeps_type = declared.is_computed() || held.column().data_type == declared.data_type;
+                if keeps_type && conversion == entry.conversion {
+                    return Ok(None);
+                }
+                let writing = side(links, target, Some(former.as_str())).flat_map(|name| name.users.iter().copied()).unique().collect_vec();
+                let end = || if writing.is_empty() { "that rename is finished".to_owned() } else { format!("{} no longer write `{target}`", writing.iter().format(", ")) };
+                unless(entry, (!is_forward || !writing.is_empty()).then(|| format!("is open with other expressions or another type, and has to wait until {}", end())))?;
+                (entry, former, if keeps_type { held } else { added })
+            }
+        };
+
+        let column = former.column();
+        let has_heirs = matches!(self.live.get(id).map(|object| &object.detail), Some(Detail::Table { has_children: true }));
+        let obstacles = [
+            (column.is_computed(), "PostgreSQL computes it, so no write can give it a value"),
+            (column.is_identity() || declared.is_identity(), "an identity cannot stand in two columns"),
+            (column.keys.contains(&Key::Primary), "a table has one primary key"),
+            (column.keys.contains(&Key::Partition), "a table has one partition key"),
+            (column.keys.contains(&Key::Referenced), "foreign keys refer to it"),
+            (has_heirs, "a trigger does not reach the tables that inherit from this one"),
+        ];
+        let waiting = obstacles.into_iter().find_map(|(stands, reason)| stands.then_some(reason)).map(|reason| match former.users.as_slice() {
             [] => format!("cannot fill a column beside this one, as {reason}"),
             versions => format!("has to wait until {} no longer use the column, as {reason}", versions.iter().format(", ")),
-        };
-        match (former.side.column.is_computed(), declared.is_computed()) {
-            (_, true) if conversion.is_some() => return Err("has `up` and `down`, and PostgreSQL computes the new column".to_owned()),
-            (false, true) => return Err(format!("leads to `{current_name}`, which PostgreSQL computes, so the values of `{name}` would be lost")),
-            (true, true) if is_beside || is_shared || current.is_some() => return Ok(Some(Renaming::Computed { former: name, is_used: !former.users.is_empty() })),
-            (true, false) if is_beside || conversion.is_some() => return Err(waiting("PostgreSQL computes it, so no write can give it a value")),
-            (true, _) | (false, false) => (),
-        }
-
-        let arrival = match &current {
-            None => Arrival::Added,
-            Some(current) if current.side.column.data_type == declared.data_type => Arrival::Refilled,
-            Some(_) => Arrival::Retyped,
-        };
-        match (records.iter().find(|rename| rename.joins(name, current_name)), &current) {
-            (Some(rename), Some(_)) if arrival == Arrival::Refilled && rename.conversion_from(name) == conversion => return Ok(None),
-            (Some(rename), Some(_)) if rename.former != name =>
-                return Err(format!("leads back to `{current_name}` with other expressions or another type, and has to wait until that rename is finished")),
-            (Some(_), Some(current)) if !current.users.is_empty() => {
-                return Err(format!("is open with other expressions or another type, and {} already write `{current_name}`", current.users.iter().format(", ")));
-            }
-            (None, Some(_)) => return Err(format!("leads to `{current_name}`, and the table holds both, each with values of its own")),
-            (Some(_), Some(_)) | (_, None) => (),
-        }
-        let is_recorded = records.iter().any(|rename| rename.former == name || rename.current == name);
-        if conversion.is_none() && !is_recorded && !is_beside {
-            return Ok(Some(Renaming::InPlace { former: name, current: current_name }));
-        }
-        let keys = &former.side.column.keys;
-        let refusals = [
-            (former.side.column.is_identity() || declared.is_identity()).then(|| waiting("an identity cannot stand in two columns")),
-            keys.contains(&Key::Primary).then(|| waiting("a table has one primary key")),
-            keys.contains(&Key::Partition).then(|| waiting("a table has one partition key")),
-            keys.contains(&Key::Referenced).then(|| waiting("foreign keys refer to it")),
-            matches!(self.live.get(table).map(|object| &object.detail), Some(Detail::Table { has_children: true })).then(|| waiting("a trigger does not reach the tables that inherit from this one")),
-            (conversion.is_none() && former.side.column.data_type != declared.data_type)
-                .then(|| format!("changes the type from {} to {}, which takes `up` and `down`", former.side.column.data_type, declared.data_type)),
-        ];
-        refusals.into_iter().flatten().next().map_or(Ok(()), Err)?;
-        let leaving = if former.users.is_empty() { Leaving::Former } else { Leaving::Nothing };
-        let current = Side { column: declared, declared: Some(declared) };
-        Ok(Some(Renaming::Opened(Pair { former: former.side, current, conversion, state: State::Filling, arrival: Some(arrival), leaving })))
+        });
+        let retyped = || format!("changes the type from {} to {}, which takes `up` and `down`", column.data_type, declared.data_type);
+        let refused = waiting.or_else(|| (entry.conversion.is_none() && column.data_type != declared.data_type).then(retyped));
+        unless(entry, refused.filter(|_| !declared.is_computed()))?;
+        Ok(Some(Either::Right(Link { former: former.clone(), current, conversion: entry.conversion.clone(), is_filled: declared.is_computed() })))
     }
 }

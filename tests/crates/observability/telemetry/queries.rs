@@ -128,7 +128,7 @@ fn a_series_reads_as_its_samples_do_by_hand(
             });
             let sent = metrics(&[], zirbana_telemetry::metrics::metrics(points));
             for _ in 0..2 {
-                store.record(&sent, at(END), None, &[]).await?;
+                store.record(&sent, at(END), Some(Uuid::now_v7()), &[]).await?;
             }
         }
         let (step, limit) = (step.map(|step| SignedDuration::from_secs(step.into())), NonZero::new(u32::try_from(limit)?));
@@ -543,7 +543,7 @@ fn exceptions_group_by_kind_beside_every_other_failure(#[strategy = btree_map(1.
             });
             let records = records.into_iter().chain([line(END, "fine")]).collect();
             for batch in [traces(&[], spans.clone()), traces(&[], spans), logs(&[], records)] {
-                store.record(&batch, at(END), None, &[]).await?;
+                store.record(&batch, at(END), Some(Uuid::now_v7()), &[]).await?;
             }
         }
         Ok(store.read(&everything(ErrorFilter::default()), at(END)).await?.records)
@@ -625,7 +625,7 @@ fn a_trace_lists_every_span_once_below_its_parent(#[strategy = vec((option::of(0
         let store = empty_store().await?;
         for batch in batches.into_values() {
             for _ in 0..2 {
-                store.record(&traces(&[], batch.clone()), at(END), None, &[]).await?;
+                store.record(&traces(&[], batch.clone()), at(END), Some(Uuid::now_v7()), &[]).await?;
             }
         }
         Ok(store.read(&everything(TraceFilter::default()), at(END)).await?)
@@ -731,8 +731,8 @@ async fn a_printed_exception_is_one_failure_at_the_frame_of_the_app(#[case] outp
     let (first, rest) = output.split_once('\n').ok_or("a trace of one line")?;
     let printed = [(OutputStream::Stderr, first), (OutputStream::Stdout, "GET /cart 500")].into_iter().chain(rest.lines().map(|next| (OutputStream::Stderr, next)));
     let entries =
-        printed.enumerate().map(|(position, (stream, text))| JournalEntry { position: Some(position.to_string()), records: vec![(ServiceIdentity::default(), output_record(at(1), stream, text))] });
-    store.follow_journal::<Failure>("journal", stream::iter(entries.map(Ok)), &[], |_, _| (ServiceIdentity::default(), line(1, "refused"))).await?;
+        printed.enumerate().map(|(position, (stream, text))| JournalEntry { position: Some(position.to_string()), record: Some((ServiceIdentity::default(), output_record(at(1), stream, text))) });
+    store.follow_journal::<Failure>("journal", stream::iter(entries.map(Ok)), &[]).await?;
     let failures = store.read(&everything(ErrorFilter::default()), at(2)).await?.records;
     let failures = failures.iter().map(|ErrorGroup { exception, log_records, .. }| (exception.kind.as_deref(), exception.message.as_deref(), exception.frame.as_deref(), *log_records));
     assert_eq!(failures.collect::<Vec<_>>(), [(Some(kind), Some("card"), Some(frame), 1)]);
@@ -743,8 +743,8 @@ async fn a_printed_exception_is_one_failure_at_the_frame_of_the_app(#[case] outp
 async fn a_line_without_a_level_is_a_failure_on_standard_error_alone() -> Result<(), Failure> {
     let (_folder, store) = temporary_store()?;
     let printed = [(OutputStream::Stderr, "declined"), (OutputStream::Stdout, "paid"), (OutputStream::Stderr, "INFO: started")];
-    let records = printed.map(|(stream, text)| (ServiceIdentity::default(), output_record(at(1), stream, text)));
-    store.record_journal("journal", &[JournalEntry { position: None, records: records.into() }], at(1), &[], |_| (ServiceIdentity::default(), line(1, "refused"))).await?;
+    let entries = printed.map(|(stream, text)| JournalEntry { position: None, record: Some((ServiceIdentity::default(), output_record(at(1), stream, text))) });
+    store.record_journal("journal", &entries, at(1), &[]).await?;
     let failures = store.read(&everything(ErrorFilter::default()), at(2)).await?.records;
     assert_eq!(failures.into_iter().map(|group| (group.exception.message, group.severity)).collect::<Vec<_>>(), [(Some("declined".to_owned()), Some(17))]);
     Ok(())

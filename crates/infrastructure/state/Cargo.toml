@@ -31,6 +31,7 @@ http.workspace = true
 itertools.workspace = true
 jiff = { workspace = true, features = ["serde"] }
 jiff-sqlx = { workspace = true, optional = true }
+nix = { workspace = true, features = ["time"] }
 notify.workspace = true
 object_store.workspace = true
 percent-encoding = { workspace = true, features = ["alloc"] }

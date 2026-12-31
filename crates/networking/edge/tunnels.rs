@@ -8,13 +8,13 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
+use zirbana_accounts::cloudflare::PROVIDER;
 use zirbana_accounts::{
     Comparison, Condition, Guarantees, Idempotency, Kind, Lookup, Mutations, Natives, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Resource, Scope, Submission,
 };
 use zirbana_accounts::{cloudflare::Account, http::Client};
 
 use self::routes::{Configuration, Route, Routes};
-use crate::PROVIDER;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -44,10 +44,7 @@ impl Scope for Tunnels {
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.account.clone())) }
 }
 
-#[async_trait]
 impl Natives<NativeTunnel> for Tunnels {
-    type Endpoint = ();
-
     fn rows(&self, (): (), lookup: Option<Lookup<'_>>) -> BoxStream<'_, Result<NativeTunnel, ProviderError>> {
         let name = lookup.and_then(|lookup| if let Lookup::Owner(owner) = lookup { Some(Owner::name(Tunnel::KIND, owner)) } else { None });
         self.api.rows([], iter::chain([("is_deleted", "false")], name.as_deref().map(|name| ("name", name))))
@@ -88,12 +85,10 @@ impl Resource for Tunnel {
     }
 }
 
-#[async_trait]
 impl Kind<Tunnels> for Tunnel {
     type Native = NativeTunnel;
 
-    const ENDPOINT: () = ();
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name };
+    fn guarantees() -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name } }
 
     async fn complete(tunnels: &Tunnels, tunnel: NativeTunnel) -> Result<NativeTunnel, ProviderError> {
         let configuration = match tunnel.config_src {
@@ -110,12 +105,12 @@ impl Kind<Tunnels> for Tunnel {
         Ok(Observation { name: Some(name), revision, ..Observation::new(id.clone(), id, owner, Condition::Ready, Self { routes }) })
     }
 
-    async fn create(tunnels: &Tunnels, (): <Self as Resource>::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(tunnels: &Tunnels, (): Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let body = json!({ "name": Owner::name(Self::KIND, owner), "config_src": ConfigurationSource::Cloudflare });
         tunnels.api.write::<NativeTunnel>(Method::POST, [], &body).await.map(|tunnel| Submission::new(tunnel.id, ()))
     }
 
-    async fn apply(tunnels: &Tunnels, tunnel: &Observation<Self>, routes: &<Self as Resource>::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
+    async fn apply(tunnels: &Tunnels, tunnel: &Observation<Self>, routes: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
         let id = tunnel.identity.id.as_str();
         let Ok(writer) = tunnels.api.cache.get(id, async || Ok::<_, !>(Arc::<Mutex<()>>::default())).await;
         let _writing = writer.lock().await;

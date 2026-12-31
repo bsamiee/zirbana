@@ -92,9 +92,10 @@ zirbana-volumes           = { path = "crates/storage/volumes", version = "=0.0.0
 
 # --- [ARCHIVES]
 
-flate2 = { version = "1.2.0", default-features = false, features = ["rust_backend"] }
-tar    = { version = "0.4.47", default-features = false }
-zstd   = { version = "0.14.6", default-features = false }
+flate2  = { version = "1.2.0", default-features = false, features = ["rust_backend"] }
+jdx-tar = { version = "1.2.0", default-features = false }
+tar     = { version = "0.4.47", default-features = false }
+zstd    = { version = "0.14.6", default-features = false }
 
 # --- [ASYNC]
 
@@ -125,7 +126,6 @@ aws-sdk-secretsmanager   = { version = "1.135.0", default-features = false, feat
 aws-sdk-servicequotas    = { version = "1.130.0", default-features = false }
 aws-sdk-sts              = { version = "1.136.0", default-features = false }
 aws-smithy-async         = { version = "1.3.1", default-features = false }
-aws-smithy-checksums     = { version = "0.65.4", default-features = false }
 aws-smithy-http-client   = { version = "1.6.2", default-features = false }
 aws-smithy-json          = { version = "0.65.3", default-features = false }
 aws-smithy-runtime-api   = { version = "1.23.1", default-features = false, features = ["client"] }
@@ -182,14 +182,16 @@ sqlx-sqlite   = { version = "0.9.1", default-features = false, features = ["bund
 
 # --- [DERIVES]
 
-derive_more = { version = "2.1.1", default-features = false, features = ["display"] }
-nutype      = { version = "0.8.1", default-features = false, features = ["derive_unchecked"] }
-pastey      = { version = "0.2.4", default-features = false }
-strum       = { version = "0.28.0", default-features = false, features = ["derive"] }
+derive_more   = { version = "2.1.1", default-features = false, features = ["display"] }
+nutype        = { version = "0.8.1", default-features = false, features = ["derive_unchecked"] }
+parse-display = { version = "0.11.0", default-features = false, features = ["std"] }
+pastey        = { version = "0.2.4", default-features = false }
+strum         = { version = "0.28.0", default-features = false, features = ["derive"] }
 
 # --- [ENCODING]
 
 base64           = { version = "0.23.1", default-features = false, features = ["alloc"] }
+bstr             = { version = "1.14.0", default-features = false, features = ["alloc"] }
 hex              = { version = "0.4.3", default-features = false, features = ["alloc"] }
 hex-literal      = { version = "1.1.0", default-features = false }
 percent-encoding = { version = "2.3.2", default-features = false }
@@ -235,6 +237,7 @@ google-cloud-wkt                = { version = "1.12.0", default-features = false
 
 # --- [HASHING]
 
+crc-fast  = { version = "1.10.0", default-features = false, features = ["std"] }
 digest-io = "0.1.0"
 hmac      = { version = "0.13.0", default-features = false }
 md-5      = { version = "0.11.0", default-features = false }
@@ -252,7 +255,6 @@ hyper             = { version = "1.13.1", default-features = false }
 hyper-util        = { version = "0.1.23", default-features = false, features = ["tokio"] }
 parse-net         = { version = "0.10.0", default-features = false }
 reqwest           = { version = "0.13.6", default-features = false }
-tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 tower             = { version = "0.5.3", default-features = false, features = ["util"] }
 url               = { version = "2.5.9", default-features = false, features = ["std"] }
 
@@ -292,8 +294,9 @@ tracing-subscriber                 = { version = "0.3.24", default-features = fa
 
 # --- [PACKAGES]
 
-cargo-lock     = { version = "11.1.0", default-features = false, features = ["dependency-tree"] }
+cargo-lock     = { version = "11.1.0", default-features = false }
 cargo_metadata = { version = "0.23.1", default-features = false }
+cargo_toml     = { version = "1.0.1", default-features = false }
 nodejs-semver  = { version = "8.0.1", default-features = false, features = ["serde"] }
 semver         = { version = "1.0.28", default-features = false }
 
@@ -323,7 +326,7 @@ jsonc-parser        = { version = "0.35.0", default-features = false }
 jsonschema          = { version = "0.68.0", default-features = false }
 jsonschema-graph    = "0.68.0"
 plist               = { version = "1.11.1", default-features = false, features = ["serde"] }
-quick-xml           = { version = "0.43.0", default-features = false, features = ["overlapped-lists", "serialize"] }
+roxmltree           = { version = "0.21.3", default-features = false, features = ["std"] }
 schemars            = { version = "1.2.3", default-features = false, features = ["derive", "std"] }
 serde               = { version = "1.0.230", default-features = false, features = ["derive", "std"] }
 serde-saphyr        = { version = "3.2.0", default-features = false, features = ["deserialize"] }

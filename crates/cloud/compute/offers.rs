@@ -3,19 +3,17 @@ use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use bytesize::{ByteSize, GIB};
-use futures::future::{join, join_all, join4};
-use itertools::Itertools;
+use futures::future::{join_all, join3};
+use itertools::{Itertools, chain};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use zirbana_accounts::{Location, Provider, ProviderError, Refusal, Scope, quotas::Quota};
-use zirbana_costs::Gap;
-use zirbana_costs::prices::Estimate;
-use zirbana_costs::rates::{Rate, Unrated};
+use zirbana_costs::prices::{CostError, Price};
+use zirbana_costs::{Gap, Partial, quotes::Quote, rates::Cost};
 
 use crate::addresses::AddressFamily;
-use crate::hardware::{DiskKind, Hardware};
-use crate::machines::{BootDisk, Launch, NetworkAttachment, Request, Size};
-use crate::quotas::Reservation;
+use crate::hardware::{DiskKind, Hardware, unlisted};
+use crate::machines::MachineOrder;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -36,66 +34,36 @@ mod incus;
 
 #[async_trait]
 pub trait Catalog: Scope {
-    async fn offers(&self, machine: Option<&MachineOrder<'_>>, at: Timestamp) -> Result<Vec<Offer>, ProviderError>;
+    async fn offers(&self, machine: Option<&MachineOrder>, at: Timestamp) -> Result<Vec<Offer>, ProviderError>;
 
-    async fn offer(&self, machine: &MachineOrder<'_>, at: Timestamp) -> Result<Offer, ProviderError> {
-        let offer = self.provider().unique(machine.size, self.offers(Some(machine), at).await?)?;
-        offer.ok_or_else(|| self.provider().refuse(machine.size, Refusal::Unsupported("the catalog lists no such size")))
+    async fn offer(&self, machine: &MachineOrder, at: Timestamp) -> Result<Offer, ProviderError> {
+        self.provider().unique(&machine.size, self.offers(Some(machine), at).await?)?.ok_or_else(|| unlisted(self.provider(), &machine.size))
     }
 
-    async fn launch_orders(&self, _: &MachineOrder<'_>) -> Vec<Result<Order<'static>, ProviderError>> { Vec::new() }
-
-    async fn estimate(&self, order: &Order<'_>, at: Timestamp) -> Result<Estimate, ProviderError> {
-        match order {
-            Order::Server(machine) => self.offer(machine, at).await.map(|offer| offer.estimate),
-            Order::Disk(_) | Order::Snapshot | Order::Image | Order::PublicAddress | Order::Address(_) =>
-                Ok(Estimate::unknown(&self.provider().refuse(order, Refusal::Unsupported("the provider states no price for it")))),
-        }
+    async fn quotas(&self, machine: &MachineOrder, _: Timestamp) -> Result<Partial<Quota>, ProviderError> {
+        Err(self.provider().refuse(&machine.size, Refusal::Unsupported("the provider reports no account quota")))
     }
 
-    async fn quotas(&self, order: &Order<'_>, _: Timestamp) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError> {
-        Err(self.provider().refuse(order, Refusal::Unsupported("the provider reports no account quota")))
+    async fn launch_orders(&self, _: &MachineOrder) -> Vec<Result<Order<'static>, ProviderError>> { Vec::new() }
+
+    async fn quote<'order>(&'order self, order: &'order Order<'_>, _: Timestamp) -> Result<Quote<'order>, ProviderError> {
+        Ok(Quote::unknown(&self.provider().refuse(order, Refusal::Unsupported("the provider states no price and no quota for it"))))
     }
 
-    async fn reservations(&self, _: &MachineOrder<'_>, _: Timestamp) -> Result<Vec<Reservation>, ProviderError> { Ok(Vec::new()) }
-
-    async fn offering(&self, machine: &MachineOrder<'_>, at: Timestamp) -> Result<Offering, ProviderError> {
-        let further = async { join_all(self.launch_orders(machine).await.into_iter().map(|order| quoted(self, order, at))).await };
-        let server = Order::Server(machine);
-        let (offer, quotas, further, reservations) = join4(self.offer(machine, at), self.quotas(&server, at), further, self.reservations(machine, at)).await;
-        let (estimates, further): (Vec<_>, Vec<_>) = further.into_iter().unzip();
-        let (offer, quotas) = (offer?, quotas.unwrap_or_else(|error| vec![Err(error)]));
-        let estimate = iter::once(offer.estimate).chain(estimates).sum();
-        let (quotas, uncounted): (Vec<_>, Vec<_>) = quotas.into_iter().chain(further.into_iter().flatten()).partition_result();
-        let (reservations, unreserved) = reservations.map_or_else(|error| (Vec::new(), Some(error)), |reservations| (reservations, None));
-        let gaps = uncounted.iter().chain(&unreserved).map(Gap::from).unique().collect();
-        Ok(Offering { offer: Offer { estimate, ..offer }, quotas, reservations, gaps })
+    async fn offering(&self, machine: &MachineOrder, at: Timestamp) -> Result<Offering, ProviderError> {
+        let launched = async { join_all(self.launch_orders(machine).await.into_iter().map(|order| quoted(self, order, at))).await };
+        let (offer, quotas, launched) = join3(self.offer(machine, at), self.quotas(machine, at), launched).await;
+        let (estimates, limits): (Vec<_>, Vec<_>) = launched.into_iter().unzip();
+        let offer = offer?;
+        let estimate = iter::once(offer.estimate).chain(estimates).collect();
+        Ok(Offering { offer: Offer { estimate, ..offer }, limits: iter::once(Partial::from(quotas)).chain(limits).collect() })
     }
 }
 
 // --- [ORDERS]
 
-#[derive(Debug, Clone, Copy)]
-pub struct MachineOrder<'input> {
-    pub size: &'input Size,
-    pub boot: BootDisk<'input> = BootDisk { bytes: None, kind: None },
-    pub network: Option<&'input NetworkAttachment> = None,
-    pub launch: Option<&'input dyn Launch> = None,
-}
-
-#[cfg(any(feature = "aws", feature = "azure", feature = "google", feature = "hostinger"))]
-impl<'input> MachineOrder<'input> {
-    fn launch<Settings: Launch>(&self) -> Option<&'input Settings> { (self.launch? as &dyn core::any::Any).downcast_ref() }
-}
-
-impl<'input> From<Request<'input>> for MachineOrder<'input> {
-    fn from(Request { size, boot, network, launch, .. }: Request<'input>) -> Self { Self { size, boot, network, launch: Some(launch) } }
-}
-
 #[derive(Debug, Clone, derive_more::Display)]
 pub enum Order<'input> {
-    #[display("{}", _0.size)]
-    Server(&'input MachineOrder<'input>),
     #[display("a disk")]
     Disk(DiskOrder<'input>),
     #[display("a snapshot")]
@@ -126,6 +94,9 @@ impl DiskOrder<'_> {
 
     pub fn added_gibibytes(&self) -> u64 { self.bytes.get().div_ceil(GIB).saturating_sub(self.current.map_or(0, |disk| disk.bytes.div_ceil(GIB))) }
 
+    #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
+    fn rates(&self) -> [Option<u64>; 2] { self.kind.as_ref().map_or([None; 2], |kind| [kind.iops, kind.throughput]).map(|rate| rate.map(|rate| rate.get().into())) }
+
     #[cfg(any(feature = "azure", feature = "google"))]
     fn kind_or<'order>(&'order self, standard: &'order str) -> &'order str { self.kind.as_ref().map_or(standard, |kind| kind.name.as_str()) }
 }
@@ -137,51 +108,17 @@ impl DiskOrder<'_> {
 pub struct Offering {
     #[serde(flatten)]
     pub offer: Offer,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub quotas: Vec<Quota>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reservations: Vec<Reservation>,
-    #[serde(rename = "limitGaps", default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(description = "Limits that the provider does not publish, and quotas and reservations that could not be read.")]
-    pub gaps: Vec<Gap>,
+    pub limits: Partial<Quota>,
 }
 
 impl Offering {
-    pub fn rate(&self) -> Result<Rate, Unrated> { self.offer.estimate.rate() }
+    pub fn cost(&self) -> Result<Cost, CostError> { self.offer.estimate.cost() }
 
-    pub fn is_read(&self) -> bool { self.offer.estimate.is_read() && !self.gaps.iter().any(Gap::is_unread) }
-
-    pub fn headroom(&self) -> Headroom<'_> {
-        let slots = self.reservations.iter().map(|slots| u64::from(slots.available)).sum::<u64>();
-        let limits = self.quotas.iter().filter_map(|quota| {
-            let machines = quota.remaining().checked_div(quota.required)?;
-            Some((if quota.counts_reservations { machines.saturating_add(slots) } else { machines }, quota))
-        });
-        let is_complete = self.gaps.is_empty();
-        match limits.min_by_key(|(machines, _)| *machines) {
-            _ if self.offer.is_unavailable() => Headroom::Unavailable,
-            Some((machines, quota)) => Headroom::Limited { machines, quota, is_complete },
-            None if is_complete => Headroom::Unlimited,
-            None => Headroom::Unknown,
-        }
-    }
+    pub fn is_read(&self) -> bool { self.offer.estimate.is_read() && self.limits.is_read() }
 }
 
 impl fmt::Display for Offering {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}", self.offer)?;
-        self.quotas.iter().try_for_each(|quota| write!(formatter, ", {quota}"))?;
-        self.reservations.iter().try_for_each(|reservation| write!(formatter, ", {reservation}"))?;
-        self.gaps.iter().try_for_each(|gap| write!(formatter, ", limit {gap}"))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Headroom<'offering> {
-    Unavailable,
-    Limited { machines: u64, quota: &'offering Quota, is_complete: bool },
-    Unlimited,
-    Unknown,
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { write!(formatter, "{}", [self.offer.to_string(), self.limits.to_string()].iter().filter(|part| !part.is_empty()).format(", ")) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -197,10 +134,12 @@ pub struct Offer {
     pub host_resources: Option<HostResources> = None,
     pub storage: Option<Storage>,
     pub locations: BTreeSet<Place>,
-    #[serde(flatten)]
-    pub estimate: Estimate = Estimate { .. },
+    pub estimate: Partial<Price>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String> = Vec::new(),
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(description = "What of the catalog could not be read, such as where the size is sold.")]
+    pub gaps: Vec<Gap> = Vec::new(),
 }
 
 impl Offer {
@@ -209,14 +148,17 @@ impl Offer {
 
 impl fmt::Display for Offer {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let unreported = |is_missing: bool, subject: &str| is_missing.then(|| subject.to_owned());
-        let parts = [self.name.clone(), self.hardware.to_string()].into_iter();
-        let parts = parts.chain((self.free_tier_eligible == Some(true)).then(|| "eligible SKU for the free tier".to_owned())).chain(self.host_resources.iter().map(ToString::to_string));
-        let parts = parts.chain(self.notes.iter().map(|note| format!("note: {note}")));
-        let parts = parts.chain(self.storage.iter().map(ToString::to_string)).chain(unreported(self.storage.is_none(), "storage unreported"));
-        let parts = parts.chain(self.locations.iter().map(ToString::to_string));
-        let parts = parts.chain(unreported(self.locations.is_empty(), "no locations reported"));
-        write!(formatter, "{}", parts.chain([self.estimate.to_string()]).format(", "))
+        let parts = chain!(
+            [self.name.clone(), self.hardware.to_string()],
+            (self.free_tier_eligible == Some(true)).then(|| "eligible SKU for the free tier".to_owned()),
+            self.host_resources.iter().map(ToString::to_string),
+            self.notes.iter().map(|note| format!("note: {note}")),
+            self.gaps.iter().map(ToString::to_string),
+            [self.storage.map_or_else(|| "storage unreported".to_owned(), |storage| storage.to_string())],
+            self.locations.iter().map(ToString::to_string).pad_using(1, |_| "no locations reported".to_owned()),
+            [self.estimate.to_string()],
+        );
+        write!(formatter, "{}", parts.format(", "))
     }
 }
 
@@ -262,17 +204,10 @@ pub enum Storage {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
-#[display(
-    "responding host {architecture} has {cpu_threads} CPU threads{} and {} of {} memory in use at {observed}",
-    gpus.map_or_default(|gpus| format!(", {gpus} GPUs")),
-    ByteSize::b(*used_memory_bytes),
-    ByteSize::b(*memory_bytes)
-)]
+#[display("responding host has {hardware}, with {} memory in use at {observed}", ByteSize::b(*used_memory_bytes))]
 pub struct HostResources {
-    pub architecture: String,
-    pub cpu_threads: u64,
-    pub gpus: Option<u32>,
-    pub memory_bytes: u64,
+    #[serde(flatten)]
+    pub hardware: Hardware,
     pub used_memory_bytes: u64,
     #[schemars(with = "String")]
     pub observed: Timestamp,
@@ -280,14 +215,12 @@ pub struct HostResources {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn quoted<Account: Catalog + ?Sized>(account: &Account, order: Result<Order<'_>, ProviderError>, at: Timestamp) -> (Estimate, Vec<Result<Quota, ProviderError>>) {
-    match order {
-        Err(error) => (Estimate::unknown(&error), vec![Err(error)]),
-        Ok(order) => {
-            let (estimate, quotas) = join(account.estimate(&order, at), account.quotas(&order, at)).await;
-            (estimate.unwrap_or_else(|error| Estimate::unknown(&error)), quotas.unwrap_or_else(|error| vec![Err(error)]))
-        }
-    }
+async fn quoted<Account: Catalog + ?Sized>(account: &Account, order: Result<Order<'static>, ProviderError>, at: Timestamp) -> (Partial<Price>, Partial<Quota>) {
+    let quote = match &order {
+        Ok(order) => account.quote(order, at).await.unwrap_or_else(|error| Quote::unknown(&error)),
+        Err(error) => Quote::unknown(error),
+    };
+    quote.read().await
 }
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
@@ -295,6 +228,3 @@ fn boot_disk(provider: Provider, bytes: Option<NonZero<u64>>, kind: Option<DiskK
     const UNSIZED: Refusal = Refusal::Unsupported("it takes the size of its image, which is not known. Give it a size to know its price");
     bytes.map(|bytes| Order::Disk(DiskOrder { bytes, kind, .. })).ok_or_else(|| provider.refuse("the boot disk", UNSIZED))
 }
-
-#[cfg(any(feature = "aws", feature = "digitalocean", feature = "google", feature = "hostinger", feature = "incus"))]
-fn notes<'error>(failures: impl IntoIterator<Item = Option<&'error ProviderError>>) -> Vec<String> { failures.into_iter().flatten().map(|error| std::error::Report::new(error).to_string()).collect() }

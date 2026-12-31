@@ -1,8 +1,4 @@
-"""Builders of a definition, and the types they accept.
-
-`zirbana-bindings` writes this file from the schema of the definition. Change a type or a description
-where the schema declares it, and the form of this file in the generator's `python.rs`.
-"""
+"""Builders of a definition and the types they take, written by `cargo xtask generate` from the schema of the definition."""
 
 from zirbana import _values
 lazy import zirbana
@@ -12,6 +8,7 @@ lazy from string.templatelib import Template
 lazy from typing import Any, Literal, NotRequired, overload, TypedDict
 
 __all__ = ["Autoscaling", "Postgres", "SuspendTimeout", "postgres"]
+
 
 
 class Autoscaling(TypedDict, closed=True):
@@ -29,6 +26,7 @@ class Postgres(_values.Declaration):
     """PostgreSQL in a Neon project of its own. Its compute follows the load and suspends while nobody uses it. New servers run PostgreSQL 18 unless the instance states `major`, take queues and streams from PostgreSQL 19, and require databases without schema files. A database with queues or streams keeps its compute running."""
 
     __slots__ = ()
+
 
 
 def postgres(

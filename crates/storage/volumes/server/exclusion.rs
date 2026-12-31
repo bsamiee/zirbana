@@ -1,12 +1,13 @@
-use core::{net::IpAddr, time::Duration};
-use std::collections::BTreeMap;
-use std::path::Path;
+use core::{iter, net::IpAddr, time::Duration};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use itertools::Itertools;
 use nonempty_collections::NEBTreeSet;
 use tokio::time::timeout;
 use uuid::Uuid;
 use zirbana_machine::commands::shell;
+use zirbana_machine::files::Content;
 use zirbana_machine::{Machine, MachineError};
 use zirbana_service_manager::ActiveState;
 use zirbana_service_manager::supervision::Scope;
@@ -19,51 +20,54 @@ use crate::errors::ServerError;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn exclude(machine: &Machine, request: Uuid, directory: &Path, clients: &NEBTreeSet<IpAddr>, within: Duration) -> Result<Exclusion, ServerError> {
+pub async fn exclude(machine: &Machine, owner: Uuid, client: &str, addresses: &NEBTreeSet<IpAddr>, within: Duration) -> Result<(), ServerError> {
     let root = machine.root();
     let excluding = async {
-        let not_exported = || ServerError::NotExported { directory: directory.to_owned() };
-        let record = Record::read(&root).await?.ok_or_else(not_exported)?;
-        let exported = record.directory(directory).ok_or_else(not_exported)?.clone();
-        let path = directory.strip_prefix(&exported.disk.mount).map_err(|_| not_exported())?;
-        let exclusion = Exclusion { request, filesystem: exported.disk.filesystem, directory: path.to_owned(), clients: clients.clone() };
-        let excluded = |exclusions: BTreeMap<Uuid, Exclusion>| exclusions.into_iter().chain([(request, exclusion.clone())]).collect::<BTreeMap<_, _>>();
-        let (record, table) = revise(&root, record, &exported.disk, excluded).await?;
-        table.require_closed(&record, [(&directory.to_owned(), &exported)])?;
-        end_sessions(&root, clients).await?;
-        Ok(exclusion)
+        let record = Record::read(&root).await?.ok_or(ServerError::NotExported { owner })?;
+        let exclusion = Exclusion { owner, client: client.to_owned(), addresses: addresses.clone() };
+        let (record, files) = revised(&root, record, owner, |former| former.client != client, Some(exclusion)).await?;
+        root.place([record.file(&root)?]).await?;
+        root.place(files).await?;
+        root.place([record.exports()]).await?;
+        Table::refresh(&root).await?.surplus(&record, None, |directory| directory.owner == owner).map_or(Ok(()), Err)?;
+        end_sessions(&root, addresses).await
     };
-    let outcome = timeout(within, root.while_locked(Path::new(LOCK), excluding, ServerError::from)).await;
-    let operation = || format!("the exclusion of {} from `{}`", clients.iter().format(", "), directory.display());
-    outcome.map_err(|_| MachineError::Timeout { host: root.host().into_owned(), operation: operation() })?
+    let outcome = timeout(within, root.while_locked(LOCK, excluding)).await;
+    let operation = || format!("the exclusion of {}", addresses.iter().format(", "));
+    outcome.map_err(|_| MachineError::Timeout { host: root.host().into_owned(), operation: operation() })??
 }
 
-impl Exclusion {
-    pub async fn lift(&self, machine: &Machine) -> Result<(), ServerError> {
-        let root = machine.root();
-        let lifting = async {
-            let not_exported = || ServerError::NotExported { directory: self.directory.clone() };
-            let record = Record::read(&root).await?.ok_or_else(not_exported)?;
-            let mut disks = record.owners.values().flat_map(|exported| exported.directories.values()).map(|directory| &directory.disk);
-            let disk = disks.find(|disk| disk.filesystem == self.filesystem).ok_or_else(not_exported)?.clone();
-            let lifted = |exclusions: BTreeMap<Uuid, Self>| exclusions.into_iter().filter(|(request, _)| *request != self.request).collect::<BTreeMap<_, _>>();
-            let (record, table) = revise(&root, record, &disk, lifted).await?;
-            table.require_open(&record, |directory| directory.starts_with(&disk.mount))
-        };
-        root.while_locked(Path::new(LOCK), lifting, ServerError::from).await
-    }
+pub async fn lift(machine: &Machine, owner: Uuid, is_over: impl Fn(&str) -> bool) -> Result<BTreeMap<String, NEBTreeSet<IpAddr>>, ServerError> {
+    let root = machine.root();
+    let lifting = async {
+        let Some(record) = Record::read(&root).await? else { return Ok(BTreeMap::new()) };
+        let excluded = record.excluded_by(owner);
+        if !excluded.keys().any(|client| is_over(client)) {
+            return Ok(excluded);
+        }
+        let (record, files) = revised(&root, record, owner, |former| !is_over(&former.client), None).await?;
+        root.place([record.exports()]).await?;
+        Table::refresh(&root).await?.missing(&record, |directory| directory.owner == owner).map_or(Ok(()), Err)?;
+        root.place(files).await?;
+        root.place([record.file(&root)?]).await?;
+        Ok(record.excluded_by(owner))
+    };
+    root.while_locked(LOCK, lifting).await?
 }
 
-async fn revise(root: &Machine, record: Record, disk: &Disk, change: impl FnOnce(BTreeMap<Uuid, Exclusion>) -> BTreeMap<Uuid, Exclusion>) -> Result<(Record, Table), ServerError> {
-    Disk::attached(root, [disk]).await?.contains(disk).ok_or_else(|| record.detached(disk))?;
-    let exclusions = change(Disk::excluded(root, [disk]).await?);
-    root.place([disk.exclude(root, &exclusions)?]).await?;
-    let others = record.exclusions.into_iter().filter(|(_, exclusion)| exclusion.filesystem != disk.filesystem);
-    let record = Record { exclusions: others.chain(exclusions).collect(), ..record };
-    root.place([record.file(root)?]).await?;
-    root.place([record.exports()]).await?;
-    let table = Table::refresh(root).await?;
-    Ok((record, table))
+async fn revised(root: &Machine, record: Record, owner: Uuid, stays: impl Fn(&Exclusion) -> bool, added: Option<Exclusion>) -> Result<(Record, Vec<(PathBuf, Content)>), ServerError> {
+    let disks = record.exported_by(owner).map(|(_, directory)| directory.disk.clone()).collect::<BTreeSet<_>>();
+    (!disks.is_empty()).ok_or(ServerError::NotExported { owner })?;
+    let attached = Disk::attached(root, &disks).await?;
+    disks.iter().find(|disk| !attached.contains_key(*disk)).map_or(Ok(()), |disk| Err(record.detached(disk)))?;
+    let revised = attached.into_iter().map(|(disk, records)| {
+        let former = records.exclusions.into_iter().flatten().filter(|former| former.owner != owner || stays(former));
+        (disk, former.chain(added.clone()).collect::<Vec<_>>())
+    });
+    let revised = revised.collect::<Vec<_>>();
+    let files = revised.iter().map(|(disk, exclusions)| disk.exclude(root, exclusions)).collect::<Result<_, _>>()?;
+    let revised = revised.into_iter().map(|(disk, exclusions)| (disk.filesystem, exclusions));
+    Ok((Record { exclusions: iter::chain(record.exclusions, revised).collect(), ..record }, files))
 }
 
 async fn end_sessions(root: &Machine, clients: &NEBTreeSet<IpAddr>) -> Result<(), ServerError> {

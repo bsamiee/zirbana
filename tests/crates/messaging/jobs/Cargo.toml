@@ -2,7 +2,7 @@
 name = "zirbana-jobs-tests"
 version.workspace = true
 edition.workspace = true
-description = "Contract of a job store, for the one in memory and the one in PostgreSQL"
+description = "Databases with queues and streams for tests of the job library and of programs that use it"
 publish = false
 
 [lib]
@@ -16,30 +16,30 @@ path = "main.rs"
 
 [dependencies]
 futures.workspace = true
-jiff = { workspace = true, features = ["serde"] }
-proptest = { workspace = true, features = ["attr-macro"] }
+serde.workspace = true
 sqlx = { workspace = true, features = ["postgres"] }
-tokio = { workspace = true, features = ["rt", "test-util", "time"] }
+tokio = { workspace = true, features = ["macros", "time"] }
 uuid.workspace = true
-zirbana-jobs = { workspace = true, features = ["postgres", "runtime"] }
+zirbana-jobs = { workspace = true, features = ["postgres"] }
 zirbana-postgres-tests.workspace = true
 
 [dev-dependencies]
+jiff = { workspace = true, features = ["serde"] }
 opentelemetry = { workspace = true, features = ["trace"] }
 opentelemetry-proto.workspace = true
 opentelemetry_sdk.workspace = true
+proptest = { workspace = true, features = ["attr-macro"] }
 rstest.workspace = true
 schemars.workspace = true
-serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 serde_path_to_error.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "sync"] }
+tokio = { workspace = true, features = ["io-util", "net", "process", "rt", "sync", "test-util"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 tracing-opentelemetry.workspace = true
 tracing-subscriber = { workspace = true, features = ["registry"] }
 zirbana-faults.workspace = true
-zirbana-jobs = { workspace = true, features = ["bindings", "opentelemetry", "resources"] }
+zirbana-jobs = { workspace = true, features = ["opentelemetry"] }
 zirbana-postgres = { workspace = true, features = ["client"] }
 zirbana-resources.workspace = true
 zirbana-telemetry = { workspace = true, features = ["signals"] }

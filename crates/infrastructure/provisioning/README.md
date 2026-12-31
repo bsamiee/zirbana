@@ -34,7 +34,7 @@ use jiff::Timestamp;
 use object_store::path::Path;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
-use zirbana_accounts::digitalocean::{Client, Team};
+use zirbana_accounts::digitalocean::Team;
 use zirbana_accounts::{ObjectReference, ProviderError, Supplier};
 use zirbana_compute::disks::{self, Disk};
 use zirbana_provisioning::desired::{Desired, ObservedState};
@@ -90,7 +90,7 @@ impl StepError<String> for Failed {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let team = Team::new(Client::connect(&std::env::var("DIGITALOCEAN_TOKEN")?)?, Some("fra1".to_owned()));
+    let team = Team::connect(&std::env::var("DIGITALOCEAN_TOKEN")?, Some("fra1"))?;
     let disks: &dyn Supplier<Disk> = &team;
     let bytes = NonZero::new(10_u64 << 30).ok_or("a disk has a size")?;
 
@@ -116,7 +116,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let execution = graph.execute(&run, async |step| match &step.change.work {
         Work::Disk { bytes } => {
             let order = disks::Request { bytes: *bytes, kind: None, snapshot: None };
-            let (disk, _) = step.obtain(disks, Origin::Create, None, async |step| Ok(step.create(disks, order).await?)).await?;
+            let (disk, _) = step.obtain(disks, &Origin::Create, None, async |step| Ok(step.create(disks, order).await?)).await?;
             Ok(Outputs::new(Output::Disk(disk)))
         }
         Work::Inventory { file } => {
@@ -134,7 +134,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
 
     execution.unfinished.iter().for_each(|(address, unfinished)| match unfinished {
-        Unfinished::Failed(failure) | Unfinished::Pending(failure) => eprintln!("{address} did not finish: {}", Report::new(failure)),
+        Unfinished::Failed(failure) => eprintln!("{address} did not finish: {}", Report::new(failure)),
         Unfinished::Withheld(needs) if needs.is_empty() => eprintln!("{address} was stopped"),
         Unfinished::Withheld(needs) => eprintln!("{address} did not run, as it {}", waiting(needs)),
     });
@@ -188,11 +188,12 @@ Name your types once, in an `impl Resources`. `Change`, `Graph`, `Record`, `Run`
 - Records decode each of them, so they are owned and have `Clone`, `Debug`, `PartialEq`, `Serialize` and `Deserialize`
 - `Outputs` and `Secrets` also have `Default`
 - Programs with more than one kind of object take an enum for each type, with a case per kind
-- Implement `resources::Resource` for the work of each kind, with the types of its receipt, outputs and secrets
+- Implement `resources::Resource` for the work of each kind, with the types of the receipt, outputs and secrets it has
 - `request.outputs_of::<Disk>()` then gives the outputs of a disk, and `Request::open(disk, stage)` refuses the stage of another kind
+- `Record::revise_outputs::<Disk>` corrects what the record says of a disk, such as an address it got since
 - Hold each secret in an `outputs::Secret`, which records keep and `Debug` hides
 - `supplied` takes `Supplied` out of the outputs of a producer. Reports show it, so it holds no secret
-- Consumers record `Supplied`, and an open request goes on only while it is the same, unless [its change `supersedes`](#033-decisions)
+- Consumers record `Supplied`, and an open request goes on only while it is the same, unless [its change supersedes](#033-decisions)
 - Give out in `Supplied` what an order needs, such as the reference of an object, and nothing that changes beside it
 
 ### [02.2]-[CHANGES]
@@ -210,21 +211,24 @@ Say with `desired::Desired` what each object should be. Its `change` compares th
 - `ObservedState` says what you saw: `Absent`, `Current`, `Differs` with the names of the fields, or `Unread` with the reason
 - Fields of the work that differ from the record come before what differs in the object, as `Resources::differences` names them
 - Open requests go on with their action. `recorded` also keeps their work, so that the changed declaration follows in the next run
-- `Resources::supersedes` names changes that take the place of an open request, and `Resources::within` the time limit of an address
+- `Resources::conflict` says what a change does with [an open request for other work](#033-decisions)
+- `Resources::within` says the time limit of an address
 - `Change::over(record, address, action, work)` makes a change you ask for by itself, such as one removal
+- `Change::cost` holds the prices of an object from [`zirbana-costs`](../../cloud/costs/README.md#04-prices), and `None` while one is unknown
+- `Graph::cost` adds up what is due however much is used, one `Cost` for each currency, and `Graph::metered` names what follows from use
 
 Without `Desired`, read the record of each address and state its `Change` yourself:
 
 | [INDEX] | [IN_THE_RECORD]     | [MEANING]                                             | [NEXT]                                                   |
 | :-----: | :------------------ | :---------------------------------------------------- | :------------------------------------------------------- |
 |  [01]   | Nothing             | Nothing was ever made                                 | `Create`                                                 |
-|  [02]   | `current`           | Object stands. `Step::current` returns its outputs    | `Keep`, `Update`, `Replace` or `Remove`                  |
+|  [02]   | `current`           | Object stands, with its outputs in `step.record`      | `Keep`, `Update`, `Replace` or `Remove`                  |
 |  [03]   | `latest`, open      | Request was sent and has no recorded end              | Same change again, or `Request::resumed`                 |
 |  [04]   | `latest`, rejected  | Last request failed or was undone                     | Corrected change                                         |
 |  [05]   | `latest`, completed | Object was removed, and the record keeps the request  | `Create`, or delete the record once the plan is complete |
 |  [06]   | `abandoned`         | Failed or undone orders, also the first, left objects | Find with `Step::abandoned`, and call `Step::remove`     |
 
-`Record::open` and `Record::removed` return the latest request in those states, and `Record::last` the most recent one in any. `Request::outcome` is empty while a request is open. Then it has the time of its end with the outputs or the reason of the rejection.
+`Record::open` and `Record::removed` return the latest request in those states, and `Record::last` the most recent one in any. `Request::state` is `Open`, `Completed` or `Rejected`. An open request holds what only it needs: new secrets, what it waits for and a withdrawal. An ended one has the time of its end, with the outputs or the reason. `Request` answers the common questions itself, with `is_open`, `outputs`, `rejection` and `ended`.
 
 State `basis` in each case. `Create` with the current object's ID as the basis orders a second object. To reuse a completed result, repeat the original inputs, dependencies, references, scope and basis. Open requests block different changes at the same address, including `Keep`. `Request::resumed` recovers one with its recorded inputs when the original graph is unavailable.
 
@@ -249,7 +253,7 @@ Changes name other changes in these ways:
 
 ### [02.3]-[STEPS]
 
-Your closure for `execute` does the work, and runs from its beginning after an interruption. It takes the step, with your work in `step.change.work`.
+Your closure for `execute` does the work, and runs from its beginning after an interruption. It takes the step, with your work in `step.change.work`, or by its [kind](#021-types) in `step.work::<Disk>()?`.
 
 - Return `Outputs::new(values)`, or `Outputs::of::<Disk>(values)` with [kinds](#021-types)
 - Add `with_secrets(secrets)` for what plans and events must hide
@@ -257,6 +261,7 @@ Your closure for `execute` does the work, and runs from its beginning after an i
 - `Step::earlier` reads all outputs of any change this one waits for, with their secrets, and records nothing of them
 - `Reading`, which `earlier` returns, has the outputs, `Failed`, `Pending`, or `Unknown` for an address this change does not wait for
 - `Step::incomplete` names failed or withheld predecessors in `after`
+- `step.refused(fault)` is the error of a step that cannot go on, with its address and its request
 - Parts that their whole settled can finish even if another part fails later, and unsettled ones run once the whole succeeded
 - `Step` has `create`, `adopt`, `release`, `change` and `remove` for any `Supplier` of [`zirbana-accounts`](../../cloud/accounts/README.md)
 - `Step::obtain` takes the object a declaration means, by its `Origin`:
@@ -276,13 +281,13 @@ Your closure for `execute` does the work, and runs from its beginning after an i
 - `create`, `adopt` and `obtain` return the object with its reference, which holds the owner
 - `Step::has_created` tells whether this request sent an order for an object of a kind, and so whether an object it finds can be its own
 - Put that reference into the outputs of an object, as `obtain` returns it above. Later changes prove with it that the object is yours
-- Before another effect that cannot bear a repetition, call `step.submit(receipt)`. The next run reads it with `step.receipt()`
-- Keep a new password or key with `step.keep_secrets(secrets)` before the order that uses it. The next run reads it with `step.secrets()`
+- Before another effect that cannot bear a repetition, call `step.submit(receipt)`. The next run reads it in `step.request.receipt`
+- Keep a new password or key with `step.keep_secrets(secrets)` before the order that uses it. The next run reads it with `step.request.secrets()`
 - Write work as a [procedure](#03-procedures) when a failure has to undo its earlier steps
 
 Outside the scheduler, open a request with `Record::intend(&address, request)`. Build it with `Request::new(action, work)`, or with `Request::open(work, receipt)` for a stage to begin at. An open request for the same action and work goes on under its ID and takes the receipt you pass. A different open request returns `Fault::Open` with its ID.
 
-When an open request should do something else, call `Record::amend(work)`. The request goes on under its ID, with its stage and its orders, and `resumed(address)` on what `amend` returns is the change that performs it. A request that has ended, or whose work is of another kind, answers `Fault::Stale` and stays as it is.
+When an open request should go on with other work, state `conflict: Conflict::Amend` in the change you perform. The request keeps its ID, its stage and its orders, and its new work is saved before its next effect. Without an open request, the change begins one. To begin at another stage as well, call `step.enter(&stage)` before `proceed`. It returns `Fault::Open` while an order of the former stage has no answer.
 
 Receipts say that something was sent, so a request keeps its receipt until it ends. Replace it with `Step::submit` or `Record::revise`, and never clear it.
 
@@ -295,12 +300,15 @@ When a step could not save its last change, it sends nothing more and does not c
 | [INDEX] | [STATE]           | [MEANING]                                                                          |
 | :-----: | :---------------- | :--------------------------------------------------------------------------------- |
 |  [01]   | `Withheld(needs)` | Another change it needs did not succeed. Without needs, the run stopped or drained |
-|  [02]   | `Pending(error)`  | Its request is open and waits for an answer, such as an approval                   |
-|  [03]   | `Failed(error)`   | Its step returned this error                                                       |
+|  [02]   | `Failed(error)`   | Its step returned this error, also when it waits for an approval                   |
+
+`failures` and `withheld` go through one state each, with the address of every change. `StepError::pending` says what a failure waits for: an answer (`Awaiting`), the supplier (`Underway`, `Unobserved`) or another run (`Expired`). An error without an answer there ended. `StepError::awaited` gives the reason of a failure that waits for an answer.
 
 Your error type implements `StepError`:
 - `with_cleanup` joins the error of an undo to the failure that caused it
-- `pending` selects the state, by the `Pending` that `find_source` finds
+- `pending` answers with the `Pending` that `find_source` finds. A change whose error says `Stopped` counts as withheld
+- Write `pending` yourself too for an error that gathers others, and answer with the greatest
+- `Pending` is ordered by what it needs before somebody can go on, from `Stopped` to `Underway`
 - By default, `find_source` searches the sources of the error. Write it yourself for an error that gathers others
 - `Failure<Address, E>` implements `StepError` for programs with one kind of error besides `ChangeError`
 - After a failed undo, `Failure` has both failures in `Unrestored`. Run again to finish the undo
@@ -420,25 +428,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
             Stage::Copying,
             async |step, stage| match stage {
                 Stage::Copying => {
-                    step.admit().await?;
-                    step.bounded(fs::copy(from, to)).await?.map_err(Failure::Effect)?;
+                    step.perform(fs::copy(from, to)).await?.map_err(Failure::Effect)?;
                     Ok(Next::Stage(Stage::Reviewing { is_approved: false }))
                 }
                 Stage::Reviewing { is_approved: false } => Ok(Next::Wait { stage, until: Until::Action, reason: "waits for an approval".to_owned() }),
                 Stage::Reviewing { is_approved: true } => Ok(Next::Stage(Stage::Linking)),
                 Stage::Linking => {
-                    step.admit().await?;
-                    link_to(to, link).await.map_err(Failure::Effect)?;
+                    step.perform(link_to(to, link)).await?.map_err(Failure::Effect)?;
                     Ok(Next::Stage(Stage::Removing))
                 }
                 Stage::Removing => {
-                    step.admit().await?;
-                    remove(from).await.map_err(Failure::Effect)?;
+                    step.perform(remove(from)).await?.map_err(Failure::Effect)?;
                     Ok(Next::Complete(()))
                 }
                 Stage::Discarding { reason } => {
-                    step.admit().await?;
-                    remove(to).await.map_err(Failure::Effect)?;
+                    step.perform(remove(to)).await?.map_err(Failure::Effect)?;
                     Ok(Next::Undone { reason })
                 }
             },
@@ -468,10 +472,11 @@ After a kill, the next run goes on from the saved stage. After a withdrawal, it 
 - Commands perform one stage and return what follows. They can run again after a restart, so make them repeatable, as `fs::copy` and `remove` are
 - Begin with the first stage that has something to change. The plan observed that already, and work without any change is `Action::Keep`
 - Keep in a stage what later ones need, such as the reference that `step.create` returns. The process that goes on has nothing else
-- When its change `supersedes`, a stage can read other `inputs` than the stages before it, and so can the undo
+- When its change supersedes, a stage can read other `inputs` than the stages before it, and so can the undo
 - Keep in the stage what has to stay as it was despite other `inputs`, such as where a copy stands
 - Stages that run again get the object that their former order made, so compare it with the inputs and `step.change` it
-- Call `step.admit()` before each effect of your own, and run long work through `step.bounded`. The calls of a supplier do both
+- Send each effect of your own through `step.perform`. It confirms your claim and the time left, then runs the effect until the run stops
+- Read through `step.bounded`, which needs no claim. The calls of a supplier do both by themselves
 - `Next::Wait` saves a stage and says what it waits `until`:
   - `After` asks it again after that time
   - `NextRun` ends this run, and the next one goes on by itself
@@ -480,7 +485,8 @@ After a kill, the next run goes on from the saved stage. After a withdrawal, it 
 - `Step::patience` holds that limit for one change. Set it to limit the next wait of its step
 - Helpers that stages share can return an `Obstacle`, which is a wait or a failure
 - `Obstacle::at(stage)` turns an obstacle into the answer of the stage that asks again
-- Beyond the limit, the change ends as `Pending`, and you can release the claim. Its request stays open, and the next run asks the stage again
+- Beyond the limit, the change ends with `Pending::Awaiting`, and you can release the claim
+- Requests of such a change stay open, and the next run asks the stage again
 - `Change::within` counts for each command anew, and not while the procedure waits. An undo has the full time
 - To perform one procedure without a graph, use `Change::perform`
 
@@ -514,11 +520,19 @@ Decisions come from outside, under a claim and without a graph:
 - `Record::withdraw` asks for the undo. The next run performs it, once each order of the stage has an answer
 - Requests that sent nothing have nothing to undo, so `withdraw` ends them as rejected at once
 - Past the point of no return, `withdraw` returns `Fault::Irreversible`
-- Changes with `supersedes` and other work withdraw the open procedure at their address
-- That procedure is undone first, or finished past its point of no return. Then the new change starts in the same run
-- With the same work, such a change goes on where the open procedure stands, and its `inputs`, `dependencies` and `references` replace the former ones
+- `Change::conflict` says what becomes of an open request for other work at the same address:
+  - `Refuse` returns `Fault::Open`, and is the default
+  - `Amend` goes on with that request, under its ID and with the new work
+  - `Supersede` withdraws it
+- Amended requests keep the orders that are open or hold an object. They look again at what else the former work had finished
+- For example, a server that the former work resized and started has to stop once more before it gets another size
+- Amended creations take the object that their request has ordered, with what the former work asked for
+- Compare the object of an amended creation afterwards, and send what differs with `step.change`
+- Superseded procedures are undone first, or finished past their point of no return. Then the new change starts in the same run
+- With the same work, a superseding change goes on where the open procedure stands
+- `inputs`, `dependencies` and `references` of a superseding change with the same work replace the former ones
 - While an order has no answer, other `inputs` return `Fault::Open`, as the order was made of the former ones
-- Open requests that have begun nothing give way to such a change at once, also when the change itself finds nothing to do
+- Open requests that have begun nothing give way to a superseding change at once, also when that change finds nothing to do
 - Open removals never give way, as they can be half done
 
 ## [04]-[LIMITS_AND_STOP]
@@ -545,7 +559,8 @@ Decisions come from outside, under a claim and without a graph:
 - Cancel `Run::stop` and await `execute` to stop queued work and record replies to orders under way. Dropping the future defers recovery
 - Cancel `Run::drain` to let orders under way finish and withhold the rest, as when a newer graph takes over. Its withheld changes name no needs
 - Draining runs send no new order, also from a step that has begun. The operations of suppliers see to it themselves
-- Call `Step::admit` before each order you place without a supplier. It refuses once the run drains, confirms your claim and returns the time left
+- Place each order without a supplier through `Step::perform`. It refuses once the run drains and confirms your claim
+- For work of more than one effect, `Step::admit` does that alone and returns the time left
 - Write the receipt with `Step::submit`. A first one written as the run begins to drain is taken back, so place no order when `submit` fails
 - Without a receipt, `Step::remaining` and `Step::bounded` refuse too once the run drains. With one they still give time to finish that order
 - Work already running in `Step::bounded` goes on until the run stops
@@ -635,7 +650,7 @@ Such a run sends nothing. It asks the supplier about each open request and recor
 - `Nothing` counts once the supplier had the time to show the object
 - Before that, the step fails with `Pending::Underway`, and `until` says when that time is over
 - If the supplier shows the object after all, `Nothing` records it
-- Orders that wait for a person end only when an earlier run recorded that wait. `waiting` in `Fault::Rejected` then says for what they waited
+- Orders that wait for a person end too, and `waiting` in `Fault::Rejected` says for what they waited
 - Requests that sent nothing end by the word `Nothing` alone
 - `Pending::Unobserved` means that nothing shows the order
 - `Step::finding` returns the finding to a step whose work no supplier holds, such as a task in a container

@@ -98,7 +98,7 @@ impl Maintenance {
 
     pub async fn perform(&self, machine: &Machine) -> Result<Answer, ServiceError> {
         let performing = async {
-            let (units, unit) = (Units::connect(machine, Scope::System).await?, UnitName::new(UNIT, UnitType::Service));
+            let (units, unit) = (Units::connect(machine, Scope::System).await?.runtime()?, UnitName::new(UNIT, UnitType::Service));
             let is_due = self.since.is_none() && Boot::observe(machine).await? == self.boot;
             match self.work {
                 Work::Updates if is_due => self.updates.start(machine, &units, self.within).await?,

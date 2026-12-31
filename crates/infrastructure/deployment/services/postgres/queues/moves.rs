@@ -1,31 +1,29 @@
 use core::iter;
 use core::time::Duration;
 use std::collections::BTreeSet;
-use std::error::Report;
 
 use itertools::Itertools;
 use sqlx::PgConnection;
 use zirbana::names::Name;
 use zirbana::reference::Address;
-use zirbana_jobs::JobsError;
 use zirbana_jobs::postgres::homes::Transfer;
-use zirbana_jobs::postgres::moves::{Blocker, Home, Move, Obstacle, Preview};
-use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, QueueStorage, Schema};
+use zirbana_jobs::postgres::moves::{End, Move, MoveError, Obstacle};
+use zirbana_jobs::postgres::schema::{QueueDefinition, QueueStorage, Schema};
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::Instance;
 use zirbana_provisioning::execution::Step;
 use zirbana_provisioning::procedure::{Next, Until};
 
+use super::discard_empty;
 use super::exchange::{MessageExchange, definition, hindrance, located, messaging, stored};
-use super::{discard_empty, session};
 use crate::errors::refused;
 use crate::operator::{Claimed, Context};
-use crate::services::{Administration, RecordSource};
+use crate::services::Administration;
 use crate::state::work::continuity::Database;
 use crate::state::work::databases::MoveStage;
 use crate::state::work::observed::Observed;
 use crate::state::work::{Infrastructure, Receipt};
-use crate::{DeploymentError, FailureClass};
+use crate::{DeploymentError, FailureClass, during};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -46,10 +44,13 @@ impl Relocation<'_> {
     async fn advance(&self, stage: MoveStage) -> Result<Next<MoveStage, ()>, DeploymentError> {
         let exchange = MessageExchange::read(&self.claimed, iter::empty::<&Instance<()>>(), self.claimed.claim.into(), |_| true).await;
         let databases = exchange.databases(None);
-        let transfer = databases.transfer(&self.definition.name, &self.home);
+        let transfer = databases.transfer(&self.definition.name, self.definition.location.stream.is_some(), &self.home);
         let reason = hindrance(self.address, &transfer);
         let (from, to, senders) = match (transfer, stage) {
-            (Transfer::Settled, _) | (Transfer::New, MoveStage::Moving) => return self.define().await.map(Next::Complete),
+            (Transfer::Settled, _) | (Transfer::New, MoveStage::Moving) => {
+                let defining = self.claimed.with_queues(self.claimed.claim.into(), &self.home, async |connection, schema| schema.define(connection, &self.definition).await);
+                return defining.await.map(Next::Complete);
+            }
             (Transfer::Move { from, to, .. }, MoveStage::GivingUp { reason }) if *to == self.home => {
                 self.upgrade(&exchange, [from, to]).await?;
                 return Ok(self.give_up([from, to]).await?.map_or(Next::Stage(MoveStage::Moving), |_| Next::Undone { reason }));
@@ -74,40 +75,36 @@ impl Relocation<'_> {
         self.upgrade(&exchange, senders.iter().copied().chain([from, to])).await?;
         Ok(match self.relocate([from, to], &senders).await? {
             None => Next::Stage(MoveStage::Moving),
-            Some(blocker) => Next::Wait { stage: MoveStage::Moving, until: Until::After(Duration::ZERO), reason: waiting(&blocker) },
+            Some(reason) => Next::Wait { stage: MoveStage::Moving, until: Until::After(Duration::ZERO), reason },
         })
     }
 
-    async fn relocate(&self, ends: [&Database; 2], senders: &[&Database]) -> Result<Option<Blocker>, DeploymentError> {
-        self.between(ends, async |moving| match moving.run(TURN).await? {
-            Err(blocker) => Ok(Some(blocker)),
-            Ok(mut arrival) => {
-                for sender in senders {
-                    let schema = Schema::default();
-                    let redirected = self.connected(sender, async |connection| Ok(arrival.redirect(Home { connection, schema: &schema }).await?)).await;
-                    if let Err(failure) = redirected {
-                        tracing::warn!(queue = %self.address, %sender, error = %Report::new(failure), "a sender did not follow its queue yet, and does so by its relay");
-                    }
+    async fn relocate(&self, ends: [&Database; 2], senders: &[&Database]) -> Result<Option<String>, DeploymentError> {
+        let relocated = self.between(ends, async |moving| {
+            let mut arrival = moving.run(TURN).await?;
+            for sender in senders {
+                let redirected = self.connected(sender, async |connection| Ok(arrival.redirect(&Schema::default(), connection).await?)).await;
+                if let Err(failure) = redirected {
+                    tracing::warn!(queue = %self.address, %sender, error = %failure, "a sender did not follow its queue yet, and does so by its relay");
                 }
-                arrival.open().await?;
-                Ok(None)
             }
-        })
-        .await
+            Ok(arrival.open().await.map(drop)?)
+        });
+        match relocated.await {
+            Ok(()) => Ok(None),
+            Err(failure) => match failure.find() {
+                Some(MoveError::Blocked { blocker, .. }) => Ok(Some(blocker.to_string())),
+                _ => Err(failure),
+            },
+        }
     }
 
     async fn give_up(&self, ends: [&Database; 2]) -> Result<Option<bool>, DeploymentError> {
         match self.between(ends, async |moving| Ok(moving.give_up().await?)).await {
             Ok(is_undone) => Ok(Some(is_undone)),
-            Err(failure) if matches!(failure.find(), Some(JobsError::MoveRefused { obstacle: Obstacle::Arrived, .. })) => Ok(None),
+            Err(failure) if matches!(failure.find(), Some(MoveError::Refused { obstacle: Obstacle::Arrived, .. })) => Ok(None),
             Err(failure) => Err(failure),
         }
-    }
-
-    async fn define(&self) -> Result<(), DeploymentError> {
-        let QueueDefinition { name, address, senders, location } = self.definition.clone();
-        let definition = QueueDefinition { name, address, senders, location: QueueLocation::Local(location) };
-        self.connected(&self.home, async |connection| Ok(Schema::default().define(connection, &definition).await?)).await
     }
 
     // --- [CONNECTIONS]
@@ -116,18 +113,18 @@ impl Relocation<'_> {
         let (former, destination, schema) = (from.to_string(), to.to_string(), Schema::default());
         let moving = self.connected(from, async |leaving| {
             self.connected(to, async |arriving| {
-                let (source, target) = (Home { connection: leaving, schema: &schema }, Home { connection: arriving, schema: &schema });
-                work(&mut Move { source, target, former: &former, destination: &destination, definition: &self.definition }).await
+                let (source, target) = (End { name: &former, connection: leaving, schema: &schema }, End { name: &destination, connection: arriving, schema: &schema });
+                work(&mut Move { source, target, definition: &self.definition }).await
             })
             .await
         });
-        Box::pin(moving).await.map_err(|failure| failure.during(format!("move {} from {from} to {to}", self.address)))
+        Box::pin(moving).await.map_err(during(format_args!("move {} from {from} to {to}", self.address)))
     }
 
     async fn upgrade<'exchange>(&self, exchange: &MessageExchange, databases: impl IntoIterator<Item = &'exchange Database>) -> Result<(), DeploymentError> {
         for database in databases.into_iter().filter(|database| exchange.is_behind(database)) {
             let mover = engine_role(&database.name, EngineRole::Mover);
-            self.connected(database, async |connection| Ok(Schema::default().reconcile(connection, Some(&mover)).await.map(drop)?)).await?;
+            self.claimed.with_queues(self.claimed.claim.into(), database, async |connection, schema| schema.reconcile(connection, Some(&mover)).await).await?;
         }
         Ok(())
     }
@@ -140,29 +137,15 @@ impl Relocation<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Context<'_> {
-    pub(super) async fn preview_move(&self, records: RecordSource<'_>, Database { instance, name }: &Database, definition: &QueueDefinition<QueueStorage>) -> Result<Preview, DeploymentError> {
-        let schema = Schema::default();
-        let asking = async |server: Administration<'_>| session(&server, name, async |connection| Home { connection, schema: &schema }.preview(definition).await).await;
-        Box::pin(self.administer(records, instance, asking)).await
-    }
-
-    pub(super) async fn follows_standbys(&self, records: RecordSource<'_>, instance: &Name) -> Result<bool, DeploymentError> {
-        let schema = Schema::default();
-        let asking = async |server: Administration<'_>| session(&server, server.administrator.database, async |connection| Home { connection, schema: &schema }.follows_standbys().await).await;
-        Box::pin(self.administer(records, instance, asking)).await
-    }
-}
-
 impl Claimed<'_, Context<'_>> {
     pub(crate) async fn move_queue(&self, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<bool, DeploymentError> {
-        let (address, is_moving) = (&step.change.address, step.receipt().is_some() || matches!(step.change.observed, Some(Observed::Queue(_))));
+        let (address, is_moving) = (&step.change.address, step.request.receipt.is_some() || matches!(step.change.observed, Some(Observed::Queue(_))));
         let Some((name, store, delivery)) = step.change.work.queue(address).filter(|_| is_moving) else { return Ok(false) };
         let home = located(&self.state().services, store).ok_or_else(|| refused(store, "has no recorded database"))?;
         let definition = stored(&definition(&home.name, address, name, delivery)).ok_or_else(|| refused(address, "is stored with another app"))?;
         let relocation = Relocation { claimed: *self, address, definition, home };
-        let was_giving_up = matches!(step.receipt(), Some(Receipt::Message(MoveStage::GivingUp { .. })));
-        if was_giving_up && step.request.withdrawal.is_none() {
+        let was_giving_up = matches!(step.request.receipt, Some(Receipt::Message(MoveStage::GivingUp { .. })));
+        if was_giving_up && step.request.withdrawal().is_none() {
             step.submit(MoveStage::Moving).await?;
         }
         step.proceed(MoveStage::Moving, async |step, stage| step.bounded(Box::pin(relocation.advance(stage))).await?, MoveStage::undo).await?;
@@ -183,23 +166,6 @@ impl Claimed<'_, Context<'_>> {
         }
         let discarding = async |server: Administration<'_>| discard_empty(&server, held, &left).await;
         let discarded = Box::pin(self.administer(self.claim.into(), instance, discarding)).await?;
-        let forgetting = self.claim.update(|next| {
-            next.services.instances.get_mut(instance).into_iter().for_each(|held| discarded.iter().for_each(|name| held.release(name)));
-            Ok::<_, DeploymentError>(())
-        });
-        forgetting.await
-    }
-}
-
-fn waiting(blocker: &Blocker) -> String {
-    match blocker {
-        Blocker::Leases(leases) => {
-            let handlers = leases.iter().map(|lease| match &lease.process {
-                Some(process) => format!("{} in {process}", lease.job),
-                None => lease.job.to_string(),
-            });
-            format!("handlers at its former database still run, and no other starts there: {}", handlers.format(", "))
-        }
-        Blocker::Standbys(standbys) => format!("standbys have yet to receive it: {}", standbys.iter().format(", ")),
+        Ok(self.claim.update(|next| next.services.instances.get_mut(instance).into_iter().for_each(|held| discarded.iter().for_each(|name| held.release(name)))).await?)
     }
 }

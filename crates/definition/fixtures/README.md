@@ -16,7 +16,7 @@ zirbana-resources = { git = "https://github.com/bsamiee/zirbana", rev = "<revisi
 sqlx = { version = "0.9", features = ["postgres", "runtime-tokio"] }
 tokio = { version = "1", features = ["macros", "rt"] }
 zirbana-fixtures = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
-zirbana-jobs = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["resources"] }
+zirbana-jobs = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
 ```
 
 `zirbana generate` then writes `resources/mod.rs`, with a constant for each resource. This test commits an order and its receipt together:
@@ -67,7 +67,7 @@ Tests need no cleanup. Databases, keys and files of a lease go, whichever way it
 | :-----: | :-------------------------------------- | :--------------------------------------------------------------- |
 |  [01]   | Fixture dropped, also by `?` or a panic | Engine releases the lease. The test goes on without waiting      |
 |  [02]   | `fixture.release().await`               | Returns once the lease is released, or with the reason it failed |
-|  [03]   | Request dropped before its answer       | Engine releases the lease as soon as it is granted               |
+|  [03]   | Future dropped before its answer        | Engine releases the lease as soon as it is granted               |
 |  [04]   | Test process ended or killed            | Engine sees its connection close and releases all leases         |
 
 Open clients after the fixture. Rust drops them first then, so they close before their services go. A client that stays open does not hold a release back.
@@ -76,10 +76,10 @@ Open clients after the fixture. Rust drops them first then, so they close before
 
 Fixtures whose servers would start alike share them, across all test processes on the computer. The last one leaves the servers running for 10 more seconds. They keep their data in memory.
 
-`own` starts servers for one fixture. Each connection then is a `Container`, which the test can stop, crash and start:
+`own_fixture` starts servers for one fixture. Each connection then is a `Container`, which the test can stop, crash and start:
 
 ```rust
-let shop = fixture((resources::DB, resources::CART)).own().await?;
+let shop = own_fixture((resources::DB, resources::CART)).await?;
 let (db, cart) = &*shop;
 let session = PgConnection::connect(&db.url).await?;
 db.crash().await?;
@@ -103,9 +103,9 @@ let db = shop.resource(resources::DB)?;
 shop.process(processes::WORKER)?.crash().await?;
 ```
 
-- Every process is a `Container`, as it belongs to this fixture alone. Resources are one after `own`
-- What `process` and `resource` return borrows the fixture, so nothing acts on a lease that has ended
-- Constants of another app give the error `Absent`, also when both apps have a `db`
+- Every process is a `Container`, as it belongs to this fixture alone. With `own_fixture`, `shop.container(resources::DB)?` is one for a resource
+- Keep a `Container` as long as you need it. The lease ends with the fixture and the last of them, or with `release`
+- Constants of another app are refused, also when both apps have a `db`
 - `public_url` has a host name of its own for each fixture, so their cookies stay apart
 - `Engine::environment` sets variables for the app, which otherwise has those of the test process at the start of the fixture
 
@@ -124,7 +124,7 @@ async fn db() -> Fixture<RelationalDatabase> { fixture(resources::DB).await.unwr
 async fn an_order_needs_a_customer(#[future(awt)] db: Fixture<RelationalDatabase>) {}
 ```
 
-With `own`, the type is `Fixture<Container<RelationalDatabase>>`. A tuple has one type for each resource, and a running app is `Fixture<RunningApp>`.
+From `own_fixture`, the type is `Fixture<Container<RelationalDatabase>>`. A tuple has one type for each resource, and a running app is `Fixture<RunningApp>` or `Fixture<OwnApp>`.
 
 Fixtures in a `static` last until the test process ends, as Rust drops no statics.
 
@@ -137,21 +137,16 @@ let db = engine.fixture(resources::DB).await?;
 
 ## [06]-[FAILURES]
 
-| [INDEX] | [ERROR]      | [MEANING]                                                                     | [NEXT]                                  |
-| :-----: | :----------- | :---------------------------------------------------------------------------- | :-------------------------------------- |
-|  [01]   | `Start`      | No `zirbana` at `Engine::executable`                                          | Install it, or set its path             |
-|  [02]   | `Invalid`    | Request with a wrong `field`, such as an extension that no image has          | Correct the field                       |
-|  [03]   | `Refused`    | Refusal of the engine, as `message` says. Its `class` is below                | See below                               |
-|  [04]   | `Ended`      | `zirbana` ended, also for calls after that                                    | Read standard error, and lease again    |
-|  [05]   | `Absent`     | Resource or process of another `app`, or one this app no longer has           | Lease that app, or `zirbana generate`   |
-|  [06]   | `Unset`      | Connection without a field that its type reads, or with another kind of value | `zirbana generate`, or correct the type |
-|  [07]   | `Unreadable` | Line that no `zirbana` of this version writes, also for calls after that      | Bring `zirbana` and this crate together |
-|  [08]   | `Request`    | Text given to `with_request` that is no JSON                                  | Correct it                              |
+Print a `FixtureError` for its `reason`, which names the resource, field or program at fault. Its `class` says what helps:
 
-Each `class` asks something else of you:
-- `Retry` and `Unavailable`: something was busy or did not answer, such as Docker or a registry. The same request can succeed later
-- `Refused`: what you asked for or declared has to change, such as a schema that PostgreSQL rejects
-- `Forbidden`: a right or a login is missing
-- `Defect`: the engine failed by itself. Report it
+| [INDEX] | [CLASS]       | [MEANING]                                                          | [NEXT]                                       |
+| :-----: | :------------ | :----------------------------------------------------------------- | :------------------------------------------- |
+|  [01]   | `Retry`       | Something was busy                                                 | Lease again                                  |
+|  [02]   | `Unavailable` | Docker, a registry or `zirbana` itself gave no answer, or it ended | Read standard error, and lease again         |
+|  [03]   | `Refused`     | No `zirbana` is found, or request, definition or code does not fit | Correct it, or run `zirbana generate`        |
+|  [04]   | `Forbidden`   | Some right or login is missing                                     | Get it from whoever owns what `reason` names |
+|  [05]   | `Defect`      | Engine and crate differ in version, or the engine failed           | Bring both to one version, or report it      |
+
+Calls after the end of `zirbana` give the same failure again.
 
 One fixture takes a key once, and resources whose definitions agree in `local`. Lease others in a fixture of their own.

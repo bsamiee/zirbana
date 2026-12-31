@@ -21,7 +21,7 @@ use super::{Reading, Sampler, Source, Subject, failures};
 use crate::host::each;
 use crate::network::ingress::{Entry, LedRoute, running_proxy};
 use crate::state::work::routes::Publication;
-use crate::{DeploymentError, Failure, FailureClass};
+use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -34,8 +34,8 @@ pub(super) struct Route {
 }
 
 impl Route {
-    pub(super) fn declared(environment: &Environment, routes: &[Addressed]) -> Vec<Self> {
-        let declared = routes.iter().filter_map(|declaration @ Addressed { hostname, route, .. }| {
+    pub(super) fn declared<'route>(environment: &Environment, routes: impl IntoIterator<Item = &'route Addressed>) -> Vec<Self> {
+        let declared = routes.into_iter().filter_map(|declaration @ Addressed { hostname, route, .. }| {
             let target = route.target.declared()?.to_string();
             Some(Self { host: hostname.clone(), path: route.path.as_ref().map(ToString::to_string), target, entry: LedRoute::from(declaration).entry(environment.ingress.as_ref()) })
         });
@@ -58,15 +58,15 @@ impl Route {
 struct Ingress {
     identity: ServiceIdentity,
     container: Option<String>,
-    loaded: Result<Option<LoadedConfiguration>, Failure>,
-    traffic: Result<Traffic, Failure>,
-    certificates: Result<Certificates, Failure>,
+    loaded: Result<LoadedConfiguration, DeploymentError>,
+    traffic: Result<Traffic, DeploymentError>,
+    certificates: Result<Certificates, DeploymentError>,
 }
 
 impl Ingress {
-    fn is_enabled(&self, router: &str) -> bool { self.loaded.iter().flatten().any(|loaded| loaded.is_enabled(router)) }
+    fn is_enabled(&self, router: &str) -> bool { self.loaded.as_ref().is_ok_and(|loaded| loaded.is_enabled(router)) }
 
-    fn revisions(&self, router: &str) -> BTreeSet<&str> { self.loaded.iter().flatten().flat_map(|loaded| loaded.revisions(router)).collect() }
+    fn revisions(&self, router: &str) -> BTreeSet<&str> { self.loaded.as_ref().map_or_default(|loaded| loaded.revisions(router)) }
 
     fn subject(&self, Route { host, path, target, .. }: &Route, entry: Entry, release: Option<String>) -> Subject {
         let attributes = [
@@ -82,7 +82,10 @@ impl Ingress {
         let router = route.router(route.entry);
         let release = self.revisions(&router).into_iter().exactly_one().ok().and_then(Publication::revision);
         let subject = self.subject(route, route.entry, release.map(|release| release.id.to_string()));
-        subject.reading(Source::Route, self.loaded.as_ref().map(|_| subject.metrics([("route.up", "1", Instrument::Gauge, Some(number(self.is_enabled(&router).into())))])).map_err(Failure::clone))
+        subject.reading(
+            Source::Route,
+            self.loaded.as_ref().map(|_| subject.metrics([("route.up", "1", Instrument::Gauge, Some(number(self.is_enabled(&router).into())))])).map_err(DeploymentError::clone),
+        )
     }
 
     fn traffic(&self, route: &Route) -> Vec<Reading> {
@@ -113,8 +116,8 @@ impl Ingress {
     }
 
     fn certificate(&self, host: String) -> Reading {
-        let expiry = self.certificates.as_ref().map_err(Failure::clone).and_then(|certificates| {
-            let unreported = || Failure::diagnostic(FailureClass::Unavailable, format!("the ingress proxy reports no certificate for {host}"));
+        let expiry = self.certificates.as_ref().map_err(DeploymentError::clone).and_then(|certificates| {
+            let unreported = || DeploymentError::reported(FailureClass::Unavailable, format!("the ingress proxy reports no certificate for {host}"));
             let served = host.parse().ok().and_then(|name| certificates.served(&name));
             served.map(|certificate| Validity { from: certificate.not_before, until: certificate.not_after }).ok_or_else(unreported)
         });
@@ -132,14 +135,14 @@ impl Sampler<'_> {
             return Vec::new();
         }
         let certified = &hosts(routes, Entry::Tls) | &hosts(routes, Entry::PrivateTls);
-        let unread = |loaded, reason: Failure| (None, loaded, Err(reason.clone()), Err(reason));
-        let (container, loaded, traffic, certificates) = match self.within(Source::Route, running_proxy(docker)).await.map_err(Failure::from) {
+        let unread = |loaded, reason: DeploymentError| (None, loaded, Err(reason.clone()), Err(reason));
+        let (container, loaded, traffic, certificates) = match self.within(Source::Route, running_proxy(docker, &self.entrance)).await {
             Ok(Some(proxy)) => {
                 let (loaded, traffic, certificates) =
                     tokio::join!(self.within(Source::Route, proxy.loaded()), self.within(Source::RouteTraffic, proxy.traffic()), self.within(Source::Certificate, proxy.certificates()));
-                (Some(proxy.host.id), loaded.map(Some).map_err(Failure::from), traffic.map_err(Failure::from), certificates.map_err(Failure::from))
+                (Some(proxy.host.id), loaded, traffic, certificates)
             }
-            Ok(None) => unread(Ok(None), Failure::diagnostic(FailureClass::Unavailable, "the route has no running ingress proxy".to_owned())),
+            Ok(None) => unread(Ok(LoadedConfiguration::default()), DeploymentError::reported(FailureClass::Unavailable, "the route has no running ingress proxy")),
             Err(failure) => unread(Err(failure.clone()), failure),
         };
         let ingress = Ingress { identity: self.ingress_identity(), container, loaded, traffic, certificates };
@@ -151,7 +154,7 @@ impl Sampler<'_> {
         let named = routes.iter().filter(|route| route.host.wildcard_domain().is_none());
         let probed = each(hosts(named, Entry::Edge), self.parallel, async |host| {
             let probing = async {
-                let endpoint = format!("tls://{host}").parse::<reqwest::Url>().map_err(|source| DeploymentError::foreign(FailureClass::Refused, source))?;
+                let endpoint = format!("tls://{host}").parse::<reqwest::Url>().map_err(|source| DeploymentError::reported(FailureClass::Refused, source))?;
                 let [namespace, environment, location] = [&identity.namespace, &identity.environment, &identity.host].map(|part| part.as_deref().unwrap_or_default());
                 let within = self.deadline().saturating_duration_since(Instant::now());
                 let checked = Probe::new(ProbeIdentity { namespace, environment, name: &host, location }, Target::try_from(endpoint)?, &[], within)?.check().await;
@@ -159,7 +162,7 @@ impl Sampler<'_> {
                 checked.certificate.ok_or_else(|| DeploymentError::reported(FailureClass::Unavailable, unreported()))
             };
             let expiry = probing.await;
-            certificate(&identity, host, expiry.map_err(Failure::from))
+            certificate(&identity, host, expiry)
         });
         probed.await
     }
@@ -169,7 +172,7 @@ fn hosts<'route>(routes: impl IntoIterator<Item = &'route Route>, entry: Entry) 
     routes.into_iter().filter(|route| route.entry == entry).map(|route| route.host.to_string()).collect()
 }
 
-fn certificate(identity: &ServiceIdentity, host: String, validity: Result<Validity, Failure>) -> Reading {
+fn certificate(identity: &ServiceIdentity, host: String, validity: Result<Validity, DeploymentError>) -> Reading {
     let subject = Subject::new(identity.clone(), [KeyValue::new(SERVER_ADDRESS, host)]);
     let measured = validity.map(|validity| {
         subject.metrics([

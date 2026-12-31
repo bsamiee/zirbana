@@ -14,7 +14,7 @@ use zirbana_provisioning::record::Record;
 use zirbana_ssh::keys::PublicKey;
 
 use crate::DeploymentError;
-use crate::errors::{both, unsupported_by};
+use crate::errors::both;
 use crate::operator::Operator;
 use crate::state::work::Infrastructure;
 use crate::state::work::machines::MachineOrder;
@@ -36,12 +36,9 @@ impl Native {
     fn id(&self) -> &str { self.object.as_ref().either(String::as_str, |object| object.identity.id.as_str()) }
 
     fn is_same(&self, other: &Self) -> bool {
-        self.capacity.provider_scope().zip(other.capacity.provider_scope()).is_some_and(|(left, right)| {
-            let objects = self.object.as_ref().right().zip(other.object.as_ref().right());
-            let has_native_scopes = objects.is_some_and(|(one, two)| one.scope.is_some() && two.scope.is_some());
-            let shares_zone = left.location.zone().zip(right.location.zone()).is_none_or(|(one, two)| one == two);
-            self.id().eq_ignore_ascii_case(other.id()) && objects.is_none_or(|(one, two)| one.same_resource(two)) && (has_native_scopes || left.shares_region(right) && shares_zone)
-        })
+        let objects = self.object.as_ref().right().zip(other.object.as_ref().right());
+        let has_native_scopes = objects.is_some_and(|(one, two)| one.scope.is_some() && two.scope.is_some());
+        self.id().eq_ignore_ascii_case(other.id()) && objects.is_none_or(|(one, two)| one.same_resource(two)) && (has_native_scopes || self.capacity.shares_location(&other.capacity))
     }
 }
 
@@ -112,7 +109,7 @@ pub(crate) struct Aliases {
 impl Aliases {
     pub(crate) async fn read(operator: &Operator<'_>, state: &Snapshot) -> Result<Self, DeploymentError> {
         let (document, environment, name) = (operator.document, operator.environment, operator.name());
-        let main = OptionFuture::from(environment.preview.then(|| ClaimStore::declared(document, operator.host, Some(environment)))).await.transpose()?;
+        let main = OptionFuture::from(environment.preview.then(|| ClaimStore::declared(operator, operator.run, operator.host))).await.transpose()?;
         let store = match &main {
             Some(store) => store,
             None => operator.store().await?,
@@ -140,7 +137,7 @@ impl Aliases {
         let native = Identity::Native(Box::new(Native { capacity: capacity.clone(), object: Either::Right(object.clone()) }));
         let is_current = self.identities(machine).all(|identity| !matches!(identity, Identity::Native(_)) || identity.is_same(&native));
         let identities = self.identities(machine).filter(|_| is_current).chain([&native]).collect::<Vec<_>>();
-        self.conflict(machine, &identities, |_| true).map_or(Ok(()), |reason| Err(unsupported_by(machine, reason)))
+        self.conflict(machine, &identities, |_| true).map_or(Ok(()), |reason| Err(DeploymentError::refused(machine, reason)))
     }
 
     fn identities(&self, machine: &Name) -> impl Iterator<Item = &Identity> { self.own.iter().filter(move |server| server.machine == *machine).flat_map(|server| &server.identities) }

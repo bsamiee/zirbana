@@ -10,8 +10,8 @@ internal static class StockCalls
 {
     public static async Task RunAsync()
     {
-        ProcessConnection leased = new(Host: "localhost", Port: 443, Url: Variable("SECURE_URL"), Tls: true, Authority: Variable("AUTHORITY"));
-        foreach (ProcessConnection connection in new[] { Resources.Orders.Read(), leased })
+        ProcessConnection leased = new(Host: "localhost", Port: 443, Url: Variable("STOCK_SECURE_URL"), Tls: true, Authority: Variable("AUTHORITY"));
+        foreach (ProcessConnection connection in new[] { Resources.Stock.Read(), leased })
         {
             using GrpcChannel channel = connection.CreateChannel();
             Stock.V1.Stock.StockClient stock = new(channel);

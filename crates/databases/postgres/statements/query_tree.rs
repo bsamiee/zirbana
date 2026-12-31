@@ -293,15 +293,6 @@ impl Query {
         Ok(query)
     }
 
-    pub(super) fn relations(&self) -> Vec<u32> {
-        let entries = self.rtable.iter().flatten().flat_map(|entry| match entry {
-            RangeTableEntry::Relation { relid } => vec![*relid],
-            RangeTableEntry::Subquery { subquery } => subquery.relations(),
-            RangeTableEntry::CommonTable { .. } | RangeTableEntry::Group { .. } | RangeTableEntry::Other(_) => Vec::new(),
-        });
-        entries.chain(self.cte_list.iter().flatten().flat_map(|table| table.ctequery.relations())).collect()
-    }
-
     pub(super) fn described<'query>(&'query self, definitions: &'query Definitions) -> impl Iterator<Item = Target> {
         let scope = Scope { query: self, outer: None, visit: None, definitions };
         self.targets().map(move |target| Target { type_modifier: target.expr.type_modifier(), nullability: scope.target(target.resno) })

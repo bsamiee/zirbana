@@ -32,7 +32,7 @@ impl NameServers {
         let located = stream::iter(names).map(async |server| {
             let addresses = match glue.get(&server) {
                 Some(addresses) => Ok(addresses.clone()),
-                None => addresses(resolver, &server).await,
+                None => addresses(resolver, &server).await.map_err(|reason| format!("the address of {server} is unknown ({reason})")),
             };
             (server, addresses)
         });
@@ -42,9 +42,9 @@ impl NameServers {
     pub(crate) fn includes(&self, server: &Name, addresses: &Result<BTreeSet<IpAddr>, String>) -> Result<bool, String> {
         match addresses {
             _ if self.0.contains_key(server) => Ok(true),
-            Err(reason) => Err(format!("the address of {server} is unknown ({reason})")),
+            Err(reason) => Err(reason.clone()),
             Ok(addresses) if self.0.values().flatten().any(|own| !own.is_disjoint(addresses)) => Ok(true),
-            Ok(_) => self.0.iter().find_map(|(name, own)| own.as_ref().err().map(|reason| format!("the address of {name} is unknown ({reason})"))).map_or(Ok(false), Err),
+            Ok(_) => self.0.values().find_map(|own| own.as_ref().err().cloned()).map_or(Ok(false), Err),
         }
     }
 
@@ -70,7 +70,7 @@ pub struct Answers(pub BTreeMap<Name, Result<BTreeMap<IpAddr, Answer>, String>>)
 impl Answers {
     pub(crate) fn agreed(&self) -> Result<&Answer, String> {
         let by_server = self.0.iter().map(|(server, answers)| {
-            let answers = answers.as_ref().map_err(|reason| format!("the address of {server} is unknown ({reason})"))?;
+            let answers = answers.as_ref().map_err(Clone::clone)?;
             let first = answers.values().filter(|answer| !matches!(answer, Answer::Silent(_))).chain(answers.values()).next();
             let first = first.ok_or_else(|| format!("{server} has no address"))?;
             let is_agreed = answers.values().all(|answer| answer == first || matches!(answer, Answer::Silent(_)));

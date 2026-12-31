@@ -1,4 +1,5 @@
-#![feature(error_reporter, mut_restriction, nonpoison_mutex, panic_update_hook, sync_nonpoison, type_changing_struct_update)]
+#![feature(error_reporter, iter_next_chunk, mut_restriction, nonpoison_mutex, panic_update_hook, sync_nonpoison, type_changing_struct_update)]
+#![cfg_attr(feature = "logs", feature(default_field_values))]
 #![cfg_attr(feature = "status-lines", feature(nonpoison_condvar))]
 
 use std::io::{self, ErrorKind};
@@ -7,6 +8,8 @@ use std::io::{self, ErrorKind};
 
 pub mod capture;
 pub mod console;
+#[cfg(feature = "logs")]
+pub mod logs;
 pub mod process;
 #[cfg(feature = "program")]
 pub mod program;

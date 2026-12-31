@@ -1,14 +1,11 @@
-use core::fmt;
-use std::error::Report;
 use std::io::{self, ErrorKind};
 
-use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_accounts::ProviderError;
 
-use crate::archives::{ArchiveId, Subject, Unread};
+use crate::archives::{Subject, Unread};
 use crate::stores::Hold;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -26,10 +23,10 @@ pub enum Need {
     Held(Hold),
     #[display("request {request} needs it")]
     Reserved { request: Uuid },
-    #[display("request {request} needed it, which has ended. The next run can delete it")]
-    Released { request: Uuid },
     #[display("no newer one was rehearsed")]
     Proven,
+    #[display("its deletion has not succeeded yet. The next run tries again")]
+    Overdue,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -59,12 +56,8 @@ pub enum RepositoryError {
     Description { subject: Subject, id: Uuid, source: serde_path_to_error::Error<serde_json::Error> },
     #[error("request {request} for `{subject}` was released. Start a new one")]
     Released { subject: Subject, request: Uuid },
-    #[error("cannot end unfinished uploads for `{subject}`, so the next run tries again: {}", .failures.iter().map(|(id, source)| format!("{id}: {}", Report::new(source))).join("; "))]
-    Unfinished { subject: Subject, failures: Vec<(Uuid, ProviderError)> },
-    #[error("the archive {archive} for `{subject}` is past its retention and could not be deleted. The next run tries again")]
-    Overdue { subject: Subject, archive: ArchiveId, source: Box<Self> },
-    #[error("the run stopped before it was done with `{subject}`{}. The next run goes on there", left_behind(.archives))]
-    Unreached { subject: Subject, archives: Vec<ArchiveId> },
+    #[error("the run had to stop before it was done with `{subject}`. The next run goes on there")]
+    Unreached { subject: Subject },
     #[error("request {request} works on `{subject}`. Repeat this once it has ended, or after the term of its lease if its process died")]
     Leased { subject: Subject, request: Uuid },
     #[error("the lease on `{subject}` could not be renewed in time, so another request can work on it")]
@@ -82,8 +75,6 @@ impl RepositoryError {
         match self {
             Self::Source(source) => source.kind(),
             Self::Storage(source) => source.kind(),
-            Self::Overdue { source, .. } => source.kind(),
-            Self::Unfinished { failures, .. } => failures.iter().map(|(_, source)| source.kind()).max_by_key(|kind| *kind == ErrorKind::PermissionDenied).unwrap_or(ErrorKind::Other),
             Self::Archive { problem: Problem::Deleting { .. } | Problem::Needed(_), .. } | Self::Leased { .. } | Self::Released { .. } | Self::Unreached { .. } => ErrorKind::ResourceBusy,
             Self::Lapsed { .. } => ErrorKind::Interrupted,
             Self::Archive { problem: Problem::Missing, .. } => ErrorKind::NotFound,
@@ -95,13 +86,4 @@ impl RepositoryError {
 
 impl From<Unread> for RepositoryError {
     fn from(unread: Unread) -> Self { Self::Unread(Box::new(unread)) }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn left_behind(archives: &[ArchiveId]) -> impl fmt::Display {
-    fmt::from_fn(move |formatter| match archives {
-        [] => Ok(()),
-        archives => write!(formatter, ", and left {} past their retention", archives.iter().format(", ")),
-    })
 }

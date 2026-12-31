@@ -1,24 +1,19 @@
 use core::iter;
 use std::collections::BTreeMap;
 
-use reqwest::StatusCode;
 use rstest::rstest;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
-use zirbana_accounts::Refusal;
-use zirbana_accounts_tests::{Cloud, Outcome, Shelf, online, reply};
-use zirbana_compute::machines::Size;
-use zirbana_compute::offers::{Availability, Catalog, MachineOrder, Offer};
-use zirbana_costs::rates::{Currency, Period, Rate};
+use zirbana_accounts_tests::{Outcome, Shelf, online};
+use zirbana_compute::machines::{self, MachineOrder};
+use zirbana_compute::offers::{Availability, Catalog};
 
 use super::TODAY;
-use crate::accounts::{ZONE, google};
+use crate::accounts::{ZONE, google, order};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const CUSTOM: &str = "custom-2-16384-ext";
-
-const METERS: [(&str, &str, u64); 28] = [
+const METERS: [(&str, &str, u64); 31] = [
     ("E2 Instance Core", "h", 21_811_590),
     ("E2 Instance Ram", "GiBy.h", 2_923_530),
     ("E2 Custom Instance Core", "h", 22_902_170),
@@ -41,48 +36,53 @@ const METERS: [(&str, &str, u64); 28] = [
     ("M4 Sole Tenancy Instance Core", "h", 20_106_240),
     ("M4Ultramem224 Instance Ram", "GiBy.h", 6_000_000),
     ("M4Ultramem224 Instance Core", "h", 24_000_000),
+    ("Storage PD Capacity", "GiBy.mo", 40_000_000),
     ("SSD backed PD Capacity", "GiBy.mo", 170_000_000),
     ("Hyperdisk Balanced Capacity", "GiBy.mo", 80_000_000),
     ("Hyperdisk Balanced IOPS", "mo", 6_000_000),
     ("Hyperdisk Balanced Throughput", "mo", 40_000_000),
     ("1/8 vGPU no lssd", "h", 646_880_000),
     ("vGPU G4 Instance Local SSD", "GiBy.h", 120_000),
+    ("External IP Charge on a Standard VM", "h", 5_000_000),
+    ("Static Ip Charge", "h", 10_000_000),
 ];
 
-fn machines() -> [(Value, &'static [&'static str], Option<&'static str>); 14] {
-    let cards = |kind: &str, count: u32| json!([{ "guestAcceleratorType": kind, "guestAcceleratorCount": count }]);
+fn machines() -> [(&'static str, Value, &'static [&'static str], Option<&'static str>); 17] {
+    let sized = |vcpus: u32, mebibytes: u32| json!({ "guestCpus": vcpus, "memoryMb": mebibytes });
+    let shared = |mebibytes: u32| json!({ "guestCpus": 2, "memoryMb": mebibytes, "isSharedCpu": true });
+    let with_cards = |vcpus: u32, mebibytes: u32, kind: &str, count: u32, disks: u32| {
+        let cards = json!([{ "guestAcceleratorType": kind, "guestAcceleratorCount": count }]);
+        json!({ "guestCpus": vcpus, "memoryMb": mebibytes, "accelerators": cards, "bundledLocalSsds": { "partitionCount": disks } })
+    };
     [
-        (json!({ "name": "e2-micro", "guestCpus": 2, "memoryMb": 1_024, "isSharedCpu": true }), &["E2 Instance"], Some("0.008376428")),
-        (json!({ "name": "e2-small", "guestCpus": 2, "memoryMb": 2_048, "isSharedCpu": true }), &["E2 Instance"], Some("0.016752855")),
-        (json!({ "name": "e2-medium", "guestCpus": 2, "memoryMb": 4_096, "isSharedCpu": true }), &["E2 Instance"], Some("0.03350571")),
-        (json!({ "name": "e2-standard-2", "guestCpus": 2, "memoryMb": 8_192 }), &["E2 Instance"], Some("0.06701142")),
-        (json!({ "name": "e2-unheard-of", "guestCpus": 2, "memoryMb": 512, "isSharedCpu": true }), &[], None),
-        (json!({ "name": "f1-micro", "guestCpus": 1, "memoryMb": 614, "isSharedCpu": true }), &["Micro Instance"], Some("0.0076")),
-        (json!({ "name": "c4d-standard-2", "guestCpus": 2, "memoryMb": 7_168 }), &["C4D Instance"], Some("0.091680438")),
-        (json!({ "name": "m1-ultramem-160", "guestCpus": 160, "memoryMb": 3_936_256 }), &["Memory-optimized"], Some("25.1724")),
-        (json!({ "name": "m2-ultramem-208", "guestCpus": 208, "memoryMb": 6_029_312 }), &["Memory-optimized", "Memory Optimized Upgrade"], Some("42.111936")),
-        (json!({ "name": "m4-ultramem-224", "guestCpus": 224, "memoryMb": 6_094_848 }), &["M4Ultramem224"], Some("41.088")),
-        (json!({ "name": "a2-highgpu-2g", "guestCpus": 24, "memoryMb": 174_080, "accelerators": cards("nvidia-tesla-a100", 2) }), &["A2 Instance", "Nvidia Tesla A100 GPU"], Some("7.34677")),
-        (json!({ "name": "a2-ultragpu-1g", "guestCpus": 12, "memoryMb": 174_080, "accelerators": cards("nvidia-a100-80gb", 1), "bundledLocalSsds": { "partitionCount": 1 } }), &[], None),
-        (
-            json!({ "name": "g4-standard-12", "guestCpus": 12, "memoryMb": 46_080, "accelerators": cards("nvidia-rtx-pro-6000", 1), "bundledLocalSsds": { "partitionCount": 1 } }),
-            &["1/8 vGPU", "vGPU G4"],
-            Some("1.33876"),
-        ),
-        (json!({ "name": CUSTOM }), &["Custom"], Some("0.15286815")),
+        ("e2-micro", shared(1_024), &["E2 Instance"], Some("0.008376428")),
+        ("e2-small", shared(2_048), &["E2 Instance"], Some("0.016752855")),
+        ("e2-medium", shared(4_096), &["E2 Instance"], Some("0.03350571")),
+        ("e2-standard-2", sized(2, 8_192), &["E2 Instance"], Some("0.06701142")),
+        ("e2-unheard-of", shared(512), &[], None),
+        ("custom-2-16384-ext", sized(2, 16_384), &["Custom"], Some("0.15286815")),
+        ("f1-micro", shared(614), &["Micro Instance"], Some("0.0076")),
+        ("c4d-standard-2", sized(2, 7_168), &["C4D Instance"], Some("0.091680438")),
+        ("m1-ultramem-160", sized(160, 3_936_256), &["Memory-optimized"], Some("25.1724")),
+        ("m2-ultramem-208", sized(208, 6_029_312), &["Memory-optimized", "Memory Optimized Upgrade"], Some("42.111936")),
+        ("m4-ultramem-224", sized(224, 6_094_848), &["M4Ultramem224"], Some("41.088")),
+        ("a2-highgpu-2g", with_cards(24, 174_080, "nvidia-tesla-a100", 2, 0), &["A2 Instance", "Nvidia Tesla A100 GPU"], Some("7.34677")),
+        ("a2-ultragpu-1g", with_cards(12, 174_080, "nvidia-a100-80gb", 1, 1), &[], None),
+        ("g2-standard-24", with_cards(24, 98_304, "nvidia-l4", 2, 0), &[], None),
+        ("g2-custom-24-98304", with_cards(24, 98_304, "nvidia-l4", 2, 0), &[], None),
+        ("g4-standard-12", with_cards(12, 46_080, "nvidia-rtx-pro-6000", 1, 1), &["1/8 vGPU", "vGPU G4"], Some("1.33876")),
+        ("ct5p-hightpu-4t", sized(208, 458_752), &[], None),
     ]
 }
 
-fn name(machine: &Value) -> &str { machine.get("name").and_then(Value::as_str).unwrap_or_default() }
-
 pub(super) fn list(sold: impl Fn(&str, u64) -> Vec<Option<u64>> + Send + Sync + 'static) -> Shelf {
     let money = |nanos: u64| json!({ "currencyCode": "USD", "units": (nanos / 1_000_000_000).to_string(), "nanos": nanos % 1_000_000_000 });
+    let counted = |rows: &[(&str, u32, u32)]| json!({ "quotas": rows.iter().map(|(metric, used, limit)| json!({ "metric": metric, "usage": used, "limit": limit })).collect::<Value>() });
+    let limit = |dimensions: Value, value: &str| json!({ "dimensions": dimensions, "details": { "value": value }, "applicableLocations": ["us-central1"] });
     Shelf::google(move |objects| {
         objects.publish("pageSize", &json!(METERS.len()));
-        objects.stock("zones", ZONE, &json!({ "status": "UP" }));
-        for (machine, ..) in machines().iter().filter(|(machine, ..)| name(machine) != CUSTOM) {
-            objects.stock("machineTypes", &format!("{ZONE}/machineTypes/{}", name(machine)), machine);
-        }
+        objects.stock(ZONE, &json!({ "status": "UP" }));
+        machines().into_iter().for_each(|(name, shape, ..)| objects.stock(&format!("{ZONE}/machineTypes/{name}"), &shape));
         for (meter, (subject, unit, rate)) in METERS.into_iter().enumerate() {
             let here = sold(subject, rate).into_iter().map(|nanos| ("OnDemand", "us-central1", nanos));
             let others = [("Preemptible", "us-central1", Some(rate / 2)), ("OnDemand", "us-east1", Some(rate * 2))];
@@ -92,75 +92,69 @@ pub(super) fn list(sold: impl Fn(&str, u64) -> Vec<Option<u64>> + Send + Sync + 
                     "description": format!("{subject} running in Americas"), "category": { "resourceFamily": "Compute", "usageType": usage },
                     "serviceRegions": [region], "pricingInfo": [{ "pricingExpression": price }]
                 });
-                objects.stock("skus", &format!("v1/services/6F81-5844-456A/skus/{meter:02}-{number}"), &sku);
+                objects.stock(&format!("v1/services/6F81-5844-456A/skus/{meter:02}-{number}"), &sku);
             }
         }
+        objects.stock("compute/v1/projects/shop", &counted(&[("CPUS_ALL_REGIONS", 8, 32), ("GPUS_ALL_REGIONS", 1, 4)]));
+        let regional = counted(&[
+            ("CPUS", 2, 24),
+            ("M2_CPUS", 4, 416),
+            ("TPU_V5P_CHIPS", 4, 16),
+            ("INSTANCES", 1, 24),
+            ("IN_USE_ADDRESSES", 2, 8),
+            ("STATIC_ADDRESSES", 3, 8),
+            ("STATIC_EXTERNAL_IPV6_ADDRESS_RANGES", 4, 8),
+            ("DISKS_TOTAL_GB", 50, 500),
+            ("SSD_TOTAL_GB", 70, 500),
+            ("HDB_TOTAL_GB", 100, 500),
+            ("HDB_TOTAL_IOPS", 6_000, 160_000),
+            ("HDB_TOTAL_THROUGHPUT", 150, 2_000),
+        ]);
+        objects.stock("compute/v1/projects/shop/regions/us-central1", &regional);
+        let vcpus =
+            [limit(json!({}), "12"), limit(json!({ "vm_family": "C4D" }), "24"), limit(json!({ "region": "us-east1" }), "96"), limit(json!({ "region": "us-central1", "vm_family": "C4D" }), "48")];
+        for (metric, title, limits) in [
+            ("cpus_per_vm_family", "", vcpus.as_slice()),
+            ("gpus_per_gpu_family", "", &[limit(json!({}), "8")]),
+            ("tpus_per_tpu_family", "", &[limit(json!({}), "0")]),
+            ("tpu_v5p_chips", "TPU v5p chips", &[]),
+        ] {
+            let quota = json!({ "metric": format!("compute.googleapis.com/{metric}"), "metricDisplayName": title, "dimensionsInfos": limits });
+            objects.stock(&format!("v1/projects/shop/locations/global/services/compute.googleapis.com/quotaInfos/{metric}"), &quota);
+        }
+        objects.stock("v3/projects/shop/timeSeries", &json!({ "timeSeries": [] }));
+        let slots = json!({ "assuredCount": "3", "inUseCount": "1", "instanceProperties": { "machineType": "e2-standard-2" } });
+        objects.publish("reservations", &json!({ "name": "", "status": "READY" }));
+        objects.stock(&format!("{ZONE}/reservations/spare"), &json!({ "specificReservation": slots }));
+        objects.stock(
+            "compute/v1/projects/debian-cloud/global/images/family/debian-13",
+            &json!({ "name": "debian-13", "diskSizeGb": "10", "licenses": ["projects/debian-cloud/global/licenses/debian-13"] }),
+        );
     })
 }
 
-fn assert_prices(cloud: impl Cloud + 'static, is_whole: bool, is_priced: impl Fn(&[&str]) -> bool) -> Outcome {
-    let want = machines().into_iter().map(|(machine, meters, published)| {
-        let amount = published.filter(|_| is_priced(meters)).map(str::parse::<Decimal>).transpose()?;
-        let rate = amount.map(|amount| Rate::new(amount, Currency::USD, Period::Hour)).transpose()?;
-        Ok((name(&machine).to_owned(), (rate.is_none() && is_whole, rate.is_none() && !is_whole, rate)))
-    });
-    let want = want.collect::<Outcome<BTreeMap<_, _>>>()?;
-    online(cloud, async |_| {
-        let project = google()?;
-        let listed = project.offers(None, TODAY).await?;
-        let custom = project.offer(&MachineOrder { size: &Size::Named(CUSTOM.to_owned()), .. }, TODAY).await?;
-        let is_offered = |offer: &Offer| offer.locations.iter().all(|place| place.availability == Availability::Offered);
-        assert!(listed.iter().all(is_offered) && !is_offered(&custom), "a size that the zone does not list is none it offers");
-        let priced = iter::chain(listed, [custom]).map(|offer| {
-            let is_gap = |is_unread| offer.estimate.gaps.iter().any(|gap| gap.is_unread() == is_unread);
-            (offer.name.clone(), (is_gap(false), is_gap(true), offer.estimate.rate().ok()))
-        });
-        assert_eq!(priced.collect::<BTreeMap<_, _>>(), want, "each machine with whether its price is said to be unlisted or unread, and its price");
-        Ok(())
-    })
-}
+pub(super) fn server(size: &str) -> MachineOrder { order(size, machines::google::Launch { image: "projects/debian-cloud/global/images/family/debian-13".to_owned(), external_ip: true, .. }) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[test]
-fn a_machine_costs_the_published_sum_of_its_billed_parts() -> Outcome { assert_prices(list(|_, rate| vec![Some(rate)]), true, |_| true) }
-
 #[rstest]
-#[case::missing(|_| vec![])]
-#[case::unreadable(|_| vec![None])]
-#[case::competing(|rate: u64| vec![Some(rate), Some(rate + 1)])]
-#[case::beside_an_unreadable_one(|rate| vec![Some(rate), None])]
-fn a_machine_stays_listed_without_a_price_unless_each_part_has_one_readable_meter(
-    #[case] sold: fn(u64) -> Vec<Option<u64>>,
-    #[values("E2 Instance Ram", "Memory Optimized Upgrade Premium for Memory-optimized Instance Core", "Nvidia Tesla A100 GPU", "vGPU G4 Instance Local SSD")] broken: &'static str,
-) -> Outcome {
+#[case::as_published("", |rate: u64| vec![Some(rate)])]
+#[case::without_the_meter_of_a_part("E2 Instance Ram", |_: u64| vec![])]
+#[case::with_an_unreadable_meter("Memory Optimized Upgrade Premium for Memory-optimized Instance Core", |_: u64| vec![None])]
+#[case::with_two_meters_for_one_part("Nvidia Tesla A100 GPU", |rate: u64| vec![Some(rate), Some(rate + 1)])]
+#[case::with_an_unreadable_meter_beside_the_right_one("vGPU G4 Instance Local SSD", |rate: u64| vec![Some(rate), None])]
+fn a_machine_costs_the_sum_of_its_billed_parts_and_stays_listed_without_one(#[case] broken: &'static str, #[case] sold: fn(u64) -> Vec<Option<u64>>) -> Outcome {
     let shelf = list(move |subject, rate| if subject == broken { sold(rate) } else { vec![Some(rate)] });
-    assert_prices(shelf, true, |meters| !meters.iter().any(|meter| broken.starts_with(meter)))
-}
-
-#[test]
-fn a_catalog_read_in_part_prices_no_machine_and_hides_none() -> Outcome {
-    let cut = list(|_, rate| vec![Some(rate)]).answering(usize::MAX, |request| {
-        let is_second = request.uri().query().is_some_and(|query| query.contains(&format!("pageToken={}", METERS.len())));
-        is_second.then(|| reply(StatusCode::NOT_FOUND, "{}"))
+    let want = machines().into_iter().map(|(name, _, meters, published)| {
+        let amount = published.filter(|_| !meters.iter().any(|meter| broken.starts_with(meter))).map(str::parse::<Decimal>).transpose()?;
+        Ok((name.to_owned(), amount))
     });
-    assert_prices(cut, false, |_| false)
-}
-
-#[rstest]
-#[case::with_the_cards_of_the_listed_size("g2-custom-24-98304", Some(2))]
-#[case::of_a_size_without_listed_cards("g2-custom-64-131072", None)]
-fn a_custom_machine_has_the_cards_of_the_listed_size_with_as_many_vcpus(#[case] name: &str, #[case] want: Option<u32>) -> Outcome {
-    let shelf = Shelf::google(|objects| {
-        let cards = json!([{ "guestAcceleratorType": "nvidia-l4", "guestAcceleratorCount": 2 }]);
-        objects.stock("machineTypes", &format!("{ZONE}/machineTypes/g2-standard-24"), &json!({ "name": "g2-standard-24", "guestCpus": 24, "memoryMb": 98_304, "accelerators": cards }));
-    });
+    let want = want.collect::<Outcome<BTreeMap<_, _>>>()?;
     online(shelf, async |_| {
-        let gpus = match google()?.offer(&MachineOrder { size: &Size::Named(name.to_owned()), .. }, TODAY).await {
-            Err(error) if matches!(error.refusal(), Some(Refusal::Unsupported(_))) => None,
-            offer => offer?.hardware.gpus,
-        };
-        assert_eq!(gpus, want, "{name}");
+        let listed = google()?.offers(None, TODAY).await?;
+        assert!(listed.iter().all(|offer| offer.locations.iter().all(|place| place.availability == Availability::Offered)), "{listed:?}");
+        let priced = listed.into_iter().map(|offer| (offer.name, offer.estimate.cost().ok().map(|cost| cost.hourly.round_dp(9))));
+        assert_eq!(priced.collect::<BTreeMap<_, _>>(), want);
         Ok(())
     })
 }

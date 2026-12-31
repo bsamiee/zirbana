@@ -6,6 +6,7 @@ use std::sync::{Arc, nonpoison::Mutex};
 
 use backon::{ExponentialBuilder, Retryable};
 use bytes::Bytes;
+use futures::future::OptionFuture;
 use http::header::{AUTHORIZATION, HeaderValue, RETRY_AFTER, WWW_AUTHENTICATE};
 use http::{Method, StatusCode, Uri, request::Parts};
 use http_body_util::BodyExt;
@@ -16,7 +17,6 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::Digest;
 use reqwest::{Certificate, Url, redirect::Policy};
 use tokio::sync::{self, Semaphore};
-use tokio::time::Instant;
 use tower::service_fn;
 
 use crate::connection::challenge::Challenge;
@@ -41,62 +41,12 @@ pub enum Connection {
     Authority(String),
 }
 
-// --- [SESSIONS]
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct Scope {
-    repository: Arc<str>,
-    mounted_from: Option<String>,
-    method: Method,
-}
-
-impl Scope {
-    fn new(repository: &Arc<str>, address: &Url, method: &Method) -> Self {
-        let method = match method {
-            &Method::HEAD => Method::GET,
-            &(Method::POST | Method::PATCH) => Method::PUT,
-            method => method.clone(),
-        };
-        let mounted_from = address.query_pairs().find_map(|(name, repository)| (name == "from").then(|| repository.into_owned()));
-        Self { repository: Arc::clone(repository), mounted_from, method }
-    }
-}
-
-#[derive(Debug, Clone)]
-enum Account {
-    Nobody,
-    Anonymous,
-    Login(Credential),
-    OtherLogin(Credential),
-}
-
-impl Account {
-    const fn login(&self) -> Option<&Credential> {
-        match self {
-            Self::Nobody | Self::Anonymous => None,
-            Self::Login(login) | Self::OtherLogin(login) => Some(login),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct Session {
-    account: Account = Account::Nobody,
-    challenge: Option<Challenge> = None,
-    authorization: Option<HeaderValue> = None,
-    since: Instant,
+    login: Option<Credential>,
+    challenge: Option<Challenge>,
+    authorization: Option<HeaderValue>,
 }
-
-impl Session {
-    fn accepted(self) -> Self {
-        match self.account {
-            Account::OtherLogin(login) => Self { account: Account::Login(login), ..self },
-            _ => self,
-        }
-    }
-}
-
-// --- [REGISTRIES]
 
 #[derive(Debug)]
 pub(crate) struct Registry {
@@ -107,14 +57,14 @@ pub(crate) struct Registry {
     reading: reqwest::Client,
     writing: reqwest::Client,
     signing: reqwest::Client,
-    credentials: Arc<dyn Credentials>,
+    credentials: Option<Arc<dyn Credentials>>,
     login: sync::Mutex<Option<Credential>> = sync::Mutex::const_new(None),
-    sessions: Mutex<HashMap<Scope, Arc<sync::Mutex<Session>>>>,
+    sessions: Mutex<HashMap<String, Arc<sync::Mutex<Session>>>>,
     indexes_referrers: AtomicBool = AtomicBool::new(false),
 }
 
 impl Registry {
-    pub(crate) fn open(host: Host, connection: Option<&Connection>, credentials: Arc<dyn Credentials>) -> Result<Self, RegistryError> {
+    pub(crate) fn open(host: Host, connection: Option<&Connection>, credentials: Option<Arc<dyn Credentials>>) -> Result<Self, RegistryError> {
         const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
         const READ_TIMEOUT: Duration = Duration::from_mins(2);
         const WRITE_TIMEOUT: Duration = Duration::from_mins(10);
@@ -132,7 +82,7 @@ impl Registry {
         };
         match clients() {
             Ok([reading, writing, signing]) => Ok(Self { host, origin, reading, writing, signing, credentials, sessions: Mutex::default(), .. }),
-            Err(source) => Err(RegistryError::Connection { host, source }),
+            Err(source) => Err(RegistryError::malformed(format!("the settings of the connection to registry `{host}`"), source)),
         }
     }
 
@@ -145,7 +95,11 @@ impl Registry {
         let config = ClientConfig { platform_resolver: None, protocol, max_listing_pages: 0, user_agent: USER_AGENT, ..ClientConfig::default() };
         let transport = service_fn(move |request: Request| {
             let (registry, repository) = (Arc::clone(&registry), Arc::clone(&repository));
-            async move { registry.send(&repository, request).await }
+            async move {
+                let mut answer = registry.within_limit(registry.send(&repository, request).await?)?;
+                answer.headers_mut().remove(WWW_AUTHENTICATE);
+                Ok::<_, BoxError>(answer)
+            }
         });
         oci_client::Client::new_with_transport(config, transport)
     }
@@ -154,91 +108,59 @@ impl Registry {
 
     // --- [SIGN_IN]
 
-    async fn signed(&self, scope: &Scope, parts: &Parts, body: &Bytes) -> Result<Response, BoxError> {
-        let (started, shared) = (Instant::now(), self.session(scope));
-        let mut session = shared.lock().await.clone();
-        let mut answer = self.exchange(parts, body, session.authorization.as_ref()).await;
-        while let Some(refusal) = self.refusal(&answer) {
-            let mut current = shared.lock().await;
-            if current.since > session.since {
-                session.clone_from(&current);
-            } else {
-                let challenge = answer.as_ref().ok().and_then(Challenge::read).or_else(|| session.challenge.clone());
-                let Some((account, challenge)) = self.successor(scope, refusal, &session, challenge.as_ref(), started).await?.zip(challenge) else { break };
-                let authorization = self.authorization(&challenge, account.login()).await;
-                session = Session { account, challenge: Some(challenge), authorization: None, since: Instant::now() };
-                match authorization {
-                    Ok(authorization) => session.authorization = Some(authorization),
-                    Err(refused) => {
-                        answer = Err(refused);
-                        continue;
-                    }
-                }
-                *current = session.clone().accepted();
-            }
-            drop(current);
-            answer = self.exchange(parts, body, session.authorization.as_ref()).await;
-        }
-        answer
-    }
+    fn session(&self, repository: &str) -> Arc<sync::Mutex<Session>> { Arc::clone(self.sessions.lock().entry(repository.to_owned()).or_default()) }
 
-    fn refusal(&self, answer: &Result<Response, BoxError>) -> Option<StatusCode> {
-        let status = match answer {
-            Ok(answer) => answer.extensions().get::<Url>().filter(|address| self.is_own(address)).map(|_| answer.status()),
-            Err(failure) => match failure.downcast_ref::<RegistryError>() {
-                Some(RegistryError::TokenService { status, .. }) => Some(*status),
-                _ => None,
-            },
-        };
-        status.filter(|status| matches!(*status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS))
-    }
-
-    async fn successor(&self, scope: &Scope, refusal: StatusCode, session: &Session, challenge: Option<&Challenge>, started: Instant) -> Result<Option<Account>, RegistryError> {
-        match (refusal, &session.account) {
-            (StatusCode::UNAUTHORIZED, Account::Nobody) if matches!(challenge, Some(Challenge::Bearer { .. })) => match scope.method {
-                Method::GET => Ok(Some(Account::Anonymous)),
-                _ => Ok(Some(self.login(None).await?.map_or(Account::Anonymous, Account::Login))),
-            },
-            (StatusCode::UNAUTHORIZED, account @ (Account::Anonymous | Account::Login(_))) if session.since < started => Ok(Some(account.clone())),
-            (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, Account::Nobody | Account::Anonymous) => match self.login(None).await? {
-                Some(login) => Ok(Some(Account::Login(login))),
-                None => Err(RegistryError::Unauthorized { host: self.host.clone(), repository: scope.repository.to_string() }),
-            },
-            (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, Account::Login(refused)) => Ok(self.login(Some(refused)).await?.map(Account::OtherLogin)),
-            (StatusCode::TOO_MANY_REQUESTS, Account::Nobody | Account::Anonymous) => Ok(self.login(None).await?.map(Account::Login)),
-            _ => Ok(None),
-        }
-    }
+    pub(crate) async fn reader(&self, repository: &str) -> Option<Credential> { self.session(repository).lock().await.login.clone() }
 
     async fn login(&self, refused: Option<&Credential>) -> Result<Option<Credential>, RegistryError> {
-        let is_other = |login: &Credential| refused.is_none_or(|refused| refused.basic() != login.basic());
         let mut known = self.login.lock().await;
-        if !known.as_ref().is_some_and(is_other) {
-            *known = self.credentials.find(&self.host).await?;
+        if known.is_none() || known.as_ref() == refused {
+            let finding = self.credentials.as_ref().map(|credentials| credentials.find(&self.host));
+            *known = OptionFuture::from(finding).await.transpose()?.flatten();
         }
-        Ok(known.clone().filter(is_other))
+        Ok(known.clone().filter(|login| Some(login) != refused))
     }
 
-    pub(crate) async fn reader(&self, repository: &str) -> Option<Credential> {
-        let scope = Scope { repository: repository.into(), mounted_from: None, method: Method::GET };
-        self.session(&scope).lock().await.account.login().cloned()
-    }
-
-    fn session(&self, scope: &Scope) -> Arc<sync::Mutex<Session>> {
-        Arc::clone(self.sessions.lock().entry(scope.clone()).or_insert_with(|| Arc::new(sync::Mutex::new(Session { since: Instant::now(), .. }))))
-    }
-
-    // --- [REQUESTS]
-
-    async fn send(&self, repository: &Arc<str>, request: Request) -> Result<Response, BoxError> {
+    async fn send(&self, repository: &str, request: Request) -> Result<Response, BoxError> {
+        const LOOKUPS: usize = 2;
         let (parts, body) = request.into_parts();
         let body = body.collect().await?.to_bytes();
-        let address = parts.uri.to_string().parse::<Url>()?;
-        let answer = if self.is_own(&address) { self.signed(&Scope::new(repository, &address, &parts.method), &parts, &body).await? } else { self.exchange(&parts, &body, None).await? };
-        let mut answer = self.within_limit(answer)?;
-        answer.headers_mut().remove(WWW_AUTHENTICATE);
+        let session = self.session(repository);
+        let mut sent = if self.is_own(&parts.uri) { session.lock().await.clone() } else { Session::default() };
+        let mut answer = self.exchange(&parts, &body, sent.authorization.as_ref()).await?;
+        for lookups in 0..=LOOKUPS {
+            let Some(refusal) = self.refusal(&answer) else { break };
+            let mut known = session.lock().await;
+            let login = match lookups {
+                0 => known.login.clone(),
+                _ => match self.login(sent.login.as_ref()).await? {
+                    None if sent.login.is_none() && refusal != StatusCode::TOO_MANY_REQUESTS =>
+                        return Err(RegistryError::Unauthorized { host: self.host.clone(), repository: repository.to_owned() }.into()),
+                    None => break,
+                    other => other,
+                },
+            };
+            let offered = Challenge::read(&answer).map(|offered| offered.joined(known.challenge.as_ref()));
+            let next = Session { login, challenge: offered.or_else(|| known.challenge.clone()), authorization: None };
+            let is_covered = (&known.login, &known.challenge) == (&next.login, &next.challenge);
+            sent = if is_covered && known.authorization != sent.authorization { known.clone() } else { Session { authorization: self.authorization(&next).await?, ..next } };
+            if sent.authorization.is_some() {
+                known.clone_from(&sent);
+                drop(known);
+                answer = self.exchange(&parts, &body, sent.authorization.as_ref()).await?;
+            }
+        }
         Ok(answer)
     }
+
+    fn refusal(&self, answer: &Response) -> Option<StatusCode> {
+        let is_own = answer.extensions().get::<EffectiveUrl>().is_some_and(|EffectiveUrl(address)| self.is_own(address));
+        Some(answer.status()).filter(|status| is_own && matches!(*status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS))
+    }
+
+    fn is_own(&self, address: &Uri) -> bool { address.to_string().parse::<Url>().is_ok_and(|address| address.origin() == self.origin.origin()) }
+
+    // --- [REQUESTS]
 
     async fn exchange(&self, parts: &Parts, body: &Bytes, authorization: Option<&HeaderValue>) -> Result<Response, BoxError> {
         let client = match parts.method {
@@ -249,10 +171,9 @@ impl Registry {
         request.headers_mut().extend(authorization.map(|header| (AUTHORIZATION, header.clone())));
         let _permit = self.requests.acquire().await?;
         let answer = client.execute(request).await?;
-        let address = answer.url().clone();
+        let address = answer.url().as_str().parse::<Uri>()?;
         let mut answer = http::Response::from(answer).map(Body::wrap);
-        answer.extensions_mut().insert(EffectiveUrl(address.as_str().parse::<Uri>()?));
-        answer.extensions_mut().insert(address);
+        answer.extensions_mut().insert(EffectiveUrl(address));
         self.indexes_referrers.fetch_or(answer.headers().contains_key("oci-subject"), Ordering::Relaxed);
         Ok(answer)
     }
@@ -267,12 +188,10 @@ impl Registry {
         }
     }
 
-    fn is_own(&self, address: &Url) -> bool { address.origin() == self.origin.origin() }
-
     pub(crate) async fn delete(&self, repository: &str, manifest: &Digest) -> Result<(), RegistryError> {
         let address = format!("{}v2/{repository}/manifests/{manifest}", self.origin);
         let request = http::Request::delete(&address).body(Body::empty()).map_err(io::Error::other)?;
-        self.accepted(&address, self.send(&repository.into(), request).await).await.map(drop)
+        self.accepted(&address, self.send(repository, request).await).await.map(drop)
     }
 
     async fn accepted(&self, address: &str, answer: Result<Response, BoxError>) -> Result<Bytes, RegistryError> {

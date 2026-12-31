@@ -17,7 +17,7 @@ use zirbana::hosting::{Place, Replicas, Workload};
 use zirbana::names::Name;
 use zirbana::overrides::Override;
 use zirbana::quantities::Duration;
-use zirbana::reference::{Address, ComputeTarget, Id, Kind, RecordedAddress, RecordedName, ResourceOptions, Segment};
+use zirbana::reference::{Address, ComputeTarget, Id, Kind, RecordedAddress, ResourceOptions, Segment};
 use zirbana::registry::ImageRepository;
 use zirbana::resource::connection::Property;
 use zirbana::route::{Addressed, Route, Target};
@@ -41,13 +41,6 @@ use crate::state::{Snapshot, sealed};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[stored(schemars::JsonSchema)]
-pub struct Schema {
-    pub instance: Option<RecordedName> = None,
-    pub owner: Address,
-    pub digest: String,
-}
-
 #[stored]
 pub struct Contents {
     pub app: App,
@@ -55,7 +48,7 @@ pub struct Contents {
     pub place: Vec<Place> = Vec::new(),
     pub overrides: Vec<Override> = Vec::new(),
     pub routes: Vec<Route> = Vec::new(),
-    pub schemas: Vec<Schema> = Vec::new(),
+    pub schemas: BTreeMap<Address, String> = BTreeMap::new(),
     pub identity: Fingerprint,
     pub credentials: BTreeSet<Generation> = BTreeSet::new(),
     pub imports: BTreeMap<RecordedAddress, Receipt> = BTreeMap::new(),
@@ -66,27 +59,26 @@ impl Contents {
         app: &App,
         named: &Environment,
         placement: &Placement,
-        schemas: &[Schema],
+        schemas: &BTreeMap<Address, String>,
         built: Vec<Value>,
         (values, imports): (Values<'_>, BTreeMap<RecordedAddress, Receipt>),
         (state, key): (&Snapshot, &SecretString),
     ) -> Result<Self, DeploymentError> {
         let credentials = state.app_generations(values, app, &placement.resources.instances);
         let id = Address::from(&app.id);
-        let schemas = schemas.iter().filter(|schema| id.contains(&schema.owner)).cloned().collect::<Vec<_>>();
+        let schemas = schemas.iter().filter(|(owner, _)| id.contains(owner)).map(|(owner, digest)| (owner.clone(), digest.clone())).collect::<BTreeMap<_, _>>();
         let is_own = |target: &Address| id.contains(target);
         let place = named.place.iter().filter(|rule| matches!(&rule.workload, Workload::Declared(address) if is_own(address))).filter_map(sizes).collect::<Vec<_>>();
         let overrides = named.overrides.iter().filter(|stated| stated.app == app.id).cloned().collect::<Vec<_>>();
-        let (routed, _) = values.view().addressed_routes();
-        let routes = routed.into_iter().map(|(_, routed)| routed.route).filter(|route| matches!(&route.target, Target::Declared(address) if is_own(address)));
-        let routes = routes.map(|route| Route { options: ResourceOptions::default(), ..route }).collect::<Vec<_>>();
-        let environments = app.processes().map(|process| Ok((process.0, values.process(app, process).specification(key)?))).collect::<Result<BTreeMap<_, _>, serde_json::Error>>()?;
+        let routes = values.routes().map(|routed| &routed.route).filter(|route| matches!(&route.target, Target::Declared(address) if is_own(address)));
+        let routes = routes.map(|route| Route { options: ResourceOptions::default(), ..route.clone() }).collect::<Vec<_>>();
+        let environments = app.processes().map(|(name, _)| Ok((name, values.process(app, name).specification(key)?))).collect::<Result<BTreeMap<_, _>, serde_json::Error>>()?;
         let [arguments, _] = values.build(app);
         let (arguments, app) = (arguments.specification(key)?, app.stated());
         let (program, stated) = (app.without_documents(), overrides.iter().filter_map(Override::without_rollout).collect::<Vec<_>>());
         let identities = built.into_iter().map(|built| sealed(key, &(&program, &place, &stated, &routes, &schemas, &environments, &arguments, built))).collect::<Result<Vec<_>, _>>()?;
         let recorded = state.record(&id.child(Segment::Release)).into_iter().flat_map(|record| record.open().into_iter().chain(&record.current)).filter(|request| request.action != Action::Remove);
-        let repository = values.view().repository().filter(|_| !matches!(app.source, Source::Image(_))).cloned().map(Box::new);
+        let repository = values.repository().filter(|_| !matches!(app.source, Source::Image(_))).cloned().map(Box::new);
         let is_repeated = |contents: &&Self| (&contents.repository, &contents.credentials, &contents.imports) == (&repository, &credentials, &imports) && identities.contains(&contents.identity);
         let repeated = recorded.filter_map(|request| request.work_of::<Self>()).find(is_repeated).cloned();
         let identity = identities.first().copied().ok_or_else(|| DockerError::Missing { subject: id.to_string() })?;
@@ -95,7 +87,7 @@ impl Contents {
 
     pub(crate) fn supplied(&self, credentials: BTreeSet<Generation>, imports: BTreeMap<RecordedAddress, Receipt>) -> Self { Self { credentials, imports, ..self.clone() } }
 
-    pub(crate) fn schema(&self, database: &Address) -> Option<&str> { self.schemas.iter().find(|schema| schema.owner == *database).map(|schema| schema.digest.as_str()) }
+    pub(crate) fn schema(&self, database: &Address) -> Option<&str> { self.schemas.get(database).map(String::as_str) }
 
     pub(crate) fn addressed(&self, environment: &Environment) -> impl Iterator<Item = Addressed> {
         self.routes.iter().filter_map(move |route| Some(Addressed { hostname: environment.hostname(route).ok()??, zone: environment.route_zone(route)?.clone(), route: route.clone() }))
@@ -156,7 +148,7 @@ pub struct Running {
 }
 
 impl Running {
-    pub(crate) fn read(request: &Request<Infrastructure>) -> Option<&Self> { request.outputs_of::<Contents>() }
+    pub(crate) fn read(request: &Request<Infrastructure>) -> Option<&Self> { request.outputs_of::<Contents>().or_else(|| Some(&request.receipt_of::<Contents>()?.running)) }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,12 +161,6 @@ impl Release {
     pub(crate) fn read(request: &Request<Infrastructure>) -> Option<Self> { Some(Self { contents: request.work_of::<Contents>()?.clone(), running: Running::read(request)?.clone() }) }
 
     pub(crate) fn published(&self) -> impl Iterator<Item = Reference> { self.contents.registry_images(self.running.images.values()) }
-}
-
-impl From<ReleaseVersion<'_>> for Release {
-    fn from(ReleaseVersion { contents, images, inputs, .. }: ReleaseVersion<'_>) -> Self {
-        Self { contents: contents.clone(), running: Running { images: images.clone(), inputs: inputs.cloned(), ..Running::default() } }
-    }
 }
 
 #[stored(schemars::JsonSchema)]
@@ -195,8 +181,6 @@ pub struct WaitingVersion {
 }
 
 impl WaitingVersion {
-    pub(crate) fn release(&self) -> Option<Release> { ReleaseVersion::read(&self.request).map(Release::from) }
-
     pub(crate) fn copies(&self) -> BTreeMap<ComputeTarget, usize> {
         let placed = self.placed.values().flatten().map(|(target, copies)| (target.clone(), *copies));
         placed.into_grouping_map().sum().into_iter().collect()
@@ -211,8 +195,7 @@ impl WaitingVersion {
 pub struct RolloutStage {
     pub rollout: Option<Rollout>,
     pub strategy: Strategy<Duration>,
-    pub images: BTreeMap<ComputeTarget, Digest>,
-    pub inputs: Option<BuildInputs>,
+    pub running: Running,
     pub parts: BTreeMap<Address, Request<Infrastructure>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub placed: BTreeMap<Address, Placed> = BTreeMap::new(),
@@ -226,9 +209,9 @@ impl RolloutStage {
     pub(crate) fn split(&self) -> Split { if self.is_replaced { Split::Both(Weight::WHOLE) } else { self.rollout.as_ref().map_or(Split::Stable, Rollout::split) } }
 
     pub(crate) fn renewed(self, next: Self) -> Self {
-        let images = self.images.into_iter().chain(next.images).collect();
+        let running = Running { images: self.running.images.into_iter().chain(next.running.images).collect(), inputs: self.running.inputs.or(next.running.inputs), .. };
         let former = if self.former.is_empty() { next.former } else { self.former };
-        Self { images, inputs: self.inputs.or(next.inputs), parts: next.parts, placed: next.placed, former, ..self }
+        Self { running, parts: next.parts, placed: next.placed, former, ..self }
     }
 
     pub(crate) fn with_rollback(self, rollback: Rollback) -> Self { Self { rollout: self.rollout.map(|rollout| rollout.with_rollback(rollback)), ..self } }
@@ -256,7 +239,7 @@ impl RolloutStage {
         match &self.rollout {
             _ if self.is_replaced => "replaced",
             None => "beginning",
-            Some(rollout) if rollout.analysis().is_some() => "comparing",
+            Some(rollout) if rollout.since().is_some() => "comparing",
             Some(_) => "shifting",
         }
     }
@@ -267,17 +250,12 @@ pub(crate) struct ReleaseVersion<'state> {
     pub release: Uuid,
     pub contents: &'state Contents,
     pub images: &'state BTreeMap<ComputeTarget, Digest>,
-    pub inputs: Option<&'state BuildInputs>,
 }
 
 impl<'state> ReleaseVersion<'state> {
     pub(crate) fn read(request: &'state Request<Infrastructure>) -> Option<Self> {
-        let (images, inputs) = match request.outputs() {
-            Some(outputs) => outputs.values_of::<Contents>().map(|running| (&running.images, &running.inputs)),
-            None => request.receipt_of::<Contents>().map(|stage| (&stage.images, &stage.inputs)),
-        }?;
         let contents = request.work_of::<Contents>().filter(|_| request.action != Action::Remove)?;
-        Some(Self { release: request.release.unwrap_or(request.id), contents, images, inputs: inputs.as_ref() })
+        Some(Self { release: release_id(request), contents, images: &Running::read(request)?.images })
     }
 }
 
@@ -302,6 +280,8 @@ impl Snapshot {
 
     pub(crate) fn rolling_apps(&self) -> impl Iterator<Item = Id<{ Kind::App }>> { self.rollouts().map(|(app, ..)| app) }
 }
+
+pub(crate) fn release_id(request: &Request<Infrastructure>) -> Uuid { request.release.unwrap_or(request.id) }
 
 fn sizes(rule: &Place) -> Option<Place> {
     let sized = Place { on: None, replicas: Replicas::default(), ..rule.clone() };

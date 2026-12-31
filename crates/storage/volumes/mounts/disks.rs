@@ -14,7 +14,7 @@ use crate::errors::{MountRefusal, VolumeError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, strum::EnumString)]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
 pub enum Format {
@@ -22,23 +22,7 @@ pub enum Format {
     Xfs,
 }
 
-impl Format {
-    const fn package(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Ext4 => ("mkfs.ext4", "e2fsprogs"),
-            Self::Xfs => ("mkfs.xfs", "xfsprogs"),
-        }
-    }
-
-    const fn creation(self) -> &'static str {
-        match self {
-            Self::Ext4 => r#"exec mkfs.ext4 -U "$1" -- "$2""#,
-            Self::Xfs => r#"exec mkfs.xfs -m uuid="$1" -- "$2""#,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumTryAs)]
 pub enum Expected {
     Any(Format),
     Ordered(DiskFilesystem),
@@ -46,9 +30,14 @@ pub enum Expected {
 }
 
 impl Expected {
-    pub(super) const fn format(self) -> Format {
-        match self {
-            Self::Any(format) | Self::Ordered(DiskFilesystem { format, .. }) | Self::Recorded(DiskFilesystem { format, .. }) => format,
+    pub(super) fn on(self, device: &BlockDevice) -> Result<DiskFilesystem, MountRefusal> {
+        let is_blank = device.filesystem.is_none() && device.uuid.is_none() && device.mounts.is_empty();
+        match (self, DiskFilesystem::read(device)) {
+            (Self::Any(format), Some(present)) if present.format == format => Ok(present),
+            (Self::Ordered(filesystem) | Self::Recorded(filesystem), Some(present)) if present == filesystem => Ok(present),
+            (Self::Ordered(filesystem), None) if is_blank => Ok(filesystem),
+            (Self::Any(format), _) | (Self::Ordered(DiskFilesystem { format, .. }), None) => Err(MountRefusal::Unformatted(format)),
+            (Self::Ordered(filesystem), Some(_)) | (Self::Recorded(filesystem), _) => Err(MountRefusal::Changed(filesystem.uuid)),
         }
     }
 }
@@ -67,14 +56,9 @@ pub struct DiskFilesystem {
 }
 
 impl DiskFilesystem {
-    pub fn read(device: &BlockDevice, format: Format) -> Option<Self> {
-        let uuid = device.uuid.as_deref()?.parse().ok()?;
-        (device.filesystem.as_deref()? == format.to_string()).then_some(Self { uuid, format })
-    }
+    fn read(device: &BlockDevice) -> Option<Self> { Some(Self { uuid: device.uuid.as_deref()?.parse().ok()?, format: device.filesystem.as_deref()?.parse().ok()? }) }
 
     pub(super) fn path(self) -> PathBuf { Path::new("/dev/disk/by-uuid").join(self.uuid.to_string()) }
-
-    pub(super) fn is_source_of(self, mount: &MountInfo) -> bool { mount.root == "/" && mount.fs_type == self.format.to_string() }
 
     async fn devices(self, machine: &Machine) -> Result<Vec<Device>, MachineError> {
         const DEVICES: &str = r#"
@@ -93,24 +77,32 @@ impl DiskFilesystem {
         Ok(devices.collect())
     }
 
-    async fn device(self, machine: &Machine) -> Result<Result<Option<Device>, MountRefusal>, MachineError> {
-        Ok(match <[Device; 1]>::try_from(self.devices(machine).await?) {
+    async fn device(self, machine: &Machine, path: &Path) -> Result<Option<Device>, VolumeError> {
+        match <[Device; 1]>::try_from(self.devices(machine).await?) {
             Ok([device]) => Ok(Some(device).filter(|device| device.format == self.format.to_string())),
-            Err(devices) => devices.into_iter().last().map_or(Ok(None), |device| Err(MountRefusal::Duplicate(device.path))),
-        })
+            Err(devices) => devices.into_iter().last().map_or(Ok(None), |device| Err(refused(machine, path, MountRefusal::Duplicate(device.path)))),
+        }
     }
 
-    pub(super) async fn is_on(self, machine: &Machine, number: &str) -> Result<Result<bool, MountRefusal>, MachineError> {
-        Ok(self.device(machine).await?.map(|device| device.is_some_and(|device| device.number == number)))
+    pub(super) async fn is_source_of(self, machine: &Machine, mount: &MountInfo) -> Result<bool, VolumeError> {
+        let is_whole = mount.root == "/" && mount.fs_type == self.format.to_string();
+        Ok(is_whole && self.device(machine, &mount.mount_point).await?.is_some_and(|device| device.number == mount.majmin))
     }
 
-    pub(super) async fn is_linked(self, machine: &Machine) -> Result<bool, MachineError> { Ok(self.device(machine).await?.is_ok_and(|device| device.is_some_and(|device| device.is_linked))) }
+    pub(super) async fn is_linked(self, machine: &Machine) -> Result<bool, MachineError> { Ok(matches!(self.devices(machine).await?.as_slice(), [Device { is_linked: true, .. }])) }
 
     pub(super) async fn create(self, machine: &Machine, device: &BlockDevice, path: &Path, within: Duration) -> Result<(), VolumeError> {
         const SIGNATURES: &str = r#"exec wipefs --noheadings --output TYPE -- "$1""#;
+        if Self::read(device) == Some(self) {
+            return Ok(());
+        }
         let refused = |refusal| Err(refused(machine, path, refusal));
-        let (program, package) = self.format.package();
-        machine.ensure_program(program, package, within).await?;
+        let (package, [option, uuid]) = match self.format {
+            Format::Ext4 => ("e2fsprogs", ["-U".to_owned(), self.uuid.to_string()]),
+            Format::Xfs => ("xfsprogs", ["-m".to_owned(), format!("uuid={}", self.uuid)]),
+        };
+        let program = format!("mkfs.{}", self.format);
+        machine.ensure_program(&program, package, within).await?;
         let creating = async {
             let holders = self.devices(machine).await?.into_iter().map(|holder| holder.path).collect::<Vec<_>>();
             match holders.iter().find(|holder| **holder != device.path).or(holders.first()) {
@@ -120,22 +112,18 @@ impl DiskFilesystem {
             }
             match (BlockDevice::observe(machine).await?.contains(device), machine.exec(shell(SIGNATURES).args([&device.path])).await?.trim_ascii()) {
                 (false, _) => refused(MountRefusal::Unavailable),
-                (true, []) => Ok(machine.exec(shell(self.format.creation()).args([Path::new(&self.uuid.to_string()), &device.path])).await.map(drop)?),
+                (true, []) => Ok(machine.exec([program.as_str(), &option, &uuid, "--"].map(Path::new).into_iter().chain([device.path.as_path()])).await.map(drop)?),
                 (true, signatures) => refused(MountRefusal::Signed(String::from_utf8_lossy(signatures).lines().collect::<Vec<_>>().join(", "))),
             }
         };
-        machine.while_locked(&device.path, creating, VolumeError::from).await
+        machine.while_locked(&device.path, creating).await?
     }
 
     pub(super) async fn link(self, machine: &Machine, device: &BlockDevice, path: &Path) -> Result<(), VolumeError> {
-        match self.device(machine).await?.map_err(|refusal| refused(machine, path, refusal))? {
-            Some(Device { number, is_linked: true, .. }) if number == device.device_number => Ok(()),
-            Some(Device { number, .. }) if number == device.device_number => Ok(machine.exec(["udevadm", "trigger", "--settle", &format!("/sys/dev/block/{number}")]).await.map(drop)?),
-            Some(_) | None => Err(refused(machine, path, MountRefusal::Changed(self.uuid))),
+        let found = self.device(machine, path).await?.filter(|found| found.number == device.device_number);
+        match found.ok_or_else(|| refused(machine, path, MountRefusal::Changed(self.uuid)))? {
+            Device { is_linked: true, .. } => Ok(()),
+            Device { number, .. } => Ok(machine.exec(["udevadm", "trigger", "--settle", &format!("/sys/dev/block/{number}")]).await.map(drop)?),
         }
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(super) const fn is_blank(device: &BlockDevice) -> bool { device.filesystem.is_none() && device.uuid.is_none() && device.mounts.is_empty() }

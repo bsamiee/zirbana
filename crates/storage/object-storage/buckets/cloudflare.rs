@@ -1,7 +1,7 @@
 use core::{future::ready, iter};
 
 use async_trait::async_trait;
-use aws_sdk_s3::types::{CorsRule, DefaultRetention, ObjectLockRetentionMode, ServerSideEncryption};
+use aws_sdk_s3::types::{CorsRule, ObjectLockRetentionMode, ServerSideEncryption};
 use futures::{StreamExt, TryStreamExt};
 use jiff::Timestamp;
 use reqwest::Method;
@@ -10,24 +10,25 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use zirbana_accounts::aws_sdk::AccessKey;
-use zirbana_accounts::cloudflare::{Account, Client};
+use zirbana_accounts::cloudflare::Account;
 use zirbana_accounts::{
-    Condition, Discovery, Guarantees, Idempotency, Location, Lookup, Mutations, Observation, Operation, Ownership, Provider, ProviderError, Refusal, Resource, Scope, Submission, Supplier, http,
-    present,
+    Condition, Discovery, Guarantees, Idempotency, Location, Mutations, Observation, Operation, Ownership, Provider, ProviderError, Refusal, Resource, Scope, Submission, Supplier, http, present,
 };
 
-use super::access::Access;
+use super::access::PublicAccess;
 use super::changes::{Change, Setting};
-use super::retention::{ObjectLock, RetentionState, SECONDS_PER_DAY};
+use super::retention::{ObjectLock, Retention, RetentionRecord, SECONDS_PER_DAY};
 use super::rules::{Lifecycle, ManagedRule, replace_managed};
-use super::{Bucket, Document, Reading, planned, revise};
+use super::{Bucket, Document, planned, revise};
 use crate::capabilities::Capabilities;
 use crate::endpoint::Endpoint;
-use crate::s3::{ObjectStorage, R2_DOMAIN, r2_account};
+use crate::s3::{ObjectStorage, host};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Cloudflare;
+
+pub(crate) const DOMAIN: &str = ".r2.cloudflarestorage.com";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -59,17 +60,16 @@ impl Buckets {
             Jurisdiction::Default => id.clone(),
             restricted => format!("{id}.{restricted}"),
         };
-        let storage = Endpoint::new(&format!("https://{host}{R2_DOMAIN}"), Endpoint::AUTOMATIC_REGION).open(key);
+        let storage = Endpoint::new(&format!("https://{host}{DOMAIN}"), Endpoint::AUTOMATIC_REGION).open(key)?;
         let account = Account { id: Some(id), ..account };
         let scope = (HeaderName::from_static("cf-r2-jurisdiction"), HeaderValue::from_static(jurisdiction.into()));
         Ok(Self { storage, api: account.at(["r2", "buckets"]).await?.with_headers(iter::once(scope).collect()), account })
     }
 
-    pub async fn at(client: Client, endpoint: &str, key: AccessKey<'_>) -> Result<Self, ProviderError> {
-        let location = r2_account(endpoint).and_then(|(account, jurisdiction)| Some((account, jurisdiction.map_or(Ok(Jurisdiction::Default), |name| name.parse()).ok()?)));
-        let (account, jurisdiction) =
-            location.ok_or_else(|| PROVIDER.refuse(endpoint, Refusal::Invalid("an R2 endpoint is `https://<account>.r2.cloudflarestorage.com`, with the jurisdiction after the account")))?;
-        Self::open(Account { client, id: Some(account) }, jurisdiction, key).await
+    pub async fn at(account: Account, endpoint: &str, key: AccessKey<'_>) -> Result<Self, ProviderError> {
+        let (id, jurisdiction) = self::account(endpoint)
+            .ok_or_else(|| PROVIDER.refuse(endpoint, Refusal::Invalid("an R2 endpoint is `https://<account>.r2.cloudflarestorage.com`, with the jurisdiction after the account")))?;
+        Self::open(Account { id: Some(id), ..account }, jurisdiction, key).await
     }
 }
 
@@ -133,11 +133,13 @@ impl LockRule {
 }
 
 impl Locks {
-    fn object_lock(&self, now: Timestamp) -> Option<ObjectLock> {
+    fn retention(&self, now: Timestamp) -> Retention {
         let active = self.rules.iter().filter(|rule| rule.enabled && rule.prefix.is_empty() && !matches!(rule.condition, LockCondition::Date { date } if date <= now));
-        let (is_owned, days) = active.map(|rule| (rule.is_owned(), rule.days())).max_by_key(|(is_owned, days)| (*is_owned, days.is_none(), *days))?;
-        let mode = is_owned.then_some(ObjectLockRetentionMode::Governance);
-        Some(ObjectLock { default_retention: days.map(|days| DefaultRetention::builder().set_mode(mode).days(days.into()).build()) })
+        let longest = active.map(|rule| (rule.is_owned(), rule.days())).max_by_key(|(is_owned, days)| (*is_owned, days.is_none(), *days));
+        longest.map_or(Retention::NONE, |(is_owned, days)| Retention {
+            lock: ObjectLock { enabled: true, mode: is_owned.then_some(ObjectLockRetentionMode::Governance), days: days.map(i32::from), event_hold_days: None },
+            recorded: RetentionRecord::active(days.filter(|_| is_owned)),
+        })
     }
 
     fn merge(&self, days: Option<u16>) -> Result<Option<Self>, Refusal> {
@@ -162,6 +164,12 @@ impl Document<Buckets> for Locks {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub(crate) fn account(endpoint: &str) -> Option<(String, Jurisdiction)> {
+    let host = host(endpoint)?;
+    let (account, jurisdiction) = host.strip_suffix(DOMAIN).map(|name| name.split_once('.').unwrap_or((name, Jurisdiction::Default.into())))?;
+    Some((account.to_owned(), jurisdiction.parse().ok()?))
+}
+
 impl Buckets {
     async fn observe(&self, name: &str, native: impl Future<Output = Result<BucketRecord, ProviderError>>) -> Result<Option<Observation<Bucket>>, ProviderError> {
         #[derive(Deserialize)]
@@ -173,17 +181,16 @@ impl Buckets {
         let (native, managed, custom, locks, lifecycle, cors) = futures::join!(native, managed, custom, Locks::read(self, name), lifecycle, cors);
         let Some(BucketRecord { creation_date, location, .. }) = present(native)? else { return Ok(None) };
         let served = custom.map(|custom| custom.domains.into_iter().find(|custom| custom.enabled));
-        let access = served.and_then(|served| served.map_or_else(|| managed.map(|managed| Access::Switch(managed.enabled)), |served| Ok(Access::Served(served.name))));
-        let owned = locks.as_ref().ok().and_then(|locks| locks.rules.iter().find(|rule| rule.enabled && rule.is_owned())?.days());
+        let access = served.and_then(|served| served.map_or_else(|| managed.map(|managed| PublicAccess::Switch(managed.enabled)), |served| Ok(PublicAccess::Served(served.name))));
+        let lacking = |setting| PROVIDER.refuse(name, Refusal::Unsupported(setting));
         let observed = Bucket {
-            access: access.into(),
-            versioning: Reading::Unsupported,
-            lifecycle: lifecycle.into(),
-            cors: cors.into(),
-            object_lock: locks.map(|locks| locks.object_lock(Timestamp::now())).into(),
-            retention: Reading::Known(RetentionState::active(owned)),
-            encryption: Reading::Known([ServerSideEncryption::Aes256.as_str().to_owned()].into()),
-            ..
+            access,
+            public_access_block: Err(lacking("R2 has no access block")),
+            versioning: Err(lacking("R2 keeps no versions")),
+            lifecycle,
+            cors,
+            retention: locks.map(|locks| locks.retention(Timestamp::now())),
+            encryption: Ok([ServerSideEncryption::Aes256.as_str().to_owned()].into()),
         };
         let location = Location { region: location.map(|location| location.to_ascii_lowercase()), zone: None };
         Ok(Some(Observation { name: Some(name.to_owned()), location, ..Observation::new(name, creation_date, None, Condition::Ready, observed) }))
@@ -192,9 +199,8 @@ impl Buckets {
     async fn change_bucket(&self, name: &str, change: &Change) -> Result<(), ProviderError> {
         match &change.setting {
             Setting::Public(is_public) => self.api.submit(Method::PUT, [name, "domains", "managed"], Some(&json!({ "enabled": is_public }))).await.map(drop),
-            Setting::Retention(days) => revise(self, name, |locks: &Locks| locks.merge(*days)).await.map(drop),
-            Setting::RetainedVersions(_) => Ok(()),
-            Setting::Expiration(_) | Setting::Origins(_) | Setting::Versioning(_) | Setting::IgnoredAcls => self.storage.change_bucket(name, change).await,
+            Setting::Retention(days) => revise(self, name, |locks: &Locks| locks.merge(*days)).await,
+            Setting::Expiration(_) | Setting::Origins(_) | Setting::Versioning(_) | Setting::PublicAccessBlock(_) => self.storage.change_bucket(name, change).await,
         }
     }
 }
@@ -222,16 +228,7 @@ impl Supplier<Bucket> for Buckets {
         observed.try_filter_map(async |bucket| Ok(bucket)).boxed()
     }
 
-    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Bucket>>, ProviderError> {
-        match lookup {
-            Lookup::Id(name) => self.observe(name, self.api.get([name], &[])).await,
-            Lookup::Owner(owner) => Err(PROVIDER.refuse(format_args!("the bucket of {owner}"), Refusal::Unsupported("R2 records no owner on a bucket. Look it up by its name"))),
-        }
-    }
-
-    async fn find_order(&self, (name, _): &<Bucket as Resource>::Request<'_>, _: Uuid) -> Result<Option<Observation<Bucket>>, ProviderError> { self.find(Lookup::Id(name)).await }
-
-    fn check(&self, (name, spec): &<Bucket as Resource>::Request<'_>) -> Result<(), ProviderError> { self.storage.require(name, spec.admitted(self.capabilities())) }
+    async fn find_by_id(&self, name: &str) -> Result<Option<Observation<Bucket>>, ProviderError> { self.observe(name, self.api.get([name], &[])).await }
 
     async fn create(&self, (name, _): <Bucket as Resource>::Request<'_>, _: Uuid) -> Result<Submission, ProviderError> {
         self.api.submit(Method::POST, [], Some(&json!({ "name": name }))).await.map(|operation| Submission::new(name, operation))

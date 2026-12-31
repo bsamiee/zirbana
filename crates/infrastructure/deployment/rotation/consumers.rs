@@ -1,35 +1,27 @@
 use core::time::Duration;
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 
 use futures::{StreamExt, TryStreamExt, stream};
-use itertools::{Itertools, chain};
+use itertools::chain;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use strum::VariantArray;
 use uuid::Uuid;
-use zirbana::daemon::HostDuty;
-use zirbana::decoding::read;
-use zirbana::names::Name;
+use zirbana::errors::grouped;
 use zirbana::reference::{Address, ComputeTarget, Id, Kind, ProcessReference};
-use zirbana_service_manager::{Control, FileState, ProcessState, ServiceId, ServiceManager, supervision::Scope};
-use zirbana_ssh::Client;
+use zirbana_service_manager::{ProcessState, supervision::Scope};
 
+use super::services::RotatingServer;
 use super::{OpenRotation, deployed};
 use crate::DeploymentError;
-use crate::application::copies::Converged;
-use crate::continuity::schedule::Scheduled;
-use crate::errors::refused;
-use crate::host::duty::Duty;
 use crate::host::{boxed, each};
-use crate::machines::daemons::{UnitName, service_prefix, services_on};
-use crate::observation::service::Settings;
+use crate::machines::daemons::{UnitName, services_on};
 use crate::operator::{Claimed, Operator};
 use crate::services::access;
-use crate::services::postgres::queues::relays::Relay;
 use crate::state::Snapshot;
-use crate::state::record::Record;
+use crate::state::invocations::Invocation;
 use crate::state::replicas::Member;
-use crate::state::work::rotation::Service;
+use crate::state::work::duties::ArchiveFolder;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -48,108 +40,69 @@ pub enum PendingWork {
     Copies(ProcessReference),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Consumer {
-    Archive,
-    Relay,
-    Monitor,
-}
-
-impl Consumer {
-    const fn of(duty: HostDuty) -> Option<Self> {
-        match duty {
-            HostDuty::Backup | HostDuty::BackupSanitized | HostDuty::BaseBackup => Some(Self::Archive),
-            HostDuty::OutboxRelay => Some(Self::Relay),
-            HostDuty::Monitor => Some(Self::Monitor),
-            HostDuty::BackupPrune | HostDuty::Supervisor | HostDuty::Workloads => None,
-        }
-    }
-}
-
-struct Consumers {
-    manager: ServiceManager,
-    units: Vec<(Consumer, (ServiceId, PathBuf))>,
-}
-
-impl Consumers {
-    async fn installed(operator: &Operator<'_>, client: Client) -> Result<Self, DeploymentError> {
-        let manager = services_on(client.into()).await?;
-        let installed = manager.installed(&service_prefix(&operator.project), Scope::System).await?;
-        let duties = installed.iter().filter_map(|installed| match UnitName::read(&operator.project, &installed.service.name)? {
-            UnitName::Duty(duty) => Some(duty),
-            UnitName::Daemon(_) | UnitName::Member(_) | UnitName::Router(_) => None,
-        });
-        let units = duties.sorted().filter_map(|duty| Some((Consumer::of(duty)?, UnitName::from(duty).place(&operator.project)))).collect();
-        Ok(Self { manager, units })
-    }
-
-    async fn is_archiving(&self) -> Result<bool, DeploymentError> {
-        let archives = self.units.iter().filter(|(consumer, _)| *consumer == Consumer::Archive).map(|(_, (unit, _))| unit);
-        let statuses = stream::iter(archives).then(async |unit| self.manager.status(unit).await);
-        Ok(statuses.try_any(async |status| status.as_ref().is_some_and(|unit| matches!(unit.process, ProcessState::Running { .. }))).await?)
-    }
-
-    async fn renew(&self, host: &Id<{ Kind::Machine }>, instances: &BTreeSet<&Name>, record: &Record) -> Result<(), DeploymentError> {
-        for (consumer, place) in &self.units {
-            let replaced = match consumer {
-                Consumer::Archive => self.replace_settings(place, |mut archive: Scheduled| archive.record.replace_administrators(instances, record).then_some(archive)).await?,
-                Consumer::Relay => self.replace_settings(place, |relay: Relay| relay.replace_credentials(instances, record)).await?,
-                Consumer::Monitor => self.replace_settings(place, |settings: Settings| settings.replace_credentials(instances, record)).await?,
-            };
-            match (replaced, consumer) {
-                (FileState::Absent, _) => return Err(refused(&Address::from(host), format!("cannot move the credentials of installed service {} without its settings", place.0))),
-                (FileState::Outdated, Consumer::Relay | Consumer::Monitor) => self.manager.control(&place.0, Control::Restart).await?,
-                (FileState::Outdated, Consumer::Archive) | (FileState::Current, _) => (),
-            }
-        }
-        Ok(())
-    }
-
-    async fn replace_settings<D: Duty>(&self, (unit, path): &(ServiceId, PathBuf), change: impl FnOnce(D) -> Option<D>) -> Result<FileState, DeploymentError> {
-        self.manager.replace_file(unit, path, |held| Ok::<_, DeploymentError>(change(read(held)?).map(|next| serde_json::to_vec(&next)).transpose()?)).await
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl OpenRotation {
     pub(super) async fn pending(&self, operator: &Operator<'_>, state: &Snapshot) -> Result<BTreeSet<PendingWork>, DeploymentError> {
-        let is_in_service = |machine: &Id<{ Kind::Machine }>| state.out_of_service(machine.name()).is_none();
-        let holds_former = |member: &Member| member.on.try_as_machine_ref().is_none_or(is_in_service) && self.is_former(&member.credentials, state);
-        let leaving = state.replicas.iter().filter(|(_, replicas)| replicas.members.values().any(holds_former));
-        let copies = leaving.filter_map(|(process, _)| ProcessReference::try_from(process).ok()).map(PendingWork::Copies);
-        let archived = self.credentials.services.iter().filter(|service| service.administrator.is_some() && state.service_volumes(&service.instance).next().is_some());
-        let machines = archived.flat_map(|service| service.hosts(state)).filter(|machine| is_in_service(machine)).collect::<BTreeSet<_>>();
+        let is_in_service = |machine: &Id<{ Kind::Machine }>| !state.target(machine.name()).is_out_of_service();
+        let holds_former = |member: &Member| member.on.try_as_machine_ref().is_none_or(is_in_service) && state.rotates_from(&member.credentials);
+        let copies = state.processes().filter(|(_, replicas)| replicas.members.values().any(holds_former)).map(|(process, _)| PendingWork::Copies(process));
+        let archived = state.rotating_servers().filter(|server| server.renews_administrator() && state.service_volumes(server.name).next().is_some());
+        let machines = archived.flat_map(|server| server.hosts(operator.environment)).filter(|machine| operator.serves(machine, state)).collect::<BTreeSet<_>>();
         let reading = async || {
-            let backups = each(machines, operator.run.parallel, async |machine| {
-                let is_archiving = operator.consumers_on(state, machine).await?.is_archiving().await?;
-                Ok::<_, DeploymentError>(is_archiving.then(|| PendingWork::Backup(machine.clone())))
-            });
-            let runs = operator.pending_workloads(|run, credentials| {
+            let backups = each(machines, operator.run.parallel, async |machine| Ok::<_, DeploymentError>(operator.is_archiving(machine, state).await?.then(|| PendingWork::Backup(machine.clone()))));
+            let runs = operator.pending_workloads(|Invocation { run, registration, .. }| {
                 let is_there = run.target.as_ref().and_then(ComputeTarget::try_as_machine_ref).is_none_or(is_in_service);
-                (is_there && self.is_former(credentials, state)).then(|| PendingWork::Run { workload: run.workload.clone(), id: run.id })
+                (is_there && state.rotates_from(&registration.credentials)).then(|| PendingWork::Run { workload: run.workload.clone(), id: run.id })
             });
-            Ok::<_, DeploymentError>((DeploymentError::collected(backups.await)?, runs.await?))
+            Ok::<_, DeploymentError>((DeploymentError::collected::<_, Vec<_>>(backups.await)?, runs.await?))
         };
         let (backups, runs) = operator.run.bounded(reading).await?;
         Ok(chain!(runs, backups.into_iter().flatten(), copies).collect())
     }
 
+    fn unmoved<'held>(&self, operator: &'held Operator<'_>, state: &'held Snapshot) -> impl Iterator<Item = (&'held Id<{ Kind::Machine }>, RotatingServer<'held>)> {
+        let is_unmoved = move |host: &&Id<{ Kind::Machine }>| operator.serves(host, state) && !self.progress.moved.contains(*host);
+        state.rotating_servers().flat_map(move |server| server.hosts(operator.environment).filter(is_unmoved).map(move |host| (host, server)))
+    }
+
+    pub(super) fn supervised<'held>(&self, operator: &'held Operator<'_>, state: &'held Snapshot) -> impl Iterator<Item = &'held Id<{ Kind::Machine }>> {
+        self.unmoved(operator, state).filter(move |(_, server)| !state.is_stopped() && server.is_administered()).map(|(host, _)| host)
+    }
+
     pub(super) async fn move_consumers(&self, claimed: &Claimed<'_>) -> Result<(), DeploymentError> {
+        Box::pin(self.move_programs(claimed)).await?;
         let state = claimed.state();
-        let is_waiting = |host: &&Id<{ Kind::Machine }>| state.out_of_service(host.name()).is_none() && !self.progress.moved.contains(*host) && claimed.find(*host).is_some();
-        let hosts = self.credentials.services.iter().flat_map(|service| service.hosts(&state).filter(is_waiting).map(move |host| (host, service))).into_group_map();
-        let moving = async || {
-            let moving = each(hosts, claimed.run.parallel, async |(host, services)| claimed.move_consumers_of(&state, host, &services).await.map(|()| host.clone()));
-            Ok::<_, DeploymentError>(moving.await)
+        let moved = self.unmoved(claimed, &state).map(|(host, _)| host.clone()).collect::<Vec<_>>();
+        let members = self.unmoved(claimed, &state).filter_map(|(host, server)| {
+            let member = state.services.member(server.name, Some(host.name())).ok()?;
+            state.member_volume(member).map(|_| (host, [member]))
+        });
+        let members = grouped::<_, _, Vec<_>>(members);
+        let keeping = async || {
+            let kept = each(members, claimed.run.parallel, async |(host, members)| {
+                let docker = claimed.claim.fenced(claimed.docker(claimed.require(host)?, &state).await?);
+                claimed.claim.admit().await?;
+                for member in members {
+                    access::keep(&docker, &state, member).await?;
+                }
+                Ok::<_, DeploymentError>(())
+            });
+            DeploymentError::collected::<_, ()>(kept.await)
         };
-        let (moved, failures): (Vec<_>, Vec<_>) = claimed.run.bounded(moving).await?.into_iter().partition_result();
-        Self::revise(claimed.claim, |rotation| rotation.progress.moved.extend(moved)).await?;
-        DeploymentError::all(failures)
+        claimed.run.bounded(keeping).await?;
+        Self::revise(claimed.claim, |_, rotation| rotation.progress.moved.extend(moved)).await.map(drop)
     }
 }
 
 impl Operator<'_> {
+    async fn is_archiving(&self, machine: &Id<{ Kind::Machine }>, state: &Snapshot) -> Result<bool, DeploymentError> {
+        let manager = services_on(self.client(self.require(machine)?, state).await?.into()).await?;
+        let units = ArchiveFolder::VARIANTS.iter().map(|folder| UnitName::from(folder.duty()).id(&self.project, Scope::System));
+        let statuses = stream::iter(units).then(async |unit| manager.status(&unit).await);
+        Ok(statuses.try_any(async |status| status.is_some_and(|status| matches!(status.process, ProcessState::Running { .. }))).await?)
+    }
+
     pub(super) async fn await_pending(&self) -> Result<(), DeploymentError> {
         let mut told = BTreeSet::new();
         loop {
@@ -168,8 +121,7 @@ impl Operator<'_> {
                     PendingWork::Backup(_) => (),
                 }
             }
-            let Converged { waiting, failures, .. } = boxed(|| self.converge_copies(&state, &processes)).await?;
-            DeploymentError::all(failures)?;
+            let waiting = boxed(|| self.converge_copies(&state, &processes)).await?.waiting()?;
             let reasons = pending.iter().map(|work| match work {
                 PendingWork::Copies(process) if let Some(waiting) = waiting.get(process) => format!("{process} {waiting}"),
                 PendingWork::Run { .. } | PendingWork::Backup(_) | PendingWork::Copies(_) => work.to_string(),
@@ -179,27 +131,5 @@ impl Operator<'_> {
             told = reasons;
             self.run.pause(LOOK).await?;
         }
-    }
-
-    async fn consumers_on(&self, state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> Result<Consumers, DeploymentError> {
-        Consumers::installed(self, self.client(self.require(machine)?, state).await?).await
-    }
-}
-
-impl Claimed<'_> {
-    async fn move_consumers_of(&self, state: &Snapshot, host: &Id<{ Kind::Machine }>, services: &[&Service]) -> Result<(), DeploymentError> {
-        let client = self.client(self.require(host)?, state).await?;
-        self.claim.admit().await?;
-        let instances = services.iter().filter(|service| service.is_administered()).map(|service| &*service.instance).collect::<BTreeSet<_>>();
-        if !instances.is_empty() {
-            Consumers::installed(self, client.clone()).await?.renew(host, &instances, &state.services).await?;
-        }
-        let docker = self.claim.fenced(self.engine(&client)?);
-        for server in services.iter().filter_map(|service| state.services.member(&service.instance, Some(host.name())).ok()) {
-            if let Some(volume) = state.member_volume(server) {
-                access::keep(&docker, state, server, volume.name()).await?;
-            }
-        }
-        Ok(())
     }
 }

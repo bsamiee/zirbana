@@ -8,6 +8,7 @@ use itertools::{Itertools, chain};
 use jiff::{SignedDuration, Timestamp, Unit};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Number;
 use sqlx::PgConnection;
 use sqlx::types::Json;
 
@@ -90,6 +91,29 @@ pub trait Sample: DeserializeOwned + Send + Unpin + 'static {
     }
 }
 
+// --- [READINGS]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Instrument {
+    Counter,
+    UpDownCounter,
+    Gauge,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Reading {
+    pub name: String,
+    pub unit: String,
+    pub instrument: Instrument,
+    pub value: Number,
+    pub attributes: BTreeMap<String, String>,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>", extend("format" = "date-time")))]
+    pub start: Option<Timestamp>,
+}
+
 // --- [SESSIONS]
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -149,11 +173,7 @@ pub struct Session {
 
 impl Session {
     pub(crate) async fn read(connection: &mut PgConnection, pids: &[i32]) -> Result<Vec<Self>, sqlx::Error> {
-        const SESSIONS: &str = concat!(
-            include_str!("statistics/sessions.sql"),
-            "select to_jsonb(session) from session where pid = any($1)
-             union all select jsonb_build_object('pid', 0, 'status', jsonb_build_object('backend_type', 'prepared transaction', 'state', 'unknown')) where 0 = any($1)"
-        );
+        const SESSIONS: &str = concat!("with ", include_str!("statistics/sessions.sql"), "select to_jsonb(session) from session where pid = any($1)");
         let sessions = sqlx::query_scalar::<_, Json<Self>>(SESSIONS).bind(pids).fetch_all(connection).await?;
         Ok(sessions.into_iter().map(|Json(session)| session).collect())
     }
@@ -170,16 +190,11 @@ impl Session {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, derive_more::Display)]
-#[display("A lock has been awaited for {duration}, held by {}", match (blocker, has_prepared_blocker) {
-    (Some(session), _) => session.to_string(),
-    (None, true) => "a prepared transaction".to_owned(),
-    (None, false) => "a session that ended".to_owned(),
-})]
+#[display("A lock has been awaited for {duration}, held by {}", blocker.as_ref().map_or_else(|| "a session that ended".to_owned(), Session::to_string))]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct LockWait {
     pub duration: Seconds,
     pub blockers: u64,
-    pub has_prepared_blocker: bool,
     pub blocker: Option<Session>,
 }
 
@@ -266,22 +281,7 @@ pub struct ReplicationSlot {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct DatabaseCounters {
-    pub commits: u64,
-    pub rollbacks: u64,
-    pub blocks_read: u64,
-    pub blocks_hit: u64,
-    pub deadlocks: u64,
-    pub temp_bytes: u64,
-    #[cfg_attr(feature = "schema", schemars(with = "Option<String>", extend("format" = "date-time")))]
-    pub reset: Option<Timestamp>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct DatabaseActivity {
-    #[serde(flatten)]
-    pub counters: DatabaseCounters,
+pub struct DatabaseAge {
     pub transaction_age: u64,
     pub multixact_age: u64,
     pub nears_wraparound: bool,
@@ -298,41 +298,33 @@ pub struct Checksums {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct DatabaseSizes {
-    #[cfg_attr(feature = "schema", schemars(with = "String", extend("format" = "date-time")))]
-    pub time: Timestamp,
-    pub databases: BTreeMap<String, u64>,
-}
-
-impl Sample for DatabaseSizes {
-    const QUERY: &'static str = "select json_object('time': statement_timestamp(), 'databases': coalesce(json_objectagg(datname: pg_database_size(oid) absent on null), '{}'))
-        from pg_catalog.pg_database where not datistemplate
-        and (has_database_privilege(oid, 'CONNECT') or pg_has_role('pg_read_all_stats', 'USAGE') and has_database_privilege(oid, 'CONNECT') is not null)";
-}
-
-impl fmt::Display for DatabaseSizes {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.databases.iter().sorted_by_key(|(_, bytes)| Reverse(**bytes)).try_for_each(|(database, bytes)| writeln!(f, "  Database {database}: {}", ByteSize(*bytes)))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DatabaseSample {
     #[cfg_attr(feature = "schema", schemars(with = "String", extend("format" = "date-time")))]
     pub time: Timestamp,
-    pub database: String,
-    pub connections: u64,
-    pub bytes: u64,
-    #[serde(flatten)]
-    pub counters: DatabaseCounters,
+    pub readings: Vec<Reading>,
 }
 
 impl Sample for DatabaseSample {
-    const QUERY: &'static str = "select json_object(
-        'time': statement_timestamp(), 'database': datname, 'connections': greatest(numbackends - 1, 0), 'bytes': pg_database_size(datid),
-        'commits': xact_commit, 'rollbacks': xact_rollback, 'blocks_read': blks_read, 'blocks_hit': blks_hit, 'deadlocks': deadlocks, 'temp_bytes': temp_bytes, 'reset': stats_reset)
-        from pg_catalog.pg_stat_database where datname = current_database()";
+    const QUERY: &'static str = concat!(
+        "with ",
+        include_str!("statistics/counters.sql"),
+        "select json_object('time': statement_timestamp(), 'readings': array(select row_to_json(reading) from (
+            select * from counter where attributes ->> 'db.namespace' = current_database()
+            union all select null, jsonb_build_object('db.namespace', datname), metric.* from pg_catalog.pg_stat_database cross join lateral (values
+                ('postgresql.db_size', 'By', 'up_down_counter', pg_database_size(datid)), ('postgresql.database.connections', '{connection}', 'up_down_counter', greatest(numbackends - 1, 0))) metric
+            where datname = current_database()) reading))"
+    );
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, derive_more::Deref)]
+#[serde(transparent)]
+pub struct DatabaseSizes(DatabaseSample);
+
+impl Sample for DatabaseSizes {
+    const QUERY: &'static str = "select json_object('time': statement_timestamp(), 'readings': array(
+        select json_object('name': 'postgresql.db_size', 'unit': 'By', 'instrument': 'up_down_counter', 'value': bytes, 'attributes': json_object('db.namespace': datname))
+        from pg_catalog.pg_database cross join lateral pg_database_size(oid) bytes where not datistemplate and bytes is not null
+        and (has_database_privilege(oid, 'CONNECT') or pg_has_role('pg_read_all_stats', 'USAGE') and has_database_privilege(oid, 'CONNECT') is not null) order by bytes desc))";
 }
 
 // --- [SERVER]
@@ -346,52 +338,18 @@ pub struct PreparedTransaction {
     pub duration: Seconds,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct LockActivity {
-    pub waits: u64,
-    pub wait_duration: Seconds,
-    pub fastpath_exceeded: u64,
-    #[cfg_attr(feature = "schema", schemars(with = "Option<String>", extend("format" = "date-time")))]
-    pub reset: Option<Timestamp>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct Checkpoints {
-    pub scheduled: u64,
-    pub requested: u64,
-    #[cfg_attr(feature = "schema", schemars(with = "Option<String>", extend("format" = "date-time")))]
-    pub reset: Option<Timestamp>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct WalActivity {
-    pub records: u64,
-    pub bytes: u64,
-    pub full_page_images: u64,
-    pub buffers_full: u64,
-    #[cfg_attr(feature = "schema", schemars(with = "Option<String>", extend("format" = "date-time")))]
-    pub reset: Option<Timestamp>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, derive_more::Display)]
 #[display(
     "{}, {}",
-    last_failure.map_or_else(|| "never failed".to_owned(), |time| format!("last failed at {time}")),
-    last_archive.map_or_else(|| "never succeeded".to_owned(), |time| format!("last succeeded at {time}"))
+    failed.map_or_else(|| "never failed".to_owned(), |time| format!("last failed at {time}")),
+    succeeded.map_or_else(|| "never succeeded".to_owned(), |time| format!("last succeeded at {time}"))
 )]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ArchiverActivity {
-    pub archived: u64,
-    pub failed: u64,
     #[cfg_attr(feature = "schema", schemars(with = "Option<String>", extend("format" = "date-time")))]
-    pub last_archive: Option<Timestamp>,
+    pub succeeded: Option<Timestamp>,
     #[cfg_attr(feature = "schema", schemars(with = "Option<String>", extend("format" = "date-time")))]
-    pub last_failure: Option<Timestamp>,
-    #[cfg_attr(feature = "schema", schemars(with = "Option<String>", extend("format" = "date-time")))]
-    pub reset: Option<Timestamp>,
+    pub failed: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -412,16 +370,14 @@ pub struct ServerSample {
     pub replication_slots: Vec<ReplicationSlot>,
     pub maintenance: Vec<String>,
     pub pending_restart: Vec<String>,
-    pub databases: BTreeMap<String, DatabaseActivity>,
+    pub databases: BTreeMap<String, DatabaseAge>,
     pub checksums: Option<Checksums>,
-    pub locks: BTreeMap<String, LockActivity>,
-    pub checkpoints: Checkpoints,
-    pub wal: WalActivity,
     pub archiver: Option<ArchiverActivity>,
+    pub readings: Vec<Reading>,
 }
 
 impl Sample for ServerSample {
-    const QUERY: &'static str = concat!(include_str!("statistics/sessions.sql"), include_str!("statistics.sql"));
+    const QUERY: &'static str = concat!("with ", include_str!("statistics/sessions.sql"), ", ", include_str!("statistics/counters.sql"), ", ", include_str!("statistics.sql"));
 }
 
 impl ServerSample {
@@ -437,11 +393,11 @@ impl ServerSample {
         let is_full = self.connections(|_| true) >= self.available_connections();
         chain!(
             self.checksums.iter().filter(|checksums| checksums.failures > 0).map(Problem::DamagedPages),
-            self.databases.iter().filter(|(_, activity)| activity.nears_wraparound).map(|(database, activity)| Problem::Wraparound { database, activity }),
+            self.databases.iter().filter(|(_, age)| age.nears_wraparound).map(|(database, age)| Problem::Wraparound { database, age }),
             self.clients().max_by_key(|(client, _)| client.count).filter(|_| is_full).map(|(client, status)| Problem::ConnectionLimit { client, state: status.state }),
             self.exhausted_roles.iter().map(|(role, &limit)| Problem::RoleConnectionLimit { role, limit }),
             self.oldest_lock_wait.iter().map(Problem::LockWait),
-            self.archiver.iter().filter(|archiver| archiver.last_failure > archiver.last_archive).map(Problem::Archiver),
+            self.archiver.iter().filter(|archiver| archiver.failed > archiver.succeeded).map(Problem::Archiver),
             self.standby.iter().filter(|standby| !standby.is_replaying()).map(Problem::Standby),
             self.replication_slots
                 .iter()
@@ -494,10 +450,10 @@ impl fmt::Display for ServerSample {
 pub enum Problem<'sample> {
     #[display("{} checksum failures in {}. Its storage returns damaged pages", _0.failures, _0.databases.iter().format(", "))]
     DamagedPages(&'sample Checksums),
-    #[display("Database {database} stops accepting writes near 2 billion transactions, and is {} transactions and {} multixacts behind. Vacuum it", activity.transaction_age, activity.multixact_age)]
+    #[display("Database {database} stops accepting writes near 2 billion transactions, and is {} transactions and {} multixacts behind. Vacuum it", age.transaction_age, age.multixact_age)]
     Wraparound {
         database: &'sample str,
-        activity: &'sample DatabaseActivity,
+        age: &'sample DatabaseAge,
     },
     #[display("New connections are refused. {} of {} are {state}", client.count, client.role.as_deref().unwrap_or("unknown"))]
     ConnectionLimit {

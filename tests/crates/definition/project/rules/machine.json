@@ -1,11 +1,12 @@
 {
     "schema": "<version>",
     "backend": "studio",
+    "builds": { "builders": [{ "machine": { "refused": "machine:web" } }] },
     "environments": [
         {
             "id": "environment:production",
             "machines": [
-                { "id": "machine:quote", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } } },
+                { "id": "machine:quote", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } }, "boot": { "refused": { "size": "20GiB" } } },
                 { "id": "machine:buy", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1", "launch": { "image": "ubuntu-26-04-x64" } } }, "connection": { "user": "deploy" } },
                 {
                     "id": "machine:nowhere",
@@ -44,7 +45,7 @@
                     "connection": { "user": { "refused": "systemd-network" } }
                 },
                 { "id": "machine:served", "existing": "481516235", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } }, "connection": { "user": "backup" } },
-                { "id": "machine:own", "capacity": { "ssh": { "host": "own.internal" } } },
+                { "id": "machine:own", "capacity": { "ssh": { "host": "own.internal" } }, "boot": { "refused": { "size": "20GiB" } } },
                 { "id": "machine:issued", "adopt": "1", "capacity": { "refused": { "ssh": { "host": "issued.internal" } } } },
                 { "id": "machine:login", "capacity": { "ssh": { "host": "login.internal" } }, "connection": { "refused": { "port": 2222 } } },
                 {
@@ -79,6 +80,16 @@
                     "connection": { "refused": {} }
                 },
                 {
+                    "id": "machine:withheld",
+                    "capacity": { "google.compute": { "project": "p", "zone": "us-east1-b", "machineType": "e2-small", "launch": { "image": "i", "subnetwork": "n" } } },
+                    "connection": { "user": "deploy", "private": { "refused": false } }
+                },
+                {
+                    "id": "machine:hidden",
+                    "capacity": { "aws.ec2": { "region": "us-east-1", "instanceType": "t3.small", "launch": { "ami": "ami-1", "subnet": "subnet-1", "publicIp": false } } },
+                    "connection": { "user": "ubuntu", "private": { "refused": false } }
+                },
+                {
                     "id": "machine:google",
                     "capacity": { "google.compute": { "project": "p", "zone": "us-east1-b", "machineType": "e2-small", "launch": { "image": "i", "subnetwork": "n" } } },
                     "connection": { "user": "deploy" }
@@ -101,7 +112,7 @@
                     "capacity": { "refused": { "aws.ec2": { "region": "us-east-1", "instanceType": "t3.small", "launch": { "ami": "ami-1", "publicIp": false } } } },
                     "connection": { "user": "ubuntu" }
                 },
-                { "id": "machine:west", "capacity": { "aws.ec2": { "region": "us-west-2", "zone": "us-west-2a", "instanceType": "t3.small" } } },
+                { "id": "machine:west", "capacity": { "aws.ec2": { "region": "us-west-2", "zone": "us-west-2a", "instanceType": "t3.small" } }, "boot": { "refused": { "size": "20GiB" } } },
                 { "id": "machine:beside", "capacity": { "aws.ec2": { "region": "us-east-1", "zone": "us-east-1b", "instanceType": "t3.small" } } }
             ],
             "retireMachines": [
@@ -159,6 +170,8 @@
                 { "id": "machine:priced", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } } },
                 { "id": "machine:box", "capacity": { "ssh": { "host": "box.internal" } }, "connection": { "jump": "machine:web" } },
                 { "id": "machine:lost", "capacity": { "ssh": { "host": "lost.internal" } }, "connection": { "jump": { "refused": "machine:ghost" } } },
+                { "id": "machine:behind", "capacity": { "ssh": { "host": "behind.internal" } }, "connection": { "jump": { "refused": "machine:priced" } } },
+                { "id": "machine:quoted", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } }, "connection": { "jump": "machine:priced" } },
                 { "id": "machine:near", "capacity": { "ssh": { "host": "near.internal" } }, "connection": { "jump": { "refused": "machine:far" } } },
                 { "id": "machine:far", "capacity": { "ssh": { "host": "far.internal" } }, "connection": { "jump": { "refused": "machine:near" } } }
             ],
@@ -166,10 +179,23 @@
                 { "machine": { "refused": "machine:web" }, "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } }, "providerId": "1", "storage": "delete" },
                 { "machine": "machine:old", "capacity": { "refused": { "ssh": { "host": "old.internal" } } }, "providerId": "2" },
                 { "related": { "machine": "machine:gone", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } }, "providerId": "3", "storage": "delete" } },
-                { "refused": { "machine": "machine:gone", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } }, "providerId": "4", "storage": "delete" } }
+                { "refused": { "machine": "machine:gone", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } }, "providerId": "4", "storage": "delete" } },
+                { "machine": { "refused": "machine:arm-1" }, "capacity": { "aws.ec2": { "region": "us-east-1", "instanceType": "c8g.4xlarge" } }, "providerId": "i-5", "storage": "delete" }
             ],
             "machinePools": [
-                { "id": "machine-pool:arm", "capacity": { "aws.ec2": { "region": "us-east-1", "instanceType": "c8g.4xlarge", "launch": { "ami": "ami-1", "publicIp": false } } }, "max": 1, "connection": { "user": "ubuntu" } },
+                { "related": { "id": "machine-pool:arm", "capacity": { "aws.ec2": { "region": "us-east-1", "instanceType": "c8g.4xlarge", "launch": { "ami": "ami-1", "publicIp": false } } }, "max": 1, "connection": { "user": "ubuntu" } } },
+                {
+                    "id": { "refused": "machine-pool:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+                    "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1", "launch": { "image": "ubuntu-26-04-x64" } } },
+                    "max": 1,
+                    "connection": { "user": "deploy" }
+                },
+                {
+                    "id": "machine-pool:wired",
+                    "capacity": { "azure.virtualMachine": { "subscription": "s", "region": "westus2", "size": "B1s", "resourceGroup": "g", "launch": { "image": { "id": "i" }, "networkInterface": { "refused": "nic" } } } },
+                    "max": 2,
+                    "connection": { "user": "deploy" }
+                },
                 {
                     "id": "machine-pool:paid",
                     "capacity": { "aws.ec2": { "region": "us-east-1", "instanceType": "t3.small", "launch": { "ami": "ami-1", "subnet": "subnet-1" } } },
@@ -177,14 +203,6 @@
                     "min": { "refused": 3 },
                     "spend": { "refused": { "amount": 1, "currency": "USD", "per": "hour" } },
                     "connection": { "user": "ubuntu", "host": { "refused": { "hostKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA== ops@example.com" } } }
-                },
-                {
-                    "id": "machine-pool:capped",
-                    "capacity": { "aws.ec2": { "region": "us-east-1", "instanceType": "t3.small", "launch": { "ami": "ami-1", "publicIp": false, "subnet": "subnet-1" } } },
-                    "max": 1,
-                    "boot": { "size": "20GiB" },
-                    "spend": { "refused": { "amount": 1, "currency": "USD", "per": "hour", "monthly": 500 } },
-                    "connection": { "user": "ubuntu" }
                 },
                 { "id": "machine-pool:quoted", "capacity": { "refused": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1" } } }, "max": 1 }
             ],
@@ -203,7 +221,7 @@
                 ]
             },
             "networks": [
-                { "id": "network:builds", "provider": { "aws.vpc": { "region": "us-east-1" } }, "blocks": ["10.0.0.0/16"], "subnets": [{ "cidr": "10.0.0.0/24", "location": "us-east-1a", "machines": { "refused": ["machine-pool:arm", "machine-pool:ghost"] } }] }
+                { "id": "network:builds", "provider": { "aws.vpc": { "region": "us-east-1" } }, "blocks": ["10.0.0.0/16"], "subnets": [{ "cidr": "10.0.0.0/24", "location": "us-east-1a", "machines": { "refused": ["machine-pool:arm", "machine-pool:ghost", "machine:arm-1"], "names": ["machine-pool:ghost", "State the pool in its place"] } }] }
             ]
         }
     ]

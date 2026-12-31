@@ -1,17 +1,18 @@
 use core::ops::Range;
 
 use async_trait::async_trait;
-use futures::{FutureExt, Stream, StreamExt, TryStreamExt, stream, stream::BoxStream};
+use futures::{StreamExt, TryStreamExt, stream, stream::BoxStream};
 use jiff::{
     Timestamp, ToSpan,
     civil::{Date, date},
 };
 use rust_decimal::Decimal;
 use serde::Deserialize;
-use zirbana_accounts::{Provider, ProviderError, digitalocean::Client};
+use zirbana_accounts::digitalocean::{PROVIDER, Team};
+use zirbana_accounts::{ProviderError, Refusal, Scope};
 
-use super::{Balance, Billing, Charge, Statement};
-use crate::{Gap, rates::Currency};
+use super::{Balance, Billing, Charge};
+use crate::rates::Currency;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -41,32 +42,25 @@ struct Insight {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl Billing for Client {
-    fn parts(&self, period: Range<Date>, _: Timestamp) -> Vec<BoxStream<'_, Result<Statement, ProviderError>>> {
-        let team = async move {
-            let team = self.team().await?.ok_or_else(|| Provider::Digitalocean.refuse("the account", "it reports no billing team"))?;
-            Ok::<_, ProviderError>(Statement { billing_account_ids: [team].into(), .. })
-        };
-        let missing = (period.start < FIRST_INSIGHT).then(|| Gap::Omitted(format!("charges before {FIRST_INSIGHT}, for which Billing Insights has no data")));
-        let missing = missing.map(|gap| Ok(Statement { gaps: [gap].into(), .. }));
-        let charges = insights(self, period).map_ok(|insight| Charge::from(insight).into());
-        vec![team.into_stream().boxed(), balances(self).into_stream().boxed(), stream::iter(missing).chain(charges).boxed()]
+impl Billing for Team {
+    async fn billing_account_id(&self) -> Result<Option<String>, ProviderError> { self.account().await?.ok_or_else(|| PROVIDER.refuse("the account", "it reports no billing team")).map(Some) }
+
+    async fn balances(&self) -> Result<Vec<Balance>, ProviderError> {
+        let Balances { account_balance, generated_at: reported, month_to_date_balance, month_to_date_usage } = self.client.get(["customers", "my", "balance"], &[]).await?;
+        let amounts = [("account", account_balance), ("month to date", month_to_date_balance), ("usage", month_to_date_usage)];
+        Ok(amounts.map(|(name, amount)| Balance { name: name.to_owned(), amount, billing_currency: Currency::USD, reported }).into())
     }
-}
 
-async fn balances(client: &Client) -> Result<Statement, ProviderError> {
-    let Balances { account_balance, generated_at: reported, month_to_date_balance, month_to_date_usage } = client.get(["customers", "my", "balance"], &[]).await?;
-    let amounts = [("account", account_balance), ("month to date", month_to_date_balance), ("usage", month_to_date_usage)];
-    Ok(Statement { balances: amounts.map(|(name, amount)| Balance { name: name.to_owned(), amount, billing_currency: Currency::USD, reported }).into(), .. })
-}
-
-fn insights(client: &Client, period: Range<Date>) -> impl Stream<Item = Result<Insight, ProviderError>> + Send + '_ {
-    let last = period.end.saturating_sub(1.day());
-    let starts = period.start.max(FIRST_INSIGHT).series(31.days()).take_while(move |start| *start < period.end);
-    stream::iter(starts).flat_map(move |start| {
-        let [first, last] = [start, start.saturating_add(30.days()).min(last)].map(|date| date.to_string());
-        client.rows(["billing", "my", "insights", &first, &last], [])
-    })
+    fn charges(&self, Range { start, end }: Range<Date>, _: Timestamp) -> BoxStream<'_, Result<Charge, ProviderError>> {
+        const UNKNOWN: Refusal = Refusal::Unsupported("Billing Insights has no data for them");
+        let missing = (start < FIRST_INSIGHT).then(|| Err(PROVIDER.refuse(format_args!("the charges before {FIRST_INSIGHT}"), UNKNOWN)));
+        let starts = start.max(FIRST_INSIGHT).series(31.days()).take_while(move |start| *start < end);
+        let insights = stream::iter(starts).flat_map(move |start| {
+            let [first, last] = [start, start.saturating_add(30.days()).min(end.saturating_sub(1.day()))].map(|date| date.to_string());
+            self.client.rows::<Insight>(["billing", "my", "insights", &first, &last], [])
+        });
+        stream::iter(missing).chain(insights.map_ok(Charge::from)).boxed()
+    }
 }
 
 impl From<Insight> for Charge {

@@ -1,4 +1,4 @@
-use core::{assert_matches, convert::identity};
+use core::{assert_matches, convert::identity, time::Duration};
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::sync::{Arc, LazyLock};
@@ -8,11 +8,13 @@ use reqwest::{Method, StatusCode};
 use rstest::rstest;
 use secrecy::SecretString;
 use serde_json::{Value, json};
-use zirbana_accounts::{Condition, Identity, Intent, Lookup, ObjectReference, Observation, Owner, Provider, Refusal, Resource, Supplier, SyncStatus};
+use zirbana_accounts::{Condition, Identity, Lookup, ObjectReference, Observation, Owner, Provider, Refusal, Resource, Supplier, SyncStatus};
 use zirbana_accounts_tests::{AwsProtocol, Bytes, Cloud, Outcome, Reply, Shelf, accounts, bought, census, keeps_the_contract, online, orders_once, reply};
 use zirbana_managed_databases::Trust;
 use zirbana_managed_databases::copies::CopyOrder;
-use zirbana_managed_databases::servers::{Capabilities, Capacity, Change, Engine, Firewall, Login, Network, Origin, Point, Request, Role, Route, Server, Source, SourceChange, SuspendTimeout};
+use zirbana_managed_databases::servers::{
+    AdministratorLogin, AdministratorSource, Capabilities, Capacity, Change, Engine, Firewall, Login, Network, Origin, Point, Request, Role, Route, Server, Source, SourceChange, SuspendTimeout,
+};
 
 use crate::scenarios::{
     BACKUP, CLUSTER, EMPTY, EVERYONE, LIMIT, NOBODY, OWNER, REMOVAL, TAKEN, capacity, instances, opened, order, range, resizes_and_replaces_firewall_rules, retains_a_restorable_backup, service,
@@ -33,14 +35,15 @@ static PUBLIC: LazyLock<Network> = LazyLock::new(|| Network { id: "vpc-1".to_own
 static PRIVATE: LazyLock<Network> = LazyLock::new(|| Network { public: false, ..PUBLIC.clone() });
 static ZONED: LazyLock<Network> = LazyLock::new(|| Network { dns_zone: Some("internal".to_owned()), ..PRIVATE.clone() });
 static OFFICE: LazyLock<BTreeSet<Source>> = LazyLock::new(|| [range("203.0.113.0/24")].into());
-static VISITOR: LazyLock<Source> = LazyLock::new(|| range("198.51.100.7"));
+static VISITOR: LazyLock<BTreeSet<Source>> = LazyLock::new(|| [range("198.51.100.7")].into());
 static SNAPSHOT: LazyLock<Point> = LazyLock::new(|| Point::Backup("snap-1".to_owned()));
 
 fn administered() -> Origin<'static> { Origin::Empty { engine: Engine::Postgres, version: Some("18"), administrator: Some(&LOGIN) } }
 
-pub(crate) fn observed_server(condition: Condition) -> Observation<Server> {
+fn observed_server(condition: Condition) -> Observation<Server> {
     let (capacity, sources) = (Some(capacity("large", Some(2), Some(100))), Some([Source::SecurityGroup("sg-1".to_owned())].into()));
-    let server = Server { engine: Engine::Postgres.into(), version: None, capacity, state: None, role: Role::Primary, network: None, sources, endpoints: Vec::new(), .. };
+    let administrator = Some(AdministratorLogin { user: "deploy".to_owned(), database: "postgres".to_owned(), password: AdministratorSource::Caller });
+    let server = Server { engine: Engine::Postgres.into(), version: None, capacity, state: None, role: Role::Primary, network: None, sources, endpoints: Vec::new(), administrator, .. };
     Observation::new("orders", "orders", None, condition, server)
 }
 
@@ -164,8 +167,8 @@ fn an_order_no_supplier_can_fill_is_refused_before_it_is_sent(
 ) -> Outcome {
     supplied(provider, async |internet, service| {
         let (servers, request): (&dyn Supplier<Server>, _) = (&*service, edit(Request { sources: Some(&EVERYONE), ..order("orders", EMPTY, &SMALL) }));
-        let stated = servers.check(&request).err().and_then(|error| error.refusal());
-        let ordered = servers.submit(&Intent::Create(&request), None, OWNER).await.err().and_then(|error| error.refusal());
+        let stated = servers.review(&request).err().and_then(|error| error.refusal());
+        let ordered = servers.order(&request, OWNER, None, &[], Duration::from_mins(1)).await.err().and_then(|error| error.refusal());
         assert_matches!(ordered, Some(Refusal::Unsupported(_) | Refusal::Invalid(_)));
         assert_eq!((stated, internet.written()), (ordered.filter(|_| is_known_offline), 0), "what a plan can say without a request, and what was sent");
         Ok(())
@@ -212,10 +215,10 @@ fn a_change_goes_out_again_once_the_server_is_free_and_never_to_the_one_of_a_new
 #[case::deleting_server(observed_server(Condition::Leaving), Change { capacity: Some(&LARGER), .. }, Err(ErrorKind::ResourceBusy))]
 #[case::source_beside_unknown_ones(
     observed_server(Condition::Ready).map(|server| Server { sources: None, ..server }),
-    Change { sources: Some(SourceChange::Admit(&VISITOR)), .. },
+    Change { sources: Some(SourceChange::Adjust { admit: &VISITOR, withdraw: &NOBODY }), .. },
     Err(ErrorKind::ResourceBusy)
 )]
-#[case::password_nobody_keeps(observed_server(Condition::Pending), Change { managed_administrator: true, .. }, Err(ErrorKind::Unsupported))]
+#[case::password_nobody_keeps(observed_server(Condition::Pending), Change { administrator: Some(AdministratorSource::SecretStore), .. }, Err(ErrorKind::Unsupported))]
 #[case::nobody_admitted(observed_server(Condition::Pending), Change { sources: Some(SourceChange::Replace(&NOBODY)), .. }, Err(ErrorKind::Unsupported))]
 #[case::compute_that_stops(observed_server(Condition::Pending), Change { capacity: Some(&SUSPENDED), .. }, Err(ErrorKind::Unsupported))]
 fn a_change_waits_for_a_busy_server_and_is_refused_where_the_supplier_has_none_like_it(
@@ -241,7 +244,7 @@ fn a_change_waits_for_a_busy_server_and_is_refused_where_the_supplier_has_none_l
 fn rds_leaves_a_snapshot_or_the_automated_backups_of_a_server_that_holds_data(#[case] state: Value, #[case] want: [bool; 2]) -> Outcome {
     let shelf = Arc::new(Shelf::aws(move |objects| {
         let owner = json!({ "Tag": [{ "Key": Owner::KEY, "Value": OWNER }] });
-        objects.stock("DBInstances", ORDERS, &json!({ "DBInstanceIdentifier": "orders", "DbiResourceId": "db-orders", "TagList": owner }));
+        objects.stock(ORDERS, &json!({ "DBInstanceIdentifier": "orders", "DbiResourceId": "db-orders", "TagList": owner }));
         objects.edit(ORDERS, &state);
     }));
     online(Arc::clone(&shelf), async |internet| {
@@ -262,7 +265,7 @@ fn an_rds_copy_starts_with_the_settings_of_its_source() -> Outcome {
         let source = json!({
             "DBInstanceIdentifier": "orders", "DbiResourceId": "db-orders", "DBParameterGroups": groups, "IAMDatabaseAuthenticationEnabled": "true", "StorageType": "io2", "Iops": "1000",
         });
-        objects.stock("DBInstances", ORDERS, &source);
+        objects.stock(ORDERS, &source);
     }));
     online(Arc::clone(&shelf), async |internet| {
         let service = service(Provider::Aws, internet).await?;
@@ -279,7 +282,7 @@ fn an_rds_copy_starts_with_the_settings_of_its_source() -> Outcome {
 
 #[test]
 fn an_rds_server_is_ordered_by_the_name_that_the_id_of_its_zone_stands_for() -> Outcome {
-    let shelf = Shelf::aws(|objects| objects.stock("AvailabilityZones", "AvailabilityZones/use1-az2", &json!({ "zoneId": "use1-az2", "zoneName": "us-east-1b" })));
+    let shelf = Shelf::aws(|objects| objects.stock("AvailabilityZones/use1-az2", &json!({ "zoneId": "use1-az2", "zoneName": "us-east-1b" })));
     online(shelf, async |internet| {
         let servers: &dyn Supplier<Server> = &accounts::aws(internet, "us-east-1").await.in_zone(Some("use1-az2"));
         let server = bought(servers, order("orders", EMPTY, &capacity("db.m7g.large", None, None)), OWNER).await?;
@@ -300,8 +303,8 @@ fn cloud_sql_is_reached_by_what_its_certificate_proves(#[case] mode: &'static st
         instances(objects);
         let names = json!([{ "name": "a1.b2.europe-west1.sql.goog", "connectionType": "PUBLIC", "dnsScope": "INSTANCE" }]);
         let access = json!({ "tier": "db-custom-2-7680", "ipConfiguration": { "ipv4Enabled": true, "serverCaMode": mode } });
-        objects.stock("instances", PLACE, &json!({ "name": "orders", "ipAddresses": [{ "type": "PRIMARY", "ipAddress": "203.0.113.5" }], "dnsNames": names, "settings": access }));
-        objects.stock("connectSettings", &format!("{PLACE}/connectSettings"), &json!({ "serverCaMode": mode, "serverCaCert": { "cert": "its certificate" } }));
+        objects.stock(PLACE, &json!({ "name": "orders", "ipAddresses": [{ "type": "PRIMARY", "ipAddress": "203.0.113.5" }], "dnsNames": names, "settings": access }));
+        objects.stock(&format!("{PLACE}/connectSettings"), &json!({ "serverCaMode": mode, "serverCaCert": { "cert": "its certificate" } }));
     });
     online(shelf, async |internet| {
         let service = service(Provider::Google, internet).await?;

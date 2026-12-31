@@ -116,7 +116,10 @@ impl Store for Postgres {
         request(|| sqlx::query(REMOVE).bind(key.as_ref()).execute(&self.pool)).await.map(drop)
     }
 
-    async fn time(&self, _trial: &Path) -> Result<Timestamp> { Ok(request(|| sqlx::query_scalar::<_, jiff_sqlx::Timestamp>("SELECT clock_timestamp()").fetch_one(&self.pool)).await?.to_jiff()) }
+    async fn time(&self) -> Result<Option<Timestamp>> {
+        let now = request(|| sqlx::query_scalar::<_, jiff_sqlx::Timestamp>("SELECT clock_timestamp()").fetch_one(&self.pool)).await?;
+        Ok(Some(now.to_jiff()))
+    }
 
     async fn watch(&self, prefix: &Path) -> Result<BoxStream<'static, ()>> {
         let (options, prefix) = (PgConnectOptions::clone(&self.pool.connect_options()), prefix.clone());

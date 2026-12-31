@@ -17,9 +17,8 @@ use tokio::net::TcpListener;
 use zirbana_telemetry::export::{Destination, Destinations};
 use zirbana_telemetry::metrics::{Instrument, Observation, number};
 use zirbana_telemetry::receive::Limits;
-use zirbana_telemetry::serve::Forwarding;
 use zirbana_telemetry::signals::{resource_logs, resource_metrics, resource_spans};
-use zirbana_telemetry::storage::{Page, Query};
+use zirbana_telemetry::storage::{Forwarding, Page, Query};
 use zirbana_telemetry::{Acceptance, Batch, OtlpExporter, Protocol, TelemetryServer, TelemetryStore};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -58,10 +57,10 @@ pub(crate) fn exporter(endpoint: &str, protocol: Protocol, variables: &[(&str, &
     Ok(OtlpExporter::new(&destinations(endpoint, protocol)?, variables.iter().map(|(name, value)| (name.into(), value.into())))?)
 }
 
-pub(crate) fn replica(endpoint: &str) -> Result<OtlpExporter, Failure> { Ok(OtlpExporter::new(&Destinations { identify_batches: true, ..destinations(endpoint, Protocol::HttpProtobuf)? }, [])?) }
+pub(crate) fn replica(endpoint: &str) -> Result<OtlpExporter, Failure> { Ok(OtlpExporter::new(&Destinations::of_store(endpoint.parse()?), [])?) }
 
 pub(crate) fn server(store: &TelemetryStore, limits: Limits, destinations: impl IntoIterator<Item = (String, OtlpExporter)>) -> TelemetryServer {
-    TelemetryServer::new(store.clone(), limits, Forwarding { destinations: destinations.into_iter().collect(), interval: Duration::from_millis(10) })
+    TelemetryServer::new(store.clone(), limits, Forwarding { destinations: destinations.into_iter().collect(), interval: Duration::from_millis(10), .. })
 }
 
 pub(crate) async fn listening() -> io::Result<(TcpListener, String)> {

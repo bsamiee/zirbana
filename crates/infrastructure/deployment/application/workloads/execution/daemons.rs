@@ -1,5 +1,3 @@
-use core::ops::ControlFlow;
-use std::error::Report;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -14,10 +12,10 @@ use zirbana_service_manager::{Control, LogItem, LogQuery, LogStart, ProcessState
 use zirbana_terminal::{capture::Capture, process::ExitStatus};
 
 use super::super::journal::Runs;
-use super::super::timeline::Observed;
 use super::{Execution, Hosts, OUTPUT_BYTES, explained, uninstall};
 use crate::DeploymentError;
 use crate::errors::refused;
+use crate::machines::daemons::services_on;
 use crate::state::invocations::{Invocation, Status};
 use crate::state::work::registration::{Daemon, Executable, Program, Registration};
 
@@ -30,7 +28,7 @@ pub(super) struct DaemonExecution<'held> {
 }
 
 impl DaemonExecution<'_> {
-    async fn services(&self) -> Result<ServiceManager, DeploymentError> { self.hosts.services(self.invocation.registration.target.as_ref()).await }
+    async fn services(&self) -> Result<ServiceManager, DeploymentError> { services_on(self.hosts.machine(self.invocation.registration.target.as_ref()).await?).await }
 
     fn id(&self) -> ServiceId { ServiceId::new(self.invocation.name(), self.daemon.service.id.scope) }
 
@@ -44,23 +42,24 @@ impl DaemonExecution<'_> {
         }
     }
 
-    async fn is_intact(&self, manager: &ServiceManager) -> Result<Option<bool>, DeploymentError> {
-        let Some((path, digest)) = self.program(manager) else { return Ok(Some(true)) };
-        let mut found = manager.machine.with_privilege(self.daemon.service.id.scope.into()).contents::<[u8; 32]>([path.as_path()]).await?;
-        Ok(found.remove(&path).map(|found| found == digest))
+    async fn is_intact(&self, manager: &ServiceManager) -> Result<bool, DeploymentError> {
+        let Some((path, digest)) = self.program(manager) else { return Ok(true) };
+        Ok(manager.machine.with_privilege(self.daemon.service.id.scope.into()).contents::<[u8; 32]>([&path]).await?.get(&path) == Some(&digest))
     }
 
     // --- [OUTCOMES]
 
-    async fn observed(&self, manager: &ServiceManager) -> Result<Observed, DeploymentError> {
-        let id = self.id();
-        let status = manager.status(&id).await?.ok_or_else(|| refused(&self.invocation.run.workload, "its service manager is offline"))?;
-        Ok(match status.process {
-            ProcessState::Running { .. } => Observed::Running(status.since),
-            ProcessState::NotLoaded if status.is_active() => Observed::Running(status.since),
-            ProcessState::NotLoaded => Observed::Ended(self.forgotten(output(manager, &id).await)),
-            ProcessState::Ended(exit) => Observed::Ended(self.exited(manager.manager, exit, status, output(manager, &id).await)),
-        })
+    async fn read(&self, manager: &ServiceManager, recorded: &Status, status: ServiceStatus) -> Status {
+        match status.process {
+            ProcessState::Ended(exit) => self.exited(manager.manager, exit, status, output(manager, &self.id()).await),
+            ProcessState::NotLoaded if !status.is_active() => self.forgotten(recorded, output(manager, &self.id()).await),
+            ProcessState::NotLoaded | ProcessState::Running { .. } => self.invocation.running(status.since, self.invocation.registration.timeout),
+        }
+    }
+
+    async fn observed(&self, manager: &ServiceManager) -> Result<Status, DeploymentError> {
+        let status = manager.status(&self.id()).await?.ok_or_else(|| refused(&self.invocation.run.workload, "its service manager is offline"))?;
+        Ok(self.read(manager, &self.invocation.run.status, status).await)
     }
 
     fn exited(&self, manager: Manager, exit: ExitStatus, status: ServiceStatus, output: Result<String, String>) -> Status {
@@ -74,14 +73,12 @@ impl DaemonExecution<'_> {
         Status::Exited { ended: status.exited_at.unwrap_or_else(Timestamp::now), code, signal, timed_out, output, reason }
     }
 
-    fn stopped(&self, output: Result<String, String>) -> Status {
-        let (output, reason) = explained(output, Some("the engine stopped it, and the machine kept no exit status".to_owned()));
-        Status::Exited { ended: Timestamp::now(), code: None, signal: None, timed_out: self.invocation.is_overdue(), output, reason }
-    }
-
-    fn forgotten(&self, output: Result<String, String>) -> Status {
-        let lost = match self.invocation.run.status {
-            Status::Stopping { began: Some(_), .. } => return self.stopped(output),
+    fn forgotten(&self, recorded: &Status, output: Result<String, String>) -> Status {
+        let lost = match recorded {
+            Status::Stopping { began: Some(_), .. } => {
+                let (output, reason) = explained(output, Some("the engine stopped it, and the machine kept no exit status".to_owned()));
+                return Status::Exited { ended: Timestamp::now(), code: None, signal: None, timed_out: self.invocation.is_overdue(), output, reason };
+            }
             Status::Queued | Status::Starting { .. } | Status::Stopping { began: None, .. } => "the machine could not confirm whether the command started",
             Status::Running { .. } | Status::Exited { .. } | Status::Skipped { .. } | Status::Unknown { .. } => "the machine no longer holds its exit status",
         };
@@ -92,62 +89,49 @@ impl DaemonExecution<'_> {
 
 #[async_trait(?Send)]
 impl Execution for DaemonExecution<'_> {
-    async fn retain(&self, runs: &Runs<'_>) -> Result<ControlFlow<Status>, DeploymentError> {
-        let Program::Retained(_) = self.daemon.program else { return Ok(ControlFlow::Continue(())) };
+    async fn retain(&self, runs: &Runs<'_>) -> Result<Option<Status>, DeploymentError> {
         let manager = self.services().await?;
-        let is_intact = match (self.is_intact(&manager).await?, self.program(&manager)) {
-            (None, Some((path, _))) => {
-                runs.admit().await?;
-                manager.machine.with_privilege(self.daemon.service.id.scope.into()).place([(path, Content::Copy(PathBuf::from(&self.daemon.service.program)))]).await?;
-                self.is_intact(&manager).await?
-            }
-            (found, _) => found,
+        let Some((path, _)) = self.program(&manager) else { return Ok(None) };
+        let is_intact = self.is_intact(&manager).await? || {
+            runs.admit().await?;
+            manager.machine.with_privilege(self.daemon.service.id.scope.into()).place([(path, Content::Copy(PathBuf::from(&self.daemon.service.program)))]).await?;
+            self.is_intact(&manager).await?
         };
-        Ok(match is_intact {
-            Some(true) => ControlFlow::Continue(()),
-            Some(false) | None => ControlFlow::Break(Status::Unknown { reason: "its queued program is no longer available".to_owned(), output: None }),
-        })
+        Ok((!is_intact).then(|| Status::Unknown { reason: "its queued program is no longer available".to_owned(), output: None }))
     }
 
-    async fn start(&self, runs: &Runs<'_>) -> Result<ControlFlow<Status>, DeploymentError> {
+    async fn start(&self, runs: &Runs<'_>) -> Result<Option<Status>, DeploymentError> {
         let manager = self.services().await?;
         let service = self.daemon.invocation(self.invocation.name(), self.invocation.registration.timeout);
-        let invalid = || io::Error::new(io::ErrorKind::InvalidData, format!("program path for {} is not UTF-8 text", service.id));
-        let program = self.program(&manager).map(|(path, _)| path.into_os_string().into_string().map_err(|_| invalid())).transpose()?;
-        let service = Service { program: program.unwrap_or_else(|| service.program.clone()), ..service };
+        let retained = self.program(&manager).map(|(path, _)| path.into_os_string().into_string());
+        let retained = retained.transpose().map_err(|path| io::Error::new(io::ErrorKind::InvalidFilename, path.display().to_string()))?;
+        let service = Service { program: retained.unwrap_or_else(|| service.program.clone()), ..service };
         runs.admit().await?;
         manager.install(&service).await?;
         let starting = manager.control_with(&service.id, Control::Start, async || {
-            let is_intact = self.is_intact(&manager).await? == Some(true);
-            is_intact.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("queued program for {} is missing or changed", service.id)))?;
+            self.is_intact(&manager).await?.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("queued program for {} is missing or changed", service.id)))?;
             runs.revise(|timeline| timeline.record(self.invocation.run.id, Status::Starting { sent: Timestamp::now() })).await?;
             runs.admit().await
         });
-        starting.await.map(ControlFlow::Continue)
+        starting.await.map(|()| None)
     }
 
-    async fn observe(&self) -> Result<Observed, DeploymentError> { self.observed(&self.services().await?).await }
+    async fn observe(&self) -> Result<Option<Status>, DeploymentError> { self.observed(&self.services().await?).await.map(Some) }
 
-    async fn stop(&self, runs: &Runs<'_>) -> Result<Observed, DeploymentError> {
-        let (manager, id) = (self.services().await?, self.id());
+    async fn stop(&self, runs: &Runs<'_>) -> Result<Option<Status>, DeploymentError> {
+        let manager = self.services().await?;
         let observed = self.observed(&manager).await?;
-        let Observed::Running(_) = observed else { return Ok(observed) };
+        if !observed.is_pending() {
+            return Ok(Some(observed));
+        }
         runs.admit().await?;
-        let status = manager.stop(&id).await?;
-        Ok(match status.process {
-            ProcessState::Running { .. } => Observed::Running(status.since),
-            ProcessState::NotLoaded => Observed::Ended(self.stopped(output(&manager, &id).await)),
-            ProcessState::Ended(exit) => Observed::Ended(self.exited(manager.manager, exit, status, output(&manager, &id).await)),
-        })
+        let stopped = manager.stop(&self.id()).await?;
+        Ok(Some(self.read(&manager, &observed, stopped).await))
     }
 
     async fn remove(&self) -> Result<(), DeploymentError> {
         let manager = self.services().await?;
-        uninstall(&manager, &self.id()).await?;
-        match self.program(&manager) {
-            Some((path, _)) => Ok(manager.machine.with_privilege(self.daemon.service.id.scope.into()).place([(path, Content::Absent)]).await.map(drop)?),
-            None => Ok(()),
-        }
+        uninstall(&manager, &self.id(), self.program(&manager).map(|(path, _)| path)).await
     }
 }
 
@@ -179,5 +163,5 @@ async fn output(manager: &ServiceManager, id: &ServiceId) -> Result<String, Stri
         });
         Ok::<_, DeploymentError>(String::from_utf8_lossy_owned(captured.await?.finish().into()))
     };
-    reading.await.map_err(|unread| Report::new(unread).to_string())
+    reading.await.map_err(|unread| unread.to_string())
 }

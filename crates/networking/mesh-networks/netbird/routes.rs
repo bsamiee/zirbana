@@ -1,4 +1,3 @@
-use core::net::IpAddr;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::join3;
@@ -9,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use serde_with::DefaultOnNull;
 use zirbana_accounts::{Mutations, Observation, Operation, ProviderError};
+use zirbana_reachability::rules;
 
 use super::{Client, PROVIDER, Reference};
 use crate::peers::{Peer, Routes};
@@ -49,10 +49,7 @@ struct Record {
 }
 
 impl Record {
-    fn range(&self) -> Option<IpNet> {
-        let address = self.address.as_deref().filter(|_| self.domains.as_ref().is_none_or(Vec::is_empty))?;
-        address.parse::<IpNet>().or_else(|_| address.parse::<IpAddr>().map(IpNet::from)).ok().map(|range| range.trunc())
-    }
+    fn range(&self) -> Option<IpNet> { rules::range(self.address.as_deref().filter(|_| self.domains.as_ref().is_none_or(Vec::is_empty))?) }
 
     fn name(peer: &str, range: IpNet) -> String { format!("{peer}-{range}") }
 }

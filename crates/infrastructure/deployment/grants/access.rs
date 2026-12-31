@@ -1,7 +1,5 @@
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
-use std::sync::Arc;
 
 use futures::future::OptionFuture;
 use itertools::Itertools;
@@ -33,6 +31,10 @@ pub struct GrantList {
     pub lent: Vec<LentObject>,
     pub borrowed: Vec<BorrowedObject>,
     pub unread: BTreeMap<EnvironmentAddress, DeploymentError>,
+}
+
+impl GrantList {
+    pub(crate) fn into_failures(self) -> Option<DeploymentError> { (!self.unread.is_empty()).then_some(DeploymentError::unresolved("what other backends publish")) }
 }
 
 #[skip_serializing_none]
@@ -137,7 +139,7 @@ impl fmt::Display for GrantList {
             [] => writeln!(out, "{environment} borrows nothing"),
             [_, ..] => writeln!(out, "{environment} borrows\n{}", borrowed.iter().format("\n")),
         }?;
-        unread.iter().try_for_each(|(environment, reason)| writeln!(out, "What `{environment}` publishes could not be read, so its last known state counts: {}", Report::new(reason)))
+        unread.iter().try_for_each(|(environment, reason)| writeln!(out, "What `{environment}` publishes could not be read, so its last known state counts: {reason}"))
     }
 }
 
@@ -216,14 +218,14 @@ impl Grants {
 // --- [COMMANDS]
 
 impl Operator<'_> {
-    pub(crate) async fn list_grants(&self) -> Result<GrantList, DeploymentError> {
-        let own = EnvironmentAddress { backend: self.document.backend.clone(), environment: self.environment.id.clone() };
+    pub async fn list_grants(&self) -> Result<GrantList, DeploymentError> {
+        let own = self.own_address();
         let listing = self.run.bounded(async || {
             let state = self.state().await?;
             let (grants, asked, recorded) = (self.grants(Some(&state)).await, Timestamp::now(), state.ledger());
             let Declaration { lending, .. } = grants.unchanged(&state, Scope::everything());
             let consumers = recorded.consumers(&lending);
-            let reading = OptionFuture::from(grants.exchanged().ok().map(|exchanged| exchanged.participant.read(consumers.clone()))).await;
+            let reading = OptionFuture::from(grants.reading().ok().map(|reading| reading.participant.read(consumers.clone()))).await;
             let ledger = match &reading {
                 Some(reading) => recorded.observe(reading, &lending)?,
                 None => recorded,
@@ -247,15 +249,15 @@ impl Operator<'_> {
             let borrowed = grants.borrowed(&state);
             let producers = borrowed.iter().map(|borrowed| borrowed.contract.producer.clone()).collect::<BTreeSet<_>>();
             let silent = reading.iter().flat_map(|reading| unread(reading, consumers.iter().cloned().chain([own.clone()])));
-            let silent = silent.chain(grants.exchanged().into_iter().flat_map(|exchanged| unread(&exchanged.reading, producers.iter().cloned())));
-            let failed = grants.failure().map(|failure| (own.clone(), Arc::clone(failure).into()));
+            let silent = silent.chain(grants.reading().into_iter().flat_map(|reading| unread(reading, producers.iter().cloned())));
+            let failed = grants.failure().map(|failure| (own.clone(), failure.clone()));
             let unread = silent.chain(failed).collect();
             Ok::<_, DeploymentError>(GrantList { environment: self.name().clone(), lent: lent.collect(), borrowed, unread })
         });
         listing.await
     }
 
-    pub(crate) async fn revoke_grant(&self, object: &Address, consumer: &EnvironmentAddress, withdraw: bool, apply: bool) -> Result<(RevocationReport, Vec<DeploymentError>), DeploymentError> {
+    pub async fn revoke_grant(&self, object: &Address, consumer: &EnvironmentAddress, withdraw: bool, apply: bool) -> Result<(RevocationReport, Vec<DeploymentError>), DeploymentError> {
         let environment = self.name();
         let is_held = |lent: &Address, to: &EnvironmentAddress| lent == object && to == consumer;
         let offered = self.environment.grants.iter().filter(|grant| grant.from == *object && grant.to.contains(consumer)).map(Grant::terms).collect::<Vec<_>>();
@@ -271,23 +273,23 @@ impl Operator<'_> {
         (!(withdraw && offered.is_empty())).ok_or_else(|| refused(object, format!("the definition does not offer it to `{consumer}`. State the grant and apply {environment}")))?;
         let state = self.state().await?;
         changed(state.ledger())?;
-        let report = |outcome, programs, state: &Snapshot| RevocationReport {
-            environment: environment.clone(),
-            object: object.clone(),
-            consumer: consumer.clone(),
-            outcome,
-            programs,
-            is_offered: !offered.is_empty(),
-            is_stopped: state.is_stopped(),
-        };
         let observed = self.run.bounded(async || {
             let grants = self.grants(Some(&state)).await;
             Ok::<_, DeploymentError>(grants.observed(&state, &grants.unchanged(&state, Scope::everything())).await?)
         });
         let observed = observed.await?.grants;
         let using = leases(&observed).filter(|(lent, to, _)| is_held(lent, to)).flat_map(|(.., lease)| &lease.uses).map(|(program, used)| (program.clone(), used.into())).collect();
+        let report = |outcome, state: &Snapshot| RevocationReport {
+            environment: environment.clone(),
+            object: object.clone(),
+            consumer: consumer.clone(),
+            outcome,
+            programs: using,
+            is_offered: !offered.is_empty(),
+            is_stopped: state.is_stopped(),
+        };
         if !apply {
-            return Ok((report(if withdraw { Revocation::Withdrawing } else { Revocation::Planned }, using, &state), Vec::new()));
+            return Ok((report(if withdraw { Revocation::Withdrawing } else { Revocation::Planned }, &state), Vec::new()));
         }
         let lent = state.leases().filter(|(lent, to, _)| is_held(lent, to));
         let servers = lent.flat_map(|(.., lease)| &lease.logins).filter_map(|login| Some(state.services.address(&login.server.as_ref()?.instance))).collect::<BTreeSet<_>>();
@@ -307,6 +309,6 @@ impl Operator<'_> {
             (false, true) => Revocation::Ending,
             (false, false) => Revocation::Ended,
         };
-        Ok((report(outcome, using, &state), failures))
+        Ok((report(outcome, &state), failures))
     }
 }

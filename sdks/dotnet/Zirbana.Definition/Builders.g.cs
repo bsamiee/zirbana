@@ -3,21 +3,24 @@
 #nullable enable
 
 using System.Runtime.CompilerServices;
+using System.Text.Json.Serialization;
 
 namespace Zirbana.Definition;
 
+[JsonConverter(typeof(JsonStringEnumConverter<Access>))]
 public enum Access
 {
     /// <summary>Read the data.</summary>
-    Read,
+    [JsonStringEnumMemberName("read")] Read,
     /// <summary>Read and change the data.</summary>
-    Write,
+    [JsonStringEnumMemberName("write")] Write,
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter<AddressFamily>))]
 public enum AddressFamily
 {
-    Ipv4,
-    Ipv6,
+    [JsonStringEnumMemberName("ipv4")] Ipv4,
+    [JsonStringEnumMemberName("ipv6")] Ipv6,
 }
 
 /// <summary>An IPv4 range, or <c>runner</c> for the public address of the computer that applies.</summary>
@@ -52,24 +55,6 @@ public sealed class Api : Choice
     public static implicit operator Api(Openapi value) => new((object)value);
 
     public static implicit operator Api(Grpc value) => new((object)value);
-}
-
-[InterpolatedStringHandler]
-public sealed class AppFilesValue : ExpressionChoice
-{
-    public AppFilesValue(int literalLength, int formattedCount) : base(new Expression(literalLength, formattedCount)) { }
-
-    private AppFilesValue(object value) : base(value) { }
-
-    public static implicit operator AppFilesValue(ProgramFile value) => new((object)value);
-
-    public static implicit operator AppFilesValue(string value) => new((object)value);
-
-    public static implicit operator AppFilesValue(long value) => new((object)value);
-
-    public static implicit operator AppFilesValue(bool value) => new((object)value);
-
-    public static implicit operator AppFilesValue(Expression value) => new((object)value);
 }
 
 public sealed class AppResourcesValue : Choice
@@ -250,22 +235,13 @@ public sealed class Builder : Choice
     private Builder(object value) : base(value) { }
 
     /// <summary>Docker of a machine in this environment, or of a server from one of its machine pools. A deployment that builds orders a member of the pool and gives it back afterwards. Neither runs a workload unless <c>place</c> names it.</summary>
-    public static Builder Machine(BuilderMachineMachine machine) => new(new Fields(("machine", machine)));
+    public static Builder Machine(MachineReference machine) => new(new Fields(("machine", machine)));
 
     /// <summary>BuildKit server that the computer that deploys can reach.</summary>
     public static Builder Buildkit(Buildkit buildkit) => new(new Fields(("buildkit", buildkit)));
 
     /// <summary>Docker of the computer that deploys, such as a CI runner.</summary>
     public static Builder Local { get; } = new("local");
-}
-
-public sealed class BuilderMachineMachine : Choice
-{
-    private BuilderMachineMachine(object value) : base(value) { }
-
-    public static implicit operator BuilderMachineMachine(Machine value) => new((object)value);
-
-    public static implicit operator BuilderMachineMachine(MachinePool value) => new((object)value);
 }
 
 /// <summary>Address and TLS settings of a BuildKit server.</summary>
@@ -380,35 +356,12 @@ public sealed class ClusterDistribution : Choice
     public static implicit operator ClusterDistribution(K3s value) => new((object)value);
 }
 
-public sealed class ContainerAfterItem : Choice
+/// <summary>Run continuously or create a fresh container on request.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<ContainerRun>))]
+public enum ContainerRun
 {
-    private ContainerAfterItem(object value) : base(value) { }
-
-    public static implicit operator ContainerAfterItem(App value) => new((object)value);
-
-    public static implicit operator ContainerAfterItem(ProcessHandle value) => new((object)value);
-
-    public static implicit operator ContainerAfterItem(Container value) => new((object)value);
-
-    public static implicit operator ContainerAfterItem(Daemon value) => new((object)value);
-}
-
-[InterpolatedStringHandler]
-public sealed class ContainerFilesValue : ExpressionChoice
-{
-    public ContainerFilesValue(int literalLength, int formattedCount) : base(new Expression(literalLength, formattedCount)) { }
-
-    private ContainerFilesValue(object value) : base(value) { }
-
-    public static implicit operator ContainerFilesValue(ProgramFile value) => new((object)value);
-
-    public static implicit operator ContainerFilesValue(string value) => new((object)value);
-
-    public static implicit operator ContainerFilesValue(long value) => new((object)value);
-
-    public static implicit operator ContainerFilesValue(bool value) => new((object)value);
-
-    public static implicit operator ContainerFilesValue(Expression value) => new((object)value);
+    [JsonStringEnumMemberName("continuous")] Continuous,
+    [JsonStringEnumMemberName("manual")] Manual,
 }
 
 /// <summary>Base backups of whole PostgreSQL servers with the write-ahead log (WAL) of every change since, both written by pgBackRest. <c>lock</c> does not cover them, but a default retention of the bucket does. The alert <c>recovery-point-late</c> fires while changes older than <c>recoveryPointObjective</c> are in no archive.</summary>
@@ -433,61 +386,32 @@ public sealed record Copies : IFields
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("omit", Omit)];
 }
 
-public sealed class DaemonAfterItem : Choice
-{
-    private DaemonAfterItem(object value) : base(value) { }
-
-    public static implicit operator DaemonAfterItem(App value) => new((object)value);
-
-    public static implicit operator DaemonAfterItem(ProcessHandle value) => new((object)value);
-
-    public static implicit operator DaemonAfterItem(Container value) => new((object)value);
-
-    public static implicit operator DaemonAfterItem(Daemon value) => new((object)value);
-}
-
-[InterpolatedStringHandler]
-public sealed class DaemonFilesValue : ExpressionChoice
-{
-    public DaemonFilesValue(int literalLength, int formattedCount) : base(new Expression(literalLength, formattedCount)) { }
-
-    private DaemonFilesValue(object value) : base(value) { }
-
-    public static implicit operator DaemonFilesValue(ProgramFile value) => new((object)value);
-
-    public static implicit operator DaemonFilesValue(string value) => new((object)value);
-
-    public static implicit operator DaemonFilesValue(long value) => new((object)value);
-
-    public static implicit operator DaemonFilesValue(bool value) => new((object)value);
-
-    public static implicit operator DaemonFilesValue(Expression value) => new((object)value);
-}
-
+[JsonConverter(typeof(JsonStringEnumConverter<DefaultAlert>))]
 public enum DefaultAlert
 {
-    RouteUnreachable,
-    BackupLate,
-    RecoveryPointLate,
-    CertificateExpiring,
-    MachineSilent,
-    CollectionLate,
-    DiskFull,
-    DeadJob,
-    RelayStuck,
-    RestartLoop,
-    DatabaseUnreachable,
-    RehearsalLate,
-    Drift,
-    DutyFailing,
-    ControllerSilent,
-    DemandUnmet,
+    [JsonStringEnumMemberName("route-unreachable")] RouteUnreachable,
+    [JsonStringEnumMemberName("backup-late")] BackupLate,
+    [JsonStringEnumMemberName("recovery-point-late")] RecoveryPointLate,
+    [JsonStringEnumMemberName("certificate-expiring")] CertificateExpiring,
+    [JsonStringEnumMemberName("machine-silent")] MachineSilent,
+    [JsonStringEnumMemberName("collection-late")] CollectionLate,
+    [JsonStringEnumMemberName("disk-full")] DiskFull,
+    [JsonStringEnumMemberName("dead-job")] DeadJob,
+    [JsonStringEnumMemberName("relay-stuck")] RelayStuck,
+    [JsonStringEnumMemberName("restart-loop")] RestartLoop,
+    [JsonStringEnumMemberName("database-unreachable")] DatabaseUnreachable,
+    [JsonStringEnumMemberName("rehearsal-late")] RehearsalLate,
+    [JsonStringEnumMemberName("drift")] Drift,
+    [JsonStringEnumMemberName("duty-failing")] DutyFailing,
+    [JsonStringEnumMemberName("controller-silent")] ControllerSilent,
+    [JsonStringEnumMemberName("demand-unmet")] DemandUnmet,
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter<DiskFilesystem>))]
 public enum DiskFilesystem
 {
-    Ext4,
-    Xfs,
+    [JsonStringEnumMemberName("ext4")] Ext4,
+    [JsonStringEnumMemberName("xfs")] Xfs,
 }
 
 /// <summary>Azure resource group or Incus storage pool that holds the disk.</summary>
@@ -524,9 +448,10 @@ public sealed record Docker : IFields
 }
 
 /// <summary>Automatic Docker startup policy for the development computer.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<DockerStart>))]
 public enum DockerStart
 {
-    Login,
+    [JsonStringEnumMemberName("login")] Login,
 }
 
 /// <summary>Dockerfile stage for development and the source <c>up</c> copies into its containers.</summary>
@@ -627,6 +552,25 @@ public sealed class Failover : Choice
 
     /// <summary>Let the controller promote a standby that has every commit an app was told of. It takes <c>synchronous</c>. While too few standbys answer to prove that, a person chooses.</summary>
     public static Failover Lossless { get; } = new("lossless");
+}
+
+/// <summary>Contents of a file a program reads, alone or beside its owner, its mode and what the program needs when they change.</summary>
+[InterpolatedStringHandler]
+public sealed class FileContent : ExpressionChoice
+{
+    public FileContent(int literalLength, int formattedCount) : base(new Expression(literalLength, formattedCount)) { }
+
+    private FileContent(object value) : base(value) { }
+
+    public static implicit operator FileContent(ProgramFile value) => new((object)value);
+
+    public static implicit operator FileContent(string value) => new((object)value);
+
+    public static implicit operator FileContent(long value) => new((object)value);
+
+    public static implicit operator FileContent(bool value) => new((object)value);
+
+    public static implicit operator FileContent(Expression value) => new((object)value);
 }
 
 /// <summary>Where a shared filesystem keeps its files.</summary>
@@ -771,12 +715,13 @@ public sealed class InstanceServesItem : Choice
 }
 
 /// <summary>Who can reach the IPv6 addresses of a subnet, where the firewall admits them.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<Ipv6Access>))]
 public enum Ipv6Access
 {
     /// <summary>The network and its peers. Google Cloud takes the range from the one of the network, which needs <c>ipv6</c> too.</summary>
-    Internal,
+    [JsonStringEnumMemberName("internal")] Internal,
     /// <summary>Everybody on the internet. AWS takes the range from the one of the network, which needs <c>ipv6</c> too.</summary>
-    External,
+    [JsonStringEnumMemberName("external")] External,
 }
 
 /// <summary>Readiness, liveness and shutdown settings for an application process or container.</summary>
@@ -900,6 +845,16 @@ public sealed record MachineConnection : IFields
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("algorithms", Algorithms), ("host", Host), ("identity", Identity), ("jump", Jump), ("keepalive", Keepalive), ("port", Port), ("private", Private), ("sessions", Sessions), ("timeout", Timeout), ("unanswered", Unanswered), ("user", User)];
 }
 
+/// <summary>Machine or machine pool, such as <c>machine:web</c> or <c>machine-pool:burst</c>.</summary>
+public sealed class MachineReference : Choice
+{
+    private MachineReference(object value) : base(value) { }
+
+    public static implicit operator MachineReference(Machine value) => new((object)value);
+
+    public static implicit operator MachineReference(MachinePool value) => new((object)value);
+}
+
 /// <summary>Repeating window in which one enrolled machine at a time receives security updates, Docker updates and any reboot they require.</summary>
 public sealed record Maintenance : IFields
 {
@@ -923,11 +878,12 @@ public sealed class Mesh : Choice
     public static implicit operator Mesh(WireguardNetwork value) => new((object)value);
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter<MissedTimes>))]
 public enum MissedTimes
 {
-    Newest,
-    All,
-    Skip,
+    [JsonStringEnumMemberName("newest")] Newest,
+    [JsonStringEnumMemberName("all")] All,
+    [JsonStringEnumMemberName("skip")] Skip,
 }
 
 /// <summary>Cloud provider, account, and location of the private network.</summary>
@@ -945,28 +901,31 @@ public sealed class NetworkProvider : Choice
 }
 
 /// <summary>What a program needs when this file alone changes.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<OnChange>))]
 public enum OnChange
 {
     /// <summary>Restart it.</summary>
-    Restart,
+    [JsonStringEnumMemberName("restart")] Restart,
     /// <summary>Reload it and leave it running.</summary>
-    Reload,
+    [JsonStringEnumMemberName("reload")] Reload,
     /// <summary>Leave it running, as it watches the file.</summary>
-    None,
+    [JsonStringEnumMemberName("none")] None,
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter<OtlpProtocol>))]
 public enum OtlpProtocol
 {
-    Grpc,
-    HttpProtobuf,
-    HttpJson,
+    [JsonStringEnumMemberName("grpc")] Grpc,
+    [JsonStringEnumMemberName("http/protobuf")] HttpProtobuf,
+    [JsonStringEnumMemberName("http/json")] HttpJson,
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter<Overlap>))]
 public enum Overlap
 {
-    Skip,
-    Queue,
-    Allow,
+    [JsonStringEnumMemberName("skip")] Skip,
+    [JsonStringEnumMemberName("queue")] Queue,
+    [JsonStringEnumMemberName("allow")] Allow,
 }
 
 public sealed class OverrideResourcesValue : Choice
@@ -1004,6 +963,8 @@ public sealed class Partitioning : Choice
 public sealed class PlaceOnItem : Choice
 {
     private PlaceOnItem(object value) : base(value) { }
+
+    public static implicit operator PlaceOnItem(MachineReference value) => new((object)value);
 
     public static implicit operator PlaceOnItem(Machine value) => new((object)value);
 
@@ -1070,7 +1031,7 @@ public sealed class PostgresStructure : Choice
 public sealed record Process : IFields
 {
     /// <summary>Processes, containers and daemons that must be ready before this one starts. An app stands for its only process.</summary>
-    public IEnumerable<ProcessAfterItem>? After { get; init; }
+    public IEnumerable<ProgramReference>? After { get; init; }
     /// <summary>What the process answers on its port. Apps that name the process among their <c>resources</c> get a client with typed calls. By default they get its address alone.</summary>
     public Api? Api { get; init; }
     /// <summary>CPUs requested and limited per replica, such as <c>2</c> or <c>0.5</c>. Omit for no limit.</summary>
@@ -1082,7 +1043,7 @@ public sealed record Process : IFields
     /// <summary>Environment values for this process. These replace app environment values under the same variable names.</summary>
     public Variables? Env { get; init; }
     /// <summary>Files for this process, by absolute path in its container. These replace app files at the same path.</summary>
-    public Dictionary<string, ProcessFilesValue>? Files { get; init; }
+    public Dictionary<string, FileContent>? Files { get; init; }
     /// <summary>Number of GPUs required per replica. Omit to request none.</summary>
     public long? Gpus { get; init; }
     /// <summary>Files and folders whose changes run a release task again during development, relative to the repository root. By default every source file of the app counts.</summary>
@@ -1101,37 +1062,6 @@ public sealed record Process : IFields
     public string? Timeout { get; init; }
 
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("after", After), ("api", Api), ("cpus", Cpus), ("develop", Develop), ("entry", Entry), ("env", Env), ("files", Files), ("gpus", Gpus), ("inputs", Inputs), ("keep", Keep), ("memory", Memory), ("mounts", Mounts), ("port", Port), ("run", Run), ("timeout", Timeout)];
-}
-
-public sealed class ProcessAfterItem : Choice
-{
-    private ProcessAfterItem(object value) : base(value) { }
-
-    public static implicit operator ProcessAfterItem(App value) => new((object)value);
-
-    public static implicit operator ProcessAfterItem(ProcessHandle value) => new((object)value);
-
-    public static implicit operator ProcessAfterItem(Container value) => new((object)value);
-
-    public static implicit operator ProcessAfterItem(Daemon value) => new((object)value);
-}
-
-[InterpolatedStringHandler]
-public sealed class ProcessFilesValue : ExpressionChoice
-{
-    public ProcessFilesValue(int literalLength, int formattedCount) : base(new Expression(literalLength, formattedCount)) { }
-
-    private ProcessFilesValue(object value) : base(value) { }
-
-    public static implicit operator ProcessFilesValue(ProgramFile value) => new((object)value);
-
-    public static implicit operator ProcessFilesValue(string value) => new((object)value);
-
-    public static implicit operator ProcessFilesValue(long value) => new((object)value);
-
-    public static implicit operator ProcessFilesValue(bool value) => new((object)value);
-
-    public static implicit operator ProcessFilesValue(Expression value) => new((object)value);
 }
 
 /// <summary>Address of an app's process, such as <c>app:shop/process:web</c>.</summary>
@@ -1173,6 +1103,20 @@ public sealed record ProgramFile : IFields
     public string? Owner { get; init; }
 
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("content", Content), ("change", Change), ("mode", Mode), ("owner", Owner)];
+}
+
+/// <summary>Address of a process, container or daemon, such as <c>app:shop/process:web</c>. An app stands for its only process.</summary>
+public sealed class ProgramReference : Choice
+{
+    private ProgramReference(object value) : base(value) { }
+
+    public static implicit operator ProgramReference(App value) => new((object)value);
+
+    public static implicit operator ProgramReference(ProcessHandle value) => new((object)value);
+
+    public static implicit operator ProgramReference(Container value) => new((object)value);
+
+    public static implicit operator ProgramReference(Daemon value) => new((object)value);
 }
 
 public class Property : Choice
@@ -1261,14 +1205,15 @@ public sealed record Rate : IFields
 }
 
 /// <summary>Period of an amount. A month has 730 hours, and a year has twelve months.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<RatePeriod>))]
 public enum RatePeriod
 {
-    Second,
-    Hour,
-    Day,
-    Week,
-    Month,
-    Year,
+    [JsonStringEnumMemberName("second")] Second,
+    [JsonStringEnumMemberName("hour")] Hour,
+    [JsonStringEnumMemberName("day")] Day,
+    [JsonStringEnumMemberName("week")] Week,
+    [JsonStringEnumMemberName("month")] Month,
+    [JsonStringEnumMemberName("year")] Year,
 }
 
 public sealed class Readiness : Choice
@@ -1416,31 +1361,33 @@ public sealed class Request : Choice
 }
 
 /// <summary>Resource category used to declare or place service instances. PostgreSQL hosts queues, so queues have no separate category.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<ResourceKind>))]
 public enum ResourceKind
 {
     /// <summary>PostgreSQL.</summary>
-    Postgres,
+    [JsonStringEnumMemberName("postgres")] Postgres,
     /// <summary>Object storage.</summary>
-    Bucket,
+    [JsonStringEnumMemberName("bucket")] Bucket,
     /// <summary>A cache.</summary>
-    Cache,
+    [JsonStringEnumMemberName("cache")] Cache,
     /// <summary>Durable key-value storage. Entries remain until deleted or expired.</summary>
-    Kv,
+    [JsonStringEnumMemberName("kv")] Kv,
     /// <summary>An append-only event stream backed by PostgreSQL.</summary>
-    Stream,
+    [JsonStringEnumMemberName("stream")] Stream,
     /// <summary>Identity provider for application sign-in.</summary>
-    Identity,
+    [JsonStringEnumMemberName("identity")] Identity,
 }
 
 /// <summary>Restart policy after a daemon exits.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<Restart>))]
 public enum Restart
 {
     /// <summary>Leave it stopped after exit.</summary>
-    Never,
+    [JsonStringEnumMemberName("never")] Never,
     /// <summary>Restart after a failed exit.</summary>
-    OnFailure,
+    [JsonStringEnumMemberName("on-failure")] OnFailure,
     /// <summary>Restart after every exit.</summary>
-    Always,
+    [JsonStringEnumMemberName("always")] Always,
 }
 
 /// <summary>How a new version takes over from the one that runs.</summary>
@@ -1468,12 +1415,6 @@ public sealed class RouteTarget : Choice
     public static implicit operator RouteTarget(ProcessHandle value) => new((object)value);
 
     public static implicit operator RouteTarget(Container value) => new((object)value);
-}
-
-public enum Run
-{
-    Continuous,
-    Manual,
 }
 
 /// <summary>Use of the copies of a program, and the value to keep it at.</summary>
@@ -1507,21 +1448,23 @@ public sealed record Schedule : IFields
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("cron", Cron), ("missed", Missed), ("overlap", Overlap)];
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter<SchemaAuthority>))]
 public enum SchemaAuthority
 {
     /// <summary>Leave the database as it is. Neither the app's declared structure nor its release and seed tasks run against it.</summary>
-    Read,
+    [JsonStringEnumMemberName("read")] Read,
     /// <summary>Apply the app's declared structure, extensions and settings with the login of the endpoint, and run its release tasks. Seeds do not run, and what nobody declared stays.</summary>
-    Reconcile,
+    [JsonStringEnumMemberName("reconcile")] Reconcile,
 }
 
 /// <summary>User or system service manager scope.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<Scope>))]
 public enum Scope
 {
     /// <summary>Run under the current user's service manager.</summary>
-    User,
+    [JsonStringEnumMemberName("user")] User,
     /// <summary>Run under the system service manager.</summary>
-    System,
+    [JsonStringEnumMemberName("system")] System,
 }
 
 /// <summary>Location of the age post-quantum identity that opens the sealed file.</summary>
@@ -1571,12 +1514,13 @@ public sealed record SecretSources : IFields
 }
 
 /// <summary>Self-hosted service implementation that replaces the default for its category.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<SelfHostedService>))]
 public enum SelfHostedService
 {
     /// <summary>Use Redis for cache and durable key-value storage.</summary>
-    Redis,
+    [JsonStringEnumMemberName("redis")] Redis,
     /// <summary>Use RustFS for buckets.</summary>
-    Rustfs,
+    [JsonStringEnumMemberName("rustfs")] Rustfs,
 }
 
 /// <summary>How a daemon takes up a changed file while it runs.</summary>
@@ -1602,25 +1546,27 @@ public sealed class SettingValue : Choice
     public static implicit operator SettingValue(bool value) => new((object)value);
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter<Severity>))]
 public enum Severity
 {
-    Info,
-    Warning,
-    Error,
-    Critical,
+    [JsonStringEnumMemberName("info")] Info,
+    [JsonStringEnumMemberName("warning")] Warning,
+    [JsonStringEnumMemberName("error")] Error,
+    [JsonStringEnumMemberName("critical")] Critical,
 }
 
 /// <summary>Shutdown signal name without the <c>SIG</c> prefix.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<Signal>))]
 public enum Signal
 {
-    Hup,
-    Int,
-    Quit,
-    Kill,
-    Usr1,
-    Usr2,
-    Term,
-    Winch,
+    [JsonStringEnumMemberName("HUP")] Hup,
+    [JsonStringEnumMemberName("INT")] Int,
+    [JsonStringEnumMemberName("QUIT")] Quit,
+    [JsonStringEnumMemberName("KILL")] Kill,
+    [JsonStringEnumMemberName("USR1")] Usr1,
+    [JsonStringEnumMemberName("USR2")] Usr2,
+    [JsonStringEnumMemberName("TERM")] Term,
+    [JsonStringEnumMemberName("WINCH")] Winch,
 }
 
 public sealed record SignalLimit : IFields
@@ -1712,14 +1658,13 @@ public sealed record Standbys : IFields
 }
 
 /// <summary>When a daemon starts.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<Start>))]
 public enum Start
 {
-    /// <summary>Start at system boot.</summary>
-    Boot,
-    /// <summary>Start when the user signs in.</summary>
-    Login,
+    /// <summary>Start by itself, at boot in system scope and at login in user scope.</summary>
+    [JsonStringEnumMemberName("automatic")] Automatic,
     /// <summary>Start on request.</summary>
-    Manual,
+    [JsonStringEnumMemberName("manual")] Manual,
 }
 
 /// <summary>Shutdown signal and time before forced termination.</summary>
@@ -1733,10 +1678,11 @@ public sealed record Stop : IFields
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("signal", Signal), ("within", Within)];
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter<StorageDisposition>))]
 public enum StorageDisposition
 {
-    Retain,
-    Delete,
+    [JsonStringEnumMemberName("retain")] Retain,
+    [JsonStringEnumMemberName("delete")] Delete,
 }
 
 /// <summary>Existing store for remote state or backups.</summary>
@@ -1791,15 +1737,6 @@ public sealed record StructureAllow : IFields
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("alter-column-type", AlterColumnType), ("drop-column", DropColumn), ("drop-schema", DropSchema), ("drop-sequence", DropSequence), ("drop-table", DropTable), ("drop-type", DropType), ("expose-rows", ExposeRows), ("restart-sequence", RestartSequence)];
 }
 
-public sealed class SubnetMachinesItem : Choice
-{
-    private SubnetMachinesItem(object value) : base(value) { }
-
-    public static implicit operator SubnetMachinesItem(Machine value) => new((object)value);
-
-    public static implicit operator SubnetMachinesItem(MachinePool value) => new((object)value);
-}
-
 /// <summary>Startup, restart, readiness, liveness and shutdown settings for a daemon.</summary>
 public sealed record Supervision : IFields
 {
@@ -1813,7 +1750,7 @@ public sealed record Supervision : IFields
     public ServiceReload? Reload { get; init; }
     /// <summary>Restart policy after exit. Daemons restart after failure by default.</summary>
     public Restart? Restart { get; init; }
-    /// <summary>Start automatically at login for user daemons and at boot for system daemons.</summary>
+    /// <summary>When it starts. Defaults to <c>automatic</c>, which is at login for user daemons and at boot for system daemons.</summary>
     public Start? Start { get; init; }
     /// <summary>Shutdown signal and grace period.</summary>
     public Stop? Stop { get; init; }
@@ -1844,10 +1781,11 @@ public sealed record Upkeep : IFields
     IEnumerable<(string Key, object? Value)> IFields.Fields => [("files", Files), ("firewall", Firewall), ("packages", Packages), ("sysctls", Sysctls)];
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter<Visibility>))]
 public enum Visibility
 {
-    Public,
-    Private,
+    [JsonStringEnumMemberName("public")] Public,
+    [JsonStringEnumMemberName("private")] Private,
 }
 
 /// <summary>Machines that can mount a volume at one time.</summary>
@@ -1945,6 +1883,8 @@ public sealed class PlaceOnItems : OneOrMany<PlaceOnItem>
     public static PlaceOnItems Create(ReadOnlySpan<PlaceOnItem> items) => new(items.ToArray());
 
     public static implicit operator PlaceOnItems(PlaceOnItem value) => new((PlaceOnItem)value);
+
+    public static implicit operator PlaceOnItems(MachineReference value) => new((PlaceOnItem)value);
 
     public static implicit operator PlaceOnItems(Machine value) => new((PlaceOnItem)value);
 
@@ -2710,97 +2650,6 @@ public sealed class SubnetPart : Part
     public static implicit operator SubnetPart(StaticRoute value) => new("routes", value, false);
 }
 
-internal static class Words
-{
-    internal static string Of(object word) => word switch
-    {
-        Access.Read => "read",
-        Access.Write => "write",
-        AddressFamily.Ipv4 => "ipv4",
-        AddressFamily.Ipv6 => "ipv6",
-        DefaultAlert.RouteUnreachable => "route-unreachable",
-        DefaultAlert.BackupLate => "backup-late",
-        DefaultAlert.RecoveryPointLate => "recovery-point-late",
-        DefaultAlert.CertificateExpiring => "certificate-expiring",
-        DefaultAlert.MachineSilent => "machine-silent",
-        DefaultAlert.CollectionLate => "collection-late",
-        DefaultAlert.DiskFull => "disk-full",
-        DefaultAlert.DeadJob => "dead-job",
-        DefaultAlert.RelayStuck => "relay-stuck",
-        DefaultAlert.RestartLoop => "restart-loop",
-        DefaultAlert.DatabaseUnreachable => "database-unreachable",
-        DefaultAlert.RehearsalLate => "rehearsal-late",
-        DefaultAlert.Drift => "drift",
-        DefaultAlert.DutyFailing => "duty-failing",
-        DefaultAlert.ControllerSilent => "controller-silent",
-        DefaultAlert.DemandUnmet => "demand-unmet",
-        DiskFilesystem.Ext4 => "ext4",
-        DiskFilesystem.Xfs => "xfs",
-        DockerStart.Login => "login",
-        Ipv6Access.Internal => "internal",
-        Ipv6Access.External => "external",
-        MissedTimes.Newest => "newest",
-        MissedTimes.All => "all",
-        MissedTimes.Skip => "skip",
-        OnChange.Restart => "restart",
-        OnChange.Reload => "reload",
-        OnChange.None => "none",
-        OtlpProtocol.Grpc => "grpc",
-        OtlpProtocol.HttpProtobuf => "http/protobuf",
-        OtlpProtocol.HttpJson => "http/json",
-        Overlap.Skip => "skip",
-        Overlap.Queue => "queue",
-        Overlap.Allow => "allow",
-        RatePeriod.Second => "second",
-        RatePeriod.Hour => "hour",
-        RatePeriod.Day => "day",
-        RatePeriod.Week => "week",
-        RatePeriod.Month => "month",
-        RatePeriod.Year => "year",
-        ResourceKind.Postgres => "postgres",
-        ResourceKind.Bucket => "bucket",
-        ResourceKind.Cache => "cache",
-        ResourceKind.Kv => "kv",
-        ResourceKind.Stream => "stream",
-        ResourceKind.Identity => "identity",
-        Restart.Never => "never",
-        Restart.OnFailure => "on-failure",
-        Restart.Always => "always",
-        Run.Continuous => "continuous",
-        Run.Manual => "manual",
-        SchemaAuthority.Read => "read",
-        SchemaAuthority.Reconcile => "reconcile",
-        Scope.User => "user",
-        Scope.System => "system",
-        SelfHostedService.Redis => "redis",
-        SelfHostedService.Rustfs => "rustfs",
-        Severity.Info => "info",
-        Severity.Warning => "warning",
-        Severity.Error => "error",
-        Severity.Critical => "critical",
-        Signal.Hup => "HUP",
-        Signal.Int => "INT",
-        Signal.Quit => "QUIT",
-        Signal.Kill => "KILL",
-        Signal.Usr1 => "USR1",
-        Signal.Usr2 => "USR2",
-        Signal.Term => "TERM",
-        Signal.Winch => "WINCH",
-        Start.Boot => "boot",
-        Start.Login => "login",
-        Start.Manual => "manual",
-        StorageDisposition.Retain => "retain",
-        StorageDisposition.Delete => "delete",
-        Visibility.Public => "public",
-        Visibility.Private => "private",
-        AzureRedundancy.Zone => "zone",
-        AzureRedundancy.Local => "local",
-        AzureSecurity.Standard => "standard",
-        AzureSecurity.TrustedLaunch => "trusted-launch",
-        _ => throw new System.Diagnostics.UnreachableException(),
-    };
-}
-
 [System.Diagnostics.StackTraceHidden]
 public static partial class Builders
 {
@@ -2869,7 +2718,7 @@ public static partial class Builders
     /// <param name="protect">Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</param>
     /// <param name="resources">Resource and process requests keyed by the names the app uses to access them.</param>
     /// <param name="settings">Values the app reads by key, each with the type of its value. An environment can override them.</param>
-    public static App App(string name, Source source, IEnumerable<string>? aliases = null, Variables? env = null, Dictionary<string, AppFilesValue>? files = null, Dictionary<string, Process>? processes = null, bool? protect = null, Dictionary<string, AppResourcesValue>? resources = null, Dictionary<string, Expression>? settings = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static App App(string name, Source source, IEnumerable<string>? aliases = null, Variables? env = null, Dictionary<string, FileContent>? files = null, Dictionary<string, Process>? processes = null, bool? protect = null, Dictionary<string, AppResourcesValue>? resources = null, Dictionary<string, Expression>? settings = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("App", new(sourceFilePath, sourceLineNumber)) { Reference = $"app:{name}", Fields = [("id", $"app:{name}"), ("source", source), ("aliases", aliases), ("env", env), ("files", files), ("processes", processes), ("protect", protect), ("resources", Declaration.Linked(resources, "process")), ("settings", Owned.Of(settings))] }, Declaration.Children($"app:{name}", "process", "web", processes?.Keys, static call => new ProcessHandle(call)));
 
     /// <summary>Backend definition containing apps, environments, and defaults shared across deployments.</summary>
@@ -3013,7 +2862,7 @@ public static partial class Builders
     /// <param name="protect">Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</param>
     /// <param name="run">Run continuously or create a fresh container on request.</param>
     /// <param name="timeout">Time an on-demand container may run before it is stopped.</param>
-    public static Container Container(string name, string image, string? adopt = null, IEnumerable<ContainerAfterItem>? after = null, IEnumerable<string>? aliases = null, IEnumerable<string>? command = null, double? cpus = null, Variables? env = null, string? existing = null, Dictionary<string, ContainerFilesValue>? files = null, Lifecycle? keep = null, bool? keepRunning = null, Lifetime? lifetime = null, Logs? logs = null, string? mark = null, string? memory = null, Dictionary<string, Volume>? mounts = null, long? port = null, bool? protect = null, Run? run = null, string? timeout = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Container Container(string name, string image, string? adopt = null, IEnumerable<ProgramReference>? after = null, IEnumerable<string>? aliases = null, IEnumerable<string>? command = null, double? cpus = null, Variables? env = null, string? existing = null, Dictionary<string, FileContent>? files = null, Lifecycle? keep = null, bool? keepRunning = null, Lifetime? lifetime = null, Logs? logs = null, string? mark = null, string? memory = null, Dictionary<string, Volume>? mounts = null, long? port = null, bool? protect = null, ContainerRun? run = null, string? timeout = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Container", new(sourceFilePath, sourceLineNumber)) { Reference = $"container:{name}", Fields = [("id", $"container:{name}"), ("image", image), ("adopt", adopt), ("after", after), ("aliases", aliases), ("command", command), ("cpus", cpus), ("env", env), ("existing", existing), ("files", files), ("keep", keep), ("keepRunning", keepRunning), ("lifetime", lifetime), ("logs", logs), ("mark", mark), ("memory", memory), ("mounts", mounts), ("port", port), ("protect", protect), ("run", run), ("timeout", timeout)] });
 
     /// <summary>Native service managed by launchd on macOS or systemd on Linux.</summary>
@@ -3036,7 +2885,7 @@ public static partial class Builders
     /// <param name="scope">Service manager scope. Defaults to the user scope locally and system scope in named environments.</param>
     /// <param name="timeout">Time a scheduled command may run before it is stopped.</param>
     /// <param name="user">Username for a system service. Defaults to <c>root</c>.</param>
-    public static Daemon Daemon(string name, IEnumerable<string> command, string? adopt = null, IEnumerable<DaemonAfterItem>? after = null, IEnumerable<string>? aliases = null, Binary? binary = null, string? cwd = null, Variables? env = null, string? existing = null, Dictionary<string, DaemonFilesValue>? files = null, Supervision? keep = null, Limits? limits = null, Logs? logs = null, string? mark = null, bool? protect = null, Schedule? schedule = null, Scope? scope = null, string? timeout = null, string? user = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Daemon Daemon(string name, IEnumerable<string> command, string? adopt = null, IEnumerable<ProgramReference>? after = null, IEnumerable<string>? aliases = null, Binary? binary = null, string? cwd = null, Variables? env = null, string? existing = null, Dictionary<string, FileContent>? files = null, Supervision? keep = null, Limits? limits = null, Logs? logs = null, string? mark = null, bool? protect = null, Schedule? schedule = null, Scope? scope = null, string? timeout = null, string? user = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Daemon", new(sourceFilePath, sourceLineNumber)) { Reference = $"daemon:{name}", Fields = [("id", $"daemon:{name}"), ("command", command), ("adopt", adopt), ("after", after), ("aliases", aliases), ("binary", binary), ("cwd", cwd), ("env", env), ("existing", existing), ("files", files), ("keep", keep), ("limits", limits), ("logs", logs), ("mark", mark), ("protect", protect), ("schedule", schedule), ("scope", scope), ("timeout", timeout), ("user", user)] });
 
     /// <summary>Block storage that outlives its machine.</summary>
@@ -3196,7 +3045,7 @@ public static partial class Builders
         new(new Call("Grant", new(sourceFilePath, sourceLineNumber)) { Fields = [("from", Declaration.SoleOf(from)), ("to", to), ("access", access), ("fields", fields)] });
 
     /// <summary>Checks of an endpoint, one in each interval. Any failure in an interval counts once.</summary>
-    /// <param name="endpoint">An HTTP, HTTPS, TCP, or TLS endpoint. TCP endpoints include the port.</param>
+    /// <param name="endpoint">An HTTP, HTTPS, TCP, or TLS endpoint, or one of the gRPC health protocol such as <c>grpcs://api.example.com/shop.Orders</c>. TCP endpoints include the port.</param>
     /// <param name="on">Machine that runs this probe. Defaults to the machine that probes routes.</param>
     /// <param name="timeout">Maximum time to wait for an answer. Defaults to the check interval.</param>
     public static Probe Probe(string endpoint, string every, Machine? on = null, string? timeout = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
@@ -3544,7 +3393,7 @@ public static partial class Builders
         new(new Call("PostgresStore", new(sourceFilePath, sourceLineNumber)) { Tag = "postgresStore", Fields = [("url", url), ("credential", credential)] });
 
     /// <summary>Address range of a network, with the machines and routes in it.</summary>
-    /// <param name="cidr">Range of the subnet inside a block of its network. New subnets take <c>/16</c> to <c>/28</c> at AWS and DigitalOcean, and up to <c>/29</c> at Azure and Google Cloud.</param>
+    /// <param name="cidr">Range of the subnet in a block of its network. New ones take <c>/16</c> to <c>/28</c> at AWS, to <c>/24</c> beside the first at DigitalOcean, and to <c>/29</c> at Azure and Google Cloud.</param>
     /// <param name="adopt">Native ID of an existing object to take over. The engine then manages it as one it created.</param>
     /// <param name="aliases">Former addresses of this declaration, such as <c>app:shop/database:orders</c>. A rename keeps the recorded object and its data.</param>
     /// <param name="existing">Native ID of an object to read. The engine uses it and never changes or removes it.</param>
@@ -3554,7 +3403,7 @@ public static partial class Builders
     /// <param name="mark">UUID in the <c>owning-request</c> mark of the object under <c>adopt</c>, to take it back after the state that recorded it was lost. An object under another mark is refused.</param>
     /// <param name="protect">Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply <c>false</c> to release it.</param>
     /// <param name="parts">What it holds, as the builders return it, in any order.</param>
-    public static Subnet Subnet(string cidr, IEnumerable<SubnetPart>? parts = null, string? adopt = null, IEnumerable<string>? aliases = null, string? existing = null, Ipv6Access? ipv6 = null, string? location = null, IEnumerable<SubnetMachinesItem>? machines = null, string? mark = null, bool? protect = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
+    public static Subnet Subnet(string cidr, IEnumerable<SubnetPart>? parts = null, string? adopt = null, IEnumerable<string>? aliases = null, string? existing = null, Ipv6Access? ipv6 = null, string? location = null, IEnumerable<MachineReference>? machines = null, string? mark = null, bool? protect = null, [CallerFilePath] string sourceFilePath = "", [CallerLineNumber] int sourceLineNumber = 0) =>
         new(new Call("Subnet", new(sourceFilePath, sourceLineNumber)) { Fields = [("cidr", cidr), ("adopt", adopt), ("aliases", aliases), ("existing", existing), ("ipv6", ipv6), ("location", location), ("machines", machines), ("mark", mark), ("protect", protect), .. Part.Fields("Subnet", parts)] });
 
     /// <summary>OpenTelemetry collector that receives the metrics, logs and traces of every app.</summary>

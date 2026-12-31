@@ -9,14 +9,13 @@ use zirbana_provisioning::graph::Change;
 use zirbana_state::Scope;
 
 use crate::DeploymentError;
-use crate::accounts::compute::provider;
 use crate::changes::execution::Executor;
 use crate::changes::{Protections, acquisition_action};
 use crate::machines::servers;
 use crate::operator::Operator;
-use crate::state::environment_address;
 use crate::state::work::Work;
 use crate::state::work::machines::MachineOrder;
+use crate::state::{Identities, environment_address};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -49,29 +48,31 @@ impl Operator<'_> {
             Reach::Found(_) => Some(MachineOrder::from(machine)),
             Reach::Created(_) | Reach::Priced => return Err(servers::unsupported(machine, "adoption requires a machine declared with `adopt` or `existing`")),
         };
-        let (address, supplier) = (Address::from(&machine.id), provider(&machine.capacity));
+        let address = Address::from(&machine.id);
         let scope = Scope::write([&address]).reading([environment_address()]);
-        let adopting = self.claimed(scope, format!("state adopt {} {}", self.name(), machine.id.name()), async |claimed| {
-            let recorded = claimed.state();
-            let acquisition = match &order {
-                Some(order) if recorded.acquired(&address, &machine.origin, supplier)?.is_none() =>
-                    Some(Change { protected: Protections::from(claimed.view).covers(&address), ..recorded.change(address.clone(), acquisition_action(&machine.origin), Work::Machine(order.clone())) }),
-                Some(_) | None => None,
-            };
-            let is_acquired = acquisition.is_none();
-            let acquiring =
-                acquisition.map(|change| Executor { claimed: claimed.context(), .. }.perform(change, async |step| Box::pin(claimed.converge_server(machine, |_| Ok(None), step, &recorded)).await));
-            OptionFuture::from(acquiring).await.transpose()?;
-            let state = claimed.state();
-            let opening = claimed.run.bounded(async || match &order {
-                Some(_) => Box::pin(claimed.first_login(machine, (&*state).into())).await,
-                None => claimed.open(machine, (&*state).into()).await,
+        let adopting =
+            self.claimed(scope, format!("state adopt {} {}", self.name(), machine.id.name()), async |claimed| {
+                let recorded = claimed.state();
+                let acquisition = match &order {
+                    Some(order) if Identities::from(&*recorded).server(machine)?.is_none() => Some(Change {
+                        protected: Protections::from(&claimed.view).covers(&address),
+                        ..recorded.change(address.clone(), acquisition_action(&machine.origin), Work::Machine(order.clone()))
+                    }),
+                    Some(_) | None => None,
+                };
+                let is_acquired = acquisition.is_none();
+                let acquiring = acquisition.map(|change| Executor { claimed: claimed.context(), .. }.perform(change, async |step| Box::pin(claimed.converge_server(machine, step, &recorded)).await));
+                OptionFuture::from(acquiring).await.transpose()?;
+                let state = claimed.state();
+                let opening = claimed.run.bounded(async || match &order {
+                    Some(_) => Box::pin(claimed.first_login(machine, (&*state).into())).await,
+                    None => claimed.open(machine, (&*state).into()).await,
+                });
+                let ssh_host_key = claimed.enroll(machine, &state, &opening.await?).await?;
+                let is_known = state.hosts.get(machine.id.name()) == Some(&ssh_host_key);
+                let allocation = Identities::from(&*state).server(machine)?.map(|object| object.identity.id);
+                Ok(Adoption { environment: claimed.name().clone(), machine: machine.id.clone(), ssh_host_key, allocation, changed: !(is_acquired && is_known) })
             });
-            let ssh_host_key = claimed.enroll(machine, &state, &opening.await?).await?;
-            let is_known = state.hosts.get(machine.id.name()) == Some(&ssh_host_key);
-            let allocation = state.acquired(&address, &machine.origin, supplier)?.map(|object| object.identity.id);
-            Ok(Adoption { environment: claimed.name().clone(), machine: machine.id.clone(), ssh_host_key, allocation, changed: !(is_acquired && is_known) })
-        });
         adopting.await
     }
 }

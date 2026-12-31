@@ -80,8 +80,6 @@ impl Capabilities {
     }
 
     pub(crate) fn names_owner(&self, kind: RecordType) -> bool { self.ownership == Ownership::Writable && (self.separate_records || kind != RecordType::TXT) }
-
-    pub(crate) fn writable(&self, set: &RecordSet) -> RecordSet { if self.ttl.automatic { set.clone() } else { set.with_explicit_ttl() } }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

@@ -10,7 +10,7 @@ Pass the information a decision needs as values. I/O, clocks and randomness belo
 - Keep identity when a representation changes. Keep the state or progress a failed transition needs for its retry
 - Write results as expressions. Bind a shared calculation once and defer effects until their branch runs
 
-[`WorkerState::step`](../../crates/messaging/jobs/worker/state_machine.rs) takes an event, both clock readings and the available delivery slots. Each held job has one `Stage`. The step returns commands with a `ControlFlow` value for completion or the next wake. The [driver](../../crates/messaging/jobs/worker/driver.rs) releases the state lock before waiting for I/O and supplies each reply to the next step.
+[`WorkerState::step`](../../crates/messaging/jobs/worker/state_machine.rs) takes an event, both clock readings and the available delivery slots. Each held job has one `Handler` and one `Record` at the store. The step returns commands with a `ControlFlow` value for completion or the next wake. The [driver](../../crates/messaging/jobs/worker/driver.rs) releases the state lock before waiting for I/O and supplies each reply to the next step.
 
 Use the monotonic clock (`Instant`) for deadlines. Schedules and timestamps use wall time (`Timestamp`).
 

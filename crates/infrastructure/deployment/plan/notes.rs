@@ -4,18 +4,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use ipnet::Ipv4Net;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
-use zirbana::backups::Backups;
 use zirbana::errors::grouped;
 use zirbana::names::{Hostname, Name};
+use zirbana::overrides::DataOwner;
 use zirbana::reference::{Address, EnvironmentAddress, Id, Kind, RecordedAddress};
 use zirbana_managed_databases::servers::Source;
 
-use crate::continuity::{Coverage, Exclusion};
 use crate::grants::imports::ImportReport;
 use crate::network::certificates::Alias;
 use crate::network::certificates::renewals::RenewalWindow;
 use crate::network::connectivity::callers::CallerPath;
-use crate::state::work::continuity::{Database, Selector};
+use crate::state::work::continuity::Database;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -153,8 +152,15 @@ pub enum Note {
     MissingBucket { bucket: Address, name: String },
     #[display("volume {name} holds {content}, which no declaration uses")]
     UnusedVolume { name: String, content: String },
-    #[display("{database} keeps the schema it has, so {} of its request apply elsewhere alone", fields.iter().format_with(", ", |field, out| out(&format_args!("`{field}`"))))]
-    KeptSchema { database: Address, fields: BTreeSet<String> },
+    #[display(
+        "{database} states {} without effect, as {}",
+        fields.iter().format_with(", ", |field, out| out(&format_args!("`{field}`"))),
+        owner.as_ref().map_or_else(
+            || "this environment does not manage that database. Set that on the database itself, or take it over with `adopt`".to_owned(),
+            |owner| format!("`{owner}` runs its server. Ask `{owner}` to set that there")
+        )
+    )]
+    UnappliedFields { database: Address, owner: Option<DataOwner>, fields: BTreeSet<String> },
     #[display("the running version of {app} works on beside the new schema of {database}, and can meet what it did not expect there: {}", objects.iter().format(", "))]
     WidenedSchema { app: Address, database: Address, objects: Vec<String> },
     #[display("{owner} starts without data, as `{environment}` has no sanitized archive of it")]
@@ -165,12 +171,6 @@ pub enum Note {
     Admission { server: Address, admission: Admission },
 
     // --- [ARCHIVES]
-    #[display("{data} holds durable data and {archive}")]
-    Unarchived { data: Selector, archive: MissingArchive },
-    #[display("{data} holds durable data outside this environment's archive coverage")]
-    ExcludedData { data: Exclusion },
-    #[display("Archive retention needs a distinct deletion credential. Scheduled writes keep earlier archives and unfinished uploads until that credential is supplied")]
-    WithoutRetention,
     #[display(
         "this `apply` leaves {store}. Its archives stay under `{prefix}`, and nothing deletes them by itself from then on. `backup list` shows them, `backup prune --apply` deletes those past the \
             `keep` they had, and `backup remove` deletes each one"
@@ -202,17 +202,6 @@ pub enum Note {
 }
 
 impl Note {
-    pub(crate) fn unarchived(backup: Option<&Backups>, Coverage { archived, excluded }: &Coverage) -> impl Iterator<Item = Self> {
-        let missing = match backup {
-            None => Some(MissingArchive::Destination),
-            Some(policy) if policy.schedule.is_none() => Some(MissingArchive::Schedule),
-            Some(_) => None,
-        };
-        let unarchived = missing.into_iter().flat_map(move |archive| archived.iter().cloned().map(move |data| Self::Unarchived { data, archive }));
-        let keeps_all = backup.is_some_and(|backup| backup.schedule.is_some() && backup.deletion.is_none());
-        unarchived.chain(excluded.iter().cloned().map(|data| Self::ExcludedData { data })).chain(keeps_all.then_some(Self::WithoutRetention))
-    }
-
     pub(crate) fn unencrypted(paths: &[CallerPath], mesh: Option<&str>) -> impl Iterator<Item = Self> {
         let open = paths.iter().filter(|path| path.needs_mesh()).filter_map(|path| Some(((&path.from, path.to.as_ref()?), [path.server.clone()])));
         grouped::<_, _, BTreeSet<_>>(open).into_iter().map(move |((from, to), servers)| {
@@ -310,15 +299,6 @@ pub enum Unattended {
     Failover,
     #[display("alerts on backups, restore rehearsals and dead jobs")]
     Alerts,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum MissingArchive {
-    #[display("has no archive destination")]
-    Destination,
-    #[display("has no automatic archive schedule")]
-    Schedule,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

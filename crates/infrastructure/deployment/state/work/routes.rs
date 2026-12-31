@@ -1,7 +1,6 @@
 use core::borrow::Borrow;
 use core::net::IpAddr;
 use core::num::NonZero;
-use core::str::FromStr;
 use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -10,7 +9,7 @@ use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret, SecretSlice};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
-use zirbana::errors::{InvalidValue, grouped};
+use zirbana::errors::grouped;
 use zirbana::names::Hostname;
 use zirbana::provider::DnsZone;
 use zirbana::quantities::Duration;
@@ -19,12 +18,14 @@ use zirbana::route::{self, Acme, Addressed, Edge, Ingress, Route, Visibility};
 use zirbana_dns::Stage;
 use zirbana_kubernetes::traffic::Traffic;
 use zirbana_monitoring::contact::Contact;
+use zirbana_provisioning::outputs::Secret;
 use zirbana_reverse_proxy::traefik::RouteState;
 use zirbana_state::records::Revision;
 use zirbana_state::{Holder, StateFailure};
 
 use super::workloads::Container;
 use super::{Infrastructure, Rewrite, stored};
+use crate::definition::disclosure::{Disclose, Disclosure};
 use crate::network::connectivity::names::Names;
 use crate::state::replicas::after;
 use crate::state::{Claim, Snapshot};
@@ -76,6 +77,15 @@ pub struct Entrance {
     pub connections: Option<OpenConnections>,
     pub unconnected: BTreeSet<Address> = BTreeSet::new(),
     pub withdrawal: Option<Withdrawal>,
+    #[schemars(skip)]
+    pub ordered: Option<Secret>,
+}
+
+impl Disclose for BTreeMap<Address, Entrance> {
+    fn disclosed(self) -> Self {
+        let disclosed = |entrance| Entrance { ordered: None, ..Rewrite::<Infrastructure>::rewritten(entrance, &mut Disclosure) };
+        self.into_iter().map(|(address, entrance)| (address, disclosed(entrance))).collect()
+    }
 }
 
 impl Entrance {
@@ -167,8 +177,6 @@ impl Withdrawal {
         }
     }
 
-    fn is_cached(&self, at: Timestamp) -> bool { self.cached_until.is_none_or(|until| at < until) }
-
     fn ends(&self) -> Option<Timestamp> { self.cached_until.map(|forgotten| after(forgotten, self.drain)) }
 }
 
@@ -177,53 +185,39 @@ impl Withdrawal {
 #[stored(Default)]
 pub struct Routes {
     pub hostnames: BTreeMap<Hostname, Vec<Route>> = BTreeMap::new(),
-    pub edges: BTreeMap<Hostname, Edge> = BTreeMap::new(),
 }
 
 impl<Routed: Borrow<Addressed>> From<&[Routed]> for Routes {
     fn from(routes: &[Routed]) -> Self {
-        let routes = routes.iter().map(Borrow::<Addressed>::borrow);
-        let named = routes.clone().map(|Addressed { hostname, route, .. }| (hostname.clone(), [Route { options: ResourceOptions::default(), edge: None, ..route.clone() }]));
-        let edges = routes.filter_map(|Addressed { hostname, route, .. }| Some((hostname.clone(), route.edge.clone()?)));
-        Self { hostnames: grouped(named), edges: edges.collect() }
+        let named = routes.iter().map(Borrow::<Addressed>::borrow);
+        Self { hostnames: grouped(named.map(|Addressed { hostname, route, .. }| (hostname.clone(), [Route { options: ResourceOptions::default(), ..route.clone() }]))) }
     }
 }
 
 impl Routes {
     pub(crate) const fn is_empty(&self) -> bool { self.hostnames.is_empty() }
+
+    pub(crate) fn is_same_without_edges(&self, other: &Self) -> bool {
+        let direct = |routes: &Self| {
+            routes.hostnames.iter().map(|(hostname, routes)| (hostname.clone(), routes.iter().map(|route| Route { edge: None, ..route.clone() }).collect::<Vec<_>>())).collect::<Vec<_>>()
+        };
+        direct(self) == direct(other)
+    }
 }
 
 // --- [PUBLICATIONS]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, SerializeDisplay, DeserializeFromStr, derive_more::Display, Rewrite)]
+#[display("{}", Address::from(self))]
 pub enum Carrier {
-    #[display("{_0}/{}", Kind::Ingress)]
     Entrance(Id<{ Kind::Machine }>),
-    #[display("{_0}/{}", Kind::Services)]
     ServiceProxy(Id<{ Kind::Machine }>),
 }
 
-impl FromStr for Carrier {
-    type Err = InvalidValue;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let address = text.parse::<Address>()?;
-        let machine = address.parent().and_then(|parent| Id::try_from(&parent).ok());
-        match (machine, address.kind()) {
-            (Some(machine), Kind::Ingress) => Ok(Self::Entrance(machine)),
-            (Some(machine), Kind::Services) => Ok(Self::ServiceProxy(machine)),
-            _ => Err(InvalidValue::new("a proxy that carries routes, such as `machine:web/ingress`", text)),
-        }
-    }
-}
-
-impl From<&Carrier> for Address {
-    fn from(carrier: &Carrier) -> Self {
-        let part = match carrier {
-            Carrier::Entrance(_) => Segment::Ingress,
-            Carrier::ServiceProxy(_) => Segment::Services,
-        };
-        Self::from(carrier.machine()).child(part)
+zirbana::references! {
+    Carrier as "a proxy that carries routes, such as `machine:web/ingress`" {
+        [Machine(machine) / Ingress] = { Carrier::Entrance(machine) }
+        [Machine(machine) / Services] = { Carrier::ServiceProxy(machine) }
     }
 }
 
@@ -275,12 +269,6 @@ impl Publication {
 
     pub fn hostnames(&self) -> impl Iterator<Item = &Hostname> { self.serving().flat_map(|version| version.routes.hostnames.keys()) }
 
-    pub(crate) fn leads(&self, host: &Hostname) -> bool { self.hostnames().any(|led| led == host) }
-
-    pub(crate) fn answers(&self, host: &Hostname, visibility: Visibility) -> bool {
-        self.serving().filter_map(|version| version.routes.hostnames.get(host)).flatten().any(|route| route.visibility == visibility)
-    }
-
     // --- [CARRIERS]
 
     pub(crate) const fn is_switching(&self) -> bool { self.routes.is_switching() || self.clusters.is_switching() }
@@ -303,22 +291,9 @@ impl Publication {
 
     pub(crate) fn is_answered_by(&self, carrier: &Carrier) -> bool { self.carriers().any(|serving| serving == carrier) }
 
-    fn is_carried_by(&self, carrier: &Carrier) -> bool { self.is_answered_by(carrier) || self.routes.next.get(carrier).is_some_and(|routes| !routes.is_empty()) }
-
-    pub(crate) fn lacks(&self, carrier: &Carrier, exposure: &Exposure) -> bool {
-        let is_entered = || self.clusters.serving.values().any(|traffic| !traffic.routes.is_empty()) && self.split.values().any(|version| exposure.admits(&version.routes));
-        !self.is_answered_by(carrier) && (self.carriers().next().is_some() || is_entered())
-    }
-
-    pub(crate) fn is_returnable(&self) -> bool { self.routes.former.values().any(|routes| !routes.is_empty()) }
+    pub(crate) fn lacks(&self, carrier: &Carrier, exposure: &Exposure) -> bool { !self.is_answered_by(carrier) && self.led().any(|led| exposure.refusal(led).is_none()) }
 
     pub(crate) fn without(self, carrier: &Carrier) -> Self { Self { routes: self.routes.filter(|known| known != carrier), ..self } }
-
-    pub(crate) fn joined(self, joining: RouteState<Carrier>) -> Self {
-        let serving = self.routes.serving.into_iter().chain(joining.serving).collect();
-        let former = self.routes.former.into_iter().chain(joining.former).collect();
-        Self { routes: RouteState { serving, former, ..self.routes }, ..self }
-    }
 
     // --- [BACKENDS]
 
@@ -327,14 +302,6 @@ impl Publication {
     fn routed(&self) -> impl Iterator<Item = &String> {
         let unsettled = self.former.iter().filter(|_| self.is_switching()).flatten();
         iter::chain(&self.split, unsettled).flat_map(|(_, version)| version.backends.keys())
-    }
-
-    pub(crate) fn without_backends(&self, is_leaving: impl Fn(&str) -> bool) -> BTreeMap<Revision, Version> {
-        let versions = self.split.iter().map(|(revision, version)| {
-            let backends = version.backends.iter().filter(|(identity, _)| !is_leaving(identity)).map(|(identity, place)| (identity.clone(), place.clone()));
-            (*revision, Version { backends: backends.collect(), ..version.clone() })
-        });
-        versions.collect()
     }
 
     pub(crate) fn runs_on(&self, place: &ComputeTarget) -> bool { self.backends().any(|(_, on)| on == place) }
@@ -349,7 +316,7 @@ impl Publication {
 #[stored]
 pub struct Announcement {
     pub zone: Address,
-    pub visibility: Visibility = Visibility::Public,
+    pub visibility: Visibility,
     pub destination: Option<Destination> = None,
 }
 
@@ -377,9 +344,8 @@ pub struct HostnameRecords {
 }
 
 impl HostnameRecords {
-    pub(super) fn stage(&self) -> &'static str {
-        let unfinished = self.publication.copies().find(|copy| copy.stage != Stage::Served);
-        match unfinished.unwrap_or(&self.publication).stage {
+    pub(super) const fn stage(&self) -> &'static str {
+        match self.publication.stage {
             Stage::Unsent => "unsent",
             Stage::Sent => "sent",
             Stage::Accepted { .. } => "accepted",
@@ -418,41 +384,34 @@ impl Snapshot {
 
     pub(crate) fn leads(&self, host: &Hostname) -> bool { self.led().any(|led| led == host) }
 
-    pub(crate) fn answered_directly(&self) -> impl Iterator<Item = &Hostname> {
-        let led = self.publications.values().flat_map(Publication::serving).flat_map(|version| version.routes.led());
-        led.filter(|led| led.is_direct()).map(|led| led.hostname)
-    }
-
     pub(crate) fn backends(&self) -> BTreeMap<ComputeTarget, BTreeSet<String>> {
         grouped(self.publications.values().flat_map(Publication::backends).map(|(identity, place)| (place.clone(), [identity.clone()])))
     }
 
     pub(crate) fn routed(&self, at: Timestamp) -> BTreeSet<&str> {
-        let withdrawn = self.entered().filter(|(machine, _)| !self.is_off(machine.name())).filter_map(|(_, entrance)| entrance.withdrawal.as_ref());
-        let withdrawn = withdrawn.filter(|withdrawal| withdrawal.is_cached(at)).flat_map(|withdrawal| &withdrawal.backends);
+        let withdrawn = self.entered().filter(|(machine, _)| !self.target(machine.name()).is_proven_off).filter_map(|(_, entrance)| entrance.withdrawal.as_ref());
+        let withdrawn = withdrawn.filter(|withdrawal| withdrawal.cached_until.is_none_or(|until| at < until)).flat_map(|withdrawal| &withdrawal.backends);
         self.publications.values().flat_map(Publication::routed).chain(withdrawn).map(String::as_str).collect()
     }
 
     // --- [CALLERS]
 
     pub(crate) fn fronting(&self, process: &Address) -> BTreeMap<Id<{ Kind::Machine }>, NonZero<u16>> {
-        self.services.fronting(process).filter(|(machine, _)| self.retains_work(machine.name())).map(|(machine, port)| (machine.clone(), port)).collect()
+        self.services.fronting(process).filter(|(machine, _)| self.target(machine.name()).retains_work()).map(|(machine, port)| (machine.clone(), port)).collect()
     }
 
     pub(crate) fn lacks_fronts(&self, process: &Address) -> bool {
         let (publication, fronting) = (self.publication(process), self.fronting(process));
-        let has_copies = || self.replicas.get(process).is_some_and(|replicas| replicas.serving().next().is_some());
-        !publication.into_iter().flat_map(Publication::fronted).eq(fronting.keys()) && (publication.is_some() || has_copies())
+        !publication.into_iter().flat_map(Publication::fronted).eq(fronting.keys()) && (publication.is_some() || self.replicas_of(process).serving().next().is_some())
     }
 
     // --- [ENTRANCES]
 
     pub(crate) fn entrance(&self, machine: &Id<{ Kind::Machine }>) -> Option<&Entrance> { self.entrances.get(&Address::from(machine).child(Segment::Ingress)) }
 
-    pub(crate) fn ordered_at(&self, machine: &Id<{ Kind::Machine }>) -> Option<SecretSlice<u8>> {
-        let storage = self.ordered.get(&Address::from(machine).child(Segment::Ingress))?;
-        Some(storage.expose_secret().as_bytes().to_vec().into())
-    }
+    pub(crate) fn gateway(&self, cluster: &Id<{ Kind::Cluster }>) -> Option<&Entrance> { self.entrances.get(&Address::from(cluster).child(Segment::Ingress)) }
+
+    pub(crate) fn ordered_at(&self, machine: &Id<{ Kind::Machine }>) -> Option<SecretSlice<u8>> { Some(self.entrance(machine)?.ordered.as_ref()?.expose_secret().as_bytes().to_vec().into()) }
 
     pub(crate) fn entered(&self) -> impl Iterator<Item = (Id<{ Kind::Machine }>, &Entrance)> {
         self.entrances.iter().filter_map(|(address, entrance)| Some((Id::try_from(&address.parent()?).ok()?, entrance)))
@@ -461,21 +420,22 @@ impl Snapshot {
     pub(crate) fn exposure(&self) -> Exposure { self.serving().map(|(_, entrance)| &entrance.exposure).collect() }
 
     pub(crate) fn serving(&self) -> impl Iterator<Item = (Id<{ Kind::Machine }>, &Entrance)> {
-        self.entered().filter(|(machine, entrance)| entrance.withdrawal.is_none() && self.retains_work(machine.name()))
+        self.entered().filter(|(machine, entrance)| entrance.withdrawal.is_none() && self.target(machine.name()).retains_work())
     }
 
     pub(crate) fn serving_machines(&self) -> impl Iterator<Item = Id<{ Kind::Machine }>> { self.serving().map(|(machine, _)| machine) }
 
     pub(crate) fn may_return(&self, machine: &Id<{ Kind::Machine }>) -> bool {
         let withdrawal = self.entrance(machine).and_then(|entrance| entrance.withdrawal.as_ref());
-        withdrawal.is_some_and(|withdrawal| !matches!(withdrawal.cause, WithdrawalCause::Requested { .. })) && self.is_open_to_visitors(machine)
+        withdrawal.is_some_and(|withdrawal| !matches!(withdrawal.cause, WithdrawalCause::Requested { .. })) && self.target(machine.name()).is_open_to_visitors()
     }
 
     pub(crate) fn withdrawn(&self) -> impl Iterator<Item = (Id<{ Kind::Machine }>, &Withdrawal)> { self.entered().filter_map(|(machine, entrance)| Some((machine, entrance.withdrawal.as_ref()?))) }
 
     pub(crate) fn carried(&self, machine: &Id<{ Kind::Machine }>) -> impl Iterator<Item = (Address, &Publication)> {
         let carrier = Carrier::Entrance(machine.clone());
-        self.published().filter(move |(_, publication)| publication.is_carried_by(&carrier))
+        let is_carried = move |publication: &Publication| publication.is_answered_by(&carrier) || publication.routes.next.get(&carrier).is_some_and(|routes| !routes.is_empty());
+        self.published().filter(move |(_, publication)| is_carried(publication))
     }
 
     pub fn lacking(&self, machine: &Id<{ Kind::Machine }>) -> BTreeSet<Address> {
@@ -489,8 +449,7 @@ impl Snapshot {
     pub fn is_only_entrance(&self, machine: &Id<{ Kind::Machine }>) -> bool {
         let others = self.serving_machines().filter(|other| other != machine).map(Carrier::Entrance).collect::<Vec<_>>();
         let shows = |(cluster, traffic): (&Id<{ Kind::Cluster }>, &Traffic)| {
-            let gateway = self.entrances.get(&Address::from(cluster).child(Segment::Ingress)).filter(|_| !traffic.routes.is_empty());
-            gateway.is_some_and(|gateway| !(gateway.exposure.public.is_empty() && gateway.hostnames.is_empty()))
+            self.gateway(cluster).is_some_and(|gateway| !(traffic.routes.is_empty() || gateway.exposure.public.is_empty() && gateway.hostnames.is_empty()))
         };
         let is_direct = |publication: &Publication| !publication.split.values().flat_map(|version| version.routes.led()).any(|led| !led.is_direct());
         let is_elsewhere = |publication: &Publication| others.iter().any(|other| publication.is_answered_by(other)) || (publication.clusters.serving.iter().any(shows) && is_direct(publication));
@@ -511,13 +470,8 @@ impl Snapshot {
         until.and_then(|until| until.duration_since(now).try_into().ok()).unwrap_or_default()
     }
 
-    pub(crate) fn forget_drained(&mut self, is_written: impl Fn(&Address) -> bool) {
-        let now = Timestamp::now();
-        self.draining.retain(|address, until| *until > now || !is_written(&address.operation()));
-    }
-
     fn drain(&self, workload: &Address) -> Option<Duration> {
-        let copies = self.replicas.get(workload).into_iter().flat_map(|replicas| replicas.members.values()).map(|member| member.drain);
+        let copies = self.replicas_of(workload).members.values().map(|member| member.drain);
         copies.chain(self.work_of::<Container>(workload).map(|container| container.declared.keep.drains_within())).max()
     }
 
@@ -539,17 +493,16 @@ impl Claim {
                 state.draining.remove(&address);
                 state.publications.insert(address, publication.clone());
             }
-            Ok(())
         });
         recording.await
     }
 
-    pub(crate) async fn leave_out(&self, workload: &Address, carrier: &Carrier) -> Result<(), StateFailure> {
+    pub(crate) async fn leave_out<'subjects>(&self, workloads: impl IntoIterator<Item = &'subjects Address>, carrier: &Carrier) -> Result<(), StateFailure> {
         let leaving = self.update(|state| {
-            let address = workload.child(Segment::Ingress);
-            let left = state.publications.remove(&address).map(|publication| publication.without(carrier));
-            state.publications.extend(left.filter(|publication| !publication.is_empty()).map(|publication| (address, publication)));
-            Ok(())
+            for address in workloads.into_iter().map(|workload| workload.child(Segment::Ingress)) {
+                let left = state.publications.remove(&address).map(|publication| publication.without(carrier));
+                state.publications.extend(left.filter(|publication| !publication.is_empty()).map(|publication| (address, publication)));
+            }
         });
         leaving.await
     }
@@ -558,11 +511,7 @@ impl Claim {
         let recording = self.update(|state| {
             let address = Address::from(machine).child(Segment::Ingress);
             let entrance = change(state.entrances.remove(&address));
-            if entrance.is_none() {
-                state.ordered.remove(&address);
-            }
             state.entrances.extend(entrance.map(|entrance| (address, entrance)));
-            Ok(())
         });
         recording.await
     }

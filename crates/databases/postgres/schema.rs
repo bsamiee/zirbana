@@ -64,6 +64,15 @@ pub enum Desired<'files> {
     Restored,
 }
 
+impl<'files> Desired<'files> {
+    pub(crate) const fn declaration(self) -> Option<Declaration<'files>> {
+        match self {
+            Self::Declared { declaration, .. } => Some(declaration),
+            Self::Unchanged | Self::Restored => None,
+        }
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn read(folder: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, PostgresError> {

@@ -23,31 +23,19 @@ pub enum Attempt {
 
 // --- [OBSERVATIONS]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct History {
-    first: StoreTime,
-    answered: Option<(StoreTime, Option<Uuid>)>,
-}
-
-impl History {
-    const fn new(received: StoreTime, attempt: Attempt) -> Self {
-        let answered = if let Attempt::Answered { boot } = attempt { Some((received, boot)) } else { None };
-        Self { first: received, answered }
-    }
-
-    fn merged(self, other: Self) -> Self { Self { first: self.first.min(other.first), answered: self.answered.max(other.answered) } }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Observation {
     attempt: Option<Attempt>,
-    history: Option<History>,
+    first: Option<StoreTime>,
+    answered: Option<(StoreTime, Option<Uuid>)>,
 }
 
 impl Observation {
-    fn seen(self, received: StoreTime) -> Option<History> { self.history.into_iter().chain(self.attempt.map(|attempt| History::new(received, attempt))).reduce(History::merged) }
+    fn received(self, at: StoreTime) -> Self {
+        let answered = self.attempt.and_then(|attempt| if let Attempt::Answered { boot } = attempt { Some((at, boot)) } else { None });
+        Self { attempt: None, first: self.first.or_else(|| self.attempt.map(|_| at)), answered: answered.or(self.answered) }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,12 +44,12 @@ pub struct Observations<Subject: Ord>(BTreeMap<Subject, Observation>);
 
 impl<Subject: Ord> Observations<Subject> {
     pub fn following(previous: Option<(StoreTime, Self)>, round: Option<BTreeMap<Subject, Option<Attempt>>>) -> Self {
-        let seen = previous.into_iter().flat_map(|(received, Self(observations))| observations.into_iter().filter_map(move |(subject, observation)| Some((subject, observation.seen(received)?))));
-        let seen = seen.collect::<BTreeMap<_, _>>();
-        let Some(round) = round else { return Self(seen.into_iter().map(|(subject, history)| (subject, Observation { attempt: None, history: Some(history) })).collect()) };
+        let former = previous.into_iter().flat_map(|(at, Self(observations))| observations.into_iter().map(move |(subject, observation)| (subject, observation.received(at))));
+        let former = former.collect::<BTreeMap<_, _>>();
+        let Some(round) = round else { return Self(former) };
         let observations = round.into_iter().map(|(subject, attempt)| {
-            let history = seen.get(&subject).copied();
-            (subject, Observation { attempt, history })
+            let observation = Observation { attempt, ..former.get(&subject).copied().unwrap_or_default() };
+            (subject, observation)
         });
         Self(observations.collect())
     }
@@ -148,15 +136,17 @@ impl<Location: Ord + Clone, Subject: Ord + Hash + Clone> Locations<Location, Sub
         let evidence = enrolled.flat_map(|(location, own, (received, Observations(observations)))| {
             let has_contact = observations.iter().any(|(subject, observation)| own != Some(subject) && matches!(observation.attempt, Some(Attempt::Answered { .. })));
             let is_unasked = |own: &&Subject| observations.get(*own).is_none_or(|observation| observation.attempt.is_none());
-            let arrival = own.filter(is_unasked).map(|own| (own, (History::new(*received, Attempt::Answered { boot: None }), BTreeMap::new())));
+            let arrival = own.filter(is_unasked).map(|own| (own, (*received, Some((*received, None)), BTreeMap::new())));
             let looked = observations.iter().filter_map(move |(subject, observation)| {
                 let missing = (observation.attempt == Some(Attempt::Failed) && is_fresh(*received)).then(|| (location.clone(), has_contact));
-                Some((subject, (observation.seen(*received)?, missing.into_iter().collect::<BTreeMap<_, _>>())))
+                let Observation { first, answered, .. } = observation.received(*received);
+                Some((subject, (first?, answered, missing.into_iter().collect::<BTreeMap<_, _>>())))
             });
             looked.chain(arrival)
         });
-        let evidence = evidence.into_grouping_map().reduce(|(history, missing), _, (more, others)| (history.merged(more), missing.into_iter().chain(others).collect()));
-        let contacts = evidence.into_iter().map(|(subject, (History { first, answered }, missing))| {
+        let joined =
+            evidence.into_grouping_map().reduce(|(first, answered, missing), _, (began, latest, others)| (first.min(began), answered.max(latest), missing.into_iter().chain(others).collect()));
+        let contacts = joined.into_iter().map(|(subject, (first, answered, missing))| {
             let is_unwatched = missing.is_empty();
             let missed_by = missing.into_iter().filter_map(|(location, has_contact)| has_contact.then_some(location)).collect::<BTreeSet<_>>();
             let silence = NonZero::new(missed_by.len()).zip(NonZero::new(self.enrolled.len())).map(|(observers, of)| Silence { since: answered.map_or(first, |(at, _)| at), observers, of });

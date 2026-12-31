@@ -6,7 +6,7 @@ use proptest::prelude::{Just, Strategy, prop_assert, prop_assert_eq, prop_oneof}
 use proptest::property_test;
 use proptest::sample::{select, subsequence};
 use rstest::rstest;
-use zirbana_jobs::{Cron, DstRule, MissedTimes, PositiveDuration, ScheduleError};
+use zirbana_jobs::{Cron, FixedTimeRule, MissedTimes, PositiveDuration, ScheduleError};
 
 use crate::decode;
 
@@ -27,7 +27,7 @@ fn cron_expressions() -> impl Strategy<Value = Cron> {
     let listed =
         |end| prop_oneof![3 => subsequence((0_u8..end).collect::<Vec<_>>(), 1..=4).prop_map(|values| values.iter().map(u8::to_string).collect::<Vec<_>>().join(",")), 1 => Just("*".to_owned())];
     let zones = select(vec![TimeZone::UTC, TimeZone::fixed(Offset::constant(-5)), eastern(), eastern()]);
-    let rules = select(vec![DstRule::SingleValue, DstRule::NoWildcard, DstRule::All]);
+    let rules = select(vec![FixedTimeRule::SingleValue, FixedTimeRule::NoWildcard, FixedTimeRule::All]);
     (listed(60), listed(24), select(vec!["*", "1", "15,29"]), select(vec!["*", "MON", "1-5"]), zones, rules)
         .prop_filter_map("valid cron expression", |(minutes, hours, days, weekdays, zone, rule)| Cron::new(&format!("{minutes} {hours} {days} * {weekdays}"), zone, rule).ok())
 }

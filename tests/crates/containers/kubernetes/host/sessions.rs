@@ -6,19 +6,19 @@ use core::time::Duration;
 use std::io::ErrorKind;
 
 use futures::{Stream, StreamExt, TryStreamExt};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, empty};
 use tokio::time::timeout_at;
 use zirbana_kubernetes::KubernetesError;
-use zirbana_kubernetes::sessions::{Limits, Line, Selection};
-use zirbana_kubernetes_tests::{PORT, SharedCluster, deadline, get_page, pod, run_pod};
+use zirbana_kubernetes::sessions::{PodLine, Selection};
+use zirbana_kubernetes_tests::{PORT, SharedCluster, deadline, get_page, pod, run_pod, start};
 use zirbana_terminal::process::{CommandOutput, ExitStatus};
 
 use crate::host::{WAITS_FOR_WORD, give_word};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn printed(lines: impl Stream<Item = Result<Line, KubernetesError>>) -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
-    let lines = lines.map_ok(|line| String::from_utf8_lossy(line.bytes.trim_ascii_end()).into_owned());
+async fn printed(lines: impl Stream<Item = Result<PodLine, KubernetesError>>) -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
+    let lines = lines.map_ok(|printed| printed.line.text());
     Ok(timeout_at(deadline(), lines.try_collect()).await??)
 }
 
@@ -31,12 +31,16 @@ async fn a_pod_answers_commands_and_connections() -> Result<(), Box<dyn Error + 
     let (shared, namespace) = SharedCluster::with_namespace("session").await?;
     run_pod(&namespace, &pod("web", &shared.web("page"))).await?;
 
-    let sh = |script: &str| ["sh", "-c", script].map(str::to_owned);
-    let output = namespace.capture("web", None, &sh("cat; echo problem >&2; exit 4"), Some(INPUT), Limits { .. }).await?;
+    let commands = namespace.commands("web");
+    let output = commands.with_input(INPUT).run(["sh", "-c", "cat; echo problem >&2; exit 4"]).await?;
     assert_eq!(output, CommandOutput { status: ExitStatus::Exited(4), stdout: INPUT.to_vec(), stderr: b"problem\n".to_vec() });
-    assert_matches!(namespace.capture("web", None, &sh("echo 123456"), None, Limits { bytes: 4, .. }).await, Err(KubernetesError::OutputLimit { limit: 4, .. }));
-    assert_matches!(namespace.capture("web", None, &sh("sleep 5"), None, Limits { within: Duration::from_secs(1), .. }).await, Err(KubernetesError::TimedOut { .. }));
-    assert_matches!(namespace.capture("web", None, &["/missing".to_owned()], None, Limits { .. }).await, Err(KubernetesError::Command { .. }));
+    assert_matches!(commands.within(Duration::from_secs(1)).exec(["sleep", "5"]).await, Err(KubernetesError::TimedOut { .. }));
+    assert_matches!(commands.exec(["/missing"]).await, Err(KubernetesError::Refused { .. }));
+    let mut talking = commands.open(["cat"]).await?;
+    let mut answer = [0; INPUT.len()];
+    talking.write_all(INPUT).await?;
+    talking.read_exact(&mut answer).await?;
+    assert_eq!((answer.as_slice(), talking.success(empty()).await?), (INPUT, Vec::new()), "a command answers while it runs, and ends with its input");
 
     assert_eq!(get_page(namespace.port("web", PORT).await?).await?, "page");
     let refused = namespace.port("web", CLOSED).await?.read_to_end(&mut Vec::new()).await;
@@ -49,7 +53,7 @@ async fn the_log_of_a_program_goes_on_after_its_restart_keeps_what_came_before_a
     const FOLLOWING: Selection = Selection { follow: true, .. };
     let (shared, namespace) = SharedCluster::with_namespace("log").await?;
     let version = namespace.version("worker", "r1");
-    version.start(version.workload(&shared.program(WAITS_FOR_WORD)), 1, deadline()).await?;
+    start(&version, version.workload(&shared.program(WAITS_FOR_WORD)), 1).await?;
     let copy = version.observe().await?.and_then(|rollout| rollout.pods.into_iter().next()).ok_or("the version has no copy")?;
 
     let (followed, restarted) = tokio::join!(printed(namespace.logs(&version.labels(), FOLLOWING).take(2)), give_word(&namespace, &copy.name));

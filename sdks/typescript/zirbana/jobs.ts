@@ -10,7 +10,7 @@ import { Engine } from '#engine';
 import { encode, exchange, type Written } from '#exchange';
 import { explain } from '#failure';
 import { encodeMessage } from '#message';
-import { type CancellationReason, type Initialize, protocol } from '#protocol';
+import { type CancellationReason, type Initialize, PROTOCOL } from '#protocol';
 import { type Gap, type Keepalive, type RecordOptions, records, type SessionClient, streamCursor, type StreamItem, type StreamRecord } from '#records';
 import { loadTracing } from '#telemetry';
 import { type BeginTransaction, CommitUnknownError, type IdleClient, selected, type Transaction, type TransactionOf } from '#transaction';
@@ -181,7 +181,7 @@ const run = async <Message>(
     const { signal: draining } = scope;
     if (draining.aborted) return;
     const initialize: Written<Initialize> = {
-        protocol, slots, source: { url, pool_url: poolUrl, name, group },
+        protocol: PROTOCOL, slots, source: { url, pool_url: poolUrl, name, group },
         worker: { ...worker, message, grace_period: gracePeriod, ...describeProgram(process.env) },
     };
     const opening = encode(initialize);

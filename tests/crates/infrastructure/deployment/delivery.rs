@@ -1,5 +1,4 @@
 use core::num::NonZero;
-use std::collections::BTreeSet;
 
 use jiff::{SignedDuration, Timestamp};
 use rstest::rstest;
@@ -13,13 +12,16 @@ use zirbana::reference::{Address, Segment};
 use zirbana_accounts_tests::Outcome;
 use zirbana_code_hosts::Commit;
 use zirbana_code_hosts::github::PullRequest;
-use zirbana_deployment::DeploymentError;
+use zirbana_deployment::definition::target::Apps;
 use zirbana_deployment::releases::delivery::preview::Preview;
 use zirbana_deployment::releases::delivery::{Phase, Pull, ReleaseState};
 use zirbana_deployment::releases::{self, Unfinished};
 use zirbana_deployment::state::{DeploymentIdentity, Snapshot};
+use zirbana_deployment::{DeploymentError, FailureClass};
+use zirbana_provisioning::errors::Pending;
 use zirbana_provisioning::graph::Wait;
-use zirbana_state::records::{Fingerprint, Revision};
+
+use crate::environments::{deploy, identity};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -44,16 +46,7 @@ fn request(state: &str, base: &str, origin: Option<u64>) -> Outcome<PullRequest>
 
 fn app(name: Name) -> Address { Segment::App(name).into() }
 
-fn everything() -> Address { Segment::Release.into() }
-
-fn released(state: &mut Snapshot, source: &str, holder: Address, restores: Option<Uuid>) -> Outcome<Uuid> {
-    let (revision, covered) = (Revision::new(Timestamp::now()), BTreeSet::from([holder]));
-    let source = Some(Commit { repository: REPOSITORY, id: source.parse()? });
-    state.releases.begin(&DeploymentIdentity { revision, fingerprint: Fingerprint::of(&revision.id)?, source, restores, .. }, &covered)?;
-    Ok(state.commit_release(&covered)?.revision.id)
-}
-
-const fn waiting() -> Unfinished { Unfinished::Pending(DeploymentError::Unresolved("the answer of a person")) }
+fn waiting() -> Unfinished { Unfinished::Failed(DeploymentError::reported(FailureClass::Unavailable, Pending::Awaiting("the answer of a person".to_owned()))) }
 
 fn withheld(needs: impl IntoIterator<Item = Address>) -> Unfinished { Unfinished::Withheld(needs.into_iter().map(|address| (address.into(), Wait::End)).collect()) }
 
@@ -82,7 +75,7 @@ fn a_pull_request(#[case] state: &str, #[case] base: &str, #[case] origin: Optio
 #[case::a_person(vec![("shop", withheld([app(literal!(Name, "web"))])), ("web", waiting())], None, |phase: &Phase| matches!(phase, Phase::Waiting(reason) if reason.starts_with("app:web")))]
 #[case::a_restore(vec![("shop", withheld([app(literal!(Name, "web"))]))], None, |phase: &Phase| matches!(phase, Phase::Waiting(_)))]
 #[case::stopped(vec![("shop", withheld([])), ("web", waiting())], None, |phase: &Phase| matches!(phase, Phase::Failed(_)))]
-#[case::cancelled(vec![("web", waiting())], Some(DeploymentError::Unresolved("the run")), |phase: &Phase| matches!(phase, Phase::Failed(_)))]
+#[case::cancelled(vec![("web", waiting())], Some(DeploymentError::unresolved("the run")), |phase: &Phase| matches!(phase, Phase::Failed(_)))]
 fn a_release_goes_on_after_its_job_only_when_nothing_in_it_failed_or_stopped(
     #[case] unfinished: Vec<(&str, Unfinished)>,
     #[case] failure: Option<DeploymentError>,
@@ -95,20 +88,19 @@ fn a_release_goes_on_after_its_job_only_when_nothing_in_it_failed_or_stopped(
 }
 
 #[rstest]
-#[case::nothing_came_after_it(vec![], true)]
-#[case::one_app_went_back(vec![(app(literal!(Name, "web")), true)], false)]
-#[case::the_whole_environment_went_back(vec![(everything(), true)], false)]
-#[case::the_app_that_went_back_was_released_again(vec![(app(literal!(Name, "web")), true), (app(literal!(Name, "web")), false)], true)]
-fn a_release_counts_as_tested_until_its_environment_takes_some_of_it_back(#[case] later: Vec<(Address, bool)>, #[case] is_tested: bool) -> Outcome {
-    let mut state = Snapshot::default();
-    let former = released(&mut state, FORMER, everything(), None)?;
-    let tested = released(&mut state, COMMIT, everything(), None)?;
-    for (holder, goes_back) in later {
-        let (source, restores) = if goes_back { (FORMER, Some(former)) } else { (COMMIT, None) };
-        released(&mut state, source, holder, restores)?;
+#[case::nothing_came_after_it(&[], true)]
+#[case::one_app_went_back(&[(Some("app:web"), FORMER)], false)]
+#[case::the_whole_environment_went_back(&[(None, FORMER)], false)]
+#[case::the_app_that_went_back_was_released_again(&[(Some("app:web"), FORMER), (Some("app:web"), COMMIT)], true)]
+fn a_release_counts_as_tested_until_its_environment_takes_some_of_it_back(#[case] later: &[(Option<&str>, &str)], #[case] is_tested: bool) -> Outcome {
+    let (mut state, tested) = (Snapshot::default(), Commit { repository: REPOSITORY, id: COMMIT.parse()? });
+    for (&(app, commit), number) in [(None, FORMER), (None, COMMIT)].iter().chain(later).zip(1..) {
+        let covers = app.into_iter().map(str::parse).collect::<Result<Apps, _>>()?;
+        let restores = (number > 2 && commit == FORMER).then_some(Uuid::from_u128(1));
+        let release = DeploymentIdentity { source: Some(Commit { repository: REPOSITORY, id: commit.parse()? }), restores, ..identity(number)? };
+        deploy(&mut state, &release, &covers, [])?;
     }
-    let commit = Commit { repository: REPOSITORY, id: COMMIT.parse()? };
-    assert_eq!([Some(tested), None].map(|release| state.releases.has_tested(commit, release)), [is_tested; 2], "asked for its release and for its commit alone");
+    assert_eq!([Some(Uuid::from_u128(2)), None].map(|release| state.releases.has_tested(tested, release)), [is_tested; 2], "asked for its release and for its commit alone");
     Ok(())
 }
 

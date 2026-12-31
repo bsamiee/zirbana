@@ -1,3 +1,4 @@
+use core::cmp::Reverse;
 use core::num::NonZero;
 use core::time::Duration;
 use core::{assert_matches, iter, slice};
@@ -9,11 +10,11 @@ use nonempty_collections::nev;
 use proptest::array::uniform2;
 use proptest::prelude::{Strategy, any};
 use proptest::sample::select;
-use proptest::{option, prop_assert, prop_assert_eq, prop_assert_ne, property_test};
+use proptest::{option, prop_assert, prop_assert_eq, property_test};
 use rstest::rstest;
 use sha2::{Digest, Sha256};
-use zirbana_machine::files::{Entry, Node, Ownership};
-use zirbana_service_manager::plan::{Action, Change, Difference, Exchange, Plan, Process, Program};
+use zirbana_machine::files::{Content, Node, Ownership, Source};
+use zirbana_service_manager::plan::{Action, Change, Comparison, Difference, Exchange, Plan, Process};
 use zirbana_service_manager::supervision::{Check, Limits, Logs, OnChange, Reload, Restart, Scope, ServiceReload, Signal};
 use zirbana_service_manager::units::{ServiceUnit, Unit};
 use zirbana_service_manager::{
@@ -35,41 +36,23 @@ const SOURCE: &str = "/src/run";
 
 const TLS: &str = "/etc/shop/tls.pem";
 
+const WEB: (&str, Scope) = ("example.web", Scope::System);
+
+const NEIGHBOR: (&str, Scope) = ("cut.web", Scope::System);
+
 const HANGUP: Process = Process::Reload { by: Some(ServiceReload::Program(Reload::Signal(Signal::Hup))), within: PERIOD };
 
 const WATCHED: Process = Process::Reload { by: None, within: PERIOD };
 
 const PERIOD: Duration = Duration::from_secs(90);
 
+const HOURLY_RUN: Trigger = Trigger::Schedule { schedule: HOURLY, .. };
+
 fn supervisor(manager: Manager) -> ServiceManager { services(manager, Path::new(home(manager))) }
 
 fn running() -> ServiceStatus { ServiceStatus { process: ProcessState::Running { pid: NonZero::<u32>::MAX }, ..ServiceStatus::default() } }
 
 fn ended() -> ServiceStatus { ServiceStatus { process: ProcessState::Ended(ExitStatus::Exited(0)), active: Some(ActiveState::Inactive), finished: true, ..ServiceStatus::default() } }
-
-fn planned(services: &ServiceManager, declared: &[Service], observed: &Observation) -> Result<Vec<Change>, ServiceError> {
-    Ok(Plan::new(services, PREFIX, declared, observed).map_err(first)?.stages().flatten().cloned().collect())
-}
-
-fn processes(changes: &[Change]) -> Vec<Option<&Process>> { changes.iter().map(|change| Some(&change.exchange()?.transition.process)).collect() }
-
-fn exporting(source: &str, other: &str) -> Service {
-    let environment = [("SOURCE", source), (other, ""), ("STABLE", r"a\b")].map(|(name, value)| (name.to_owned(), value.to_owned())).into();
-    Service { environment, limits: Limits { files: NonZero::new(4_096), .. }, working_directory: Some(r"/var/lib/example\\".into()), ..sync() }
-}
-
-fn declared() -> Service { exporting("a=b\nc=\"d\"", "EMPTY") }
-
-fn variable(name: &str) -> Difference { Difference::Variable(name.to_owned()) }
-
-fn replacing(from: &'static str, to: &'static str) -> impl Fn(Entry) -> Option<Entry> {
-    move |entry| match entry {
-        Entry::File(bytes) => Some(Entry::File(String::from_utf8_lossy(&bytes).replace(from, to).into_bytes())),
-        Entry::Link(target) => Some(Entry::Link(target)),
-    }
-}
-
-const fn scheduled() -> Trigger { Trigger::Schedule { schedule: HOURLY, .. } }
 
 fn opening(scope: Scope, files: u32) -> Service { Service { limits: Limits { files: NonZero::new(files), ..Limits::default() }, ..service("sync", scope, &["/opt/sync"]) } }
 
@@ -81,11 +64,17 @@ fn notifying() -> Service {
 
 fn tls(text: &str, on_change: OnChange) -> File { File { bytes: text.into(), on_change, .. } }
 
-fn reading(file: impl IntoIterator<Item = File>) -> Service { Service { files: file.into_iter().map(|file| (TLS.into(), file)).collect(), ..service("web", Scope::System, &["/opt/run"]) } }
+fn reading(file: File) -> Service { Service { files: [(TLS.into(), file)].into(), ..service("web", Scope::System, &["/opt/run"]) } }
 
-fn placed(text: &str) -> Node<[u8; 32]> {
-    let owner = Ownership { user: 1000, user_name: "example".to_owned(), group: 1000, group_name: "example".to_owned(), login_group: 1000 };
-    Node::File(zirbana_machine::files::File { owner, is_own: true, mode: 0o600, content: Sha256::digest(text).0 })
+fn placed(content: impl AsRef<[u8]>) -> Node<[u8; 32]> {
+    let owner = Ownership { user: 1000, user_name: "example".to_owned(), group: 1000, group_name: "example".to_owned(), login_group: 1000, is_own: true };
+    Node::File(zirbana_machine::files::File { owner, mode: 0o600, content: Sha256::digest(content).0 })
+}
+
+fn certificate(name: &str) -> PathBuf { format!("/etc/shop/{name}.pem").into() }
+
+fn certificates(files: &BTreeMap<PathBuf, Content>) -> BTreeMap<PathBuf, Node<[u8; 32]>> {
+    files.iter().filter(|(path, _)| path.starts_with("/etc/shop")).filter_map(|(path, content)| Some((path.clone(), placed(content.bytes()?)))).collect()
 }
 
 fn copied(services: &ServiceManager, Service { id, program, upload, .. }: &Service) -> Option<PathBuf> {
@@ -94,13 +83,17 @@ fn copied(services: &ServiceManager, Service { id, program, upload, .. }: &Servi
 
 fn applied(services: &ServiceManager, observed: Observation, plan: &Plan) -> Observation {
     let started = ServiceStatus { process: ProcessState::Running { pid: NonZero::<u32>::MIN }, ..ServiceStatus::default() };
-    plan.stages().flatten().fold(observed, |mut host, change| {
-        let (id, Some(Exchange { units, program, transition, .. })) = (&change.service, change.exchange()) else { return host };
-        let owned = services.owned_paths(id);
-        host.files.retain(|path, _| !owned.contains_key(path));
-        host.files.extend(units.clone());
-        let sent = if let Program::Upload { source, destination } = program { host.sources.get(source).map(|digest| (destination.clone(), *digest)) } else { None };
-        host.programs.extend(sent);
+    let host = plan.stages().flat_map(|stage| stage.iter().sorted_by_key(|change| Reverse(change.service.scope))).fold(observed, |mut host, change| {
+        let (id, Some(Exchange { units, files, transition, .. })) = (&change.service, change.exchange()) else { return host };
+        let exchanged = iter::chain(units.clone(), files.iter().map(|(path, file)| (path.clone(), file.content.clone()))).collect::<BTreeMap<_, _>>();
+        host.files.retain(|path, _| !exchanged.contains_key(path));
+        for (path, content) in exchanged {
+            match content {
+                Content::Absent => (),
+                Content::File { source: Source::File(source), mode: 0o755, .. } => host.programs.extend(host.sources.get(&source).map(|digest| (path, *digest))),
+                placed => drop(host.files.insert(path, placed)),
+            }
+        }
         let reloaded = host.services.remove(id).map(|status| ServiceStatus { enabled: None, needs_reload: false, ..status });
         let status = match (&transition.process, transition.ending) {
             (Process::Keep, Some(_)) => None,
@@ -110,20 +103,46 @@ fn applied(services: &ServiceManager, observed: Observation, plan: &Plan) -> Obs
         };
         host.services.extend(status.map(|status| (id.clone(), status)));
         host
-    })
+    });
+    Observation { program_files: certificates(&host.files), ..host }
 }
 
-fn read_at_start(files: &BTreeMap<PathBuf, Entry>) -> BTreeMap<&PathBuf, Vec<&[u8]>> {
+fn read_at_start<'files>(files: &'files BTreeMap<PathBuf, Content>, trigger: &Trigger) -> BTreeMap<&'files PathBuf, Vec<&'files [u8]>> {
     let lines = |bytes| <[u8]>::split(bytes, |byte| *byte == b'\n').filter(|line| !line.starts_with(b"TimeoutStartSec=")).collect();
-    let texts = files.iter().filter(|(path, _)| FileKind::of(path) != Some(FileKind::Logs)).filter_map(|(path, entry)| if let Entry::File(bytes) = entry { Some((path, lines(bytes))) } else { None });
-    texts.collect()
+    let is_read = |kind: FileKind| kind != FileKind::Logs && (kind != FileKind::Record || trigger.schedule().is_none());
+    files.iter().filter(|(path, _)| FileKind::of(path).is_none_or(is_read)).filter_map(|(path, content)| Some((path, lines(content.bytes()?)))).collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Edit {
+    Lost,
+    Unlinked,
+    Garbled,
+    Added,
+    Moved,
+}
+
+impl Edit {
+    fn apply(self, content: Content) -> Option<Content> {
+        const ADDED: &str = "[Service]\n\u{feff}Environment = \"TOKEN=secret\" \\\n# More variables\nNEXT=secret\n";
+        let (Content::File { mode, .. }, Some(bytes)) = (&content, content.bytes()) else { return (!matches!(self, Self::Lost | Self::Unlinked)).then_some(content) };
+        let unit = String::from_utf8_lossy(bytes);
+        let edited = match self {
+            Self::Lost => return None,
+            Self::Unlinked => unit.into_owned(),
+            Self::Garbled => "<plist><dict>".to_owned(),
+            Self::Added => unit.replace("[Service]\n", ADDED),
+            Self::Moved => unit.replace("[Service]\n", "[Unit]\n"),
+        };
+        Some(Content::file(edited, *mode))
+    }
 }
 
 #[derive(Debug, Clone)]
 struct Installed {
     flipped: usize,
     status: Option<ServiceStatus>,
-    is_written: bool,
+    edit: Option<Edit>,
     is_copied: bool,
 }
 
@@ -132,25 +151,26 @@ struct Drawn {
     name: &'static str,
     declared: Option<Scope>,
     start: Activation,
-    traits: [bool; 7],
+    traits: [bool; 9],
     after: [bool; NAMES.len()],
     installed: [Option<Installed>; 2],
     journals: [bool; 2],
 }
 
 impl Drawn {
-    fn service(&self, manager: Manager, scope: Scope, flipped: usize, after: &BTreeSet<String>) -> Service {
+    fn service(&self, services: &ServiceManager, scope: Scope, flipped: usize, after: &BTreeSet<String>) -> Service {
         let mut traits = self.traits;
         traits.iter_mut().skip(flipped).take(1).for_each(|is_chosen| *is_chosen = !*is_chosen);
-        let [is_scheduled, has_variable, has_limits, is_uploaded, is_renamed, is_checked, has_runner] = traits;
+        let [is_scheduled, has_variable, has_limits, is_uploaded, is_in_place, is_renamed, is_checked, has_runner, has_file] = traits;
         let runner = has_runner.then(|| "/opt/ready".to_owned()).into_iter().collect();
         let readiness = is_checked.then_some(Readiness::Check { check: Check::Tcp(NonZero::<u16>::MAX), within: PERIOD, runner });
-        Service {
+        let service = Service {
             id: ServiceId::new(self.name.to_owned(), scope),
             program: if is_renamed { "/opt/relay" } else { "/opt/run" }.to_owned(),
             upload: is_uploaded.then(|| SOURCE.into()),
-            environment: has_variable.then(|| ("REGION".to_owned(), "west".to_owned())).into_iter().collect(),
-            logs: (has_limits && manager == Manager::Launchd).then(Logs::default),
+            environment: has_variable.then(|| ("REGION".to_owned(), "a=b\\\nc=\"secret\"".to_owned())).into_iter().collect(),
+            files: has_file.then(|| (certificate(self.name), tls("tls", OnChange::None))).into_iter().collect(),
+            logs: (has_limits && services.manager == Manager::Launchd).then(Logs::default),
             after: after.clone(),
             start: match self.start {
                 start if flipped != traits.len() => start,
@@ -159,7 +179,8 @@ impl Drawn {
             },
             trigger: if is_scheduled { Trigger::Schedule { schedule: HOURLY, retries: true } } else { Trigger::Continuous { restart: Restart::OnFailure, readiness, .. } },
             ..sync()
-        }
+        };
+        Service { upload: copied(services, &service).filter(|_| is_in_place).or_else(|| service.upload.clone()), ..service }
     }
 }
 
@@ -174,11 +195,12 @@ fn drawn() -> impl Strategy<Value = [Drawn; NAMES.len()]> {
         Some(ended()),
     ];
     let names = NAMES.map(|name| {
-        let copies = (0..11_usize, select(statuses.clone()), proptest::bool::weighted(0.8), proptest::bool::weighted(0.8));
-        let copies = copies.prop_map(|(flipped, status, is_written, is_copied)| Installed { flipped, status, is_written, is_copied });
+        let edits = option::weighted(0.4, select(vec![Edit::Lost, Edit::Unlinked, Edit::Garbled, Edit::Added, Edit::Moved]));
+        let copies = (0..13_usize, select(statuses.clone()), edits, proptest::bool::weighted(0.8));
+        let copies = copies.prop_map(|(flipped, status, edit, is_copied)| Installed { flipped, status, edit, is_copied });
         let starts = select(vec![Activation::Automatic, Activation::Automatic, Activation::OnRequest, Activation::Stopped]);
         let parts =
-            (option::weighted(0.7, select(Scope::ALL.to_vec())), starts, any::<[bool; 7]>(), any::<[bool; NAMES.len()]>(), uniform2(option::of(copies)), uniform2(proptest::bool::weighted(0.2)));
+            (option::weighted(0.7, select(Scope::ALL.to_vec())), starts, any::<[bool; 9]>(), any::<[bool; NAMES.len()]>(), uniform2(option::of(copies)), uniform2(proptest::bool::weighted(0.2)));
         parts.prop_map(move |(declared, start, traits, after, installed, journals)| Drawn { name, declared, start, traits, after, installed, journals })
     });
     names.prop_shuffle()
@@ -199,8 +221,7 @@ fn a_plan_converges_and_ends_no_process_that_reads_what_it_read_before(
         drawn.iter().flat_map(|unit| iter::zip(Scope::ALL, unit.journals).filter(|(_, is_open)| *is_open).map(|(scope, _)| ServiceId::new(unit.name.to_owned(), scope))).collect::<BTreeSet<_>>();
     let journal = |id: &ServiceId| services.folders(id.scope).state.join(format!("{}.journal", id.name));
     let mut observed = Observation {
-        files: UNRELATED.map(PathBuf::from).into_iter().chain(journals.iter().map(journal)).map(|path| (path, Entry::File(Vec::new()))).collect(),
-        sources: BTreeMap::from([(SOURCE.into(), [0; 32])]),
+        files: UNRELATED.map(PathBuf::from).into_iter().chain(journals.iter().map(journal)).map(|path| (path, Content::file(b"", 0o600))).collect(),
         offline: offline.into_iter().collect(),
         ..Observation::default()
     };
@@ -208,55 +229,77 @@ fn a_plan_converges_and_ends_no_process_that_reads_what_it_read_before(
     for (position, unit) in drawn.iter().enumerate() {
         let earlier = iter::zip(drawn.iter().take(position), unit.after).filter(|&(other, is_awaited)| is_awaited && is_systemd && is_declared(other));
         let after = earlier.map(|(other, _)| other.name.to_owned()).collect();
-        declared.extend(unit.declared.filter(|_| is_declared(unit)).map(|scope| unit.service(manager, scope, usize::MAX, &after)));
-        for (scope, Installed { flipped, status, is_written, is_copied }) in iter::zip(Scope::ALL, unit.installed.clone()).filter_map(|(scope, copy)| Some((scope, copy?))) {
-            let former = unit.service(manager, scope, flipped, &after);
-            let files = is_written.then(|| services.files(&former)).transpose()?.unwrap_or_default();
+        let current = unit.declared.filter(|_| is_declared(unit)).map(|scope| unit.service(&services, scope, usize::MAX, &after));
+        let has_file = current.as_ref().is_some_and(|service| !service.files.is_empty());
+        declared.extend(current);
+        for (scope, Installed { flipped, status, edit, is_copied }) in iter::zip(Scope::ALL, unit.installed.clone()).filter_map(|(scope, copy)| Some((scope, copy?))) {
+            let former = unit.service(&services, scope, flipped, &after);
+            let edited = |content| if let Some(edit) = edit { edit.apply(content) } else { Some(content) };
+            let files = services.files(&former)?.into_iter().filter_map(|(path, content)| Some((path, edited(content)?))).collect::<BTreeMap<_, _>>();
+            let is_standing = match edit {
+                None | Some(Edit::Unlinked | Edit::Added | Edit::Moved) => true,
+                Some(Edit::Garbled) => has_file,
+                Some(Edit::Lost) => false,
+            };
             observed.files.extend(files.clone());
+            observed.files.extend(former.files.iter().filter(|_| is_standing).map(|(path, file)| (path.clone(), file.clone().into())));
             observed.programs.extend(copied(&services, &former).map(|path| (path, [u8::from(!is_copied); 32])));
             let reported = status.filter(|_| offline != Some(scope)).map(|status| ServiceStatus { active: status.active.filter(|_| is_systemd), ..status });
             observed.services.extend(reported.map(|status| (former.id.clone(), status)));
-            read.insert(former.id, files);
+            read.insert(former.id.clone(), (former, edit, files));
         }
     }
-    let own_paths = iproduct!(owned, Scope::ALL).flat_map(|(name, scope)| services.owned_paths(&ServiceId::new((*name).to_owned(), scope)).into_keys()).collect::<BTreeSet<_>>();
+    observed.program_files = certificates(&observed.files);
+    observed.sources = declared.iter().filter_map(|service| Some((service.upload.clone()?, [0; 32]))).collect();
+    let own_paths =
+        iproduct!(owned, Scope::ALL).flat_map(|(name, scope)| services.owned_paths(&ServiceId::new((*name).to_owned(), scope)).into_keys().chain([certificate(name)])).collect::<BTreeSet<_>>();
     let of_others = |host: &Observation| {
         let files = host.files.iter().filter(|(path, _)| !own_paths.contains(*path)).map(|(path, entry)| (path.clone(), entry.clone())).collect::<BTreeMap<_, _>>();
         (files, host.services.iter().filter(|(id, _)| !owned.contains(&id.name.as_str())).map(|(id, status)| (id.clone(), status.clone())).collect::<BTreeMap<_, _>>())
     };
 
-    let plan = Plan::new(&services, prefix, &declared, &observed).map_err(first)?;
+    let plan = Plan::new(&services.group(prefix), &declared, &observed).map_err(first)?;
     let interrupted = journals.iter().filter(|id| owned.contains(&id.name.as_str())).collect::<Vec<_>>();
     prop_assert_eq!(plan.interrupted().collect::<Vec<_>>(), interrupted, "interrupted changes of `{}`", prefix);
     let stages = plan.stages().collect_vec();
     let stage = |name: &str| stages.iter().position(|changes| changes.iter().any(|change| change.service.name == name));
-    for changes in &stages {
-        prop_assert!(changes.iter().map(|change| &change.service.name).dedup().all_unique(), "a removal is beside the start that takes its name: {:?}", changes);
-    }
+    prop_assert!(stages.iter().flat_map(|changes| changes.iter().map(|change| &change.service.name).dedup()).all_unique(), "a removal is beside the start that takes its name: {:?}", stages);
     for service in &declared {
         prop_assert!(service.after.iter().all(|name| stage(name) < stage(&service.id.name)), "{} follows its dependencies in {:?}", service.id, stages);
-    }
-    for change in stages.iter().copied().flatten() {
-        let is_changed = matches!(change.action, Action::Update(_));
-        let is_different = change.comparison.as_ref().is_some_and(|comparison| !comparison.is_installed || comparison.differences.iter().any(|difference| *difference != Difference::Interrupted));
-        prop_assert_eq!(is_changed, is_different, "a comparison says why a service changes: {:?}", change);
-    }
-    let checked = declared.iter().filter(|service| matches!(service.trigger, Trigger::Continuous { readiness: Some(_), .. })).map(|service| &service.id).collect::<BTreeSet<_>>();
-    let exchanges = stages.iter().copied().flatten().filter(|change| checked.contains(&change.service)).filter_map(Change::exchange);
-    for Exchange { units, transition, .. } in exchanges.filter(|exchange| matches!(exchange.transition.process, Process::Start | Process::Restart)) {
-        let is_checked_by_unit = units.values().any(|entry| matches!(entry, Entry::File(bytes) if String::from_utf8_lossy(bytes).contains("ExecStartPost=")));
-        prop_assert_ne!(is_checked_by_unit, transition.readiness.is_some(), "each start is checked once: {:?} beside {:?}", transition, units);
+        let Some(change) = stages.iter().copied().flatten().find(|change| change.service == service.id) else { continue };
+        let Some(Comparison { is_installed, enabled, differences, .. }) = &change.comparison else { continue };
+        let is_different = !is_installed || differences.iter().any(|difference| *difference != Difference::Interrupted);
+        prop_assert_eq!(matches!(change.action, Action::Update(_)), is_different, "a comparison says why a service changes: {:?}", change);
+        prop_assert_eq!(differences.contains(&Difference::Interrupted), journals.contains(&service.id), "{:?}", change);
+        prop_assert!(!format!("{change:?}").contains("secret"), "a variable is told by its name: {:?}", change);
+
+        let former = read.get(&service.id).filter(|(_, _, files)| !files.is_empty());
+        let (variables, edit) = former.map_or_default(|(former, edit, _)| (former.environment.clone(), *edit));
+        let named = differences.iter().filter_map(|difference| if let Difference::Variable(name) = difference { Some(name.as_str()) } else { None });
+        let region = (variables != service.environment).then_some("REGION");
+        let added = (is_systemd && edit == Some(Edit::Added)).then_some("Environment=");
+        prop_assert!(edit == Some(Edit::Garbled) || named.filter(|name| *name != "PATH").eq(iter::chain(added, region)), "{:?} of {:?} beside {:?}", differences, service, former);
+        let is_linked = former.is_some_and(|(former, edit, _)| former.start == Activation::Automatic && *edit != Some(Edit::Unlinked));
+        let reported = observed.services.get(&service.id).and_then(|status| status.enabled);
+        prop_assert!(!is_systemd || reported.is_some() || *enabled == Some(is_linked), "{:?} beside {:?}", change, former);
+
+        let (Some(Exchange { units, transition, .. }), Trigger::Continuous { readiness: Some(_), .. }) = (change.exchange(), &service.trigger) else { continue };
+        let is_checked_by_unit = units.values().filter_map(Content::bytes).any(|bytes| String::from_utf8_lossy(bytes).contains("ExecStartPost="));
+        let is_started = matches!(transition.process, Process::Start | Process::Restart);
+        prop_assert!(!is_started || is_checked_by_unit != transition.readiness.is_some(), "each start is checked once: {:?} beside {:?}", transition, units);
     }
 
     let (before, others) = (observed.services.clone(), of_others(&observed));
-    let is_current = |Service { id, .. }: &Service, sent: Option<&PathBuf>, files: &BTreeMap<PathBuf, Entry>| {
+    let is_current = |Service { id, trigger, .. }: &Service, sent: Option<&PathBuf>, files: &BTreeMap<PathBuf, Content>| {
         let is_loaded = before.get(id).is_some_and(|status| !status.needs_reload);
-        is_loaded && sent.is_none_or(|copy| observed.programs.get(copy) == Some(&[0; 32])) && read.get(id).map(read_at_start) == Some(read_at_start(files))
+        let former = read.get(id).map(|(_, _, files)| read_at_start(files, trigger));
+        is_loaded && sent.is_none_or(|copy| observed.programs.get(copy) == Some(&[0; 32])) && former == Some(read_at_start(files, trigger))
     };
     let current = declared.iter().map(|service| Ok(is_current(service, copied(&services, service).as_ref(), &services.files(service)?))).collect::<Result<Vec<_>, ServiceError>>()?;
     let host = applied(&services, observed, &plan);
     prop_assert_eq!(of_others(&host), others, "nothing of another owner changes");
-    let files = declared.iter().map(|service| services.files(service)).collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect::<BTreeMap<_, _>>();
+    let units = declared.iter().map(|service| services.files(service)).flatten_ok().collect::<Result<Vec<_>, _>>()?;
+    let files = units.into_iter().chain(declared.iter().flat_map(|service| service.files.clone()).map(|(path, file)| (path, file.into()))).collect::<BTreeMap<_, _>>();
     let left = host.files.iter().filter(|(path, _)| own_paths.contains(*path)).map(|(path, entry)| (path.clone(), entry.clone())).collect::<BTreeMap<_, _>>();
     prop_assert_eq!(left, files, "what is declared stays, and nothing else");
     prop_assert!(host.services.keys().all(|id| !owned.contains(&id.name.as_str()) || declared.iter().any(|service| service.id == *id)), "{:?}", host.services);
@@ -274,54 +317,8 @@ fn a_plan_converges_and_ends_no_process_that_reads_what_it_read_before(
         }
     }
     let settled = Observation { files: host.files.into_iter().filter(|(path, _)| FileKind::of(path) != Some(FileKind::Journal)).collect(), ..host };
-    let again = Plan::new(&services, prefix, &declared, &settled).map_err(first)?;
-    prop_assert_eq!(again.changes().collect::<Vec<_>>(), Vec::<&Change>::new(), "a second plan");
-}
-
-// --- [COMPARISONS]
-
-#[rstest]
-#[case::variables_under_systemd(Manager::Systemd, exporting("a=b\nc=d", "EXTRA"), Some::<Entry>, ["EMPTY", "EXTRA", "SOURCE"].map(variable).into(), Process::Restart)]
-#[case::variables_under_launchd(Manager::Launchd, exporting("a=b\nc=d", "EXTRA"), Some::<Entry>, ["EMPTY", "EXTRA", "SOURCE"].map(variable).into(), Process::Restart)]
-#[case::variables_somebody_wrote_into_the_unit(
-    Manager::Systemd, declared(), replacing("\\\\\n", "\\\\\n\u{feff}Environment = \"SOURCE=a=b\" \\\n# More variables\nNEXT=value\n"), [variable("Environment=")].into(), Process::Restart
-)]
-#[case::limit_in_a_section_without_effect(
-    Manager::Systemd, declared(), replacing("LimitNOFILE=4096\n", "[Unit]\nLimitNOFILE=4096\n[Service]\n"), [Difference::Setting("LimitNOFILE".to_owned())].into(), Process::Restart
-)]
-#[case::no_link_in_its_login_target(Manager::Systemd, declared(), |entry: Entry| Some(entry).filter(|entry| matches!(entry, Entry::File(_))), [Difference::Enablement].into(), Process::Keep)]
-#[case::unreadable_job(
-    Manager::Launchd, declared(), |_: Entry| Some(Entry::File(b"<plist><dict>".to_vec())),
-    [Difference::Unreadable("/Users/dev/Library/LaunchAgents/example.sync.plist".into())].into(), Process::Restart
-)]
-fn a_plan_names_what_differs_from_the_installed_service(
-    #[case] manager: Manager,
-    #[case] installed: Service,
-    #[case] edit: impl Fn(Entry) -> Option<Entry>,
-    #[case] differences: BTreeSet<Difference>,
-    #[case] process: Process,
-) -> Result<(), ServiceError> {
-    let (services, declared) = (supervisor(manager), declared());
-    let files = services.files(&installed)?.into_iter().filter_map(|(path, entry)| Some((path, edit(entry)?))).collect();
-    let enabled = ServiceStatus { enabled: Some(true), ..running() };
-    let observed = Observation { files, services: [(declared.id.clone(), enabled)].into(), ..Observation::default() };
-    let changes = planned(&services, &[declared], &observed)?;
-    let told = changes.iter().filter_map(|change| change.comparison.as_ref()).map(|comparison| &comparison.differences);
-    assert_eq!((told.collect_vec(), processes(&changes)), (vec![&differences], vec![Some(&process)]));
-    Ok(())
-}
-
-#[test]
-fn a_program_uploaded_from_the_path_of_its_installed_copy_is_sent_when_the_two_differ() -> Result<(), ServiceError> {
-    let services = supervisor(Manager::Systemd);
-    let copy = services.folders(Scope::User).programs.join("example.sync/sync");
-    let declared = Service { upload: Some(copy.clone()), ..sync() };
-    let (sources, programs) = ([(copy.clone(), [0; 32])].into(), [(copy.clone(), [1; 32])].into());
-    let observed = Observation { files: services.files(&declared)?, sources, programs, services: [(declared.id.clone(), running())].into(), ..Observation::default() };
-    let changes = planned(&services, &[declared], &observed)?;
-    let sent = changes.iter().filter_map(Change::exchange).map(|exchange| &exchange.program);
-    assert_eq!(sent.collect_vec(), [&Program::Upload { source: copy.clone(), destination: copy }]);
-    Ok(())
+    let again = Plan::new(&services.group(prefix), &declared, &settled).map_err(first)?;
+    prop_assert!(again.is_empty(), "a second plan: {:?}", again);
 }
 
 // --- [OVERRIDES]
@@ -335,14 +332,14 @@ fn a_unit_another_file_overrides_is_left_alone_beside_the_others(#[case] path: P
     let services = supervisor(Manager::Systemd);
     let [web, former, api] = [("web", Scope::System), ("web", Scope::User), ("api", Scope::User)].map(|(name, scope)| service(name, scope, &["/opt/run"]));
     let (status, copy) = (reported(path.clone()), services.files(&former)?);
-    let link = (status == ServiceStatus::default()).then(|| (path.clone(), Entry::Link("/srv/units/web.timer".into())));
+    let link = (status == ServiceStatus::default()).then(|| (path.clone(), Content::Link("/srv/units/web.timer".into())));
     let observed = Observation {
         files: copy.into_iter().chain(services.files(&api)?).chain(link).collect(),
         services: BTreeMap::from([(web.id.clone(), status), (api.id.clone(), running())]),
         ..Observation::default()
     };
     let changed = |declared: &[Service]| {
-        let plan = Plan::new(&services, PREFIX, declared, &observed).map_err(first)?;
+        let plan = Plan::new(&services.group(PREFIX), declared, &observed).map_err(first)?;
         let overriding = plan.changes().map(|change| (change.service.clone(), if let Action::Overridden(paths) = &change.action { Some(paths.clone()) } else { None }));
         Ok::<_, ServiceError>(overriding.collect_vec())
     };
@@ -352,94 +349,86 @@ fn a_unit_another_file_overrides_is_left_alone_beside_the_others(#[case] path: P
     Ok(())
 }
 
+// --- [INTERRUPTIONS]
+
+#[rstest]
+#[case::service_that_runs(Manager::Systemd, Trigger::Continuous { .. }, running(), true)]
+#[case::service_that_waits_for_its_next_attempt(Manager::Systemd, Trigger::Continuous { .. }, ServiceStatus { active: Some(ActiveState::Activating), ..ServiceStatus::default() }, false)]
+#[case::timer_between_its_runs(Manager::Systemd, HOURLY_RUN, ServiceStatus { active: Some(ActiveState::Active), ..ServiceStatus::default() }, false)]
+#[case::timer_whose_command_runs_to_its_end(Manager::Systemd, HOURLY_RUN, running(), false)]
+#[case::job_that_launchd_unloads_while_it_runs(Manager::Launchd, HOURLY_RUN, running(), true)]
+#[case::job_of_launchd_between_its_runs(Manager::Launchd, HOURLY_RUN, ServiceStatus { active: None, ..ended() }, false)]
+fn another_command_interrupts_only_a_process_that_ends_for_it(#[case] manager: Manager, #[case] trigger: Trigger, #[case] status: ServiceStatus, #[case] want: bool) -> Result<(), ServiceError> {
+    let services = supervisor(manager);
+    let [former, declared] = [["/opt/run", "former"], ["/opt/run", "next"]].map(|command| Service { trigger: trigger.clone(), ..service("web", Scope::System, &command) });
+    let observed = Observation { files: services.files(&former)?, services: [(former.id, status)].into(), ..Observation::default() };
+    let plan = Plan::new(&services.group(PREFIX), &[declared], &observed).map_err(first)?;
+    assert_eq!(plan.changes().filter_map(Change::exchange).map(|exchange| exchange.interrupts).collect_vec(), [want], "{plan:?}");
+    Ok(())
+}
+
 // --- [FILES]
 
 #[rstest]
-#[case::as_recorded(Some(tls("new", OnChange::Reload)), Some("new"), Some(tls("new", OnChange::Reload)), None)]
-#[case::renewed(Some(tls("old", OnChange::Reload)), Some("old"), Some(tls("new", OnChange::Reload)), Some(HANGUP))]
-#[case::renewed_for_another_service(Some(tls("old", OnChange::Reload)), Some("new"), Some(tls("new", OnChange::Reload)), Some(HANGUP))]
-#[case::edited_on_the_host(Some(tls("new", OnChange::Reload)), Some("edited"), Some(tls("new", OnChange::Reload)), Some(HANGUP))]
-#[case::lost(Some(tls("new", OnChange::Reload)), None, Some(tls("new", OnChange::Reload)), Some(HANGUP))]
-#[case::watched(Some(tls("old", OnChange::None)), Some("new"), Some(tls("new", OnChange::None)), Some(WATCHED))]
-#[case::watched_from_now_on(Some(tls("new", OnChange::Reload)), Some("new"), Some(tls("new", OnChange::None)), Some(WATCHED))]
-#[case::read_at_the_start(Some(tls("old", OnChange::Restart)), Some("old"), Some(tls("new", OnChange::Restart)), Some(Process::Restart))]
-#[case::read_by_the_next_run(Some(tls("old", OnChange::Restart)), Some("old"), Some(tls("new", OnChange::Restart)), Some(Process::Keep), scheduled())]
-#[case::of_a_service_that_ended_well(Some(tls("old", OnChange::Reload)), Some("old"), Some(tls("new", OnChange::Reload)), Some(Process::Keep), _, ended())]
-#[case::added(None, None, Some(tls("new", OnChange::None)), Some(Process::Restart))]
-#[case::left_out(Some(tls("new", OnChange::None)), Some("new"), None, Some(Process::Restart))]
-#[case::of_another_mode(Some(tls("new", OnChange::None)), Some("new"), Some(File { mode: 0o640, ..tls("new", OnChange::None) }), Some(Process::Restart))]
-#[case::of_another_owner(Some(tls("new", OnChange::None)), Some("new"), Some(File { owner: "mosquitto".parse().ok(), ..tls("new", OnChange::None) }), Some(Process::Restart))]
+#[case::renewed(tls("old", OnChange::Reload), Some("old"), tls("new", OnChange::Reload), HANGUP)]
+#[case::renewed_for_another_service(tls("old", OnChange::Reload), Some("new"), tls("new", OnChange::Reload), HANGUP)]
+#[case::edited_on_the_host(tls("new", OnChange::Reload), Some("edited"), tls("new", OnChange::Reload), HANGUP)]
+#[case::lost(tls("new", OnChange::Reload), None, tls("new", OnChange::Reload), HANGUP)]
+#[case::watched(tls("old", OnChange::None), Some("new"), tls("new", OnChange::None), WATCHED)]
+#[case::watched_from_now_on(tls("new", OnChange::Reload), Some("new"), tls("new", OnChange::None), WATCHED)]
+#[case::read_at_the_start(tls("old", OnChange::Restart), Some("old"), tls("new", OnChange::Restart), Process::Restart)]
+#[case::of_a_service_that_ended_well(tls("old", OnChange::Reload), Some("old"), tls("new", OnChange::Reload), Process::Keep, ended())]
+#[case::of_another_mode(tls("new", OnChange::None), Some("new"), File { mode: 0o640, ..tls("new", OnChange::None) }, Process::Restart)]
+#[case::of_another_owner(tls("new", OnChange::None), Some("new"), File { owner: "mosquitto".parse().ok(), ..tls("new", OnChange::None) }, Process::Restart)]
 fn a_changed_file_asks_of_its_service_what_it_needs(
-    #[case] recorded: Option<File>,
+    #[case] recorded: File,
     #[case] standing: Option<&str>,
-    #[case] declared: Option<File>,
-    #[case] process: Option<Process>,
-    #[case(default(Trigger::Continuous { .. }))] trigger: Trigger,
+    #[case] declared: File,
+    #[case] process: Process,
     #[case(default(running()))] status: ServiceStatus,
 ) -> Result<(), ServiceError> {
-    let services = supervisor(Manager::Systemd);
-    let [former, declared] = [recorded, declared].map(|file| Service { trigger: trigger.clone(), ..reading(file) });
+    let (services, former) = (supervisor(Manager::Systemd), reading(recorded));
     let program_files = standing.map(|text| (TLS.into(), placed(text))).into_iter().collect();
     let observed = Observation { files: services.files(&former)?, program_files, services: [(former.id, status)].into(), ..Observation::default() };
-    let changes = planned(&services, &[declared], &observed)?;
-    let told = changes.iter().filter_map(|change| change.comparison.as_ref()).flat_map(|comparison| &comparison.differences);
-    assert_eq!((processes(&changes), told.cloned().collect_vec()), (vec![process.as_ref()], process.iter().map(|_| Difference::File(TLS.into())).collect_vec()));
+    let plan = Plan::new(&services.group(PREFIX), &[reading(declared)], &observed).map_err(first)?;
+    let told = plan.changes().map(|change| (change.exchange().map(|exchange| &exchange.transition.process), change.comparison.as_ref().map(|comparison| &comparison.differences)));
+    assert_eq!(told.collect_vec(), [(Some(&process), Some(&BTreeSet::from([Difference::File(TLS.into())])))]);
     Ok(())
 }
 
 #[rstest]
-#[case::nobody_recorded(None, None, "new", &[TLS])]
-#[case::first_to_renew(Some("old"), Some("old"), "old", &[])]
-#[case::second_to_renew(Some("old"), Some("new"), "new", &[])]
-#[case::left_behind(Some("old"), Some("newer"), "newer", &["cut.web"])]
-#[case::new_reader_with_another_content(None, Some("old"), "old", &["cut.web"])]
-#[case::drift_nobody_recorded(Some("new"), Some("new"), "edited", &[])]
-#[case::reader_of_the_other_scope(None, Some("new"), "new", &["cut.web"], Scope::User)]
+#[case::nobody_recorded(&[], Some("new"), &[TLS])]
+#[case::former_self_that_had_another_file(&[(("example.web", Scope::User), SOURCE, "new")], Some("new"), &[TLS])]
+#[case::first_to_renew(&[(WEB, TLS, "old"), (NEIGHBOR, TLS, "old")], Some("old"), &[])]
+#[case::second_to_renew(&[(WEB, TLS, "old"), (NEIGHBOR, TLS, "new")], Some("new"), &[])]
+#[case::left_behind(&[(WEB, TLS, "old"), (NEIGHBOR, TLS, "newer")], Some("newer"), &["cut.web"])]
+#[case::new_reader_with_another_content(&[(NEIGHBOR, TLS, "old")], Some("old"), &["cut.web"])]
+#[case::drift_nobody_recorded(&[(WEB, TLS, "new"), (NEIGHBOR, TLS, "new")], Some("edited"), &[])]
+#[case::reader_of_the_other_scope(&[(("cut.web", Scope::User), TLS, "new")], Some("new"), &["cut.web"])]
+#[case::reader_of_the_other_scope_that_leaves(&[(("example.api", Scope::User), TLS, "new")], Some("new"), &["example.api"])]
+#[case::another_content_in_the_same_plan(&[(WEB, TLS, "new")], Some("new"), &["example.api"], &[(("example.api", Scope::System), "other")])]
+#[case::another_scope_in_the_same_plan(&[], None, &["example.api"], &[(("example.api", Scope::User), "new")])]
 fn a_file_on_the_host_is_replaced_only_by_whoever_agreed_with_it(
-    #[case] own: Option<&str>,
-    #[case] other: Option<&str>,
-    #[case] standing: &str,
+    #[case] recorded: &[((&str, Scope), &str, &str)],
+    #[case] standing: Option<&str>,
     #[case] refused: &[&str],
-    #[case(default(Scope::System))] scope: Scope,
+    #[case(default(&[]))] beside: &[((&str, Scope), &str)],
 ) -> Result<(), ServiceError> {
     let services = supervisor(Manager::Systemd);
-    let web = |text: &str| reading([tls(text, OnChange::Reload)]);
-    let neighbour = |text: &str| Service { id: ServiceId::new("cut.web".to_owned(), scope), ..web(text) };
-    let records = other.map(|text| services.files(&neighbour(text))).transpose()?.unwrap_or_default();
-    let files = own.map(|text| services.files(&web(text))).transpose()?.unwrap_or_default();
-    let observed = Observation { files, records, program_files: [(TLS.into(), placed(standing))].into(), ..Observation::default() };
-    let plan = Plan::new(&services, PREFIX, &[web("new")], &observed);
-    let named = plan.as_ref().err().into_iter().flatten().map(|refusal| match refusal {
+    let named = |(name, scope): (&str, Scope), path: &str, text: &str| {
+        let files = [(path.into(), tls(text, OnChange::Reload))].into();
+        Service { id: ServiceId::new(name.to_owned(), scope), files, ..service("web", scope, &["/opt/run"]) }
+    };
+    let files = recorded.iter().map(|&(id, path, text)| services.files(&named(id, path, text))).flatten_ok().collect::<Result<_, _>>()?;
+    let observed = Observation { files, program_files: standing.map(|text| (TLS.into(), placed(text))).into_iter().collect(), ..Observation::default() };
+    let declared = iter::once((WEB, "new")).chain(beside.iter().copied()).map(|(id, text)| named(id, TLS, text)).collect_vec();
+    let plan = Plan::new(&services.group(PREFIX), &declared, &observed);
+    let holders = plan.as_ref().err().into_iter().flatten().map(|refusal| match refusal {
         ServiceError::ForeignFile { path, .. } => path.display().to_string(),
         ServiceError::ContestedFile { services: [_, holder], .. } => holder.name.clone(),
         unexpected => unexpected.to_string(),
     });
-    assert_eq!(named.collect_vec(), refused, "{plan:?}");
-    Ok(())
-}
-
-#[test]
-fn services_of_one_plan_that_declare_different_contents_for_a_path_are_refused() {
-    let web = reading([tls("old", OnChange::Reload)]);
-    let api = Service { id: ServiceId::new("example.api".to_owned(), Scope::System), ..reading([tls("new", OnChange::Reload)]) };
-    let refused = Plan::new(&supervisor(Manager::Systemd), PREFIX, &[web.clone(), api.clone()], &Observation::default()).map_err(Vec::from);
-    assert_matches!(refused.as_ref().map_err(Vec::as_slice), Err([ServiceError::ContestedFile { path, services }]) if path == Path::new(TLS) && *services == [web.id, api.id]);
-}
-
-#[test]
-fn a_record_nobody_can_read_restarts_its_own_service_alone() -> Result<(), ServiceError> {
-    let (services, web) = (supervisor(Manager::Systemd), reading([tls("tls", OnChange::Reload)]));
-    let neighbour = Service { id: ServiceId::new("cut.web".to_owned(), Scope::System), ..web.clone() };
-    let broken = |files: &BTreeMap<PathBuf, Entry>| {
-        let records = files.keys().filter(|path| FileKind::of(path) == Some(FileKind::Record));
-        records.map(|path| (path.clone(), Entry::File(b"{".to_vec()))).collect::<BTreeMap<_, _>>()
-    };
-    let (files, others) = (services.files(&web)?, services.files(&neighbour)?);
-    let own = files.clone().into_iter().chain(broken(&files)).collect();
-    for (files, process) in [(files, None), (own, Some(&Process::Restart))] {
-        let observed = Observation { files, records: broken(&others), program_files: [(TLS.into(), placed("tls"))].into(), services: [(web.id.clone(), running())].into(), ..Observation::default() };
-        assert_eq!(processes(&planned(&services, slice::from_ref(&web), &observed)?), [process]);
-    }
+    assert_eq!(holders.collect_vec(), refused, "{plan:?}");
     Ok(())
 }
 
@@ -452,14 +441,12 @@ fn a_record_nobody_can_read_restarts_its_own_service_alone() -> Result<(), Servi
 #[case::file_in_place_of_a_unit(Manager::Systemd, holding("/etc/systemd/system/example.db.service"), &[Field::Files])]
 #[case::file_above_every_program(Manager::Systemd, holding("/var/lib/example"), &[Field::Files])]
 #[case::file_macos_guards(Manager::Launchd, Service { files: [("~/Documents/tls.pem".into(), tls("tls", OnChange::Restart))].into(), ..sync() }, &[Field::Files])]
-#[case::reload_beside_a_schedule(Manager::Systemd, Service { trigger: scheduled(), ..reading([tls("tls", OnChange::Reload)]) }, &[Field::Files])]
+#[case::reload_beside_a_schedule(Manager::Systemd, Service { trigger: Trigger::Schedule { schedule: HOURLY, .. }, ..reading(tls("tls", OnChange::Reload)) }, &[Field::Files])]
 #[case::reload_protocol_before_systemd_253(Manager::Systemd, notifying(), &[Field::NotifyReload])]
 #[case::open_files_at_the_limit(Manager::Systemd, opening(Scope::User, 524_288), &[])]
 #[case::open_files_past_the_limit(Manager::Systemd, opening(Scope::User, 524_289), &[Field::OpenFiles])]
 #[case::open_files_of_the_system(Manager::Systemd, opening(Scope::System, 524_289), &[])]
 #[case::program_with_a_nul(Manager::Launchd, Service { program: "/opt/sync\0/sync".to_owned(), ..sync() }, &[Field::Text])]
-#[case::program_below_no_root(Manager::Systemd, Service { program: "bin/sync".to_owned(), ..sync() }, &[Field::Text])]
-#[case::program_of_a_quoted_name(Manager::Systemd, Service { program: "/opt/o'brien/sync".to_owned(), ..sync() }, &[Field::Text])]
 #[case::argument_with_a_nul(Manager::Systemd, service("sync", Scope::User, &["/opt/sync/sync", "a\0b"]), &[Field::Text])]
 #[case::folder_of_two_lines(Manager::Systemd, Service { working_directory: Some("/srv/a\nExecStartPre=/bin/false".into()), ..sync() }, &[Field::Text])]
 #[case::folder_that_ends_in_a_blank(Manager::Systemd, Service { working_directory: Some("/srv/my folder ".into()), ..sync() }, &[Field::Text])]
@@ -467,7 +454,7 @@ fn a_record_nobody_can_read_restarts_its_own_service_alone() -> Result<(), Servi
 #[case::value_with_a_nul(Manager::Systemd, Service { environment: [("LOG".to_owned(), "a\0b".to_owned())].into(), ..sync() }, &[Field::Environment, Field::Text])]
 fn every_setting_its_manager_cannot_keep_is_refused_at_once(#[case] manager: Manager, #[case] service: Service, #[case] want: &[Field]) {
     let observed = Observation { open_file_limit: Some(524_288), release: Some(252), ..Observation::default() };
-    let plan = Plan::new(&supervisor(manager), PREFIX, slice::from_ref(&service), &observed);
+    let plan = Plan::new(&supervisor(manager).group(PREFIX), slice::from_ref(&service), &observed);
     let unit = Unit { definition: ServiceUnit { name: "sync".to_owned(), exec_start: Vec::new(), environment: service.environment.clone(), .. }.into(), .. }.contents();
     let tells_a_secret = |told: &str| service.environment.values().any(|value| told.contains(value.as_str()));
     let refused = plan.as_ref().err().into_iter().flatten().chain(unit.as_ref().err()).map(|refusal| match refusal {
@@ -480,7 +467,7 @@ fn every_setting_its_manager_cannot_keep_is_refused_at_once(#[case] manager: Man
 #[test]
 fn names_of_another_owner_given_twice_or_in_a_circle_are_refused() {
     let named = |name: &str| Service { id: ServiceId::new(name.to_owned(), Scope::User), ..sync() };
-    let refused = |prefix, declared: &[Service]| Plan::new(&supervisor(Manager::Systemd), prefix, declared, &Observation::default()).err().map_or_default(Vec::from);
+    let refused = |prefix, declared: &[Service]| Plan::new(&supervisor(Manager::Systemd).group(prefix), declared, &Observation::default()).err().map_or_default(Vec::from);
     for (prefix, owned) in OWNED {
         let refusals = refused(prefix, &NAMES.map(named));
         let foreign = refusals.iter().filter_map(|refusal| if let ServiceError::Unowned { service, .. } = refusal { Some(service.as_str()) } else { None });

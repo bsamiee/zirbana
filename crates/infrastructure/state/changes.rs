@@ -1,17 +1,17 @@
-use core::mem::{Discriminant, discriminant};
+use core::mem::discriminant;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures::future::OptionFuture;
-use futures::stream::{self, BoxStream, Stream, StreamExt};
+use futures::stream::{self, BoxStream, Stream, StreamExt, TryStreamExt};
 use object_store::{UpdateVersion, path::Path};
 use tokio::time::{Instant, sleep_until, timeout_at};
 use uuid::Uuid;
 
 use crate::errors::StateFailure;
-use crate::head::{Contents, Head, Stage};
-use crate::partition::Partition;
+use crate::head::Head;
+use crate::partition::{CLAIMS, Partition};
 use crate::scope::Scope;
 use crate::store::{Since, Store};
 
@@ -46,31 +46,29 @@ impl Notices {
 #[derive(Debug, Clone, Default)]
 struct Version {
     head: Option<(UpdateVersion, Arc<Head>)>,
-    logs: BTreeMap<Uuid, u64>,
-}
-
-impl Version {
-    fn seen(&self) -> Option<(Discriminant<Stage>, Option<&Uuid>, Option<&Contents>)> { self.head.as_ref().map(|(_, head)| (discriminant(&head.stage), head.lineage.last(), head.contents())) }
+    logs: BTreeMap<Uuid, usize>,
 }
 
 impl PartialEq for Version {
-    fn eq(&self, other: &Self) -> bool { self.seen() == other.seen() && self.logs == other.logs }
+    fn eq(&self, other: &Self) -> bool {
+        let [seen, known] = [self, other].map(|version| version.head.as_ref().map(|(_, head)| (discriminant(&head.stage), head.lineage.last(), &head.contents)));
+        seen == known && self.logs == other.logs
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Partition {
-    pub fn changes(&self, scope: &Scope, interval: Duration) -> impl Stream<Item = Result<(), StateFailure>> + Send + use<> {
+    pub fn changes(&self, scope: &Scope, interval: Duration) -> impl Stream<Item = Result<(), StateFailure>> + Send + use<> { self.heads(scope, interval).map_ok(drop) }
+
+    pub(crate) fn heads(&self, scope: &Scope, interval: Duration) -> impl Stream<Item = Result<Option<Arc<Head>>, StateFailure>> + Send + use<> {
         let watching = (self.clone(), scope.clone(), Notices::new(&self.store, &self.root), interval, None::<Version>);
         stream::unfold(watching, async |(partition, scope, mut notices, interval, mut known)| {
             let change = loop {
                 notices.next(interval).await;
                 match partition.version(&scope, known.as_ref()).await {
                     Ok(current) if known.as_ref() == Some(&current) => known = Some(current),
-                    Ok(current) => {
-                        known = Some(current);
-                        break Ok(());
-                    }
+                    Ok(current) => break Ok(known.insert(current).head.as_ref().map(|(_, head)| Arc::clone(head))),
                     Err(failure) => break Err(failure),
                 }
             };
@@ -84,9 +82,9 @@ impl Partition {
             Since::Unchanged => known.cloned(),
             Since::Changed(stored) => stored.map(|stored| object.decode(&stored.bytes).map(|head| (stored.version, Arc::new(head)))).transpose()?.filter(|(_, head)| !head.is_removed()),
         };
-        let claims = head.iter().flat_map(|(_, head)| head.claims()).filter(|record| scope.conflict(&record.scope).is_some()).map(|record| record.id).collect::<Vec<_>>();
-        let listed = if claims.is_empty() { Vec::new() } else { self.list_claims().await? };
-        let logs = claims.into_iter().map(|claim| (claim, self.last_entry(claim, &listed).unwrap_or_default())).collect();
+        let claims = head.iter().flat_map(|(_, head)| head.rivals(scope)).map(|(record, _)| record.id).collect::<Vec<_>>();
+        let listed = if claims.is_empty() { Vec::new() } else { self.store.list(&self.folder(CLAIMS)).await? };
+        let logs = claims.into_iter().map(|claim| (claim, self.last_entry(claim, &listed))).collect();
         Ok(Version { head, logs })
     }
 }

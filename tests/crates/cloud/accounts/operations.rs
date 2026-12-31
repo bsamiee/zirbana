@@ -2,29 +2,56 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use core::{assert_matches, mem::discriminant, time::Duration};
 
 use google_cloud_sql_v1::model::SqlInstancesPatchRequest;
-use reqwest::Method;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::time::{Instant, advance};
 use uuid::Uuid;
 use zirbana_accounts::azure::NETWORK_INTERFACES;
 use zirbana_accounts::google::{Mutation, Service};
-use zirbana_accounts::{Limits, Location, Mutations, Operation, Progress, Provider, ProviderError, Refusal, Scope, neon, uncontended};
-use zirbana_accounts_tests::{Outcome, Shelf, accounts, online};
+use zirbana_accounts::{Limits, Location, Mutations, Operation, Progress, Provider, ProviderError, Refusal, Scope, Status, uncontended};
+use zirbana_accounts_tests::{Outcome, accounts, online};
 
-use crate::fixtures::{InTurn, answer, serve};
+use crate::fixtures::in_turn;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
+const OURS: Uuid = Uuid::from_u128(1);
+
 fn refusal(code: &str) -> Value { json!({ "error": { "code": code, "message": "It was refused." } }) }
 
-fn at_neon(status: &str) -> Value { json!({ "id": Uuid::from_u128(7), "project_id": "quiet-sun-1", "action": "delete_timeline", "status": status, "error": "no capacity" }) }
+fn neon_operation(status: &str) -> Value { json!({ "id": Uuid::from_u128(7), "project_id": "quiet-sun-1", "action": "delete_timeline", "status": status, "error": "no capacity" }) }
 
-async fn discard_an_interface() -> Outcome<Operation> { Ok(accounts::azure(Some("shop"), None)?.discard(NETWORK_INTERFACES, "web", None, Uuid::from_u128(1)).await?) }
+fn started() -> Value { json!({ "branch": {}, "operations": [neon_operation("running")] }) }
 
-async fn patch_a_server() -> Outcome<Operation> { Ok(SqlInstancesPatchRequest::new().set_instance("db").submit(&accounts::google("shop", Location::default())?).await?) }
+fn overtaken_by(owner: Uuid) -> Vec<(u16, Value)> {
+    let interface = |etag: &str, owner: Uuid| (200, json!({ "id": "web", "etag": etag, "tags": { "owning-request": owner }, "properties": {} }));
+    vec![interface("1", OURS), (412, refusal("PreconditionFailed")), interface("2", owner), interface("3", owner)]
+}
+
+async fn edit_an_interface() -> Outcome<Operation> { Ok(accounts::azure(Some("shop"), None)?.edit::<Value>(NETWORK_INTERFACES, "web", OURS, |_| Ok(())).await?) }
+
+async fn discard_an_interface() -> Outcome<Operation> { Ok(accounts::azure(Some("shop"), None)?.discard(NETWORK_INTERFACES, "web", None, OURS).await?) }
+
+async fn patch_a_server() -> Outcome<Operation> { Ok(SqlInstancesPatchRequest::new().set_instance("db").submit(&accounts::google("shop", Location { .. })?).await?) }
 
 async fn delete_a_branch() -> Outcome<Operation> { Ok(accounts::neon(None)?.client.delete(["projects", "quiet-sun-1", "branches", "br-1"]).await?) }
+
+fn action(status: &str) -> (u16, Value) { (200, json!({ "action": { "id": 1, "status": status } })) }
+
+async fn at_azure() -> Outcome<(Box<dyn Scope>, Operation)> {
+    let operation = Operation::new("https://management.azure.com/subscriptions/prod/providers/Microsoft.Compute/locations/westus/operations/1");
+    Ok((Box::new(accounts::azure(None, None)?), operation))
+}
+
+async fn at_digitalocean() -> Outcome<(Box<dyn Scope>, Operation)> { Ok((Box::new(accounts::digitalocean(None)?), ["actions/1", "actions/2"].map(Operation::new).into_iter().collect())) }
+
+async fn at_neon() -> Outcome<(Box<dyn Scope>, Operation)> { Ok((Box::new(accounts::neon(None)?), delete_a_branch().await?)) }
+
+fn at_google(service: &Service, name: &str) -> Outcome<(Box<dyn Scope>, Operation)> {
+    let project = accounts::google("shop", Location { .. })?;
+    let operation = project.submitted(service, name.to_owned())?;
+    Ok((Box::new(project), operation))
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -50,23 +77,32 @@ async fn mutations_stop_after_the_stage_that_fails(#[case] stages: &[&[Result<()
 }
 
 #[rstest]
-#[case::azure(vec![(409, refusal("AnotherOperationInProgress")), (503, refusal("ServerIsBusy")), (204, Value::Null)], discard_an_interface)]
-#[case::cloud_sql(
+#[case::at_azure(vec![(409, refusal("AnotherOperationInProgress")), (503, refusal("ServerIsBusy")), (204, Value::Null)], discard_an_interface, 3)]
+#[case::at_cloud_sql(
     vec![
         (409, json!({ "error": { "code": 409, "message": "Another operation was already in progress.", "errors": [{ "domain": "global", "reason": "operationInProgress" }] } })),
         (200, json!({ "name": "operation-2", "status": "PENDING" })),
     ],
-    patch_a_server
+    patch_a_server,
+    2
 )]
-#[case::neon(
-    vec![(423, json!({ "code": "", "message": "project already has running operations" })), (200, json!({ "branch": {}, "operations": [at_neon("scheduling")] }))],
-    delete_a_branch
+#[case::at_neon(
+    vec![(423, json!({ "code": "", "message": "project already has running operations" })), (200, json!({ "branch": {}, "operations": [neon_operation("scheduling")] }))],
+    delete_a_branch,
+    2
 )]
-fn a_change_waits_for_the_one_that_somebody_else_has_running(#[case] answers: Vec<(u16, Value)>, #[case] change: impl AsyncFn() -> Outcome<Operation>) -> Outcome {
-    let sent = answers.len();
-    online(InTurn::new(answers), async |internet| {
-        change().await?;
-        assert_eq!(internet.written(), sent);
+#[case::which_left_a_newer_revision(overtaken_by(OURS), edit_an_interface, 2)]
+#[case::which_left_a_new_owner(overtaken_by(Uuid::from_u128(2)), edit_an_interface, 1, Some(Refusal::Foreign))]
+fn a_change_waits_for_another_one_and_starts_from_what_it_left(
+    #[case] answers: Vec<(u16, Value)>,
+    #[case] change: impl AsyncFn() -> Outcome<Operation>,
+    #[case] written: usize,
+    #[case(default(None))] want: Option<Refusal>,
+) -> Outcome {
+    online(in_turn(answers), async |internet| {
+        let changed = change().await;
+        let refusal = changed.as_ref().err().and_then(|failure| failure.downcast_ref::<ProviderError>()?.refusal());
+        assert_eq!((refusal, changed.is_ok(), internet.written()), (want, want.is_none(), written), "{changed:?}");
         Ok(())
     })
 }
@@ -81,56 +117,40 @@ async fn a_change_refused_until_its_time_is_over_goes_out_no_more() {
         }
         _ => Ok(()),
     };
-    let result = uncontended(Limits::default(), |error| matches!(error.refusal(), Some(Refusal::State(_))), send).await;
+    let result = uncontended(Limits::default(), Status::Conflict, send).await;
     assert_matches!(result, Err(ProviderError::Refused { refusal: Refusal::State(_), .. }));
 }
 
 // --- [PROGRESS]
 
 #[rstest]
-#[case::under_way(&["in-progress"], Progress::Pending { after: None })]
-#[case::with_a_failure_before_a_success(&["errored", "completed"], Progress::Failed { reason: String::new() })]
-#[case::with_a_status_nobody_knows(&["paused", "completed"], Progress::Awaiting(String::new()))]
-fn digitalocean_says_what_becomes_of_a_batch_of_actions(#[case] statuses: &'static [&'static str], #[case] want: Progress) -> Outcome {
-    let actions = move || (1_u64..).zip(statuses);
-    let shelf = Shelf::digitalocean(move |objects| actions().for_each(|(id, status)| objects.stock("actions", &format!("actions/{id}"), &json!({ "id": id, "status": status }))));
-    online(shelf, async |_| {
-        let batch = actions().map(|(id, _)| Operation::new(id)).collect::<Operation>();
-        let progress = accounts::digitalocean(None)?.status(&batch).await?;
-        assert_eq!(discriminant(&progress), discriminant(&want), "{progress:?}");
-        Ok(())
-    })
-}
-
-#[rstest]
-#[case::queued("200 OK", "scheduling", Progress::Pending { after: None })]
-#[case::cancelled("200 OK", "cancelled", Progress::Failed { reason: String::new() })]
-#[case::with_a_status_nobody_knows("200 OK", "paused", Progress::Awaiting(String::new()))]
-#[case::forgotten("404 Not Found", "finished", Progress::Expired)]
-#[tokio::test]
-async fn neon_says_what_becomes_of_an_operation(#[case] reply: &str, #[case] status: &str, #[case] want: Progress) -> Outcome {
-    let started = json!({ "branch": {}, "operations": [at_neon("running")] });
-    let (client, requests) = serve([answer("200 OK", &started.to_string()), answer(reply, &json!({ "operation": at_neon(status) }).to_string())])?;
-    let account = neon::Account::new(client.into(), None, None);
-    let operation = account.client.submit(Method::DELETE, ["projects", "quiet-sun-1", "branches", "br-1"], None::<&Value>).await?;
-    let progress = account.status(&operation).await?;
-    assert_eq!(discriminant(&progress), discriminant(&want), "{progress:?}");
-    requests().map(drop)
-}
-
-#[rstest]
-#[case::filestore(
-    Service::Filestore,
-    "projects/shop/locations/europe-west1/operations/operation-1",
-    json!({ "done": true, "error": { "code": 8, "message": "no capacity" } }),
-    "RESOURCE_EXHAUSTED: no capacity"
+#[case::refused_at_azure_once_it_ran(vec![(409, refusal("OperationNotAllowed"))], at_azure, Some(Progress::Failed { reason: "It was refused.".to_owned() }))]
+#[case::out_of_reach_at_azure(vec![(403, refusal("OperationNotAllowed"))], at_azure, None)]
+#[case::one_of_two_under_way(vec![action("in-progress"), action("completed")], at_digitalocean, Some(Progress::Pending { after: None }))]
+#[case::one_of_two_failed(vec![action("errored"), action("completed")], at_digitalocean, Some(Progress::Failed { reason: String::new() }))]
+#[case::with_a_status_nobody_knows(vec![action("paused"), action("completed")], at_digitalocean, Some(Progress::Awaiting(String::new())))]
+#[case::queued_at_neon(vec![(200, started()), (200, json!({ "operation": neon_operation("scheduling") }))], at_neon, Some(Progress::Pending { after: None }))]
+#[case::cancelled_at_neon(vec![(200, started()), (200, json!({ "operation": neon_operation("cancelled") }))], at_neon, Some(Progress::Failed { reason: "no capacity".to_owned() }))]
+#[case::forgotten_by_neon(vec![(200, started()), (404, Value::Null)], at_neon, Some(Progress::Expired))]
+#[case::failed_at_filestore(
+    vec![(200, json!({ "done": true, "error": { "code": 8, "message": "no capacity" } }))],
+    async || at_google(&Service::Filestore, "projects/shop/locations/europe-west1/operations/operation-1"),
+    Some(Progress::Failed { reason: "RESOURCE_EXHAUSTED: no capacity".to_owned() })
 )]
-#[case::cloud_sql(Service::Sql, "operation-1", json!({ "status": "DONE", "error": { "errors": [{ "code": "INTERNAL_ERROR", "message": "no capacity" }] } }), "INTERNAL_ERROR: no capacity")]
-fn a_failed_operation_at_google_names_its_code_and_its_message(#[case] service: Service, #[case] operation: &str, #[case] answer: Value, #[case] reason: &str) -> Outcome {
-    online(InTurn::new([(200, answer)]), async |_| {
-        let project = accounts::google("shop", Location::default())?;
-        let operation = project.submitted(&service, operation.to_owned())?;
-        assert_eq!(project.status(&operation).await?, Progress::Failed { reason: reason.to_owned() });
+#[case::failed_at_cloud_sql(
+    vec![(200, json!({ "status": "DONE", "error": { "errors": [{ "code": "INTERNAL_ERROR", "message": "no capacity" }] } }))],
+    async || at_google(&Service::Sql, "operation-1"),
+    Some(Progress::Failed { reason: "INTERNAL_ERROR: no capacity".to_owned() })
+)]
+fn an_operation_ends_as_its_supplier_says(#[case] answers: Vec<(u16, Value)>, #[case] begin: impl AsyncFn() -> Outcome<(Box<dyn Scope>, Operation)>, #[case] want: Option<Progress>) -> Outcome {
+    online(in_turn(answers), async |_| {
+        let (account, operation) = begin().await?;
+        let progress = account.status(&operation).await;
+        let is_told = match (&progress, &want) {
+            (Ok(Progress::Failed { reason }), Some(Progress::Failed { reason: cause })) => reason.contains(cause),
+            (progress, want) => progress.as_ref().ok().map(discriminant) == want.as_ref().map(discriminant),
+        };
+        assert!(is_told, "{progress:?}");
         Ok(())
     })
 }

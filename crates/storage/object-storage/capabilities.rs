@@ -7,33 +7,21 @@ use zirbana_accounts::{Provider, Refusal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, strum::Display, strum::VariantArray)]
 #[serde(rename_all = "camelCase")]
+#[strum(serialize_all = "Train-Case")]
 pub enum ObjectProperty {
-    #[strum(to_string = "Content-Type")]
     ContentType,
-    #[strum(to_string = "Content-Encoding")]
     ContentEncoding,
-    #[strum(to_string = "Content-Disposition")]
     ContentDisposition,
-    #[strum(to_string = "Content-Language")]
     ContentLanguage,
-    #[strum(to_string = "Cache-Control")]
     CacheControl,
     Expires,
-    #[strum(to_string = "website redirects")]
     WebsiteRedirect,
-    #[strum(to_string = "user metadata")]
     UserMetadata,
-    #[strum(to_string = "object tags")]
     Tags,
-    #[strum(to_string = "version ID")]
     VersionId,
-    #[strum(to_string = "modification time")]
     LastModified,
-    #[strum(to_string = "retention")]
     Retention,
-    #[strum(to_string = "legal holds")]
     LegalHold,
-    #[strum(to_string = "event holds")]
     EventHold,
 }
 

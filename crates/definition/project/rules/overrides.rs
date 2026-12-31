@@ -5,7 +5,7 @@ use crate::errors::{Refusal, Site, divided, listed};
 use crate::hosting::ServiceKind;
 use crate::names::Key;
 use crate::overrides::{Binding, ExternalEndpoint, Override, SchemaAuthority, uncertified};
-use crate::program::{Assignment, Destination, Input};
+use crate::program::{Destination, Input};
 use crate::reference::Kind;
 use crate::resource::connection::{Interface, Property};
 use crate::resource::{Request, postgres};
@@ -13,24 +13,22 @@ use crate::values::{Form, SettingValue, Source, View};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn check(view: View<'_>) -> Vec<Refusal> {
-    let overrides = view.overrides();
-    let found = view.site().rows("overrides", overrides).map(|(at, row)| match view.app(&row.app) {
-        Ok(app) => Ok((at, row, app)),
-        Err(reason) => Err(at.key("app").refuse(reason)),
-    });
-    let (rows, unknown): (Vec<_>, Vec<_>) = found.partition_result();
+pub(super) fn check(view: &View<'_>) -> Vec<Refusal> {
+    let overrides = &view.environment.overrides;
+    let stated = view.site().rows("overrides", overrides);
+    let unknown = stated.clone().filter_map(|(at, row)| Some(at.key("app").refuse(view.app(&row.app).err()?)));
+    let rows = stated.filter_map(|(at, row)| Some((at, row, view.app(&row.app).ok()?))).collect_vec();
     let unfit = rows.iter().flat_map(|(at, row, app)| check_settings(view, at, row, app).chain(check_resources(view, at, row, app)).chain(check_rollout(view, at, row, app)));
     let objects = rows.iter().flat_map(|(at, row, app)| row.resources.iter().filter_map(move |(key, binding)| Some((app.address(key)?, binding, at.keys(&["resources", key.as_ref()])))));
     let divided = divided(objects, |address| format!("`{address}` is one object, and another override names a different one"));
-    unknown.into_iter().chain(listed(&view.site().key("overrides"), overrides.iter().map(|row| &row.app))).chain(unfit).chain(divided).collect()
+    unknown.chain(listed(&view.site().key("overrides"), overrides.iter().map(|row| &row.app))).chain(unfit).chain(divided).collect()
 }
 
-fn check_settings<'document>(view: View<'document>, at: &Site, row: &'document Override, app: &'document App) -> impl Iterator<Item = Refusal> {
+fn check_settings<'document>(view: &View<'document>, at: &Site, row: &'document Override, app: &'document App) -> impl Iterator<Item = Refusal> {
     row.settings.iter().flat_map(move |(key, value)| {
         let at = at.keys(&["settings", key.as_ref()]);
         let Some(declared) = app.settings.get(key) else { return vec![at.refuse(format!("`{}` has no setting `{key}`", app.id))] };
-        let (declared, input) = (app.setting(key, declared), Assignment { at: at.clone(), ..app.setting(key, value) });
+        let (declared, input) = (app.setting(key, declared), Input { at: at.clone(), ..app.setting(key, value) });
         match (view.input(declared).ok(), view.input(input).ok()) {
             (Err(refusals), _) => refusals.into_iter().collect(),
             (Ok(_), Err(_)) => Vec::new(),
@@ -42,17 +40,14 @@ fn check_settings<'document>(view: View<'document>, at: &Site, row: &'document O
     })
 }
 
-fn check_rollout(view: View<'_>, at: &Site, row: &Override, app: &App) -> Option<Refusal> {
-    let is_running = app.processes().any(|(_, process)| !process.run.is_task());
-    let reason = match view.environment {
-        None => format!("changes to `{}` take effect at once on a development computer. State `rollout` in an environment", app.id),
-        Some(_) if is_running => return None,
-        Some(_) => format!("every process of `{}` is a task, and a task has no copies that take over from each other", app.id),
-    };
-    row.rollout.as_ref().map(|_| at.key("rollout").refuse(reason))
+fn check_rollout(view: &View<'_>, at: &Site, row: &Override, app: &App) -> Option<Refusal> {
+    let instant = view.environment.is_local().then(|| format!("changes to `{}` take effect at once on a development computer. State `rollout` in an environment", app.id));
+    let is_finite = app.processes().all(|(_, process)| process.run.is_task());
+    let reason = instant.or_else(|| is_finite.then(|| format!("every process of `{}` is a task, and a task has no copies that take over from each other", app.id)));
+    row.rollout.as_ref().and(reason).map(|reason| at.key("rollout").refuse(reason))
 }
 
-fn check_resources<'document>(view: View<'document>, at: &Site, row: &'document Override, app: &'document App) -> impl Iterator<Item = Refusal> {
+fn check_resources<'document>(view: &View<'document>, at: &Site, row: &'document Override, app: &'document App) -> impl Iterator<Item = Refusal> {
     row.resources.iter().flat_map(move |(key, binding)| {
         let at = at.keys(&["resources", key.as_ref()]);
         match app.resources.get(key) {
@@ -64,7 +59,7 @@ fn check_resources<'document>(view: View<'document>, at: &Site, row: &'document 
     })
 }
 
-fn check_binding<'document>(view: View<'document>, at: &Site, app: &'document App, (key, request): (&'document Key, &Request), binding: &'document Binding) -> Vec<Refusal> {
+fn check_binding<'document>(view: &View<'document>, at: &Site, app: &'document App, (key, request): (&'document Key, &Request), binding: &'document Binding) -> Vec<Refusal> {
     let database = request.try_as_postgres_ref();
     let messages = check_messages(at, app, key).into_iter();
     match binding {
@@ -74,7 +69,7 @@ fn check_binding<'document>(view: View<'document>, at: &Site, app: &'document Ap
         Binding::Adopt(login) if database.is_some() && postgres::reserves_login(login.as_ref()) =>
             vec![at.clone().refuse(format!("PostgreSQL reserves the login `{login}`, which `adopt` takes over with the database. `existing` gives the app a login of its own"))],
         Binding::Adopt(_) => Vec::new(),
-        Binding::Granted(_) if view.environment.is_none() => vec![at.clone().refuse("a development computer holds no object of another environment. State an `endpoint`, or omit it to run one here")],
+        Binding::Granted(_) if view.environment.is_local() => vec![at.clone().refuse("a development computer holds no object of another environment. State an `endpoint`, or omit it to run one here")],
         Binding::Granted(_) if matches!(request, Request::Identity(_) | Request::Process(_)) =>
             vec![at.key("granted").refuse("a grant covers a database, cache, key-value store or bucket. Read the `publicUrl` of a granted process with an output")],
         Binding::Granted(granted) => {
@@ -99,18 +94,18 @@ fn check_messages(at: &Site, app: &App, key: &Key) -> Option<Refusal> {
     Some(at.clone().refuse(reason))
 }
 
-fn check_endpoint<'document>(view: View<'document>, at: &Site, (app, key): (&'document App, &'document Key), endpoint: &'document ExternalEndpoint, interface: Interface) -> Vec<Refusal> {
+fn check_endpoint<'document>(view: &View<'document>, at: &Site, (app, key): (&'document App, &'document Key), endpoint: &'document ExternalEndpoint, interface: Interface) -> Vec<Refusal> {
     let root = at.keys(&["endpoint", "fields"]);
     let unfit = endpoint.fields.iter().flat_map(|(property, value)| {
         let field = root.key(&property.member());
-        let content = view.content(Assignment { at: field.clone(), destination: Destination::Connection(app, key, *property), value }, &[(app.id.name(), key)]).ok();
+        let content = view.content(Input { at: field.clone(), destination: Destination::Connection(app, key, *property), content: value }, &[(app.id.name(), key)]).ok();
         match (interface.properties().contains(property), content) {
             (false, _) => vec![field.refuse(format!("`{key}` has no such field"))],
             (true, Err(refusals)) => refusals.into_iter().collect(),
             (true, Ok(content)) => {
                 let text = if let Form::Source(Source::Literal(SettingValue::Text(text))) = &content.form { Some(text) } else { None };
                 let unlike = text.filter(|_| *property == Property::Authority).and_then(|text| uncertified(text));
-                content.fits(interface.encoding(*property)).err().into_iter().chain(unlike.map(str::to_owned)).map(|reason| field.clone().refuse(reason)).collect()
+                content.fits(interface.attributes(*property).encoding).err().into_iter().chain(unlike.map(str::to_owned)).map(|reason| field.clone().refuse(reason)).collect()
             }
         }
     });

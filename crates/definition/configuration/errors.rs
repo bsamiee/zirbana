@@ -1,66 +1,59 @@
 use core::fmt::Display;
-use std::collections::BTreeSet;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use itertools::Itertools;
-use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
-use zirbana::reference::ProcessReference;
+use nonempty_collections::NEVec;
+use tokio::task::spawn_blocking;
+use zirbana::{names::Name, reference::ProcessReference};
 
-use crate::queries::QueryError;
+use crate::queries::{Place, SqlFile, remedy};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, thiserror::Error)]
-#[non_exhaustive]
-pub enum ProjectError {
-    #[error("`{}` {reason}", project.display())]
-    Refused { project: PathBuf, reason: String },
-    #[error("{tool} cannot evaluate `{}`: {reason}", project.display())]
-    Unavailable { tool: &'static str, project: PathBuf, reason: String },
-    #[error("`{}` cannot be written, as {holder} takes its name", target.display())]
-    Taken { target: PathBuf, holder: String },
-    #[error("could not access `{}`", path.display())]
-    Inaccessible { path: PathBuf, source: Arc<io::Error> },
-    #[error(
-        "`{}` stays as it was. Its `print` command ran without {}. Secrets have to be set, and connections exist once the services of the app run",
-        document.display(), missing.iter().format_with(", ", |name, out| out(&format_args!("`{name}`")))
-    )]
-    Unprinted { document: PathBuf, missing: BTreeSet<String>, source: Box<Self> },
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{}` {reason}", path.display())]
+pub struct ProjectError {
+    pub app: Option<Name>,
+    pub path: PathBuf,
+    pub kind: ErrorKind,
+    pub reason: String,
 }
 
 impl ProjectError {
-    pub fn kind(&self) -> ErrorKind {
-        match self {
-            Self::Inaccessible { source, .. } => source.kind(),
-            Self::Unavailable { .. } => ErrorKind::Other,
-            Self::Refused { .. } | Self::Taken { .. } | Self::Unprinted { .. } => ErrorKind::InvalidInput,
-        }
-    }
+    pub(crate) fn new(path: &Path, kind: ErrorKind, reason: impl Display) -> Self { Self { app: None, path: path.into(), kind, reason: reason.to_string() } }
+
+    pub(crate) fn of(self, app: &Name) -> Self { Self { app: Some(app.clone()), ..self } }
 
     pub(crate) fn within(self, root: &Path) -> Self {
-        let path = |path: PathBuf| match path.strip_prefix(root) {
+        let path = match self.path.strip_prefix(root) {
             Ok(inside) if inside.as_os_str().is_empty() => ".".into(),
             Ok(inside) => inside.into(),
-            Err(_) => path,
+            Err(_) => self.path,
         };
-        let text = |text: String| text.replace(&format!("{}/", root.display()), "");
-        match self {
-            Self::Refused { project, reason } => Self::Refused { project: path(project), reason: text(reason) },
-            Self::Unavailable { tool, project, reason } => Self::Unavailable { tool, project: path(project), reason: text(reason) },
-            Self::Taken { target, holder } => Self::Taken { target: path(target), holder: text(holder) },
-            Self::Inaccessible { path: held, source } => Self::Inaccessible { path: path(held), source },
-            Self::Unprinted { document, missing, source } => Self::Unprinted { document: path(document), missing, source: Box::new(source.within(root)) },
-        }
+        Self { path, reason: self.reason.replace(&format!("{}/", root.display()), ""), ..self }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{}", _0.iter().format("\n"))]
+pub struct WriteError(pub NEVec<ProjectError>);
+
+impl From<ProjectError> for WriteError {
+    fn from(error: ProjectError) -> Self { Self(NEVec::new(error)) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum RenderError {
-    #[error(transparent)]
-    Query(#[from] QueryError),
+    #[error("{file} returns more than one column named `{column}`. Give each a name of its own with `AS`")]
+    RepeatedColumn { file: SqlFile, column: String },
+    #[error("`{}.sql` and `{}.sql` of `{resource}` both become `{name}`. Rename one of the two files", .queries[0], .queries[1])]
+    RepeatedName { resource: String, queries: [String; 2], name: String },
+    #[error("{file} {place} of type `{data_type}`, {}", remedy(.features))]
+    UnsupportedType { file: SqlFile, place: Place, data_type: String, features: Vec<&'static str> },
+    #[error("SQL queries need `sqlx` with its feature `postgres` among the dependencies of the app, neither optional nor renamed")]
+    MissingDriver,
     #[error("the client of `{process}` needs {dependency} among the dependencies of the app")]
     MissingDependency { process: ProcessReference, dependency: String },
     #[error("no client of `{process}` can be generated: {reason}")]
@@ -71,8 +64,12 @@ pub enum RenderError {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn unwritten(queries: NEVec<QueryError>) -> NEVec<RenderError> { queries.into_nonempty_iter().map(RenderError::from).collect() }
+pub(crate) fn refused(path: &Path, reason: impl Display) -> ProjectError { ProjectError::new(path, ErrorKind::InvalidInput, reason) }
 
-pub(crate) fn refused(project: &Path, reason: impl Display) -> ProjectError { ProjectError::Refused { project: project.into(), reason: reason.to_string() } }
+pub(crate) fn taken(path: &Path, holder: impl Display) -> ProjectError { refused(path, format_args!("cannot be written, as {holder} takes its name")) }
 
-pub(crate) fn inaccessible(path: &Path) -> impl FnOnce(io::Error) -> ProjectError { move |source| ProjectError::Inaccessible { path: path.into(), source: Arc::new(source) } }
+pub(crate) fn inaccessible(path: &Path) -> impl FnOnce(io::Error) -> ProjectError { move |source| ProjectError::new(path, source.kind(), format_args!("cannot be accessed: {source}")) }
+
+pub(crate) async fn blocking<T: Send + 'static>(path: &Path, work: impl FnOnce() -> Result<T, ProjectError> + Send + 'static) -> Result<T, ProjectError> {
+    spawn_blocking(work).await.unwrap_or_else(|stopped| Err(inaccessible(path)(stopped.into())))
+}

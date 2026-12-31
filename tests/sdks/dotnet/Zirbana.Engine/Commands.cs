@@ -83,7 +83,7 @@ internal static class Commands
         using CancellationTokenSource stop = new();
         try
         {
-            if (await engine.InvokeAsync(Requests.Apply, new() { Detach = true }, new Interrupt(stop), cancellationToken: stop.Token) is not OperationResultCompleted<ApplyReport>
+            if (await engine.InvokeAsync(Requests.Apply, new() { Submission = Submission.Detach }, new Interrupt(stop), cancellationToken: stop.Token) is not OperationResultCompleted<ApplyReport>
                 { Result: ApplyReportReceipt { Value: var run } }) return 1;
             Console.WriteLine(JsonSerializer.Serialize(new { answered = true, id = run.Id, environment = run.Environment }));
         }

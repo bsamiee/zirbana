@@ -1,6 +1,5 @@
 use core::array;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use hmac::{Hmac, KeyInit, Mac};
@@ -15,7 +14,7 @@ use sqlx::{PgConnection, types::Json};
 use stringprep::saslprep;
 
 use crate::errors::PostgresError;
-use crate::server::{Server, execute, execute_formatted, identifier, literal};
+use crate::server::{Server, execute_formatted, identifier, literal};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -39,14 +38,6 @@ pub(crate) struct OwnershipComment {
     pub(crate) adopted_from: Option<String>,
     #[serde(skip_serializing_if = "core::ops::Not::not")]
     pub(crate) settings_pending: bool,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) extensions: BTreeMap<String, ExtensionBuild>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ExtensionBuild {
-    version: String,
-    outdated_files: BTreeSet<u32>,
 }
 
 impl OwnershipComment {
@@ -65,16 +56,9 @@ impl OwnershipComment {
         }
     }
 
-    pub(crate) async fn read(connection: &mut PgConnection, database: &str, owner: &str) -> Result<(Claim, Self), sqlx::Error> {
-        let comment = sqlx::query_scalar::<_, Option<String>>("SELECT shobj_description(oid, 'pg_database') FROM pg_catalog.pg_database WHERE datname = $1");
-        Ok(Self::decode(comment.bind(database).fetch_optional(connection).await?.flatten().as_deref(), owner))
-    }
-
     // --- [ENCODING]
 
     pub(crate) fn statement(&self, object: &str, name: &str) -> String { format!("COMMENT ON {object} {} IS {}", identifier(name), literal(&serde_json::json!(self).to_string())) }
-
-    pub(crate) async fn write(&self, connection: &mut PgConnection, database: &str) -> Result<(), sqlx::Error> { execute(connection, self.statement("DATABASE", database)).await }
 }
 
 // --- [RIGHTS]

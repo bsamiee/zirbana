@@ -4,11 +4,11 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, nonpoison::Mutex};
 
 use async_trait::async_trait;
-use futures::{StreamExt, stream};
+use futures::{StreamExt, future::OptionFuture, stream};
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use itertools::Itertools;
 use jiff::Timestamp;
-use proptest::prelude::{Just, Strategy};
+use proptest::prelude::{Just, Strategy, any};
 use proptest::sample::{select, subsequence};
 use proptest::test_runner::TestCaseError;
 use proptest::{array::uniform2, collection::vec, option, prop_assert, prop_oneof, property_test};
@@ -202,7 +202,7 @@ pub(crate) struct Publisher {
 
 impl Publisher {
     pub(crate) fn new(zone: ZoneClient, held: impl IntoIterator<Item = RecordSet>) -> Self {
-        let stored = Publication::new(zone.zone().clone(), SHOP, held);
+        let stored = Publication::new(&zone, SHOP, held);
         Self { zone, stored }
     }
 
@@ -287,6 +287,7 @@ fn a_zone_holds_what_others_and_the_last_call_put_there_whatever_stopped_earlier
     #[strategy = select(&KINDS[..])] kind: Capabilities,
     #[strategy = option::of(select(&KINDS[..]))] mirror: Option<Capabilities>,
     #[strategy = Call::beside_others()] history: (Vec<RecordSet>, Vec<Call>),
+    #[strategy = any::<bool>()] is_carried: bool,
 ) {
     let (others, calls) = history;
     let excludes = |(set, other): (&RecordSet, &RecordSet)| {
@@ -295,9 +296,10 @@ fn a_zone_holds_what_others_and_the_last_call_put_there_whatever_stopped_earlier
     };
     Builder::new_current_thread().enable_all().build()?.block_on(async {
         let (provider, mirror) = (InMemoryProvider::new(kind), mirror.map(InMemoryProvider::new));
-        let mut shop = match &mirror {
+        let mut moving = OptionFuture::from(mirror.clone().map(|mirror| Moving::between(Arc::clone(&provider), mirror))).await.transpose()?;
+        let mut shop = match &moving {
             None => provider.publisher().await?,
-            Some(mirror) => Moving::between(Arc::clone(&provider), Arc::clone(mirror)).await?.publisher([])?,
+            Some(moving) => moving.publisher([]),
         };
         let copies = iter::once(&provider).chain(&mirror).collect_vec();
         copies.iter().try_for_each(|copy| others.iter().try_for_each(|set| copy.put(STRANGER, set)))?;
@@ -305,24 +307,26 @@ fn a_zone_holds_what_others_and_the_last_call_put_there_whatever_stopped_earlier
         let mut seen = BTreeSet::new();
         let last = calls.last().map(|call| Call { faults: [None, None], stores: usize::MAX, ..call.clone() });
         for Call { desired, faults, stores } in calls.into_iter().chain(last) {
-            let (before, expected) = (provider.contents(), &theirs | &values(&desired));
+            let (before, expected) = (copies.iter().map(|copy| copy.contents()).collect_vec(), &theirs | &values(&desired));
             let is_contested = desired.iter().cartesian_product(&others).any(excludes);
             let is_undisturbed = stores == usize::MAX && iter::zip(&copies, &faults).all(|(_, fault)| fault.is_none());
             iter::zip(&copies, faults).for_each(|(copy, fault)| copy.fail(fault));
             let outcome = shop.publish_until(stores, desired).await;
             let is_refused = matches!(outcome, Err(DnsError::Refused { .. }));
-            let known = &theirs | &values(shop.stored.copies().flat_map(|copy| copy.earlier().chain(&copy.records)));
+            let known = theirs.iter().cloned().chain(values(shop.stored.sets())).map(|(key, _, value)| (key, value)).collect::<BTreeSet<_>>();
             let held = copies.iter().map(|copy| copy.contents()).collect_vec();
             prop_assert!(held.iter().all(|held| theirs.is_subset(held)), "a record of others is gone from {held:?}");
-            prop_assert!(held.iter().all(|held| held.is_subset(&known)), "nobody knows whose record stands in {held:?}, only {known:?} was stored");
+            let standing = held.iter().flatten().map(|(key, _, value)| (key.clone(), value.clone())).collect::<BTreeSet<_>>();
+            prop_assert!(standing.is_subset(&known), "nobody knows whose record stands in {held:?}, only {known:?} was stored");
             prop_assert!(outcome.is_ok() == held.iter().all(|held| *held == expected) || outcome.is_err() && (is_refused || stores < usize::MAX), "{outcome:?} for {expected:?} in {held:?}");
             prop_assert!(outcome.is_ok() || !is_undisturbed || is_refused, "nothing stood against a call that ends with {outcome:?}");
             prop_assert!(is_refused == is_contested, "{outcome:?} for {expected:?} beside {others:?}");
-            seen.extend(held.iter().flatten().map(|(key, _, value)| (key.clone(), value.clone())));
-            let cached = shop.stored.copies().flat_map(Publication::former_answers).flat_map(|former| values([&former.records]));
+            seen.extend(standing);
+            let cached = shop.stored.former_answers().flat_map(|former| values([&former.records]));
             let stated = cached.chain(expected).map(|(key, _, value)| (key, value)).collect::<BTreeSet<_>>();
             prop_assert!(outcome.is_err() || seen.is_subset(&stated), "resolvers can still answer with {seen:?}, and the publication states {stated:?}");
-            prop_assert!(mirror.is_some() || provider.contents() == before || !outcome.is_err_and(|error| error.is_rejected()), "a rejected call wrote {held:?}");
+            prop_assert!(held == before || !outcome.is_err_and(|error| error.is_rejected()), "a rejected call wrote {held:?}");
+            OptionFuture::from(moving.as_mut().filter(|_| is_carried).map(Moving::settle)).await.transpose()?;
         }
         Ok::<_, TestCaseError>(())
     })?;

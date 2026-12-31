@@ -1,5 +1,6 @@
+use core::iter;
 use core::time::Duration;
-use core::{fmt, iter};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use futures::stream::{self, StreamExt, TryStreamExt};
@@ -7,7 +8,7 @@ use itertools::Itertools;
 use nonempty_collections::nev;
 use rustls_pki_types::pem::{self, PemObject};
 use rustls_pki_types::{CertificateDer, UnixTime};
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use strum::VariantArray;
 use uuid::Uuid;
@@ -91,13 +92,11 @@ impl Entry {
 struct Identities(Vec<Entry>);
 
 impl Identities {
-    async fn read(root: &Machine) -> Result<Self, MachineError> {
-        root.read(Path::new(IDENTITIES)).await?.map_or_else(|| Ok(Self::default()), |entries| root.decode("identities of `tlshd`", &entries))
-    }
+    async fn read(root: &Machine) -> Result<Self, MachineError> { root.read(IDENTITIES).await?.map_or_else(|| Ok(Self::default()), |entries| root.decode("identities of `tlshd`", &entries)) }
 
-    fn with(&self, role: Role, owner: Uuid, entry: Option<Entry>) -> Self {
-        let others = self.0.iter().filter(|entry| (entry.role, entry.owner) != (role, owner)).cloned();
-        Self(others.chain(entry).collect())
+    fn with(&self, role: Role, owners: &BTreeMap<Uuid, Option<Entry>>) -> Self {
+        let others = self.0.iter().filter(|entry| entry.role != role || !owners.contains_key(&entry.owner));
+        Self(others.chain(owners.values().flatten()).cloned().collect())
     }
 
     fn of(&self, role: Role) -> impl Iterator<Item = &Entry> { self.0.iter().filter(move |entry| entry.role == role) }
@@ -126,48 +125,21 @@ impl Identities {
         }
     }
 
-    async fn section(&self, root: &Machine, role: Role) -> Result<Section, HandshakeError> {
-        Ok(Section { role, certificate: self.certificate(root, role)?.map(Certificate::to_pem), truststore: self.truststore(root, role).await? })
+    async fn section(&self, root: &Machine, role: Role) -> Result<(String, [(PathBuf, Content); 2]), HandshakeError> {
+        let [certificate, truststore] = [CERTIFICATE, TRUSTSTORE].map(|contents| role.path(contents));
+        let identity = self.certificate(root, role)?.map(Certificate::to_pem);
+        let identity = identity.map(|identity| (format!("x509.certificate={0}\nx509.private_key={0}\n", certificate.display()), Content::file(identity.expose_secret(), 0o600)));
+        let trust = self.truststore(root, role).await?.map(|authorities| (format!("x509.truststore={}\n", truststore.display()), Content::file(authorities, 0o644)));
+        let [(trust, authorities), (identity, key)] = [trust, identity].map(|file| file.unwrap_or_else(|| (String::new(), Content::Absent)));
+        Ok((format!("[authenticate.{role}]\n{trust}{identity}"), [(certificate, key), (truststore, authorities)]))
     }
-}
 
-// --- [SETTINGS]
-
-struct Section {
-    role: Role,
-    certificate: Option<SecretString>,
-    truststore: Option<String>,
-}
-
-impl Section {
-    fn files(&self) -> [(PathBuf, Content); 2] {
-        let certificate = self.certificate.as_ref().map_or(Content::Absent, |certificate| Content::file(certificate.expose_secret(), 0o600));
-        let truststore = self.truststore.as_deref().map_or(Content::Absent, |truststore| Content::file(truststore, 0o644));
-        [(self.role.path(CERTIFICATE), certificate), (self.role.path(TRUSTSTORE), truststore)]
-    }
-}
-
-impl fmt::Display for Section {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(formatter, "[authenticate.{}]", self.role)?;
-        self.truststore.iter().try_for_each(|_| writeln!(formatter, "x509.truststore={}", self.role.path(TRUSTSTORE).display()))?;
-        self.certificate.iter().try_for_each(|_| writeln!(formatter, "x509.certificate={0}\nx509.private_key={0}", self.role.path(CERTIFICATE).display()))
-    }
-}
-
-struct Configuration {
-    settings: (PathBuf, Content),
-    files: Vec<(PathBuf, Content)>,
-}
-
-impl Configuration {
-    async fn new(root: &Machine, identities: &Identities) -> Result<Self, HandshakeError> {
-        let sections = stream::iter(Role::VARIANTS).then(|role| identities.section(root, *role)).try_collect::<Vec<_>>().await?;
-        let entries = serde_json::to_vec(identities).map_err(|source| root.failed("encode the identities of `tlshd`", Some(source.into())))?;
-        Ok(Self {
-            settings: (SETTINGS.into(), Content::file(sections.iter().join("\n"), 0o644)),
-            files: sections.iter().flat_map(Section::files).chain([(IDENTITIES.into(), Content::file(entries, 0o600))]).collect(),
-        })
+    async fn files(&self, root: &Machine) -> Result<Vec<(PathBuf, Content)>, HandshakeError> {
+        let sections = stream::iter(Role::VARIANTS).then(|role| self.section(root, *role)).try_collect::<Vec<_>>().await?;
+        let (settings, files) = sections.into_iter().unzip::<_, _, Vec<_>, Vec<_>>();
+        let entries = serde_json::to_vec(self).map_err(|source| root.failed("encode the identities of `tlshd`", Some(source.into())))?;
+        let own = [(SETTINGS.into(), Content::file(settings.join("\n"), 0o644)), (IDENTITIES.into(), Content::file(entries, 0o600))];
+        Ok(files.into_iter().flatten().chain(own).collect())
     }
 }
 
@@ -180,7 +152,7 @@ pub async fn obstacles(machine: &Machine) -> Result<Vec<Obstacle>, MachineError>
     const DISTRIBUTED: [&str; 2] = ["/etc/tlshd.conf", "/etc/tlshd/config"];
     let root = machine.root();
     let checks = [(SYSTEMD, Obstacle::Systemd), (PRIVILEGES, Obstacle::Privileges), (KERNEL, Obstacle::Handshake)];
-    let (unmet, offer, settings) = tokio::join!(unmet(&root, checks), offered(&root, |_| PACKAGE), root.contents::<Vec<u8>>(DISTRIBUTED.map(Path::new)));
+    let (unmet, offer, settings) = tokio::join!(unmet(&root, checks), offered(&root, |_| PACKAGE), root.contents::<Vec<u8>>(DISTRIBUTED));
     let identity = settings?.into_iter().find(|(_, settings)| holds_identity(settings)).map(|(settings, _)| Obstacle::Identity { settings });
     Ok(unmet?.into_iter().chain(offer?.err()).chain(identity).collect())
 }
@@ -189,28 +161,33 @@ fn holds_identity(settings: &[u8]) -> bool { String::from_utf8_lossy(settings).l
 
 pub(crate) async fn public_authorities(machine: &Machine) -> Result<PathBuf, MachineError> {
     const BUNDLES: [&str; 2] = ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"];
-    machine.observe::<()>(BUNDLES.map(Path::new)).await?.into_keys().next().ok_or_else(|| machine.malformed("bundle of certificate authorities", None))
+    machine.observe::<()>(BUNDLES).await?.into_keys().next().ok_or_else(|| machine.malformed("bundle of certificate authorities", None))
 }
 
 // --- [CHANGES]
 
-pub async fn reconcile(machine: &Machine, role: Role, owner: Uuid, identity: Option<&Identity>, within: Duration) -> Result<(), HandshakeError> {
-    let entry = identity.map(|Identity { certificate, authorities }| Entry { role, owner, certificate: Some(certificate.clone()), authorities: Some(authorities.clone()) });
-    change(machine, role, owner, entry, within).await
+pub async fn reconcile<'desired>(machine: &Machine, role: Role, owners: impl IntoIterator<Item = (Uuid, Option<&'desired Identity>)>, within: Duration) -> Result<(), HandshakeError> {
+    let owners = owners.into_iter().map(|(owner, identity)| {
+        let entry = identity.map(|Identity { certificate, authorities }| Entry { role, owner, certificate: Some(certificate.clone()), authorities: Some(authorities.clone()) });
+        (owner, entry)
+    });
+    change(machine, role, owners.collect(), within).await
 }
 
 pub async fn trust(machine: &Machine, owner: Uuid, authorities: Option<&str>, within: Duration) -> Result<(), HandshakeError> {
     let role = Role::Client;
-    change(machine, role, owner, Some(Entry { role, owner, certificate: None, authorities: authorities.map(str::to_owned) }), within).await
+    let entry = Entry { role, owner, certificate: None, authorities: authorities.map(str::to_owned) };
+    change(machine, role, [(owner, Some(entry))].into(), within).await
 }
 
-async fn change(machine: &Machine, role: Role, owner: Uuid, entry: Option<Entry>, within: Duration) -> Result<(), HandshakeError> {
+async fn change(machine: &Machine, role: Role, owners: BTreeMap<Uuid, Option<Entry>>, within: Duration) -> Result<(), HandshakeError> {
     let root = machine.root();
-    entry.as_ref().map(Entry::anchors).transpose()?;
+    owners.values().flatten().try_for_each(|entry| entry.anchors().map(drop))?;
     let changing = async {
         let former = Identities::read(&root).await?;
-        let next = former.with(role, owner, entry);
+        let next = former.with(role, &owners);
         match (former.0.as_slice(), next.0.as_slice()) {
+            _ if owners.is_empty() => Ok(()),
             ([], []) => Ok(()),
             ([_, ..], []) => withdraw(&root).await,
             ([_, ..], [_, ..]) => install(&root, &next, within).await,
@@ -221,7 +198,7 @@ async fn change(machine: &Machine, role: Role, owner: Uuid, entry: Option<Entry>
             }
         }
     };
-    root.while_locked(Path::new(LOCK), changing, HandshakeError::from).await
+    root.while_locked(LOCK, changing).await?
 }
 
 async fn install(root: &Machine, identities: &Identities, within: Duration) -> Result<(), HandshakeError> {
@@ -237,14 +214,14 @@ async fn install(root: &Machine, identities: &Identities, within: Duration) -> R
         done
         echo "$1 runs and does not listen for handshakes of the kernel" >&2
         exit 1"#;
-    let Configuration { settings, files } = Configuration::new(root, identities).await?;
+    let files = identities.files(root).await?;
     let (daemon, units) = (UnitName::new(DAEMON, UnitType::Service), Units::connect(root, Scope::System).await?);
-    if !root.are_placed([&settings]).await? {
+    if !root.are_placed(files.iter().filter(|(path, _)| path == Path::new(SETTINGS))).await? {
         units.stop([&daemon]).await?;
     }
     let command = nev![DAEMON.to_owned(), "--config".to_owned(), SETTINGS.to_owned()];
-    units.override_units(env!("CARGO_PKG_NAME"), &[DropIn { unit: daemon.clone(), exec_start: Some(command.into()), .. }]).await?;
-    root.place(files.into_iter().chain([settings])).await?;
+    units.install([&DropIn { name: env!("CARGO_PKG_NAME").to_owned(), unit: daemon.clone(), exec_start: Some(command.into()), .. }]).await?;
+    root.place(files).await?;
     root.ensure_packages(&[PACKAGE], within).await?;
     units.enable([&daemon]).await?;
     units.start([&daemon]).await?;
@@ -256,7 +233,7 @@ async fn withdraw(root: &Machine) -> Result<(), HandshakeError> {
     let (daemon, units) = (UnitName::new(DAEMON, UnitType::Service), Units::connect(root, Scope::System).await?);
     units.disable([&daemon]).await?;
     units.stop([&daemon]).await?;
-    units.override_units(env!("CARGO_PKG_NAME"), &[DropIn { unit: daemon, .. }]).await?;
+    units.install([&DropIn { name: env!("CARGO_PKG_NAME").to_owned(), unit: daemon, .. }]).await?;
     let files = Role::VARIANTS.iter().flat_map(|role| [CERTIFICATE, TRUSTSTORE].map(|contents| role.path(contents)));
     root.place(files.chain([SETTINGS, IDENTITIES].map(PathBuf::from)).map(|path| (path, Content::Absent))).await?;
     Ok(())
@@ -266,12 +243,9 @@ async fn withdraw(root: &Machine) -> Result<(), HandshakeError> {
 
 pub(crate) async fn is_current(root: &Machine, role: Role, owner: Uuid) -> Result<bool, HandshakeError> {
     let identities = Identities::read(root).await?;
-    match identities.of(role).find(|entry| entry.owner == owner) {
-        None => Ok(false),
-        Some(_) => {
-            let Configuration { settings, files } = Configuration::new(root, &identities).await?;
-            let units = Units::connect(root, Scope::System).await?;
-            Ok(units.status(&UnitName::new(DAEMON, UnitType::Service)).await?.is_active() && root.are_placed(iter::chain([&settings], &files)).await?)
-        }
+    if !identities.of(role).any(|entry| entry.owner == owner) {
+        return Ok(false);
     }
+    let (files, units) = (identities.files(root).await?, Units::connect(root, Scope::System).await?);
+    Ok(units.status(&UnitName::new(DAEMON, UnitType::Service)).await?.is_active() && root.are_placed(&files).await?)
 }

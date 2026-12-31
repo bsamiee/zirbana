@@ -1,9 +1,10 @@
+use core::convert::identity;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
-use futures::future::{OptionFuture, join_all};
-use itertools::{Itertools, chain};
+use futures::future::join_all;
+use itertools::Itertools;
 use jiff::Timestamp;
 use tokio::time::{Instant, timeout};
 use zirbana::declaration::Lookup;
@@ -16,19 +17,20 @@ use zirbana_placement::PlacementConflict;
 use zirbana_placement::scheduling::Unmet;
 use zirbana_rollouts::autoscaling::{Autoscaler, Desired, Policy, Target};
 use zirbana_ssh::{Client, Pool};
-use zirbana_state::{Scope, StateFailure};
+use zirbana_state::Scope;
 
 use crate::DeploymentError;
-use crate::application::copies::{Converged, Waiting};
+use crate::application::copies::{Awaited, Converged};
 use crate::host::{Server, each};
 use crate::observation::collection;
-use crate::observation::load::QueueHistory;
+use crate::observation::load::{QueueHistory, Usage};
 use crate::operator::{Claimed, Operator};
 use crate::releases::fleet::{Fleet, Selection};
-use crate::releases::machines::Wanted;
+use crate::releases::machines::MachineRequest;
 use crate::state::Snapshot;
-use crate::state::availability::{Availability, Cause, Vacancy};
+use crate::state::availability::{Availability, Cause};
 use crate::state::controllers::UnmetDemand;
+use crate::state::work::lifecycle::{MachineAddition, MachineChange};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -55,7 +57,6 @@ impl Turn<'_> {
 // --- [DEMAND]
 
 struct Count {
-    policy: Policy<quantities::Duration>,
     autoscaler: Autoscaler,
     settled: Option<Instant> = None,
 }
@@ -70,85 +71,50 @@ struct Demand {
 
 // --- [MEMBERS]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Place {
-    Absent,
-    Ordered,
-    Serving,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Standing {
+    Vacant,
+    Wanted,
     Retiring,
-    Interrupted,
-    Leaving,
+    Spare(Option<Timestamp>),
+    Kept,
+    Misjudged,
+    Gone,
 }
 
 struct Member<'run> {
     machine: &'run Machine,
-    place: Place,
-    is_reserved: bool,
-    is_placed: bool,
-    is_needed: bool,
-    idle_since: Option<Timestamp>,
+    standing: Standing,
+    change: MachineRequest,
 }
 
 impl<'run> Member<'run> {
-    fn of(turn: &Turn<'run>, machine: &'run Machine) -> Self {
-        let state = turn.state;
-        let place = match state.availability(machine) {
-            _ if state.is_given_back(&machine.id) => Place::Leaving,
-            Availability::Absent => Place::Absent,
-            Availability::Ordered { .. } => Place::Ordered,
-            Availability::Active => Place::Serving,
-            Availability::Cordoned { cause: Cause::Retirement, .. } => Place::Retiring,
-            Availability::Cordoned { .. } => Place::Interrupted,
-            Availability::Lost { .. } if turn.environment.recovery.automatic().is_some() => Place::Interrupted,
-            Availability::Lost { .. } | Availability::Off { .. } => Place::Leaving,
+    fn of(turn: &Turn<'run>, pool: &MachinePool, machine: &'run Machine) -> Self {
+        let (state, target) = (turn.state, turn.state.target(machine));
+        let is_placed = state.replicas.values().any(|replicas| replicas.places.contains_key(&machine.id.clone().into()));
+        let is_reserved = turn.environment.builds.reserves(machine);
+        let is_called_back = state.machine_operation(machine.id.name()).is_some_and(|open| open.request.withdrawal().is_some());
+        let is_idle = |since| Duration::try_from(Timestamp::now().duration_since(since)).is_ok_and(|idle| idle >= Duration::from(pool.stabilization));
+        let (standing, change) = match &target.availability {
+            _ if target.is_given_back() => (Standing::Gone, MachineRequest::Continuation),
+            Availability::Absent => (if is_placed && !is_reserved { Standing::Wanted } else { Standing::Vacant }, MachineAddition::Capacity.into()),
+            Availability::Ordered { .. } =>
+                (if is_placed || is_reserved { Standing::Kept } else { Standing::Spare(None) }, MachineRequest::Withdrawal("nothing needs the machine any more".to_owned())),
+            Availability::Cordoned { cause: Cause::Retirement, .. } if !is_called_back =>
+                (if is_placed { Standing::Wanted } else { Standing::Retiring }, MachineRequest::Withdrawal("the machine is needed again".to_owned())),
+            Availability::Active => {
+                let standing = match (state.needs(machine), state.condition(machine.id.name()).idle_since) {
+                    (true, Some(_)) | (false, None) => Standing::Misjudged,
+                    (false, Some(since)) if is_idle(since) => Standing::Spare(Some(since)),
+                    (true, None) | (false, Some(_)) => Standing::Kept,
+                };
+                (standing, MachineChange::Retirement.into())
+            }
+            Availability::Lost { .. } if turn.environment.recovery.automatic().is_none() => (Standing::Gone, MachineRequest::Continuation),
+            Availability::Off { .. } => (Standing::Gone, MachineRequest::Continuation),
+            Availability::Cordoned { .. } | Availability::Lost { .. } => (Standing::Kept, MachineRequest::Continuation),
         };
-        Self {
-            machine,
-            place,
-            is_reserved: turn.environment.builds.reserves(machine),
-            is_placed: state.replicas.values().any(|replicas| replicas.places.contains_key(&machine.id.clone().into())),
-            is_needed: state.needs(machine),
-            idle_since: state.condition(machine.id.name()).and_then(|condition| condition.idle_since),
-        }
-    }
-
-    fn is_wanted(&self) -> bool { self.is_placed && (self.place == Place::Retiring || self.place == Place::Absent && !self.is_reserved) }
-
-    fn may_leave(&self, stabilization: Duration, now: Timestamp) -> bool {
-        match self.place {
-            Place::Ordered => !self.is_placed && !self.is_reserved,
-            Place::Serving => !self.is_needed && self.idle_since.is_some_and(|since| Duration::try_from(now.duration_since(since)).is_ok_and(|idle| idle >= stabilization)),
-            Place::Absent | Place::Retiring | Place::Interrupted | Place::Leaving => false,
-        }
-    }
-
-    fn is_misjudged(&self) -> bool { self.place == Place::Serving && self.is_needed == self.idle_since.is_some() }
-}
-
-struct Membership<'run> {
-    joining: Vec<&'run Machine>,
-    leaving: Vec<&'run Machine>,
-    vacant: Vec<&'run Machine>,
-    missing: usize,
-    billed: usize,
-}
-
-impl<'run> Membership<'run> {
-    fn new(pool: &MachinePool, members: &[Member<'run>], now: Timestamp) -> Self {
-        let least = usize::from(pool.min);
-        let (wanted, others): (Vec<_>, Vec<_>) = members.iter().partition(|member| member.is_wanted());
-        let kept = wanted.len() + others.iter().filter(|member| matches!(member.place, Place::Ordered | Place::Serving | Place::Interrupted)).count();
-        let at = |place: Place| others.iter().filter(move |member| member.place == place).map(|member| member.machine);
-        let returning = at(Place::Retiring).take(least.saturating_sub(kept)).collect_vec();
-        let leaving = others.iter().filter(|member| member.may_leave(pool.stabilization.into(), now)).sorted_by_key(|member| member.idle_since).take(kept.saturating_sub(least));
-        let missing = least.saturating_sub(kept + returning.len());
-        Self {
-            joining: wanted.iter().map(|member| member.machine).chain(returning).collect(),
-            leaving: leaving.map(|member| member.machine).collect(),
-            vacant: at(Place::Absent).collect(),
-            missing,
-            billed: members.iter().filter(|member| member.place != Place::Absent || member.is_wanted()).count(),
-        }
+        Self { machine, standing, change }
     }
 }
 
@@ -164,19 +130,18 @@ pub(super) struct Scaler {
     offers: BTreeMap<Id<{ Kind::MachinePool }>, (Instant, Offering)>,
     asked: Option<(Instant, Demand)>,
     solved: Option<Instant>,
-    requested: BTreeMap<Id<{ Kind::Machine }>, Instant>,
     pub(super) unmet: BTreeMap<Address, UnmetDemand>,
 }
 
 impl Scaler {
-    pub(super) async fn advance(&mut self, operator: &Operator<'_>, state: &Snapshot, lease: Duration) -> Result<(), DeploymentError> {
+    pub(super) async fn advance(&mut self, operator: &Operator<'_>, state: Snapshot, lease: Duration) -> Result<(), DeploymentError> {
         if state.is_stopped() {
             *self = Self::default();
             return Ok(());
         }
         let run = operator.run.over(&self.connections).within(lease.try_into().ok());
         let (operator, pools) = (&operator.with_run(&run), &operator.environment.machine_pools);
-        let turn = Turn { operator, state, waiting: operator.waiting_writers(state)?, heartbeat: lease / 6 };
+        let turn = Turn { operator, state: &state, waiting: operator.waiting_writers(&state)?, heartbeat: lease / 6 };
 
         let mut failures = self.count(&turn).await;
         let demand = self.demand(&turn);
@@ -185,8 +150,9 @@ impl Scaler {
         let acted = if is_open && !demand.desired.is_empty() { self.place(&turn, demand).await.map(|()| true) } else { self.follow(&turn).await };
         let has_acted = *acted.as_ref().unwrap_or(&true);
         failures.extend(acted.err());
-        let current = OptionFuture::from((has_acted && !pools.is_empty()).then(|| operator.state())).await.transpose()?;
-        let turn = Turn { state: current.as_ref().unwrap_or(state), ..turn };
+        let Turn { waiting, heartbeat, .. } = turn;
+        let state = if has_acted { operator.state().await? } else { state };
+        let turn = Turn { operator, state: &state, waiting, heartbeat };
         for pool in pools {
             failures.extend(self.keep(&turn, pool).await.err());
         }
@@ -196,9 +162,8 @@ impl Scaler {
     // --- [COUNTS]
 
     async fn count(&mut self, turn: &Turn<'_>) -> Vec<DeploymentError> {
-        let ranges = turn.state.replicas.keys().filter_map(|workload| {
-            let process = ProcessReference::try_from(workload).ok().filter(|process| !turn.is_waiting(process))?;
-            turn.document.apps.find(process.app.name())?.process(&process.process)?;
+        let ranges = turn.state.processes().filter(|(process, _)| !turn.is_waiting(process)).filter_map(|(process, _)| {
+            turn.document.process(&process)?;
             let Replicas::Autoscale(policy) = &turn.environment.rule(&Workload::from(&process))?.replicas else { return None };
             Some((process, policy))
         });
@@ -206,18 +171,16 @@ impl Scaler {
         let unread = self.read_queues(turn, &ranges).await;
 
         let period = collection::period(turn.environment);
-        let is_due = !ranges.is_empty() && self.measured.is_none_or(|at| at.elapsed() >= period);
-        let usage = OptionFuture::from(is_due.then(|| timeout(period, turn.usage(turn.state)))).await;
-        self.measured = if is_due { Some(Instant::now()) } else { self.measured };
-        let (usage, now) = (usage.and_then(Result::ok).unwrap_or_default(), Timestamp::now());
-        let counts = ranges.into_iter().map(|(process, policy)| {
+        let measured = self.measured.filter(|at| at.elapsed() < period);
+        let usage = if measured.is_some() { Usage::default() } else { timeout(period, turn.usage(turn.state, &ranges)).await.unwrap_or_default() };
+        self.measured = measured.or_else(|| Some(Instant::now()));
+        let now = Timestamp::now();
+        let counts = ranges.into_iter().filter_map(|(process, policy)| {
             let address = Address::from(&process);
             let load = usage.load(turn.state, &address, self.queues.get(&process.app).and_then(|history| history.backlogs(&address)));
-            let count = self.counts.remove(&process).filter(|count| count.policy == *policy).unwrap_or_else(|| {
-                let recorded = turn.state.replicas.get(&address).map(|replicas| replicas.desired);
-                Count { policy: policy.clone(), autoscaler: Autoscaler::new(policy, recorded, load.serving, now), .. }
-            });
-            (process, Count { autoscaler: count.autoscaler.advance(&load, now), ..count })
+            let recorded = || Some(Count { autoscaler: Autoscaler::new(turn.state.replicas.get(&address)?.desired, now), .. });
+            let count = self.counts.remove(&process).or_else(recorded)?;
+            Some((process, Count { autoscaler: count.autoscaler.advance(policy, &load, now), ..count }))
         });
         self.counts = counts.collect();
         unread
@@ -228,7 +191,7 @@ impl Scaler {
         let followers = ranges.iter().filter(|(_, policy)| follows_queue(policy)).map(|(process, _)| process.app.clone()).collect::<BTreeSet<_>>();
         self.queues.retain(|app, _| followers.contains(app));
         followers.into_iter().for_each(|app| _ = self.queues.entry(app).or_default());
-        let reading = self.queues.iter_mut().filter_map(|(app, history)| Some((turn.document.apps.find(app.name())?, history)));
+        let reading = self.queues.iter_mut().filter_map(|(app, history)| Some((turn.document.apps.find(app)?, history)));
         let read = join_all(reading.map(async |(app, history)| history.read(turn.operator, turn.state, app, COUNTED_JOBS).await)).await;
 
         let servers = self.queues.values().flat_map(|history| history.servers(turn.state)).collect::<BTreeSet<_>>();
@@ -241,7 +204,10 @@ impl Scaler {
 
     fn demand(&mut self, turn: &Turn<'_>) -> Demand {
         let (state, environment) = (turn.state, turn.environment);
-        let is_standing = |on: &ComputeTarget| on.try_as_machine_ref().is_none_or(|machine| !state.is_down(machine.name()) && !state.is_given_back(machine));
+        let is_standing = |on: &ComputeTarget| {
+            let target = state.target(on);
+            !target.is_down() && !target.is_given_back()
+        };
         let counted = self.counts.iter().filter_map(|(process, count)| {
             let (replicas, desired) = (state.replicas.get(&Address::from(process))?, count.autoscaler.desired());
             let placed = replicas.places.iter().filter(|(on, _)| is_standing(on)).map(|(_, copies)| copies).sum::<usize>();
@@ -252,19 +218,19 @@ impl Scaler {
         let is_falling = counted.values().any(|(recorded, _, desired)| desired.copies < *recorded);
         let solved = *self.solved.get_or_insert_with(Instant::now);
         let extra = environment.machine_pools.iter().filter(|pool| is_falling || solved.elapsed() >= Duration::from(pool.stabilization)).flat_map(|pool| {
-            let serving = environment.pool_members(&pool.id).filter(|member| state.availability(member).accepts_work()).collect_vec();
+            let serving = environment.pool_members(&pool.id).filter(|member| state.target(*member).accepts_work()).collect_vec();
             if serving.len() > usize::from(pool.min) { serving } else { Vec::new() }
         });
         let extra = extra.map(|member| ComputeTarget::from(member.id.clone())).collect_vec();
-        let leaving = state.replicas.iter().filter(|(_, replicas)| extra.iter().any(|on| replicas.places.contains_key(on))).filter_map(|(workload, replicas)| {
-            let process = ProcessReference::try_from(workload).ok().filter(|process| !turn.is_waiting(process))?;
+        let leaving = state.processes().filter(|(process, replicas)| extra.iter().any(|on| replicas.places.contains_key(on)) && !turn.is_waiting(process));
+        let leaving = leaving.map(|(process, replicas)| {
             let desired = self.counts.get(&process).map_or(replicas.desired, |count| count.autoscaler.desired());
-            Some((process, desired))
+            (process, desired)
         });
         Demand {
             desired: leaving.chain(counted.iter().map(|(process, (.., desired))| (process.clone(), *desired))).collect(),
             counted: counted.keys().map(Address::from).collect(),
-            machines: environment.machines.iter().filter(|machine| state.availability(machine).accepts_work()).map(|machine| machine.id.clone()).collect(),
+            machines: environment.machines.iter().filter(|machine| state.target(*machine).accepts_work()).map(|machine| machine.id.clone()).collect(),
             is_short: counted.values().any(|(_, placed, desired)| *placed < desired.copies),
         }
     }
@@ -277,10 +243,13 @@ impl Scaler {
         let mut unoffered = Vec::new();
         let open = environment.machine_pools.iter().filter(|pool| !environment.pool_members(&pool.id).any(|member| environment.builds.reserves(member))).collect_vec();
         for pool in &open {
-            let is_awaited = || environment.pool_members(&pool.id).any(|member| matches!(state.availability(member), Availability::Ordered { .. }));
-            match self.offer(turn, pool, demand.is_short).await {
-                Err(failure) if is_awaited() && !self.offers.contains_key(&pool.id) => return Err(failure),
-                offered => unoffered.extend(offered.err()),
+            let has = |is: fn(&Availability) -> bool| environment.pool_members(&pool.id).any(|member| is(&state.target(member).availability));
+            let is_awaited = has(|availability| matches!(availability, Availability::Ordered { .. }));
+            if is_awaited || demand.is_short && has(|availability| *availability == Availability::Absent) {
+                match self.offer(turn, pool).await {
+                    Err(failure) if is_awaited && !self.offers.contains_key(&pool.id) => return Err(failure),
+                    offered => unoffered.extend(offered.err()),
+                }
             }
         }
         let offers = open.into_iter().filter_map(|pool| Some((pool.id.clone(), self.offers.get(&pool.id)?.1.clone()))).collect();
@@ -289,7 +258,7 @@ impl Scaler {
             Ok::<_, DeploymentError>((fleet.unmet.clone(), converged))
         };
         let (unmet, converged) = Box::pin(turn.fleet(state, Selection::Counts { desired: &demand.desired, offers: &offers }, settling)).await?;
-        if !converged.waiting.is_empty() && converged.waiting.values().all(|waiting| matches!(waiting, Waiting::Claimed(_))) {
+        if !converged.waiting.is_empty() && converged.waiting.values().all(|waiting| waiting.awaited == Awaited::Holder) {
             self.asked.iter_mut().for_each(|(until, _)| *until = Instant::now() + began.elapsed());
             return DeploymentError::all(unoffered);
         }
@@ -308,7 +277,8 @@ impl Scaler {
 
     async fn follow(&mut self, turn: &Turn<'_>) -> Result<bool, DeploymentError> {
         let is_settled = |count: &Count| count.settled.is_some_and(|until| until > Instant::now());
-        let starting = self.counts.iter().filter(|(process, count)| !is_settled(count) && turn.state.is_starting(process)).map(|(process, _)| process.clone()).collect::<BTreeSet<_>>();
+        let is_starting = |process: &ProcessReference| turn.state.process(process).is_some_and(|process| process.is_starting());
+        let starting = self.counts.iter().filter(|(process, count)| !is_settled(count) && is_starting(process)).map(|(process, _)| process.clone()).collect::<BTreeSet<_>>();
         if starting.is_empty() {
             return Ok(false);
         }
@@ -324,7 +294,7 @@ impl Scaler {
     ) -> Result<(), DeploymentError> {
         for process in processes {
             if let Some(count) = self.counts.get_mut(process)
-                && !matches!(waiting.get(process), Some(Waiting::Starting { .. } | Waiting::Claimed(_)))
+                && waiting.get(process).is_none_or(|waiting| waiting.awaited > Awaited::Time)
             {
                 count.settled = Some(Instant::now() + heartbeat);
             }
@@ -335,69 +305,52 @@ impl Scaler {
     // --- [MEMBERS]
 
     async fn keep(&mut self, turn: &Turn<'_>, pool: &MachinePool) -> Result<(), DeploymentError> {
-        let members = turn.environment.pool_members(&pool.id).map(|machine| Member::of(turn, machine)).collect_vec();
-        let Membership { joining, leaving, vacant, missing, billed } = Membership::new(pool, &members, Timestamp::now());
-        let affordable = if missing > 0 && pool.spend.is_some() {
-            self.offer(turn, pool, true).await?;
-            self.allowed(pool).map_or(0, |allowed| allowed.saturating_sub(billed))
-        } else {
-            usize::MAX
+        let members = turn.environment.pool_members(&pool.id).map(|machine| Member::of(turn, pool, machine)).collect_vec();
+        let at = |is_at: fn(Standing) -> bool| members.iter().filter(move |member| is_at(member.standing));
+        let (least, kept) = (usize::from(pool.min), at(|standing| matches!(standing, Standing::Wanted | Standing::Spare(_) | Standing::Kept | Standing::Misjudged)).count());
+        let (missing, retiring) = (least.saturating_sub(kept), || at(|standing| standing == Standing::Retiring));
+        let limit = match pool.spend.filter(|_| missing > retiring().count()) {
+            Some(spend) => {
+                self.offer(turn, pool).await?;
+                let allowed = self.offers.get(&pool.id).and_then(|(_, offering)| offering.cost().ok()?.count_within(spend));
+                let unpriced = || PlacementConflict::Unpriced { pool: pool.id.clone(), machine: pool.id.name().clone(), currency: spend.currency };
+                Some(allowed.map(|members| usize::try_from(members).unwrap_or(usize::MAX)).ok_or_else(unpriced))
+            }
+            None => None,
         };
-        let ordered = vacant.into_iter().take(missing.min(affordable)).collect_vec();
-        self.report(pool, missing - ordered.len());
+        let billed = at(|standing| standing != Standing::Vacant).count();
+        let affordable = limit.as_ref().map_or(usize::MAX, |limit| limit.as_ref().map_or(0, |members| members.saturating_sub(billed)));
+        let joining = retiring().chain(at(|standing| standing == Standing::Vacant).take(affordable)).take(missing).collect_vec();
 
-        self.requested.retain(|_, until| *until > Instant::now());
-        let joining = joining.into_iter().chain(ordered).map(|machine| (machine, Some(Wanted::Member)));
-        let misjudged = members.iter().filter(|member| member.is_misjudged()).map(|member| (member.machine, None));
+        let (address, placed) = (Address::from(&pool.id), kept + joining.len());
+        let former = self.unmet.remove(&address);
+        self.unmet.extend(limit.filter(|_| placed < least).map(|limit| {
+            let limit = limit.map_or_else(identity, |members| PlacementConflict::Spend { pool: pool.id.clone(), members });
+            let since = former.map_or_else(Timestamp::now, |former| former.since);
+            (address, UnmetDemand { since, copies: Unmet { desired: least, placed, limits: vec![limit] } })
+        }));
+
+        let spare = at(|standing| matches!(standing, Standing::Spare(_))).sorted_by_key(|member| member.standing).take(kept.saturating_sub(least));
+        let changing = at(|standing| standing == Standing::Wanted).chain(spare).chain(joining);
         let mut failures = Vec::new();
-        for (machine, wanted) in chain!(joining, leaving.into_iter().map(|machine| (machine, Some(Wanted::Gone))), misjudged) {
-            if self.requested.contains_key(&machine.id) {
-                continue;
-            }
-            self.requested.insert(machine.id.clone(), Instant::now() + turn.heartbeat);
-            let Some(wanted) = wanted else {
-                failures.extend(turn.rest_machine(machine).await.err());
-                continue;
+        for Member { machine, standing, change } in changing.chain(at(|standing| standing == Standing::Misjudged)) {
+            let noted = if *standing == Standing::Misjudged {
+                turn.rest_machine(machine).await
+            } else {
+                tracing::info!(machine = %machine.id, ?change, "asks for a change of a pool");
+                turn.request_machine(turn.state, machine, change.clone()).await.inspect(|()| drop(self.offers.remove(&pool.id)))
             };
-            self.offers.remove(&pool.id);
-            match turn.request_machine(machine, wanted).await {
-                Ok(Vacancy::Ready) => tracing::info!(machine = %machine.id, ?wanted, "asked for a change of a pool"),
-                Ok(Vacancy::Waiting { reason }) => tracing::debug!(machine = %machine.id, ?wanted, reason, "asks again later for a change of a pool"),
-                Err(failure) => failures.push(failure.at(&machine.id)),
-            }
+            failures.extend(noted.err().filter(|failure| !failure.is_claimed()).map(|failure| failure.at(&machine.id)));
         }
         DeploymentError::all(failures)
     }
 
-    async fn offer(&mut self, turn: &Turn<'_>, pool: &MachinePool, is_short: bool) -> Result<(), DeploymentError> {
-        let is_concerned = |member: &&Machine| match turn.state.availability(member) {
-            Availability::Absent => is_short,
-            Availability::Ordered { .. } => true,
-            Availability::Active | Availability::Cordoned { .. } | Availability::Off { .. } | Availability::Lost { .. } => false,
-        };
+    async fn offer(&mut self, turn: &Turn<'_>, pool: &MachinePool) -> Result<(), DeploymentError> {
         let is_fresh = self.offers.get(&pool.id).is_some_and(|(at, _)| at.elapsed() < OFFER_LIFETIME);
-        let Some(member) = turn.environment.pool_members(&pool.id).filter(|_| !is_fresh).find(is_concerned) else { return Ok(()) };
+        let Some(member) = turn.environment.pool_members(&pool.id).next().filter(|_| !is_fresh) else { return Ok(()) };
         let offering = turn.run.bounded(async || Ok::<_, DeploymentError>(turn.accounts.offering(member, turn.environment, Timestamp::now()).await?)).await?;
         self.offers.extend(offering.map(|offering| (pool.id.clone(), (Instant::now(), offering))));
         Ok(())
-    }
-
-    fn allowed(&self, pool: &MachinePool) -> Option<usize> {
-        let (_, offering) = self.offers.get(&pool.id)?;
-        Some(usize::try_from(offering.rate().ok()?.count_within(pool.spend?)?).unwrap_or(usize::MAX))
-    }
-
-    fn report(&mut self, pool: &MachinePool, short: usize) {
-        let (address, least) = (Address::from(&pool.id), usize::from(pool.min));
-        let former = self.unmet.remove(&address);
-        if let Some(spend) = pool.spend.filter(|_| short > 0) {
-            let limit = match self.allowed(pool) {
-                Some(members) => PlacementConflict::Spend { pool: pool.id.clone(), members },
-                None => PlacementConflict::Unpriced { pool: pool.id.clone(), machine: pool.id.name().clone(), currency: spend.currency().to_string() },
-            };
-            let since = former.map_or_else(Timestamp::now, |former| former.since);
-            self.unmet.insert(address, UnmetDemand { since, copies: Unmet { desired: least, placed: least - short, limits: vec![limit] } });
-        }
     }
 }
 
@@ -410,14 +363,9 @@ impl Operator<'_> {
             let recording = claimed.claim.update(|next| {
                 let condition = next.conditions.entry(member.id.clone()).or_default();
                 condition.idle_since = if is_needed { None } else { condition.idle_since.or_else(|| Some(Timestamp::now())) };
-                Ok::<_, DeploymentError>(())
             });
-            recording.await
+            Ok(recording.await?)
         };
-        let scope = Scope::write([Address::from(&member.id).operation()]);
-        match self.claimed(scope, format_args!("record since when nothing needs {}", member.id), resting).await {
-            Err(DeploymentError::Store(StateFailure::Held { .. })) => Ok(()),
-            rested => rested,
-        }
+        self.claimed(Scope::write([Address::from(&member.id).operation()]), format_args!("record since when nothing needs {}", member.id), resting).await
     }
 }

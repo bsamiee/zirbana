@@ -1,7 +1,7 @@
 use core::num::NonZero;
 
 use crate::names::VariableName;
-use crate::provider::{Login, Offering, ProviderLocation, ProviderName, ProviderScope};
+use crate::provider::{BootDiskOption, LaunchTerms, Login, Offering, ProviderAccount, ProviderName};
 use crate::schema::record;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -20,17 +20,12 @@ pub struct Vps {
 
 impl Vps {
     pub(crate) fn offering(&self) -> Offering<'_> {
-        Offering {
-            scope: ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Hostinger { data_center: self.data_center }, .. },
-            launches: self.order.is_some(),
+        let launch = self.order.as_ref().map(|order| LaunchTerms {
             lacks: self.data_center.is_none().then_some("a Hostinger data center"),
-            login: match self.order {
-                Some(Order { post_install_script: Some(_), .. }) => Login::Any,
-                _ => Login::Root,
-            },
-            assets: &[],
+            login: order.post_install_script.map_or(Login::Root, |_| Login::Any),
             ..
-        }
+        });
+        Offering { scope: ProviderAccount::Hostinger { data_center: self.data_center }.scope(self.credential.as_ref(), None), launch, boot: BootDiskOption::Nothing, assets: &[], .. }
     }
 }
 

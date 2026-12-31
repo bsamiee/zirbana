@@ -8,7 +8,6 @@ It makes no dump and starts nothing by itself. For PostgreSQL, [`Instance::dump`
 
 ```toml
 [dependencies]
-futures = "0.3"
 jiff = "1"
 tempfile = "3"
 uuid = "1"
@@ -23,14 +22,13 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-use futures::{StreamExt, TryStreamExt};
 use jiff::Timestamp;
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 use zirbana_backup::{Capture, Expiry, Policy, Pruned, Repository, RepositoryError, Store, Subject};
 use zirbana_object_storage::ObjectStorage;
 
-async fn archive_orders(storage: ObjectStorage, id: Uuid, captured: Timestamp, dump: &Path, folder: &Path) -> Result<Vec<Pruned>, RepositoryError> {
+async fn archive_orders(storage: ObjectStorage, id: Uuid, captured: Timestamp, dump: &Path, folder: &Path) -> Result<Pruned, RepositoryError> {
     let repository = Repository::new(Store::s3(storage, "backups".into()), "production");
     let orders = Subject { service: "postgres".into(), name: "orders".into() };
     let capture = Capture {
@@ -45,10 +43,9 @@ async fn archive_orders(storage: ObjectStorage, id: Uuid, captured: Timestamp, d
     };
     let saved = repository.save(capture).await?;
     let copy = repository.download(&saved, NamedTempFile::new_in(folder)?).await?;
-    copy.persist(folder.join("orders.tar")).map_err(io::Error::from)?;
+    copy.file.persist(folder.join("orders.tar")).map_err(io::Error::from)?;
     let policy = Policy { keep: Duration::from_hours(30 * 24), idle: Duration::from_hours(24) };
-    let (admit, has_ended) = (async || true, async |_| false);
-    repository.prune([&orders], policy, &admit, &has_ended).map(|(_, pruned)| pruned).try_collect().await
+    repository.prune(&orders, policy, async || true, async |_| false).await
 }
 ```
 
@@ -62,10 +59,10 @@ Choose a new `id` for each capture and store it with `captured` before the first
 - Drop the future of `save` to cancel it. A task of its own then ends the upload, so await `Repository::finished` before the runtime ends
 - Parts that S3 did not delete stay for a later `prune`
 - Uploads that were complete by then stay, and the next `save` with the same values finds them
-- `prune` takes any number of subjects and gives the result of each one in turn
-- `Pruned` has the archives it deleted, those that remain with the reason, and since when the subject can be restored
-- `findings` of `Pruned` holds the errors of single archives
-- Repositories read eight archives at once, over all subjects of a run together. `with_concurrency` changes that
+- `prune` goes through one subject. Run it for each one, also at the same time
+- `Pruned` has the archives it deleted, all that remain with the reason, and since when the subject can be restored
+- `findings` of `Pruned` holds the errors of a subject the run went through. A subject it could not list answers with its error
+- Repositories read eight archives at once, over all calls and clones together. `with_concurrency` changes that
 
 `expiry` says when pruning deletes an archive.
 
@@ -82,21 +79,23 @@ Choose a new `id` for each capture and store it with `captured` before the first
 - `list` describes the current archives of one subject or of all, newest first
 - `Versions::All` adds earlier versions, also those behind a delete marker
 - `subjects` names the subjects that have an archive. It reads the names of the objects alone, and finds none in a bucket that is gone
-- `select` finds what a person asked for. `Selection` reads `latest`, a UUID or `UUID@VERSION`, and `ArchiveId` prints a UUID or `UUID@VERSION`
+- `find` describes the archive a `Selection` names, and answers `None` when there is none
+- `Selection` reads `latest`, a UUID or `UUID@VERSION`, and comes from an `ArchiveId` or a UUID too
 - `latest` goes by capture time and then by ID. The clock of the store plays no part. Archives with an end of their own (`Expiry::At`) are passed over
 - `Listing::latest` takes a predicate of yours in place of that rule
-- `find` describes one archive by its `ArchiveId`, which without a `version` means the current one
+- `id` of an archive is its `ArchiveId`, a UUID with the `version` a store with versions gave it. Without a `version`, it means the current one
 - `refresh` describes the archive of a receipt again, with its present hold. It reports `Problem::Conflict` when the store holds another capture there
-- `download` fills a temporary file you supply and returns it once length and SHA-256 digest match the receipt. On any failure the file is deleted
+- `download` fills a temporary file you supply and returns it as `file` of a `Download` once length and SHA-256 digest match the receipt
+- `download` deletes the file on any failure
 
 Reading writes nothing to the store, so a login that can list and read one prefix is enough to find the latest archive there and download it. Give archives for other readers a repository with its own prefix.
 
-Save the `Archive` that `save` returns with the result of a capture. Its `version` keeps selecting that copy below a replacement or delete marker. PostgreSQL [`rehearse`](../../databases/postgres/README.md#02-recovery) also loads the dump into a server.
+Save the `Archive` that `save` returns with the result of a capture. Its `id` keeps selecting that copy below a replacement or delete marker. PostgreSQL [`rehearse`](../../databases/postgres/README.md#02-recovery) also loads the dump into a server.
 
-`Listing::unread` names archives the repository cannot describe. While there is one, `latest` returns it as an error, as it could be the newest.
+`Listing::unread` names archives the repository cannot describe, each with the `reason`. While there is one, `latest` returns it as an error, as it could be the newest.
 
-- `Malformed`: its metadata is missing or damaged, for example after somebody copied the file without it
-- `Undescribed`: the store refused to describe it, with its error in `refusal`. The contents can be whole, so look at the rights of the login
+- With `bytes`: its metadata is missing or damaged, for example after somebody copied the file without it
+- Without `bytes`: the store refused to describe it. The contents can be whole, so look at the rights of the login
 
 ## [03]-[RETENTION]
 
@@ -115,35 +114,35 @@ Before a restore, call `reserve` with the archive and a request UUID you recorde
 
 Also call it when you give up after a failed `reserve`, as its entry stays. A repeated call can fail for a moment while the first one still protects a running restore, so `reserve` never takes an entry back.
 
-Processes can die before they close their entry. `prune` asks `has_ended` about the request of each reservation it finds, and releases those you answer with `true` once it went over the archives. It asks after it has read the entries, so a restore that began meanwhile is never taken for one that ended, as long as you record its request before you call `reserve`.
+Processes can die before they close their entry. `prune` asks `has_ended` about the request of each reservation it finds, releases those you answer with `true`, and deletes what they alone kept. It asks after it has read the entries, so a restore that began meanwhile is never taken for one that ended, as long as you record its request before you call `reserve`.
 
 `Problem::Needed` says with a [`Need`](#03-retention) why `remove` was refused, such as a reservation or a hold of the store. `Need::Reserved` and `Problem::Deleting` name the `request` that stands in the way, which can also be a deletion. Once you know that its process has ended, `release` closes either kind. A deletion that still runs could take the archive after that. For a deletion of one `version` that died, `prune` looks for that version: it closes the deletion when the version is gone, and otherwise deletes what is left.
 
-`preview` gives the result of `prune` without writing. The `Need` of an archive in `remaining` is the reason why it is still there after the run.
+`preview` asks `has_ended` as well and gives the result of `prune` without writing. The `Need` of an archive in `remaining` is the reason why it is still there after the run.
 
-| [INDEX] | [NEED]      | [ARCHIVE]                                                                  |
-| :-----: | :---------- | :------------------------------------------------------------------------- |
-|  [01]   | `Recent`    | Scheduled and no older than `keep`, which always holds for the newest      |
-|  [02]   | `Until`     | Its `Expiry::At` is still to come                                          |
-|  [03]   | `Requested` | `Expiry::Never`                                                            |
-|  [04]   | `Held`      | Store keeps it, with the `Hold`                                            |
-|  [05]   | `Reserved`  | Restore with this request needs it                                         |
-|  [06]   | `Released`  | Same, but `prune` just released the request, so the next run can delete it |
-|  [07]   | `Proven`    | Newest one with a recorded rehearsal, or its successor is just going away  |
+| [INDEX] | [NEED]      | [ARCHIVE]                                                                 |
+| :-----: | :---------- | :------------------------------------------------------------------------ |
+|  [01]   | `Recent`    | Scheduled and no older than `keep`, which always holds for the newest     |
+|  [02]   | `Until`     | Its `Expiry::At` is still to come                                         |
+|  [03]   | `Requested` | `Expiry::Never`                                                           |
+|  [04]   | `Held`      | Store keeps it, with the `Hold`                                           |
+|  [05]   | `Reserved`  | Restore with this request needs it                                        |
+|  [06]   | `Proven`    | Newest one with a recorded rehearsal, or its successor is just going away |
+|  [07]   | `Overdue`   | Nothing needs it. Its deletion failed, or the run had to stop before it   |
 
 - Age counts back from the latest scheduled archive, by its capture time or its arrival at the store, whichever was earlier
 - When backups stop, nothing more expires
-- `restorable_since` is the capture time of the oldest archive left, also of one that is past its time and could not be deleted
+- `restorable_since` is the capture time of the oldest archive left, also of an overdue one
 - Unreadable archives stay. They are in `findings` alone, as nobody knows their capture time
-- `prune` asks `admit` when it begins a subject, before each deletion, before it ends uploads and before each release
-- Answer `false` once your process may no longer delete, for example without its lease
-- After that answer, the run finishes the request it is at and changes nothing more
-- `findings` then has `RepositoryError::Unreached`, with the archives the run left of a subject, and with none for a subject it did not begin
-- `prune` ends uploads that a killed `save` left longer ago than `idle`, which are parts on S3 and copies in a folder
+- `prune` asks `admit` when it begins a subject, before each release, before each deletion and before it ends uploads
+- Answer `false` once your process may no longer delete, for example without its lease, and keep to that answer
+- `findings` then has `RepositoryError::Unreached`, and `remaining` the archives the run left as `Overdue`
+- Subjects the run did not begin answer with `RepositoryError::Unreached` alone
+- `prune` ends uploads that a killed `save` left longer ago than `idle`, which are parts on S3 and copies in a folder. A week is the default
 - Choose `idle` longer than your longest upload takes, as `prune` also ends a `save` that still runs
 - `remove` deletes one archive by its `ArchiveId`. Pass the `version` you read, so that no newer object goes in its place
 - Without a `version`, deletion in a versioned bucket hides the archive and keeps its contents
-- Deletion by key that lost its reply can still arrive. Its ID takes no new archive until you release that deletion
+- Deletion by key that lost its reply can still arrive. `save` uploads and confirms no archive with its ID until you release that deletion
 - `prune` clears the entries of finished operations. After that a released request could reserve again
 - Versioned buckets keep cleared entries as hidden versions
 
@@ -152,12 +151,11 @@ Processes can die before they close their entry. `prune` asks `has_ended` about 
 Restore an archive from time to time to know that you can. Pruning keeps the newest one that was restored until a newer one was.
 
 ```rust
-let fetched = repository.fetch(&archive, NamedTempFile::new_in(folder)?).await?;
-let (rehearsal, proof) = fetched.rehearse(async |dump| restore_and_count(dump).await).await?;
+let download = repository.download(&archive, NamedTempFile::new_in(folder)?).await?;
+let (rehearsal, proof) = download.rehearse(async |dump| restore_and_count(dump).await).await?;
 repository.record_rehearsal(proof).await?;
 ```
 
-- `fetch` downloads the archive into the file you supply and compares its digest
 - Your closure gets the file and returns what it checked, which `Rehearsal::checked` holds
 - Processes killed meanwhile leave that file behind. What they left in the store hinders neither the next rehearsal nor a deletion
 - `took` adds up download and restore. What you wait for between them, such as a lock on the server, does not count
@@ -171,17 +169,20 @@ Tools that rewrite an index in the store, such as pgBackRest, must not run twice
 
 ```rust
 let terms = Terms { patience: Duration::from_mins(5), .. };
-let expired = repository.leased(&subject, terms, async || expire_backups().await).await?;
+let expired = repository.leased(&subject, terms, async || expire_backups().await).await??;
 ```
+
+`leased` returns what your work returned, so the first `?` is for the lease and the second one for the work.
 
 - Leases end `term` after their last renewal, 10 minutes by default. Processes that died hold others up for that long at most
 - Each lease states its own `term` in the store, so others wait for it whatever term they ask for
-- Other callers get `RepositoryError::Leased` with the `request` in their way, or try again for up to `patience`
+- Other callers get `RepositoryError::Leased` with the `request` in their way, or try again as long as their pauses fit into `patience`
 - Callers that meet all step back, and wait for different times
 - Renewals come every quarter of `term`. When none succeeds in time, your work is dropped and the answer is `RepositoryError::Lapsed`
 - That happens a quarter of `term` before the lease ends. Use it to end processes the work started elsewhere, as a dropped future stops none
 - Ages come from the times the store noted, so the clocks of the machines do not matter. Some stores note whole seconds, so choose minutes
-- Machines that were suspended for longer than `term` go on until their next renewal, which finds the gap
+- Time a machine is suspended counts. Its own clock and the wall clock are compared every second
+- Machines that wake too late for their lease drop your work within that second
 - What they write before it can meet the work of the next holder. No store can refuse that
 - `release` with the `request` of a lease ends it at its next renewal, with the work it holds
 - Leases hold up neither `reserve`, `prune` nor a rehearsal of the subject, and these hold up no lease
@@ -215,7 +216,7 @@ Whoever has a login that deletes archives can delete them all, and one who can w
 
 Stores must list an object as soon as its write succeeded. [S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html#ConsistencyModel), [R2](https://developers.cloudflare.com/r2/reference/consistency/), [Google](https://docs.cloud.google.com/storage/docs/consistency) and [Azure](https://learn.microsoft.com/en-us/azure/storage/blobs/concurrency-manage) guarantee that. The documentation of B2 does not mention it. Mount an NFS share with `actimeo=0`. An operation whose own entry is missing in the listing stops with an error before it changes anything.
 
-- `Objects::part_bytes` is 16 MiB unless you set it, and grows for files of more than 10,000 parts
+- `Store::objects` sends parts of 16 MiB unless you state another size. They grow for files of more than 10,000 parts
 - `Store::azure` sends blocks of 4 MiB. They grow for archives above 195 GiB, as a blob holds 50,000 of them
 - `Store::google` resumes an upload where its connection broke, however long it runs, and gives up after ten attempts
 - Azure refuses to delete the current version of a blob, so `Store::azure` makes it a former one first
@@ -229,29 +230,29 @@ Stores must list an object as soon as its write succeeded. [S3](https://docs.aws
 - Both suppliers delete such uploads after a week, as after a kill
 - At S3 and in a folder, the next `save` of the same subject does that, if its login may. `prune` does it sooner
 - With an S3 or Google client in `Store::objects`, set a lifecycle rule for the uploads of killed programs
-- `Store::folder` keeps `contents` and `metadata.json` of each archive in a folder of its own and publishes it with one rename
+- `Store::folder` keeps `contents` and `metadata` of each archive and each entry in a folder of its own and publishes it with one rename
 
 B2, and `Store::objects` for files over one part, complete an upload without a condition. When saves of one ID overlap there, a slower one replaces an archive that the other has already confirmed. Its receipt and reservation then name contents that only a versioned bucket still has, which every B2 bucket is. Give each capture an ID of its own.
 
-To restore without this package, download the object. `archive` in its metadata is JSON with capture time, expiry and SHA-256 digest. `description` is JSON in raw DEFLATE and base64.
+To restore without this package, download the object. `archive` in its metadata, and the file `metadata` in a folder, is JSON in raw DEFLATE and base64, with the capture time, expiry, SHA-256 digest and description of the archive.
 
 Use separate logins for writing and deleting archives. On Amazon S3 they need these permissions.
 
-| [INDEX] | [OPERATION]                                               | [PERMISSIONS]                                                                |
-| :-----: | :-------------------------------------------------------- | :--------------------------------------------------------------------------- |
-|  [01]   | All                                                       | `s3:ListBucket`                                                              |
-|  [02]   | `save`                                                    | `s3:PutObject`, and those of rows 11 and 12 to end what a killed `save` left |
-|  [03]   | `retain_until`                                            | `s3:PutObjectRetention`, and `s3:GetObjectRetention` to extend a lock        |
-|  [04]   | `list`, `find`, `refresh`, `preview`, `download`, `fetch` | `s3:GetObject`, and `s3:GetObjectVersion` for a version                      |
-|  [05]   | `hold` of an archive                                      | `s3:GetObjectRetention`, `s3:GetObjectLegalHold`. Empty without them         |
-|  [06]   | `Versions::All`                                           | `s3:ListBucketVersions`                                                      |
-|  [07]   | `reserve`, `release`, `record_rehearsal`                  | `s3:PutObject` under `.journal/`, and those of `refresh`                     |
-|  [08]   | `leased`                                                  | `s3:PutObject` under `.journal/`                                             |
-|  [09]   | `remove`                                                  | Those of `leased`, `s3:DeleteObject`, `s3:DeleteObjectVersion` for a version |
-|  [10]   | `prune`                                                   | Those of `remove`, `list` and `hold`                                         |
-|  [11]   | `prune`, to find unfinished uploads                       | `s3:ListBucketMultipartUploads`, `s3:ListMultipartUploadParts`               |
-|  [12]   | `prune`, to end unfinished uploads                        | `s3:AbortMultipartUpload`                                                    |
-|  [13]   | `has_object_lock`                                         | `s3:GetBucketObjectLockConfiguration`                                        |
+| [INDEX] | [OPERATION]                                      | [PERMISSIONS]                                                                |
+| :-----: | :----------------------------------------------- | :--------------------------------------------------------------------------- |
+|  [01]   | All                                              | `s3:ListBucket`                                                              |
+|  [02]   | `save`                                           | `s3:PutObject`, and those of rows 11 and 12 to end what a killed `save` left |
+|  [03]   | `retain_until`                                   | `s3:PutObjectRetention`, and `s3:GetObjectRetention` to extend a lock        |
+|  [04]   | `list`, `find`, `refresh`, `preview`, `download` | `s3:GetObject`, and `s3:GetObjectVersion` for a version                      |
+|  [05]   | `hold` of an archive                             | `s3:GetObjectRetention`, `s3:GetObjectLegalHold`. Empty without them         |
+|  [06]   | `Versions::All`                                  | `s3:ListBucketVersions`                                                      |
+|  [07]   | `reserve`, `release`, `record_rehearsal`         | `s3:PutObject` under `.journal/`, and those of `refresh`                     |
+|  [08]   | `leased`                                         | `s3:PutObject` under `.journal/`                                             |
+|  [09]   | `remove`                                         | Those of `leased`, `s3:DeleteObject`, `s3:DeleteObjectVersion` for a version |
+|  [10]   | `prune`                                          | Those of `remove`, `list` and `hold`                                         |
+|  [11]   | `prune`, to find unfinished uploads              | `s3:ListBucketMultipartUploads`, `s3:ListMultipartUploadParts`               |
+|  [12]   | `prune`, to end unfinished uploads               | `s3:AbortMultipartUpload`                                                    |
+|  [13]   | `has_object_lock`                                | `s3:GetBucketObjectLockConfiguration`                                        |
 
 Elsewhere these rights go beyond reading, writing and deleting objects:
 

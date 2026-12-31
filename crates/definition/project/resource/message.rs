@@ -189,9 +189,10 @@ impl From<Keywords> for Subschema {
         let tag = discriminator.as_ref().and_then(|discriminator| discriminator.get("propertyName")?.as_str()).map(str::to_owned);
         let unions = [any_of, one_of].into_iter().filter(|members| !members.is_empty()).map(|members| Form::any_of(members, tag.clone()));
         let own = iter::once(own).chain(is_refused.then_some(Form::Never)).chain(reference).chain(unions).map(Self::from);
-        let form = Form::all_of(own.chain(all_of));
+        let composed = Self::all_of(own.chain(all_of));
         let extensions = others.into_iter().filter(|(keyword, _)| keyword.starts_with("x-")).collect();
-        Self { title, description, default, format, is_deprecated: deprecated, extensions, form: id.map_or(form, |_| Form::Any) }
+        let form = id.map_or_else(|| composed.form.clone(), |_| Form::Any);
+        Self { title, description, default, format, is_deprecated: deprecated, extensions, form }.annotated_by(composed)
     }
 }
 
@@ -257,7 +258,7 @@ impl Form {
         }
     }
 
-    fn parts(&self) -> Vec<&Subschema> {
+    pub fn parts(&self) -> Vec<&Subschema> {
         match self {
             Self::Object(Object { properties, names, others, .. }) => properties.values().chain(names.as_deref()).chain([&**others]).collect(),
             Self::Array { items, .. } => vec![items],

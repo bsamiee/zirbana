@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use zirbana_registry::PinnedImage;
 
-use crate::ecosystems::Application;
-use crate::variables::VariableName;
+use crate::ecosystems::{Application, EcosystemError, join_within};
+use crate::variables::{Variable, VariableName};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -18,9 +18,9 @@ pub struct Image {
 impl Image {
     pub const fn reloads(&self) -> bool {
         match &self.content {
-            Content::Application(_) => true,
+            Content::Application(application) => application.static_files.is_none(),
             Content::Dockerfile(Dockerfile { develop, .. }) => develop.is_some(),
-            Content::Files { .. } => false,
+            Content::Files(_) => false,
         }
     }
 }
@@ -29,7 +29,7 @@ impl Image {
 pub enum Content {
     Application(Application),
     Dockerfile(Dockerfile),
-    Files { folder: PathBuf, from: Option<Application> },
+    Files(PathBuf),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,14 +38,20 @@ pub struct Dockerfile {
     pub context: Option<PathBuf> = None,
     pub contexts: BTreeMap<String, BuildContext> = BTreeMap::new(),
     pub target: Option<String> = None,
-    pub arguments: BTreeMap<VariableName, String> = BTreeMap::new(),
-    pub secrets: BTreeSet<VariableName> = BTreeSet::new(),
+    pub variables: BTreeMap<VariableName, Variable> = BTreeMap::new(),
     pub develop: Option<DevelopmentStage> = None,
+}
+
+impl Dockerfile {
+    pub(crate) fn folder(&self) -> Result<PathBuf, EcosystemError> {
+        let stated = self.context.as_deref().or_else(|| self.path.parent());
+        join_within("", stated.unwrap_or_else(|| Path::new(""))).map(PathBuf::from)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuildContext {
-    App { content: Box<Content>, generated: BTreeMap<String, String> },
+    App(Box<Image>),
     Folder(PathBuf),
     Image(PinnedImage),
 }

@@ -245,25 +245,23 @@ impl<H: Host> Proxy<H> {
         loaded: &LoadedConfiguration,
     ) -> Result<BTreeMap<String, [Routes; 2]>, RouteError> {
         let nothing = Routes::default();
-        let is_current = |file: &str, routes: &Routes, former: &Routes| routes == former && (routes.is_empty() || recorded(file).is_some()) && loaded.serves(file, routes);
         let sides = files.iter().map(|&file| (file, desired.get(file).unwrap_or(&nothing), recorded(file).or_else(|| loaded.routes(file)).unwrap_or(&nothing)));
-        let differing = sides.filter(|(file, desired, former)| !is_current(file, &desired.recalling(former), former)).collect::<Vec<_>>();
+        let is_current = |file: &str, desired: &Routes, former: &Routes| desired.declares(former) && (former.is_empty() || recorded(file).is_some()) && loaded.serves(file, former);
+        let differing = sides.filter(|(file, desired, former)| !is_current(file, desired, former)).collect::<Vec<_>>();
         let answers = self.ask(differing.iter().flat_map(|(_, desired, _)| desired.requests())).await?;
-        let settling = differing.iter().map(|&(file, desired, former)| {
-            let (next, refused) = desired.settle(former, &answers);
-            ((file, former, next), refused)
-        });
-        let (settled, refused): (Vec<_>, Vec<_>) = settling.unzip();
-        let refused = refused.concat();
+        let settled = differing.into_iter().map(|(file, desired, former)| (file.to_owned(), [former.clone(), desired.settled(former, &answers)])).collect::<BTreeMap<_, _>>();
+        let refuse = |silent: BTreeSet<HealthRequest>| {
+            let unready = silent.into_iter().filter_map(|request| answers.get(&request).cloned().map(|answer| (request, answer))).collect::<BTreeMap<_, _>>();
+            unready.is_empty().ok_or(RouteError::Unready(unready))
+        };
+        refuse(settled.values().flat_map(|[_, next]| next.refused()).collect())?;
 
-        let silenced = differing.iter().filter(|_| refused.is_empty()).flat_map(|(_, desired, former)| desired.silenced(former, &answers)).collect::<Vec<_>>();
-        let left = self.ask(silenced.iter().flat_map(|(_, leaving)| leaving.iter().flatten().cloned())).await?;
-        let is_answering = |leaving: &Option<HealthRequest>| leaving.as_ref().is_none_or(|request| left.get(request).is_some_and(|answer| request.accepted(answer).is_some()));
-        let deserted = silenced.into_iter().filter(|(_, leaving)| leaving.iter().any(is_answering)).flat_map(|(silent, _)| silent);
-        let refused = refused.into_iter().chain(deserted);
-        let unready = refused.filter_map(|request| Some((request.clone(), answers.get(request)?.clone()))).collect::<BTreeMap<_, _>>();
-        unready.is_empty().ok_or(RouteError::Unready(unready))?;
-        Ok(settled.into_iter().filter(|(file, former, next)| !is_current(file, next, former)).map(|(file, former, next)| (file.to_owned(), [former.clone(), next])).collect())
+        let deserting = settled.values().flat_map(|[former, next]| next.deserting(former).map(move |(silent, leaving)| (former, silent, leaving))).collect::<Vec<_>>();
+        let left = self.ask(deserting.iter().flat_map(|(.., leaving)| leaving.iter().flatten().cloned())).await?;
+        let is_answering = |former: &Routes, leaving: &Option<HealthRequest>| leaving.as_ref().is_none_or(|request| left.get(request).is_some_and(|answer| former.accepts(request, answer)));
+        let deserted = deserting.into_iter().filter(|(former, _, leaving)| leaving.iter().any(|leaving| is_answering(former, leaving))).flat_map(|(_, silent, _)| silent);
+        refuse(deserted.collect())?;
+        Ok(settled)
     }
 
     async fn replace(&self, files: &[(&str, [&Routes; 2])], within: Duration) -> Result<(), RouteError> {
@@ -273,7 +271,7 @@ impl<H: Host> Proxy<H> {
         if !(ceding.is_empty() || others.is_empty()) {
             self.upload(&rendered(others.iter().map(|(file, [_, next])| (*file, *next))), within).await?;
         }
-        self.put(&files.iter().map(|(file, [_, next])| (*file, *next)).collect::<Vec<_>>(), within.saturating_sub(started.elapsed())).await
+        self.load(&rendered(files.iter().map(|(file, [_, next])| (*file, *next))), within.saturating_sub(started.elapsed())).await
     }
 
     pub async fn resume<'files>(&self, files: impl IntoIterator<Item = (&'files str, &'files Routes)>, within: Duration) -> Result<(), RouteError> {

@@ -5,13 +5,14 @@ use itertools::{Either, Itertools};
 use zirbana::names::{Key, Name};
 use zirbana::program::{Program, ProgramKind};
 use zirbana::reference::{Address, Origin, Segment};
-use zirbana::resource::queue::{Queue, Receive, Received, Role};
+use zirbana::resource::connection::Capability;
+use zirbana::resource::queue::{Queue, Receive, Received};
 use zirbana::resource::stream::Stream;
 use zirbana::values::View;
-use zirbana::{app::App, app::source::Source, errors::grouped, hosting::ResourceKind, hosting::ServiceKind};
+use zirbana::{app::App, app::source::Source, errors::grouped, hosting::ServiceKind};
 use zirbana::{resource::Request, resource::bucket::Bucket, resource::postgres::Limits, resource::postgres::Postgres};
 
-use super::{BucketPolicy, Delivery, DirectSender, MessageBinding, NativeNames, Share, ShareKind};
+use super::{BucketPolicy, DatabaseShare, Delivery, DirectSender, MessageBinding, NativeNames, Share, ShareKind};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -27,18 +28,17 @@ impl<'app> ResourceRequest<'app> {
 
     pub(crate) fn address(self) -> Address { self.request.address(&self.app.id, self.key) }
 
-    pub(crate) fn message(self) -> Option<Address> { matches!(ServiceKind::from(self.request), ServiceKind::Queue | ServiceKind::Resource(ResourceKind::Stream)).then(|| self.address()) }
+    pub(crate) fn message(self) -> Option<Address> { (!self.request.capabilities().is_empty()).then(|| self.address()) }
 
-    pub(crate) fn sends(self) -> bool { self.request.queue_role() == Some(Role::Sender) }
+    pub(crate) fn sends(self) -> bool { self.request.capabilities() == [Capability::Sender] }
+
+    fn is_queue(self) -> bool { ServiceKind::from(self.request) == ServiceKind::Queue }
 
     pub(crate) fn source(self) -> Address { self.database().filter(|_| self.sends()).unwrap_or_else(|| self.address()) }
 
-    pub(crate) fn principal(self) -> Address { self.database().filter(|_| self.request.queue_role().is_some()).unwrap_or_else(|| self.owner()) }
+    pub(crate) fn principal(self) -> Address { self.database().filter(|_| self.is_queue()).unwrap_or_else(|| self.owner()) }
 
-    fn owner(self) -> Address {
-        let queue = || Address::from(&self.app.id).child(Segment::Queue(self.key.into()));
-        self.request.queue_role().map_or_else(|| self.address(), |_| queue())
-    }
+    fn owner(self) -> Address { if self.is_queue() { Address::from(&self.app.id).child(Segment::Queue(self.key.into())) } else { self.address() } }
 
     fn database(self) -> Option<Address> { self.app.address(self.app.publishing_database(self.key)?) }
 
@@ -53,18 +53,12 @@ impl<'app> ResourceRequest<'app> {
     }
 
     fn share_kind(self, origin: &Origin, messages: Option<BTreeSet<MessageBinding>>) -> Option<ShareKind> {
-        let database = |postgres: &Postgres, limits: Limits, messages| ShareKind::Database {
-            extensions: postgres.extensions.clone(),
-            settings: postgres.settings.clone(),
-            structure: self.app.structure(postgres),
-            limits,
-            messages,
-        };
+        let database = |messages, ordered| Some(ShareKind::Database(DatabaseShare { messages, ..ordered }));
         match self.request {
-            Request::Postgres(Postgres { limits, .. }) if matches!(origin, Origin::Existing(_)) =>
-                Some(database(&Postgres { .. }, Limits { reserved_connections: limits.reserved_connections, .. }, messages.unwrap_or_default())),
-            Request::Postgres(postgres) => Some(database(postgres, postgres.limits, messages.unwrap_or_default())),
-            Request::Stream(_) | Request::Queue(_) | Request::Receive(_) => Some(database(&Postgres { .. }, Limits { .. }, messages?)),
+            Request::Postgres(Postgres { limits, max_staleness, .. }) if matches!(origin, Origin::Existing(_)) =>
+                database(messages.unwrap_or_default(), DatabaseShare { max_staleness: *max_staleness, limits: Limits { reserved_connections: limits.reserved_connections, .. }, .. }),
+            Request::Postgres(postgres) => database(messages.unwrap_or_default(), DatabaseShare::ordered(self.app, postgres)),
+            Request::Stream(_) | Request::Queue(_) | Request::Receive(_) => database(messages?, DatabaseShare { .. }),
             Request::Bucket(Bucket { public, expire, lock, origins, .. }) => Some(ShareKind::Bucket(BucketPolicy { public: *public, expire: *expire, lock: *lock, origins: origins.clone() })),
             Request::Cache(_) | Request::Kv(_) => Some(ShareKind::Prefix),
             Request::Identity(identity) => Some(ShareKind::Identity(identity.clone())),
@@ -105,27 +99,12 @@ pub(super) struct RequestedShare {
     pub(super) share: Share,
 }
 
-impl RequestedShare {
-    fn new(category: ServiceKind, owner: Address, requests: &[&ResolvedRequest<'_>], messages: Option<BTreeSet<MessageBinding>>, native: &NativeNames) -> Option<Self> {
-        let first = requests.first()?;
-        let origin = requests.iter().map(|request| &request.origin).find(|origin| **origin != Origin::Create).cloned().unwrap_or_default();
-        let kind = first.resource.share_kind(&origin, messages)?;
-        let native_name = match &origin {
-            Origin::Adopt { id, .. } => id.clone(),
-            Origin::Existing(id) => native.reader(&owner, category.server(), id),
-            Origin::Create => native.resource(&owner, category.server()),
-        };
-        let share = Share { owner, native_name, origin, kind, replicas: first.replicas };
-        Some(Self { category, address: first.resource.address(), apps: requests.iter().map(|request| Address::from(&request.resource.app.id)).collect(), share })
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn clients<'document>(program: &Program<'document>, copies: impl Fn(&Name, &Name) -> usize) -> impl Iterator<Item = (Address, [Either<&'document Name, usize>; 1])> {
     let (client, requested) = match program.kind {
         ProgramKind::Process(App { source: Source::Files(_), .. }, ..) | ProgramKind::Command(_) | ProgramKind::Build(_) => (None, None),
-        ProgramKind::Process(app, _, process) if process.run.is_task() && !process.run.is_deferred() => (Some(Either::Left(app.id.name())), Some(app)),
+        ProgramKind::Process(app, _, process) if process.run.is_preparation() => (Some(Either::Left(app.id.name())), Some(app)),
         ProgramKind::Process(app, name, _) => (Some(Either::Right(copies(app.id.name(), name))), Some(app)),
         ProgramKind::Container(_) | ProgramKind::Daemon(_) => (Some(Either::Right(1)), None),
     };
@@ -134,7 +113,7 @@ fn clients<'document>(program: &Program<'document>, copies: impl Fn(&Name, &Name
     client.into_iter().cartesian_product(logins).map(|(client, login)| (login, [client]))
 }
 
-pub(super) fn requested(view: View<'_>, native: &NativeNames, copies: impl Fn(&Name, &Name) -> usize) -> Vec<RequestedShare> {
+pub(super) fn requested(view: &View<'_>, native: &NativeNames, copies: impl Fn(&Name, &Name) -> usize) -> Vec<RequestedShare> {
     let programs = view.programs();
     let clients = grouped::<_, _, Vec<_>>(programs.iter().flat_map(|program| clients(program, &copies)));
     let requests = view.apps().flat_map(ResourceRequest::all).filter_map(|resource| {
@@ -148,11 +127,17 @@ pub(super) fn requested(view: View<'_>, native: &NativeNames, copies: impl Fn(&N
     let messages = requests.iter().flat_map(|request| request.messages(senders.get(&request.resource.address()).map_or_default(Vec::as_slice), native));
     let mut messages = grouped::<_, _, BTreeSet<_>>(messages);
     let shares = grouped::<_, _, Vec<_>>(requests.iter().map(|request| ((ServiceKind::from(request.resource.request), request.resource.owner()), [request])));
-    shares
-        .into_iter()
-        .filter_map(|((category, owner), requests)| {
-            let messages = messages.remove(&owner);
-            RequestedShare::new(category, owner, &requests, messages, native)
-        })
-        .collect()
+    let shares = shares.into_iter().filter_map(|((category, owner), requests)| {
+        let (resource, replicas) = requests.first().map(|request| (request.resource, request.replicas))?;
+        let origin = requests.iter().map(|request| &request.origin).find(|origin| **origin != Origin::Create).cloned().unwrap_or_default();
+        let kind = resource.share_kind(&origin, messages.remove(&owner))?;
+        let native_name = match &origin {
+            Origin::Adopt { id, .. } => id.clone(),
+            Origin::Existing(id) => native.reader(&owner, category.server(), id),
+            Origin::Create => native.resource(&owner, category.server()),
+        };
+        let apps = requests.iter().map(|request| Address::from(&request.resource.app.id)).collect();
+        Some(RequestedShare { category, address: resource.address(), apps, share: Share { owner, native_name, origin, kind, replicas } })
+    });
+    shares.collect()
 }

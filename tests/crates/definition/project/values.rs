@@ -12,8 +12,8 @@ use zirbana::program::{Destination, Input, ProgramKind};
 use zirbana::resource::connection::Property;
 use zirbana::values::{Content, Field, Source, Supplier, View};
 use zirbana_declarations::{
-    App, AppResourcesValue, Binding, Expression, ExternalEndpoint, ExternalEndpointFields, Postgres, Process, Unnamed, app, backend, base64, bucket, cache, join, json, local, node, override_,
-    postgres, secret, setting, toml, tree,
+    App, AppResourcesValue, Binding, ExternalEndpoint, ExternalEndpointFields, Postgres, Process, Unnamed, app, backend, base64, bucket, cache, container, environment, join, json, local, node,
+    override_, postgres, queue, route, secret, setting, toml, tree,
 };
 use zirbana_project_tests::document;
 
@@ -25,6 +25,8 @@ const CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICA
 
 fn reached() -> ExternalEndpointFields { ExternalEndpointFields::new().url(secret("ADDRESS")) }
 
+fn certified() -> ExternalEndpointFields { ExternalEndpointFields::new().url("rediss://cache.example/").authority(secret("AUTHORITY")) }
+
 fn elsewhere(fields: ExternalEndpointFields) -> Binding { Binding::endpoint(ExternalEndpoint::new(fields, "studio/staging")) }
 
 fn bound(request: impl Into<AppResourcesValue>, fields: ExternalEndpointFields) -> io::Result<Document> {
@@ -33,14 +35,12 @@ fn bound(request: impl Into<AppResourcesValue>, fields: ExternalEndpointFields) 
     document(&backend("studio").apps((web, &shop)).local(local().overrides(override_(&shop).resources("it", elsewhere(fields)))))
 }
 
-fn stated(field: &str) -> Site { Site::from(Subject::Local).key("overrides").index(0).keys(&["resources", "it", "endpoint", "fields", field]) }
-
 fn read(secret: &str) -> impl Fn(&Site, &Source<'_>) -> Result<Option<String>, Refusal> {
     move |at, source| match source {
         Source::Literal(literal) => Ok(Some(literal.to_string())),
         Source::Secret(_) => Ok(Some(secret.to_owned())),
         Source::Authority(app, key) => Ok(Some(format!("/etc/ssl/{}.{key}.pem", app.id.name()))),
-        Source::Field(Field { supplier: Supplier::Machine(_), .. }) => Ok(Some("host.docker.internal".to_owned())),
+        Source::Field(Field { supplier: Supplier::Computer, .. }) => Ok(Some("host.docker.internal".to_owned())),
         Source::Field(field) => match field.output.field {
             Property::Authority => Ok(None),
             Property::Password => Ok(Some(secret.to_owned())),
@@ -52,7 +52,7 @@ fn read(secret: &str) -> impl Fn(&Site, &Source<'_>) -> Result<Option<String>, R
 }
 
 fn connection(document: &Document) -> impl Iterator<Item = (String, Input<'_>)> {
-    let commands = View { document, environment: None }.programs().into_iter().filter(|program| matches!(program.kind, ProgramKind::Command(_)));
+    let commands = View::local(document).programs().into_iter().filter(|program| matches!(program.kind, ProgramKind::Command(_)));
     commands.flat_map(|program| program.inputs).filter_map(|input| Some((input.name().strip_prefix("ZIRBANA_IT_")?.to_owned(), input)))
 }
 
@@ -64,7 +64,7 @@ fn variables(document: &Document, address: &str) -> BTreeMap<String, Result<Stri
 fn configured(app: App) -> io::Result<Document> { document(&backend("studio").apps(app)) }
 
 fn content(document: &Document) -> Result<Content<'_>, Refusal> {
-    let mut inputs = View { document, environment: None }.running().flat_map(|program| program.inputs);
+    let mut inputs = View::local(document).running().flat_map(|program| program.inputs);
     let config = inputs.find(|input| input.destination == Destination::Variable("CONFIG"));
     config.map(|input| input.content).ok_or_else(|| Site::from(Subject::Backend).refuse("no program reads `CONFIG`"))
 }
@@ -75,57 +75,65 @@ fn content(document: &Document) -> Result<Content<'_>, Refusal> {
 
 #[rstest]
 #[case::database(
-    postgres(), reached(), "postgresql://shop%40eu:p%2Fw%25@db.example/orders?sslmode=verify-full&sslrootcert=/etc/ca.pem",
-    &[("AUTHORITY", "/etc/ca.pem"), ("DATABASE", "orders"), ("HOST", "db.example"), ("PASSWORD", "p/w%"), ("PORT", "5432"), ("TLS", "true"), ("USER", "shop@eu")]
+    postgres(),
+    reached(),
+    "postgresql://shop%40eu:p%2Fw%25@db.example/orders?sslmode=verify-full&sslrootcert=/etc/ca.pem",
+    "AUTHORITY=/etc/ca.pem DATABASE=orders HOST=db.example PASSWORD=p/w% PORT=5432 TLS=true USER=shop@eu"
 )]
 #[case::database_in_libpq_parameters(
-    postgres(), reached(), "postgresql:///?host=db.example&port=6000&user=owner&password=a+b",
-    &[("DATABASE", "owner"), ("HOST", "db.example"), ("PASSWORD", "a+b"), ("PORT", "6000"), ("TLS", "false"), ("USER", "owner")]
+    postgres(),
+    reached(),
+    "postgresql:///?host=db.example&port=6000&user=owner&password=a+b",
+    "DATABASE=owner HOST=db.example PASSWORD=a+b PORT=6000 TLS=false USER=owner"
 )]
-#[case::database_under_the_public_roots(
-    postgres(), reached(), "postgresql://shop@db.example/orders?sslrootcert=system",
-    &[("DATABASE", "orders"), ("HOST", "db.example"), ("PASSWORD", ""), ("PORT", "5432"), ("TLS", "true"), ("USER", "shop")]
-)]
+#[case::database_under_the_public_roots(postgres(), reached(), "postgresql://shop@db.example/orders?sslrootcert=system", "DATABASE=orders HOST=db.example PASSWORD= PORT=5432 TLS=true USER=shop")]
 #[case::database_on_several_servers(
-    postgres(), reached(), "postgresql://me:key@one.example:5432,two.example:5432/orders?target_session_attrs=read-write",
-    &[("DATABASE", "orders"), ("PASSWORD", "key"), ("TLS", "false"), ("USER", "me")]
+    postgres(),
+    reached(),
+    "postgresql://me:key@one.example:5432,two.example:5432/orders?target_session_attrs=read-write",
+    "DATABASE=orders HOST:url PASSWORD=key PORT:url TLS=false USER=me"
 )]
-#[case::cache_with_a_password_alone(
-    cache(), reached(), "rediss://:key@[2001:db8::7]/",
-    &[("HOST", "2001:db8::7"), ("PASSWORD", "key"), ("PORT", "6379"), ("PREFIX", ""), ("TLS", "true"), ("USER", "default")]
-)]
+#[case::database_on_several_servers_in_a_parameter(postgres(), reached(), "postgresql:///orders?host=one.example,two.example&user=me", "DATABASE=orders HOST:url PASSWORD= PORT:url TLS=false USER=me")]
+#[case::database_at_no_port_and_for_nobody(postgres(), reached(), "postgresql://db.example/orders?port=65536", "DATABASE=orders HOST=db.example PASSWORD= PORT:url TLS=false USER:url")]
+#[case::database_in_keywords(postgres(), reached(), "host=db.example dbname=orders", "AUTHORITY:url DATABASE:url HOST:url PASSWORD:url POOL_URL:url PORT:url READ_URL:url TLS:url USER:url")]
+#[case::cache_with_a_password_alone(cache(), reached(), "rediss://:key@[2001:db8::7]/", "HOST=2001:db8::7 PASSWORD=key PORT=6379 PREFIX= TLS=true USER=default")]
 #[case::cache_on_this_computer(
-    cache(), reached(), "redis://me:key@localhost:6380/0",
-    &[
-        ("HOST", "host.docker.internal"), ("PASSWORD", "key"), ("PORT", "6380"), ("PREFIX", ""), ("TLS", "false"), ("URL", "redis://me:key@host.docker.internal:6380/0"), ("USER", "me")
-    ]
+    cache(),
+    reached(),
+    "redis://me:key@localhost:6380/0",
+    "HOST=host.docker.internal PASSWORD=key PORT=6380 PREFIX= TLS=false URL=redis://me:key@host.docker.internal:6380/0 USER=me"
+)]
+#[case::cache_whose_authority_is_a_secret(
+    cache(),
+    certified(),
+    CERTIFICATE,
+    "AUTHORITY=/etc/ssl/shop.it.pem HOST=cache.example PASSWORD= PORT=6379 PREFIX= TLS=true URL=rediss://cache.example/ USER=default"
+)]
+#[case::cache_whose_authority_is_a_path_in_place_of_a_certificate(
+    cache(),
+    certified(),
+    "/etc/ssl/ca.pem",
+    "AUTHORITY:authority HOST=cache.example PASSWORD= PORT=6379 PREFIX= TLS=true URL=rediss://cache.example/ USER=default"
 )]
 #[case::process(
     app("web", node("web")), ExternalEndpointFields::new().url(join!("https://", "api.example/v1")), "https://api.example/v1",
-    &[("HOST", "api.example"), ("PORT", "443"), ("TLS", "true")]
+    "HOST=api.example PORT=443 TLS=true"
 )]
 #[case::bucket(
     bucket(Unnamed), ExternalEndpointFields::new().endpoint("https://objects.example").region("eu").bucket("shop").access_key_id(secret("ID")).secret_access_key(secret("KEY")), "key",
-    &[("BUCKET", "shop"), ("ENDPOINT", "https://objects.example"), ("FORCE_PATH_STYLE", "true"), ("REGION", "eu"), ("REQUEST_CHECKSUM_CALCULATION", "WHEN_REQUIRED"), ("TLS", "true")]
+    "BUCKET=shop ENDPOINT=https://objects.example FORCE_PATH_STYLE=true REGION=eu REQUEST_CHECKSUM_CALCULATION=WHEN_REQUIRED TLS=true"
 )]
-fn the_address_of_an_endpoint_supplies_what_stands_in_it(
+fn the_address_of_an_endpoint_supplies_what_stands_in_it_and_is_refused_for_what_it_lacks(
     #[case] request: impl Into<AppResourcesValue>,
     #[case] fields: ExternalEndpointFields,
-    #[case] address: &str,
-    #[case] parts: &[(&str, &str)],
+    #[case] secret: &str,
+    #[case] want: &str,
 ) -> Result<(), Box<dyn Error>> {
-    let found = variables(&bound(request, fields)?, address);
-    let beside = found.iter().filter_map(|(name, text)| Some((name.as_str(), text.as_deref().ok().filter(|text| *text != address)?)));
-    assert_eq!(beside.collect_vec(), parts, "variables beside those with `{address}` itself");
-    Ok(())
-}
-
-#[rstest]
-#[case::port_past_the_last("PORT", "postgresql://db.example/orders?port=65536")]
-#[case::hosts_in_a_parameter("HOST", "postgresql:///orders?host=one.example,two.example")]
-#[case::several_servers("HOST", "postgresql://one.example:5432,two.example:5432/orders")]
-fn an_address_without_one_host_or_port_is_refused_where_it_stands(#[case] variable: &str, #[case] address: &str) -> Result<(), Box<dyn Error>> {
-    assert_eq!(variables(&bound(postgres(), reached())?, address).get(variable), Some(&Err(stated("url"))), "`{variable}` of `{address}`");
+    let found = variables(&bound(request, fields)?, secret).into_iter().filter(|(_, text)| text.as_deref() != Ok(secret)).map(|(name, text)| match text {
+        Ok(text) => format!("{name}={text}"),
+        Err(at) => format!("{name}:{}", at.field.to_string().rsplit('.').next().unwrap_or_default()),
+    });
+    assert_eq!(found.collect_vec().join(" "), want, "variables beside those with `{secret}` itself, or the field where one is refused");
     Ok(())
 }
 
@@ -138,14 +146,6 @@ fn an_authority_of_the_team_replaces_what_an_address_trusts(#[case] address: &st
     let url = format!("postgresql://db.example/orders?{parameters}&sslrootcert=/etc/ssl/shop.it.pem");
     let want = [url.as_str(), &url, &url, "true", "/etc/ssl/shop.it.pem"].map(|text| Some(Ok(text.to_owned())));
     assert_eq!(["URL", "POOL_URL", "READ_URL", "TLS", "AUTHORITY"].map(|name| found.get(name).cloned()), want, "`{address}`");
-    Ok(())
-}
-
-#[test]
-fn an_authority_that_a_secret_holds_is_a_certificate_and_no_path() -> Result<(), Box<dyn Error>> {
-    let document = bound(cache(), ExternalEndpointFields::new().url("rediss://cache.example/").authority(secret("AUTHORITY")))?;
-    let read = |text: &str| variables(&document, text).get("AUTHORITY").cloned();
-    assert_eq!([CERTIFICATE, "/etc/ssl/ca.pem"].map(read), [Some(Ok("/etc/ssl/shop.it.pem".to_owned())), Some(Err(stated("authority")))]);
     Ok(())
 }
 
@@ -196,26 +196,55 @@ fn structured_data_keeps_its_keys_and_types_beside_any_password(#[strategy = "(?
 }
 
 #[rstest]
-#[case::alone(|db: &Postgres| db.authority().into(), Ok(None))]
-#[case::in_base64(|db: &Postgres| base64(db.authority()).into(), Ok(None))]
-#[case::in_json(|db: &Postgres| json(tree!({ "ca": db.authority() })).into(), Ok(Some(r#"{"ca":null}"#)))]
-#[case::in_a_join(|db: &Postgres| join!("ca=", db.authority()).into(), Err("env.CONFIG.join.parts[1]"))]
-#[case::in_toml(|db: &Postgres| toml(tree!({ "ca": db.authority() })).into(), Err("env.CONFIG.toml.value.object.ca"))]
-fn a_field_without_a_value_is_null_or_refused_at_its_place(#[case] around: fn(&Postgres) -> Expression, #[case] want: Result<Option<&str>, &str>) -> Result<(), Box<dyn Error>> {
+#[case::authority_alone(|db: &Postgres| db.authority().into(), "", Ok(None))]
+#[case::authority_in_base64(|db: &Postgres| base64(db.authority()).into(), "", Ok(None))]
+#[case::authority_in_json(|db: &Postgres| json(tree!({ "ca": db.authority() })).into(), "", Ok(Some(br#"{"ca":null}"#.as_slice())))]
+#[case::authority_in_a_join(|db: &Postgres| join!("ca=", db.authority()).into(), "", Err("env.CONFIG.join.parts[1]"))]
+#[case::authority_in_toml(|db: &Postgres| toml(tree!({ "ca": db.authority() })).into(), "", Err("env.CONFIG.toml.value.object.ca"))]
+#[case::text_in_base64(|_: &Postgres| base64(secret("KEYSTORE")).into(), "c2hvcA==", Ok(Some(b"shop".as_slice())))]
+#[case::bytes_in_base64_with_line_breaks_and_no_padding(|_: &Postgres| base64(secret("KEYSTORE")).into(), "/v8A\n/w\n", Ok(Some([0xfe, 0xff, 0x00, 0xff].as_slice())))]
+fn a_value_is_null_or_refused_where_it_has_none_and_goes_into_a_variable_as_text(
+    #[case] around: fn(&Postgres) -> zirbana_declarations::Input,
+    #[case] secret: &str,
+    #[case] want: Result<Option<&[u8]>, &str>,
+) -> Result<(), Box<dyn Error>> {
     let db = postgres();
     let document = configured(app("api", node("api")).resources("db", &db).env("CONFIG", around(&db)))?;
-    let text = content(&document)?.text(&read("")).map_err(|refusal: Refusal| refusal.at.field.to_string());
-    assert_eq!(text.as_ref().map(Option::as_deref).map_err(String::as_str), want);
+    let (content, read, at) = (content(&document)?, read(secret), |refusal: Refusal| refusal.at.field.to_string());
+    assert_eq!(content.bytes(&read).map_err(at).as_ref().map(Option::as_deref).map_err(String::as_str), want);
+    let text = want.and_then(|bytes| bytes.map(str::from_utf8).transpose().map_err(|_| "env.CONFIG"));
+    assert_eq!(content.text(&read).map_err(at).as_ref().map(Option::as_deref).map_err(String::as_str), text);
     Ok(())
 }
 
-#[rstest]
-#[case::with_line_breaks_and_no_padding("/v8A\n/w\n", &[0xfe, 0xff, 0x00, 0xff], None)]
-#[case::of_text("c2hvcA==", b"shop", Some("shop"))]
-fn base64_gives_bytes_and_only_text_to_a_variable(#[case] encoded: &str, #[case] bytes: &[u8], #[case] text: Option<&str>) -> Result<(), Box<dyn Error>> {
-    let document = configured(app("api", node("api")).env("CONFIG", base64(secret("KEYSTORE"))))?;
-    let (content, read) = (content(&document)?, read(encoded));
-    assert_eq!(content.bytes(&read)?.as_deref(), Some(bytes));
-    assert_eq!(content.text(&read).map_err(|refusal| refusal.at.field.to_string()), text.map(|text| Some(text.to_owned())).ok_or_else(|| "env.CONFIG".to_owned()));
+// --- [REFUSALS]
+
+#[test]
+fn everything_no_document_can_say_is_refused_at_its_place_in_one_error() -> Result<(), Box<dyn Error>> {
+    let (db, both, alone) = (postgres(), postgres(), postgres());
+    let several = app("several", node("api")).processes("web", Process::new().port(1)).processes("admin", Process::new().port(2));
+    let api = app("api", node("api"))
+        .resources("db", &db)
+        .resources("one", &both)
+        .resources("two", &both)
+        .resources("jobs", queue(Unnamed).database(&alone))
+        .resources("mail", queue(Unnamed).database(&both))
+        .env("NOWHERE", alone.url())
+        .env("STRANGE", several.select(&db).url())
+        .env("ENDLESS", json(f64::INFINITY));
+    let web = app("web", node("web")).resources("db", &db);
+    let live = environment("live").containers(container("search", "i").env("URL", db.url())).routes(route(&several));
+    let refused = backend("studio").apps([api, web, several]).environments(live).document().err().ok_or("accepted what no document can say")?.to_string();
+    let places = refused.lines().filter_map(|line| line.strip_prefix(file!())?.split('`').nth(1)).collect::<BTreeSet<_>>();
+    let wanted = [
+        "apps[0].env.ENDLESS.json.value",
+        "apps[0].env.NOWHERE",
+        "apps[0].env.STRANGE",
+        "apps[0].resources.jobs.queue.database",
+        "apps[0].resources.mail.queue.database",
+        "environments[0].containers[0].env.URL",
+        "environments[0].routes[0].target",
+    ];
+    assert_eq!(places, BTreeSet::from(wanted), "{refused}");
     Ok(())
 }

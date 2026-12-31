@@ -1,4 +1,4 @@
-use core::{future::ready, pin::pin};
+use core::future::{pending, ready};
 use std::rc::Rc;
 
 use rmcp::handler::server::common::reject_cursor;
@@ -17,7 +17,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use zirbana::{project::Document, quantities::Duration};
 use zirbana_deployment::definition::Definition;
 use zirbana_deployment::host::Host;
-use zirbana_deployment::requests::{Request, development::Config};
+use zirbana_deployment::requests::{Place, Project};
 use zirbana_deployment::{DeploymentError, Failure, FailureClass};
 
 use crate::calls::internal;
@@ -89,31 +89,10 @@ pub(crate) struct ConnectionState {
     router: ToolRouter<Connection>,
 }
 
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum TransportError {
-    #[error("could not open the MCP transport")]
-    Initialize(#[source] Box<ServerInitializeError>),
-    #[error("the MCP transport task ended")]
-    Serve(#[from] tokio::task::JoinError),
-    #[error("the MCP transport stopped unexpectedly")]
-    Stopped,
-}
-
-impl From<TransportError> for DeploymentError {
-    fn from(error: TransportError) -> Self {
-        let class = match &error {
-            TransportError::Serve(task) if task.is_panic() => FailureClass::Defect,
-            TransportError::Initialize(_) | TransportError::Serve(_) | TransportError::Stopped => FailureClass::Unavailable,
-        };
-        Self::foreign(class, error)
-    }
-}
-
 impl Server {
     pub const fn new(host: Host, within: Option<Duration>) -> Self { Self { host, within } }
 
-    pub async fn serve<E, A>(self, transport: impl IntoTransport<RoleServer, E, A>, shutdown: impl Future<Output = ()>) -> Result<(), TransportError>
+    pub async fn serve<E, A>(self, transport: impl IntoTransport<RoleServer, E, A>, shutdown: impl Future<Output = ()>) -> Result<(), DeploymentError>
     where E: core::error::Error + Send + Sync + 'static {
         LocalSet::new()
             .run_until(async {
@@ -129,23 +108,24 @@ impl Server {
                 let stopped = &connection.0.stopped;
                 let listening = async {
                     let client = ClientTransport { transport: transport.into_transport(), stopped: stopped.clone() };
-                    match serve_server_with_ct(connection.clone(), client, stopped.clone()).await {
-                        Ok(service) => match service.waiting().await? {
-                            QuitReason::JoinError(error) => Err(error.into()),
-                            QuitReason::Cancelled | QuitReason::Closed => Ok(()),
-                            _ => Err(TransportError::Stopped),
-                        },
-                        Err(ServerInitializeError::Cancelled | ServerInitializeError::ConnectionClosed(_)) => Ok(()),
-                        Err(error) => Err(TransportError::Initialize(Box::new(error))),
+                    let service = match serve_server_with_ct(connection.clone(), client, stopped.clone()).await {
+                        Err(ServerInitializeError::Cancelled | ServerInitializeError::ConnectionClosed(_)) => return Ok(()),
+                        opened => opened.map_err(|error| DeploymentError::reported(FailureClass::Unavailable, error).during("open the MCP transport"))?,
+                    };
+                    match service.waiting().await {
+                        Ok(QuitReason::Cancelled | QuitReason::Closed) => Ok(()),
+                        Ok(QuitReason::JoinError(error)) | Err(error) => Err(DeploymentError::reported(FailureClass::Defect, error).during("serve the MCP transport")),
+                        Ok(_) => Err(DeploymentError::reported(FailureClass::Unavailable, "the MCP transport stopped unexpectedly")),
                     }
                 };
-                let mut listening = pin!(listening);
+                let stopping = async {
+                    shutdown.await;
+                    stopped.cancel();
+                    pending().await
+                };
                 let result = tokio::select! {
-                    result = &mut listening => result,
-                    () = shutdown => {
-                        stopped.cancel();
-                        listening.await
-                    }
+                    result = listening => result,
+                    never = stopping => never,
                 };
                 stopped.cancel();
                 connection.0.children.close();
@@ -157,14 +137,14 @@ impl Server {
     }
 
     #[cfg(feature = "stdio")]
-    pub async fn serve_stdio(self, shutdown: impl Future<Output = ()>) -> Result<(), TransportError> { self.serve(rmcp::transport::io::stdio_pipes(), shutdown).await }
+    pub async fn serve_stdio(self, shutdown: impl Future<Output = ()>) -> Result<(), DeploymentError> { self.serve(rmcp::transport::io::stdio_pipes(), shutdown).await }
 }
 
 impl Connection {
     async fn document(&self, stop: CancellationToken) -> Result<Vec<u8>, DeploymentError> {
         let (run, host) = self.begin("read document", stop);
-        let call = Request::from(Config { schema: false }).open(run, &host).await?;
-        Ok(Definition::load(&call.run, &call.host).await?.bytes().to_vec())
+        let (run, host) = Place::default().open(run, &host, Project::Required).await?;
+        Ok(Definition::load(&run, &host).await?.bytes().to_vec())
     }
 }
 
@@ -207,7 +187,7 @@ impl ServerHandler for Connection {
             DOCUMENT => {
                 let read = self.0.children.track_future(self.document(context.ct)).await;
                 let document = read.map_err(|error| {
-                    let failure = Failure::from_error(&error, None);
+                    let failure = Failure::<()>::new(&error, None);
                     ErrorData::internal_error(failure.message.clone(), Some(json!(failure)))
                 })?;
                 (String::from_utf8(document).map_err(internal)?, "application/json")

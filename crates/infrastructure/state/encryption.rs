@@ -14,7 +14,7 @@ use serde_with::{DeserializeFromStr, SerializeDisplay, base64::Base64, serde_as}
 use sha2::{Digest, Sha256};
 
 use crate::errors::{KeyFault, StateFailure};
-use crate::records::Value;
+use crate::records::{Fingerprint, Value};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -94,16 +94,14 @@ impl Readers {
 
     pub fn is_subset(&self, other: &Self) -> bool { self.0.keys().all(|reader| other.0.contains_key(reader)) }
 
-    fn digest(&self) -> [u8; 32] { Sha256::digest(self.to_string().as_bytes()).0 }
-
     pub fn shares(&self, key: &StateKey) -> bool { key.readers.iter().any(|reader| self.0.contains_key(reader)) }
 }
 
 #[serde_as]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(bound = "", deny_unknown_fields)]
 pub struct Sealed<T> {
-    readers: Option<Readers>,
+    pub(crate) readers: Option<Readers>,
     #[serde_as(as = "Base64")]
     contents: Vec<u8>,
     #[serde(skip)]
@@ -112,7 +110,7 @@ pub struct Sealed<T> {
 
 impl<T: Value> Sealed<T> {
     pub fn new(value: &T, readers: Option<Readers>) -> Result<Self, StateFailure> {
-        let plain = serde_json::to_vec(value)?;
+        let plain = serde_json::to_vec(&(value, Fingerprint::of(&readers)?))?;
         let contents = match &readers {
             Some(readers) => readers.seal(&plain)?,
             None => plain,
@@ -125,8 +123,16 @@ impl<T: Value> Sealed<T> {
     pub fn open(&self, key: Option<&StateKey>) -> Result<T, StateFailure> {
         let opened = self.readers.as_ref().map(|_| key.ok_or(StateFailure::Key(KeyFault::Missing))?.open(&self.contents)).transpose()?;
         let mut input = serde_json::Deserializer::from_slice(opened.as_ref().map_or(self.contents.as_slice(), |opened| opened.expose_secret()));
-        serde_path_to_error::deserialize(&mut input).map_err(|source| StateFailure::Unread { at: "a value sealed to its readers".to_owned(), source: source.into() })
+        let (value, readers): (T, Fingerprint) = serde_path_to_error::deserialize(&mut input).map_err(|source| StateFailure::unread("a value sealed to its readers", source))?;
+        (Fingerprint::of(&self.readers)? == readers).then_some(value).ok_or_else(|| StateFailure::altered("the list of readers"))
     }
+
+    pub(crate) fn verified(self, key: Option<&StateKey>) -> Result<Option<Readers>, StateFailure> {
+        key.filter(|key| self.is_shared_with(key)).map(|key| self.open(Some(key))).transpose()?;
+        Ok(self.readers)
+    }
+
+    pub(crate) fn is_shared_with(&self, key: &StateKey) -> bool { self.readers.as_ref().is_some_and(|readers| readers.shares(key)) }
 }
 
 #[serde_as]
@@ -136,8 +142,6 @@ impl<T: Value> Sealed<T> {
 pub(crate) struct DataKey(#[serde_as(as = "Base64")] [u8; 32]);
 
 impl DataKey {
-    pub(crate) fn generate() -> Self { Self(Key::generate().0) }
-
     pub(crate) fn fingerprint(&self) -> String { hex::encode(Sha256::digest(self.0)) }
 
     pub(crate) fn seal(&self, label: &[u8], mut contents: Vec<u8>) -> Result<Vec<u8>, StateFailure> {
@@ -154,44 +158,21 @@ impl DataKey {
     fn cipher(&self) -> XChaCha20Poly1305 { XChaCha20Poly1305::new((&self.0).into()) }
 }
 
-#[serde_as]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Vault {
-    pub(crate) readers: Readers,
-    #[serde_as(as = "Base64")]
-    sealed: Vec<u8>,
-}
-
-impl Vault {
-    pub(crate) fn verify_reader(self, key: Option<&StateKey>) -> Result<Readers, StateFailure> {
-        key.filter(|key| self.readers.shares(key)).map(|key| self.open(Some(key))).transpose()?;
-        Ok(self.readers)
-    }
-
-    fn open(&self, key: Option<&StateKey>) -> Result<DataKey, StateFailure> {
-        let contents = key.ok_or(StateFailure::Key(KeyFault::Missing))?.open(&self.sealed)?;
-        let opened = contents.expose_secret().split_first_chunk::<32>().filter(|(_, digest)| **digest == self.readers.digest());
-        opened.map(|(data, _)| DataKey(*data)).ok_or_else(|| StateFailure::altered("the list of readers"))
-    }
-}
-
 #[derive(Debug, Clone)]
-pub(crate) struct Seal(Option<(Vault, DataKey)>);
+pub(crate) struct Seal(Option<(Sealed<DataKey>, DataKey)>);
 
 impl Seal {
     pub(crate) fn create(readers: Option<Readers>) -> Result<Self, StateFailure> {
         let created = readers.map(|readers| {
-            let key = DataKey::generate();
-            let sealed = readers.seal(&[key.0, readers.digest()].concat())?;
-            Ok::<_, StateFailure>((Vault { readers, sealed }, key))
+            let key = DataKey(Key::generate().0);
+            Sealed::new(&key, Some(readers)).map(|vault| (vault, key))
         });
         created.transpose().map(Self)
     }
 
-    pub(crate) fn of(vault: Option<&Vault>, key: Option<&StateKey>) -> Result<Self, StateFailure> { vault.map(|vault| vault.open(key).map(|key| (vault.clone(), key))).transpose().map(Self) }
+    pub(crate) fn of(vault: Option<&Sealed<DataKey>>, key: Option<&StateKey>) -> Result<Self, StateFailure> { vault.map(|vault| vault.open(key).map(|key| (vault.clone(), key))).transpose().map(Self) }
 
-    pub(crate) fn vault(&self) -> Option<&Vault> { self.0.as_ref().map(|(vault, _)| vault) }
+    pub(crate) fn vault(&self) -> Option<&Sealed<DataKey>> { self.0.as_ref().map(|(vault, _)| vault) }
 
     pub(crate) fn derive(&self, contents: &[u8]) -> DataKey {
         let secret = self.0.as_ref().map_or_default(|(_, key)| key.0.as_slice());

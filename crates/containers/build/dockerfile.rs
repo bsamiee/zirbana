@@ -9,13 +9,9 @@ use zirbana_registry::sha256;
 
 use crate::variables::VariableName;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub(crate) const BUILD_CONTEXT: &str = "build-input";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Files<'stage> {
     Stage,
     Difference { from: &'stage str, to: &'stage str },
@@ -49,6 +45,12 @@ pub(crate) enum Instruction {
     SearchPath(&'static str),
 }
 
+impl Instruction {
+    pub(crate) fn environment<V: Into<String>>(variables: impl IntoIterator<Item = (&'static str, V)>) -> Self {
+        Self::Environment(variables.into_iter().map(|(name, value)| (name, value.into())).collect())
+    }
+}
+
 impl Display for Instruction {
     fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
         match self {
@@ -66,7 +68,7 @@ impl Display for Instruction {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FileCopy {
-    pub(crate) from: String,
+    pub(crate) from: Option<String> = None,
     pub(crate) files: Selection,
     pub(crate) to: String,
 }
@@ -74,12 +76,13 @@ pub(crate) struct FileCopy {
 impl Display for FileCopy {
     fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
         let Self { from, files, to } = self;
+        let from = from.iter().format_with("", |stage, write| write(&format_args!("--from={stage} ")));
         match files {
-            Selection::Whole(path) => write!(out, "COPY --from={from} {}", words([Pattern(path).to_string(), Escaped(to).to_string()])),
+            Selection::Whole(path) => write!(out, "COPY {from}{}", words([Pattern(path).to_string(), Escaped(to).to_string()])),
             Selection::Parts { root, paths } => {
                 let sources = paths.iter().map(|path| Pattern(&format!("{root}/./{path}")).to_string());
                 let lines = sources.chain([format!("{}/", Escaped(to))]).map(Value::from);
-                write!(out, "COPY --parents --from={from} [{}]", lines.format(", \\\n  "))
+                write!(out, "COPY --parents {from}[{}]", lines.format(", \\\n  "))
             }
         }
     }

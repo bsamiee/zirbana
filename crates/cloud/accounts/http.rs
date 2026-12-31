@@ -1,10 +1,9 @@
 use core::any::{Any, TypeId};
-use core::{cell::RefCell, convert::identity, fmt, future::ready, mem, time::Duration};
+use core::{cell::RefCell, fmt, future::ready, mem, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{Arc, OnceLock, nonpoison};
 
-use async_trait::async_trait;
 use backon::{ExponentialBuilder, Retryable};
 use bytes::Bytes;
 use futures::future::{BoxFuture, OptionFuture};
@@ -19,8 +18,8 @@ use tokio::sync::Mutex;
 use tokio::{task_local, time::Instant};
 use uuid::Uuid;
 
-use crate::errors::{Answer, Call, ProviderError, causes, is_unconnected, present};
-use crate::operations::{Operation, gone};
+use crate::errors::{Answer, Call, ProviderError, Status, causes, is_unconnected, present};
+use crate::operations::{Operation, Progress, gone};
 use crate::polling::{Limits, uncontended};
 use crate::provider::Provider;
 
@@ -69,35 +68,27 @@ impl Grant {
     }
 }
 
-#[async_trait]
-pub trait Issuer: fmt::Debug + Send + Sync {
-    async fn issue(&self) -> Result<Grant, ProviderError>;
-}
-
-#[derive(Debug, Default)]
+#[derive(derive_more::Debug)]
 struct Login {
     key: String,
-    issuer: Option<Arc<dyn Issuer>>,
+    #[debug(skip)]
+    issue: Box<dyn Fn() -> BoxFuture<'static, Result<Grant, ProviderError>> + Send + Sync>,
     grant: Mutex<Option<Grant>>,
 }
 
 impl Login {
-    async fn authorization(&self, provider: Provider, refused: Option<&HeaderValue>) -> Result<Option<HeaderValue>, ProviderError> {
-        let mut grant = self.grant.lock().await;
-        let is_due = |grant: &Grant| grant.until.is_some_and(|until| until <= Instant::now()) || refused == Some(&grant.authorization);
-        if let Some(issuer) = self.issuer.as_ref().filter(|_| grant.as_ref().is_none_or(is_due)) {
-            *grant = None;
-            reachability(&self.key).transpose()?;
-            let unissued = |error: ProviderError| {
-                let is_refused = error.status().is_some_and(|status| matches!(status.as_u16(), 400 | 401 | 403));
-                let failure = Answer::unissued(is_refused).error(provider, "issue a credential", error);
-                let is_lasting = ProviderError::shared(&failure).is_some() || causes(&failure).any(is_unconnected);
-                if is_lasting { record_unreachable(provider, &self.key, failure) } else { failure }
-            };
-            *grant = Some(issuer.issue().await.map_err(unissued)?);
-            record_reachable(&self.key);
-        }
-        Ok(grant.as_ref().map(|grant| grant.authorization.clone()))
+    async fn authorization(&self, provider: Provider, refused: Option<&HeaderValue>) -> Result<HeaderValue, ProviderError> {
+        let mut held = self.grant.lock().await;
+        let lasts = |grant: &Grant| grant.until.is_none_or(|until| until > Instant::now()) && refused != Some(&grant.authorization);
+        let unissued = |error: ProviderError| {
+            let is_refused = matches!(error.status(), Status::Unauthenticated | Status::Forbidden | Status::Invalid);
+            Answer::from(if is_refused { Status::Unauthenticated } else { Status::Unsent }).error(provider, "issue a credential", error)
+        };
+        let grant = match held.take().filter(lasts) {
+            Some(grant) => grant,
+            None => reach(provider, &self.key, (self.issue)().map_err(unissued)).await?,
+        };
+        Ok(held.insert(grant).authorization.clone())
     }
 }
 
@@ -105,9 +96,8 @@ impl Login {
 pub struct Protocol {
     pub open: fn(Response) -> Result<Response, ProviderError> = Response::accepted,
     pub page_size: Option<(&'static str, &'static str)> = None,
-    pub repeats_unnamed_limits: bool = true,
-    pub is_contended: Option<fn(&ProviderError) -> bool> = None,
     pub limits: Limits = Limits { .. },
+    pub sends_nulls: bool = false,
 }
 
 #[derive(derive_more::Debug, Clone)]
@@ -117,7 +107,7 @@ pub struct Client {
     http: reqwest::Client,
     pub(crate) host: String,
     pub(crate) endpoint: Url,
-    login: Arc<Login>,
+    login: Option<Arc<Login>>,
     headers: HeaderMap,
     #[debug(skip)]
     fence: Option<Arc<dyn Fn() -> BoxFuture<'static, io::Result<()>> + Send + Sync>>,
@@ -127,14 +117,20 @@ pub struct Client {
 impl Client {
     pub fn new(provider: Provider, http: reqwest::Client, endpoint: Url) -> Result<Self, ProviderError> {
         (!endpoint.cannot_be_a_base() && endpoint.has_host()).ok_or_else(|| provider.refuse(&endpoint, "the API needs a hierarchical URL"))?;
-        Ok(Self { provider, protocol: Protocol { .. }, http, host: endpoint.authority().to_owned(), endpoint, login: Arc::default(), headers: HeaderMap::new(), fence: None, cache: Cache::default() })
+        Ok(Self { provider, protocol: Protocol { .. }, http, host: endpoint.authority().to_owned(), endpoint, login: None, headers: HeaderMap::new(), fence: None, cache: Cache::default() })
     }
 
     pub fn hosted(provider: Provider, endpoint: &str) -> Result<Self, ProviderError> { Self::new(provider, client()?, Url::parse(endpoint).map_err(ProviderError::sdk(provider, "address the API"))?) }
 
     pub fn authorized(self, scheme: &str, token: &str) -> Result<Self, ProviderError> {
-        let grant = Mutex::new(Some(Grant::new(self.provider, scheme, token, None)?));
-        Ok(Self { login: Arc::new(Login { grant, ..Login::default() }), cache: Cache::default(), ..self })
+        let Grant { authorization, .. } = Grant::new(self.provider, scheme, token, None)?;
+        Ok(Self { cache: Cache::default(), ..self }.with_headers(HeaderMap::from_iter([(AUTHORIZATION, authorization)])))
+    }
+
+    pub fn issued<F>(self, issue: impl Fn() -> F + Send + Sync + 'static, first: Option<Grant>) -> Self
+    where F: Future<Output = Result<Grant, ProviderError>> + Send + 'static {
+        let login = Login { key: Uuid::new_v4().to_string(), issue: Box::new(move || issue().boxed()), grant: Mutex::new(first) };
+        Self { login: Some(Arc::new(login)), cache: Cache::default(), ..self }
     }
 
     pub fn fenced<F>(self, fence: impl Fn() -> F + Send + Sync + 'static) -> Self
@@ -142,14 +138,14 @@ impl Client {
         Self { fence: Some(Arc::new(move || fence().boxed())), ..self }
     }
 
-    pub fn with_headers(self, headers: HeaderMap) -> Self { Self { headers, ..self } }
+    pub fn with_headers(mut self, headers: HeaderMap) -> Self {
+        self.headers.extend(headers);
+        self
+    }
 
     pub fn with_protocol(self, protocol: Protocol) -> Self { Self { protocol, ..self } }
 
-    pub fn issued(self, issuer: Arc<dyn Issuer>) -> Self {
-        let first = self.login.grant.try_lock().ok().and_then(|grant| grant.clone());
-        Self { login: Arc::new(Login { key: Uuid::new_v4().to_string(), issuer: Some(issuer), grant: Mutex::new(first) }), cache: Cache::default(), ..self }
-    }
+    pub const fn limits(&self) -> Limits { self.protocol.limits }
 
     pub fn url<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Url, ProviderError> {
         let unusable = || self.provider.refuse(&self.endpoint, "a path segment names no resource of the API");
@@ -161,42 +157,48 @@ impl Client {
 
     pub fn at<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Self, ProviderError> { Ok(Self { endpoint: self.url(path)?, ..self.clone() }) }
 
-    pub fn within(&self, link: &str) -> Result<Url, ProviderError> {
-        let url = self.endpoint.join(link).map_err(ProviderError::sdk(self.provider, "follow a link"))?;
-        let is_own = url.origin() == self.endpoint.origin() && url.username().is_empty() && url.password().is_none();
-        is_own.then_some(url).ok_or_else(|| self.provider.refuse(link, "it leads away from the API"))
+    fn within(&self, address: Url) -> Result<Url, ProviderError> {
+        let is_own = address.origin() == self.endpoint.origin() && address.username().is_empty() && address.password().is_none();
+        if is_own { Ok(address) } else { Err(self.provider.refuse(address, "it leads away from the API")) }
     }
+
+    fn linked(&self, link: &str) -> Result<Url, ProviderError> { self.endpoint.join(link).map_err(ProviderError::sdk(self.provider, "follow a link")).and_then(|address| self.within(address)) }
 
     pub fn request<'path>(&self, method: Method, path: impl IntoIterator<Item = &'path str>) -> Result<RequestBuilder, ProviderError> { Ok(self.http.request(method, self.url(path)?)) }
 
-    pub fn to(&self, method: Method, link: &str) -> Result<RequestBuilder, ProviderError> { Ok(self.http.request(method, self.within(link)?)) }
+    pub fn to(&self, method: Method, link: &str) -> Result<RequestBuilder, ProviderError> { Ok(self.http.request(method, self.linked(link)?)) }
 
-    pub async fn send(&self, request: RequestBuilder) -> Result<Response, ProviderError> { self.sent(request, false).await }
+    pub async fn send(&self, request: RequestBuilder) -> Result<Response, ProviderError> { self.sent(request, Method::is_safe).await }
 
-    pub async fn query(&self, request: RequestBuilder) -> Result<Response, ProviderError> { self.sent(request, true).await }
+    pub async fn query(&self, request: RequestBuilder) -> Result<Response, ProviderError> { self.sent(request, |_| true).await }
 
-    fn sent(&self, unsent: RequestBuilder, is_query: bool) -> BoxFuture<'_, Result<Response, ProviderError>> {
+    pub async fn change(&self, request: RequestBuilder, body: Option<&impl Serialize>) -> Result<Response, ProviderError> {
+        let stated = body.map(serde_json::to_value).transpose().map_err(ProviderError::sdk(self.provider, "encode the request"))?;
+        let stated = if self.protocol.sends_nulls { stated } else { stated.map(omit_nulls) };
+        self.send(stated.iter().fold(request, RequestBuilder::json)).await
+    }
+
+    fn sent(&self, unsent: RequestBuilder, reads: fn(&Method) -> bool) -> BoxFuture<'_, Result<Response, ProviderError>> {
         let answered = async move {
             let (client, request) = unsent.build_split();
             let request = request.map_err(ProviderError::sdk(self.provider, "build the request"))?;
-            let is_read = is_query || matches!(*request.method(), Method::GET | Method::HEAD);
+            let is_read = reads(request.method());
             let send = async || {
-                let held = self.login.authorization(self.provider, None).await?;
-                let answer = self.exchanged(&client, &request, held.as_ref(), is_read).await?;
-                let issued = if answer.status == StatusCode::UNAUTHORIZED { self.login.authorization(self.provider, held.as_ref()).await? } else { held.clone() };
-                (self.protocol.open)(if issued == held { answer } else { self.exchanged(&client, &request, issued.as_ref(), is_read).await? })
+                let Some(login) = &self.login else { return self.exchanged(&client, &request, None, is_read).await };
+                let held = login.authorization(self.provider, None).await?;
+                let refused = match self.exchanged(&client, &request, Some(&held), is_read).await {
+                    Err(refused) if refused.status() == Status::Unauthenticated => refused,
+                    answer => return answer,
+                };
+                let issued = login.authorization(self.provider, Some(&held)).await?;
+                if issued == held { Err(refused) } else { self.exchanged(&client, &request, Some(&issued), is_read).await }
             };
-            match self.protocol.is_contended {
-                _ if is_read => send().await,
-                Some(is_contended) => uncontended(self.protocol.limits, is_contended, send).await.map_err(ProviderError::mutation),
-                None => send().await.map_err(ProviderError::mutation),
-            }
+            if is_read { send().await } else { uncontended(self.protocol.limits, Status::Locked, send).await.map_err(ProviderError::mutation) }
         };
         answered.boxed()
     }
 
     async fn exchanged(&self, client: &reqwest::Client, request: &Request, authorization: Option<&HeaderValue>, is_read: bool) -> Result<Response, ProviderError> {
-        let is_safe = matches!(*request.method(), Method::GET | Method::HEAD);
         let fence = self.fence.as_deref().filter(|_| !is_read);
         reachability(&self.host).transpose()?;
         let hop = async |address: &Url| {
@@ -212,30 +214,23 @@ impl Client {
                 *copy.body_mut() = Some(single_use);
             }
             let mut response = client.execute(copy).await.map_err(unread)?;
+            record_reachable(&self.host);
             let (status, headers) = (response.status(), mem::take(response.headers_mut()));
             let body = response.bytes().await.or_else(|broken| status.is_client_error().then(Bytes::new).ok_or(broken)).map_err(unread)?;
             Ok(Response { call: call(), status, headers, body, next: None, total: None, operation: Operation::default() })
         };
         let attempt = async || {
-            let answer = hop(request.url()).await.map_err(Err)?;
-            let moved = answer.headers.get(LOCATION).filter(|_| is_safe && answer.status.is_redirection()).and_then(|link| self.within(request.url().join(link.to_str().ok()?).ok()?.as_str()).ok());
-            match OptionFuture::from(moved.as_ref().map(hop)).await.transpose().map_err(Err)?.unwrap_or(answer) {
-                answer if answer.status == StatusCode::TOO_MANY_REQUESTS || is_read && matches!(answer.status.as_u16(), 408 | 500 | 502..=599) => Err(Ok(answer)),
-                answer => Ok(answer),
-            }
+            let answer = hop(request.url()).await?;
+            let target = |link: &HeaderValue| self.within(request.url().join(link.to_str().ok()?).ok()?).ok();
+            let moved = answer.headers.get(LOCATION).filter(|_| request.method().is_safe() && answer.status.is_redirection()).and_then(target);
+            (self.protocol.open)(OptionFuture::from(moved.as_ref().map(hop)).await.transpose()?.unwrap_or(answer))
         };
-        let is_repeatable = |failure: &reqwest::Error| is_read || Answer::of(failure).is_unsent;
-        let is_due = |left: &Result<Response, ProviderError>| match left {
-            Ok(answer) => self.protocol.repeats_unnamed_limits || answer.status != StatusCode::TOO_MANY_REQUESTS || answer.retry_after().is_some(),
-            Err(error) => error.transport().is_some_and(|source| !source.is_builder() && is_repeatable(source)) && !matches!(reachability(&self.host), Some(Err(_))),
-        };
-        let wait = |left: &Result<Response, ProviderError>, planned: Option<Duration>| match left.as_ref().ok().and_then(Response::retry_after) {
-            Some(asked) => planned.and(Some(asked)).filter(|asked| *asked <= Duration::from_mins(1)),
-            None => planned,
-        };
-        match attempt.retry(ExponentialBuilder::default().with_max_times(REPEATS).with_jitter()).when(is_due).adjust(wait).await.or_else(identity) {
-            Err(error) if error.transport().is_some_and(|source| source.is_request() && is_repeatable(source)) => Err(record_unreachable(self.provider, &self.host, error)),
-            answer => answer.inspect(|_| record_reachable(&self.host)),
+        let is_repeatable = |error: &ProviderError| matches!(error.status(), Status::Unsent | Status::Throttled) || is_read && matches!(error.status(), Status::TimedOut | Status::Unknown);
+        let is_due = |error: &ProviderError| is_repeatable(error) && !matches!(reachability(&self.host), Some(Err(_)));
+        let wait = |error: &ProviderError, planned: Option<Duration>| planned.map(|planned| error.retry_after().unwrap_or(planned)).filter(|pause| *pause <= self.protocol.limits.throttling);
+        match attempt.retry(ExponentialBuilder::default().with_max_times(REPEATS).with_jitter()).when(is_due).adjust(wait).await {
+            Err(error) if error.transport().is_some_and(reqwest::Error::is_request) && is_repeatable(&error) => Err(record_unreachable(self.provider, &self.host, error)),
+            answer => answer,
         }
     }
 
@@ -256,6 +251,12 @@ impl Client {
         self.query(self.request(Method::POST, path)?.json(body)).await?.decode()
     }
 
+    pub async fn progress<State>(&self, receipt: &Value) -> Result<Progress, ProviderError>
+    where State: DeserializeOwned + Into<Progress> {
+        let path = self.provider.decode::<String>(receipt)?;
+        Ok(self.find::<State>(path.split('/')).await?.map_or(Progress::Expired, Into::into))
+    }
+
     // --- [LISTINGS]
 
     pub async fn list<'path, 'query, Row>(&self, path: impl IntoIterator<Item = &'path str>, query: impl IntoIterator<Item = (&'query str, &'query str)>) -> Result<Vec<Row>, ProviderError>
@@ -263,58 +264,53 @@ impl Client {
         self.rows(path, query).try_collect().await
     }
 
-    pub fn rows<'client, 'path, 'query, Row>(
-        &'client self,
-        path: impl IntoIterator<Item = &'path str>,
-        query: impl IntoIterator<Item = (&'query str, &'query str)>,
-    ) -> BoxStream<'client, Result<Row, ProviderError>>
-    where
-        Row: DeserializeOwned + Send + 'static,
-    {
-        self.decoded(self.pages(path, query, Option::<Vec<Value>>::unwrap_or_default))
+    pub fn rows<'path, 'query, Row>(&self, path: impl IntoIterator<Item = &'path str>, query: impl IntoIterator<Item = (&'query str, &'query str)>) -> BoxStream<'_, Result<Row, ProviderError>>
+    where Row: DeserializeOwned + Send + 'static {
+        self.decoded(self.listing(path, query))
     }
 
-    pub fn pages<'client, 'path, 'query, Page, Rows>(
-        &'client self,
+    pub fn pages<'path, 'query, Page, Rows>(
+        &self,
         path: impl IntoIterator<Item = &'path str>,
         query: impl IntoIterator<Item = (&'query str, &'query str)>,
         rows: fn(Page) -> Rows,
-    ) -> BoxStream<'client, Result<Rows::Item, ProviderError>>
+    ) -> BoxStream<'_, Result<Rows::Item, ProviderError>>
     where
         Page: DeserializeOwned + 'static,
         Rows: IntoIterator<Item: Send, IntoIter: Send> + Send + 'static,
     {
-        let first = self.url(path).map(|mut url| {
-            url.query_pairs_mut().extend_pairs(query).extend_pairs(self.protocol.page_size);
-            url
-        });
-        ready(first).map_ok(move |first| self.following(first, rows)).try_flatten_stream().boxed()
+        let read = self.answers(self.listing(path, query)).map(move |answer| answer?.decode().map(rows));
+        read.map_ok(|rows| stream::iter(rows.into_iter().map(Ok))).try_flatten().boxed()
     }
 
     pub fn follow<Row>(&self, first: Url) -> BoxStream<'_, Result<Row, ProviderError>>
     where Row: DeserializeOwned + Send + 'static {
-        self.decoded(self.following(first, Option::<Vec<Value>>::unwrap_or_default))
+        self.decoded(self.within(first))
     }
 
-    fn following<Page, Rows>(&self, first: Url, rows: fn(Page) -> Rows) -> BoxStream<'_, Result<Rows::Item, ProviderError>>
-    where
-        Page: DeserializeOwned + 'static,
-        Rows: IntoIterator<Item: Send, IntoIter: Send> + Send + 'static,
-    {
-        let read = move |link: String| {
+    fn listing<'path, 'query>(&self, path: impl IntoIterator<Item = &'path str>, query: impl IntoIterator<Item = (&'query str, &'query str)>) -> Result<Url, ProviderError> {
+        let mut first = self.url(path)?;
+        first.query_pairs_mut().extend_pairs(query).extend_pairs(self.protocol.page_size);
+        Ok(first)
+    }
+
+    fn decoded<Row>(&self, first: Result<Url, ProviderError>) -> BoxStream<'_, Result<Row, ProviderError>>
+    where Row: DeserializeOwned + Send + 'static {
+        let provider = self.provider;
+        let read = self.answers(first).map(|answer| answer?.decode::<Option<Vec<Value>>>());
+        read.map_ok(move |rows| stream::iter(rows.into_iter().flatten().map(move |row| provider.decode(row)))).try_flatten().boxed()
+    }
+
+    fn answers(&self, first: Result<Url, ProviderError>) -> BoxStream<'_, Result<Response, ProviderError>> {
+        let read = move |address: Url| {
             async move {
-                let mut answer = self.send(self.to(Method::GET, &link)?).await?;
-                let next = answer.next.take().filter(|link| !link.is_empty()).map(|link| self.within(&link).map(String::from)).transpose();
-                Ok((rows(answer.decode()?), next))
+                let mut answer = self.send(self.http.get(address)).await?;
+                let next = answer.next.take().filter(|link| !link.is_empty()).map(|link| self.linked(&link)).transpose();
+                Ok((Some(answer), next))
             }
             .boxed()
         };
-        pages(self.provider, String::from(first), read).boxed()
-    }
-
-    fn decoded<'client, Row>(&'client self, rows: BoxStream<'client, Result<Value, ProviderError>>) -> BoxStream<'client, Result<Row, ProviderError>>
-    where Row: DeserializeOwned + Send + 'static {
-        rows.and_then(move |row| ready(self.provider.decode(row))).boxed()
+        ready(first).map_ok(move |first| pages(self.provider, first, read)).try_flatten_stream().boxed()
     }
 
     // --- [CHANGES]
@@ -326,12 +322,12 @@ impl Client {
 
     pub async fn start<'path, T>(&self, method: Method, path: impl IntoIterator<Item = &'path str>, body: &impl Serialize) -> Result<(T, Operation), ProviderError>
     where T: DeserializeOwned {
-        let answer = self.send(self.request(method, path)?.json(body)).await?;
+        let answer = self.change(self.request(method, path)?, Some(body)).await?;
         Ok((answer.decode().map_err(ProviderError::mutation)?, answer.operation))
     }
 
     pub async fn submit<'path>(&self, method: Method, path: impl IntoIterator<Item = &'path str>, body: Option<&impl Serialize>) -> Result<Operation, ProviderError> {
-        self.send(body.into_iter().fold(self.request(method, path)?, RequestBuilder::json)).await.map(|answer| answer.operation)
+        self.change(self.request(method, path)?, body).await.map(|answer| answer.operation)
     }
 
     pub async fn delete<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Operation, ProviderError> { gone(self.submit(Method::DELETE, path, None::<&Value>).await) }
@@ -349,7 +345,17 @@ pub struct Response {
 }
 
 impl Response {
-    pub fn accepted(self) -> Result<Self, ProviderError> { if self.status.is_success() { Ok(self) } else { Err(self.refused()) } }
+    pub fn answer(&self) -> Answer { Answer { status: self.status.into(), after: self.retry_after(), .. } }
+
+    pub fn accepted(self) -> Result<Self, ProviderError> { self.accepted_or(Self::answer) }
+
+    pub fn accepted_or(self, refusal: impl FnOnce(&Self) -> Answer) -> Result<Self, ProviderError> {
+        if self.status.is_success() {
+            return Ok(self);
+        }
+        let answer = refusal(&self);
+        Err(self.refused(answer))
+    }
 
     pub fn decode<'body, T>(&'body self) -> Result<T, ProviderError>
     where T: Deserialize<'body> {
@@ -360,9 +366,9 @@ impl Response {
         parse(&self.body).map_err(|_| ProviderError::Unusable { provider: self.call.provider, defect: "malformed secret data", resource: resource.to_string() })
     }
 
-    pub(crate) fn refused(self) -> ProviderError {
+    pub(crate) fn refused(self, answer: Answer) -> ProviderError {
         let body = String::from_utf8_lossy(self.body.get(..4096).unwrap_or(&self.body)).into_owned();
-        ProviderError::Answered { after: self.retry_after(), call: self.call, status: self.status, codes: Vec::new(), body }
+        ProviderError::Answered { call: self.call, status: self.status, answer, codes: Vec::new(), body }
     }
 
     pub(crate) fn retry_after(&self) -> Option<Duration> { retry_after(|name| self.headers.get(name)?.to_str().ok()) }
@@ -438,14 +444,22 @@ where
 
 pub async fn fail_fast<T>(work: impl Future<Output = T>) -> T { REACHABILITY.scope(RefCell::default(), work).await }
 
-pub fn reachability(host: &str) -> Option<Result<(), ProviderError>> {
+pub async fn reach<T>(provider: Provider, host: &str, request: impl Future<Output = Result<T, ProviderError>>) -> Result<T, ProviderError> {
+    reachability(host).transpose()?;
+    match request.await {
+        Err(failure) if ProviderError::shared(&failure).is_some() || causes(&failure).any(is_unconnected) => Err(record_unreachable(provider, host, failure)),
+        answer => answer.inspect(|_| record_reachable(host)),
+    }
+}
+
+pub(crate) fn reachability(host: &str) -> Option<Result<(), ProviderError>> {
     let found = |failure: &Option<ProviderError>| failure.as_ref().and_then(|failure| ProviderError::shared(failure)).map_or(Ok(()), Err);
     REACHABILITY.try_with(|hosts| hosts.borrow().get(host).map(found)).unwrap_or(Some(Ok(())))
 }
 
-pub fn record_reachable(host: &str) { record_reachability(host, None); }
+pub(crate) fn record_reachable(host: &str) { record_reachability(host, None); }
 
-pub fn record_unreachable(provider: Provider, host: &str, failure: ProviderError) -> ProviderError {
+pub(crate) fn record_unreachable(provider: Provider, host: &str, failure: ProviderError) -> ProviderError {
     match reachability(host) {
         Some(Err(earlier)) => earlier,
         Some(Ok(())) => failure,

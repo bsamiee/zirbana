@@ -102,13 +102,13 @@ After an edit, pass the last capture to `WorkingTree::read(checkout, Some(&earli
 
 `WorkingTree::archive` returns an `ArchivedTree`, which any Serde format can store. It holds the entire readable tree, including files an app's capture omits, with the tree ID and the paths and reasons of refused reads. On another runner, call `archive.materialize().await` and keep the returned `TempDir` alive while using that checkout. Calling `WorkingTree::read` there restores the recorded failures relative to the folder you read.
 
-`WorkingTree::checkout(projects)` writes what the compilers of these projects read into a temporary folder: the files of each project, the sources and settings of its language elsewhere, and every link. It returns the tree with the folder. That tree refuses a file that could not be written, such as a name that differs from another one in case alone, on a file system that ignores case. `Watcher` tells when files of a tree were edited. It follows the folders the last capture read, and files Git ignores there stay unnoticed unless you name them in `watch`.
+`WorkingTree::checkout(projects)` writes what the compilers of these projects read into a temporary folder: the files of each project and those directly in the folders above it, the sources and settings of its language elsewhere, and every link. It returns the tree with the folder. That tree refuses a file that could not be written, such as a name that differs from another one in case alone, on a file system that ignores case. `Watcher` tells when files of a tree were edited. It follows the folders the last capture read, and files Git ignores there stay unnoticed unless you name them in `watch`.
 
 `Application::recipe` returns the `Recipe` of an app for a `Purpose`, a release or development. It has a `Step` each for `dependencies`, which installs third-party packages, for the `installation` of the local Python packages that development and a `command` start from, and for the `build`. `Step.inputs` says what a step reads: `paths` and `texts` that take the place of a file, such as a `package.json` without its `scripts`. A file belongs to the nearest folder around it that `paths` or `omitted` names, and those in `omitted` are left out, such as unrelated workspace members or local NuGet packages. `inputs.select(working.paths())` returns the files and the largest whole folders to capture. `toolchain` has the base images and the release of the package manager.
 
-`ecosystems::Role::of(path)` says what a file is to package managers and compilers: a dependency declaration, a compiler setting or a source.
+`FileRole::of(path)` says what a file is to package managers and compilers: a dependency declaration, a compiler setting or a source.
 
-`ecosystems::PackageManager::of(folder)` tells from the lockfile in a folder which package manager installs its Node packages, and `frozen_install()` returns the arguments that install exactly that lockfile. To follow installs on this computer, pass the folders from a project up to the root of its repository. `install_state(&folders)` returns the paths that change when an install ends, and `install_locks(&folders)` those that Bun and Yarn 6 hold locked during one.
+`PackageManager::of(folder)` tells from the lockfile in a folder which package manager installs its Node packages, and `frozen_install()` returns the arguments that install exactly that lockfile. To follow installs on this computer, pass the folders from a project up to the root of its repository. `install_state(&folders)` returns the paths that change when an install ends, and `install_locks(&folders)` those that Bun and Yarn 6 hold locked during one.
 
 `WorkingTree::paths` includes refused entries. When a refused path contains a selected input or falls under one, `WorkingTree::scope` returns `SourceError::Refused` with the affected paths and their `Refusal` reasons. Discovery or evaluation can fail earlier on an unavailable manifest. Dockerfile capture applies ignore rules before reporting unavailable context files. The recipe and its applicable ignore file must remain readable.
 
@@ -124,21 +124,20 @@ use zirbana_build::{Archives, Build, BuildError, Capture, Destination, Developme
 use zirbana_registry::PinnedImage;
 
 async fn follow(
-    (working, image, earlier): (&WorkingTree, &Image, Option<&Development>),
-    platform: &Platform,
+    (working, image, platform): (&WorkingTree, &Image, &Platform),
     evaluate: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, BuildError>,
     paths: impl AsyncFn(&Capture) -> Result<BTreeSet<String>, BuildError>,
     (destination, build): (Destination<'_>, &Build<'_>),
     archives: &Archives,
 ) -> Result<(Development, PinnedImage, LockedRevision), BuildError> {
-    let development = working.develop(image, platform, Reaction::Restart, earlier, evaluate, paths).await?;
+    let development = working.develop(image, platform, Reaction::Restart, evaluate, paths).await?;
     let base = development.image().build(destination, build).await?;
     let locked = development.revision(archives, build).await?;
     Ok((development, base, locked))
 }
 ```
 
-Pass the image and `locked.revision` on as `ContainerSpec::image` and `ContainerSpec::revision` of [zirbana-docker](../docker/README.md), which starts a container with them beside the one that serves. `evaluate` is the closure over an `Evaluator` of the first example, and `Archives::new` takes a folder for the files of all revisions. `paths` runs for a Dockerfile that synchronizes files, and `Evaluator::paths` answers it: BuildKit says which files the steps read, without running one. The `cache` of the evaluator keeps that answer for all checkouts until the text, the arguments, the target or the contexts change. `Evaluator::retain` takes the names of the apps whose answers you still need.
+Pass the image and `locked.revision` on as `ContainerSpec::image` and `ContainerSpec::revision` of [zirbana-docker](../docker/README.md), which starts a container with them beside the one that serves. `evaluate` is the closure over an `Evaluator` of the first example, and `Archives::new` takes a folder for the files of all revisions. `paths` runs for a Dockerfile that synchronizes files, and `Evaluator::paths` answers it: BuildKit says which files the steps read, without running one. The `cache` of the evaluator keeps that answer for all checkouts until the text, the arguments, the target or the contexts change. `Evaluator::retain` takes the projects and the names of the Dockerfile apps whose answers you still need.
 
 Files take one of four ways into the container:
 
@@ -160,7 +159,7 @@ Files take one of four ways into the container:
 - Remove an image from Docker only with the lock of `Archives::release_image`, which has none while another process holds the image
 - `development.archives()` names what the next edit can take, the archive of the installation included
 - No archive is deleted while a `LockedRevision` of it lives, in this process or another one
-- Pass the last `Development` of the app as `earlier`. While manifests and the list of files are the same, the project is not read again
+- Pass the last tree to `WorkingTree::read`. While manifests and the list of files are the same, the project is not read again
 - `Reaction::Reload` is for a process with a reloader of its own, such as `vite` or `dotnet watch`
 - `Reaction::Reload` gives that process the sources and leaves the app's own `build` to it
 - Builders keep what Cargo and MSBuild compiled for an app, and the next build compiles what an edit reaches
@@ -173,7 +172,7 @@ Files take one of four ways into the container:
 
 ### [01.2]-[DIGEST]
 
-`Capture::digest` covers captured files, Dockerfile text, context path, stage, contexts, `arguments`, secret names and labels. It leaves out platforms, so a registry holds one capture for all of them. Generated Dockerfiles include their base image digests and system package arguments. Another commit or checkout with the same inputs has the same digest. `Capture::context` holds the files the build reads, so `git ls-tree` lists `capture.context().tree()` in `capture.context().repository()`.
+`Capture::digest` covers captured files, Dockerfile text, context path, stage, contexts, build arguments, names of secrets and labels. It leaves out platforms, so a registry holds one capture for all of them. Generated Dockerfiles include their base image digests and system package arguments. Another commit or checkout with the same inputs has the same digest. `Capture::context` holds the files the build reads, so `git ls-tree` lists `capture.context().tree()` in `capture.context().repository()`.
 
 `Capture::reference` returns the name of an image in a repository, for the platforms it runs on:
 
@@ -199,14 +198,15 @@ Without `Build.sources`, builds of one capture can differ, as they take what a t
 - Images of both destinations have the provenance of their build
 - New layers are packed with zstd, which Docker unpacks since release 23 and containerd since 1.5
 - `Image.labels` are labels of the image and annotations of its manifests and its capture, so a cleanup can tell whose they are
-- `Content::Files` makes an image of static files, which an application can build first
+- `Content::Files` makes an image that serves a folder of the checkout
+- `Application.static_files` names a folder of what the app's build writes, which a file server serves in place of the app
 - `Content::Dockerfile` reads the stated file and captures the folder given by `context`, which defaults to the Dockerfile's parent
 - `<Dockerfile>.dockerignore` beside the recipe takes precedence over the context root's `.dockerignore`
 - Ignore patterns match context paths, including `Image.generated` files, before hashing and publication
-- `Dockerfile.target` selects a build stage and `Dockerfile.arguments` supplies its `ARG` values
+- `Dockerfile.target` selects a build stage, and a `Variable::Argument` in `Dockerfile.variables` is the value of an `ARG`
 - `Dockerfile.contexts` gives names to what `FROM` and `COPY --from` read, and one capture holds the files of all of them
 - `BuildContext::Folder` is a folder of the checkout with a `.dockerignore` of its own, `BuildContext::Image` an image by digest
-- `BuildContext::App` is another app, which is built first for the platform that reads it
+- `BuildContext::App` is the `Image` of another app, which is built first for the platform that reads it and brings its labels along
 - `Application.command` replaces the default command and selects the entire working tree. `Application.images` replaces the pinned base images
 - `Application.inputs` names what the build reads besides the app and its local packages. A `command` with `inputs` selects these alone
 - `Application.packages` adds Debian packages to the builder and runtime. A static file server needs its own Debian-based runtime to install packages
@@ -215,7 +215,7 @@ Without `Build.sources`, builds of one capture can differ, as they take what a t
 - `Build.cache` has the references where builders share finished steps, `export` for what a build adds and `imports` for what it can take
 - Each platform has its own cache, whose tag the library derives from the one you state
 
-`Capture::publish` stores a capture without building it. Another runner without the checkout passes its digest and the platforms it needs to `Capture::find`, which returns the image if it exists, or else the capture to build. `Capture::fetch` returns the capture of an image, whose `arguments` say what it was built with, and `Capture::promote` copies an image with its capture and record to another repository. The copy keeps its names there, those for each of its platforms too, so an environment with fewer platforms finds what was tested.
+`Capture::publish` stores a capture without building it. Another runner without the checkout passes its digest and the platforms it needs to `Capture::find`, which returns the image if it exists, or else the capture to build. `Capture::built` asks a repository for the image of a capture in hand, by its recorded sources first and then by the newest build, and returns it with what it was built from. `Capture::fetch` returns the capture of an image, whose `arguments` say what it was built with, and `Capture::promote` copies an image with its capture and record to another repository. The copy keeps its names there, those for each of its platforms too, so an environment with fewer platforms finds what was tested.
 
 No index names a capture, and one capture belongs to the images of every platform. Before you clean up a repository with [`Client::removal`](../registry/README.md#04-remove), pass the images you need to `Capture::retained`. It returns what has to stay, with the captures and the images for one platform each, which a promotion takes along.
 
@@ -227,9 +227,9 @@ Images have the time 0, so equal inputs give equal layers. Your Dockerfile reads
 
 `Destination::Registry` publishes the source files with their build steps under the tag `<digest>-capture`. Whoever can pull the image can read that source, so keep the repository private for closed code. `Build.cache` holds files with the source too.
 
-State the name of a secret in `Application.secrets` or `Dockerfile.secrets` and the bytes of its value in `Build.secrets`. Generated steps get it as an environment variable, so they refuse a value that is not text with `VariableError::Encoding`. In a Dockerfile, `RUN --mount=type=secret` with its name as the ID mounts a file, which can be binary, such as a keystore. Capture stores the names. Build arguments are public to readers of a capture. Reusing a secret name in `arguments` fails capture with `VariableError::Public`.
+Name a secret as `Variable::Secret` in the `variables` of an `Application` or a `Dockerfile`, and state the bytes of its value in `Build.secrets`. Generated steps get it as an environment variable, so they refuse a value that is not text with `VariableError::Encoding`. In a Dockerfile, `RUN --mount=type=secret` with its name as the ID mounts a file, which can be binary, such as a keystore. Capture stores the names. The value of a `Variable::Argument` is public to readers of a capture.
 
-For .NET, pass values for every name in `Application.secrets` to `Evaluator::run`, even when only the build command uses them. The evaluator sends them over standard input to a temporary container and skips its cache for that reading. MSBuild evaluation receives local `.nupkg` files before the default recipe selects packages by restore source and any configured package source mapping.
+For .NET, pass a value for every secret of the `Application` to `Evaluator::run`, even when only the build command uses them. The evaluator sends them over standard input to a temporary container and skips its cache for that reading. MSBuild evaluation receives local `.nupkg` files before the default recipe selects packages by restore source and any configured package source mapping.
 
 uv installs `pylock.toml` and `requirements.txt`. State package indexes in `uv.toml` or `[tool.uv]`, as uv reads nothing that is for pip. A `pip.conf` that names an index and a variable such as `PIP_INDEX_URL` fail with `EcosystemError::PipSetting`. Supply credentials through mounted variables of uv, such as `UV_INDEX_ACME_USERNAME` and `UV_INDEX_ACME_PASSWORD` for the index `acme`.
 
@@ -249,7 +249,7 @@ Repeat a call that failed or was interrupted. It continues from what exists.
 - `BuildError::Registry` is a base image that is missing, private or limited by rate, which its `kind()` tells apart
 - `BuildError::Connection` is a lost builder and `BuildError::Exhausted` one without disk space or memory
 - `BuildError::Solve` is every other failure of BuildKit, such as a base image or URL that nobody could read
-- `BuildError::Unread` ends the reading of a .NET or Rust project whose own tool takes longer than `Evaluator.within`, 10 minutes by default
+- `BuildError::Unread` ends the reading of a .NET project that MSBuild does not finish within `Evaluator.within`, 10 minutes by default
 - Images get their name last, after the capture, so no name leads to an incomplete image or to one without its files
 - Builds in an engine name their image once it is complete, so an interrupted one leaves that image or none
 
@@ -267,6 +267,6 @@ Builds have no time limit. After the solve ends, status collection stops when th
 - Without it, a Docker Engine runs one for each of its processors, as it has no limit of its own
 - BuildKit servers run them all, and `max-parallelism` of a server limits their steps
 - Credentials of `Build.registry` need push and pull rights for the repository. BuildKit uses them too
-- `Evaluator` runs MSBuild or Cargo in a temporary container and caches results for evaluations without secrets
+- `Evaluator` runs MSBuild in a temporary container and caches results for evaluations without secrets
 
 `Build.observer` hears each step of a build as `zirbana_docker::progress::Progress`: its start, transfers, printed lines, warnings and end.

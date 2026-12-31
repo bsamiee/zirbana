@@ -2,26 +2,23 @@ use http::StatusCode;
 use itertools::Itertools;
 use serde_json::json;
 
-use super::{Call, Objects, json_reply, merged};
-use crate::proxy::Reply;
+use super::{Answered, Call, Objects, found, merged};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
+pub(super) fn answer(objects: &mut Objects, call: &Call) -> Answered {
     let (method, path) = call.route();
     let place = path.join("/");
-    let found = match (method, path.as_slice()) {
+    let held = match (method, path.as_slice()) {
         ("GET", [kind]) => Some(json!(objects.values(kind).collect_vec())),
-        ("GET", _) => objects.resources.get(&place).cloned(),
-        ("PUT", _) if objects.resources.contains_key(&place) => return json_reply(StatusCode::CONFLICT, &json!({ "taken": place })),
-        ("PUT", [kind, name]) => {
-            let made = json!({ "name": name, "uid": objects.next_id() });
-            objects.stock(kind, &place, &merged(call.body.clone(), &made));
-            Some(made)
+        ("GET", _) => objects.get(&place).cloned(),
+        ("PUT", _) if objects.get(&place).is_some() => return Err(StatusCode::CONFLICT),
+        ("PUT", _) => {
+            let made = json!({ "uid": objects.next_id() });
+            Some(objects.create(&place, &merged(call.body.clone(), &made)))
         }
         ("PATCH", _) => objects.edit(&place, &call.body).cloned(),
-        ("DELETE", _) => objects.remove(&place),
-        _ => None,
+        _ => objects.remove(&place),
     };
-    found.map_or_else(|| json_reply(StatusCode::NOT_FOUND, &json!({ "missing": place })), |object| json_reply(StatusCode::OK, &object))
+    held.as_ref().map(found).ok_or(StatusCode::NOT_FOUND)
 }

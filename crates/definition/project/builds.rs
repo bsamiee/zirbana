@@ -16,7 +16,7 @@ pub struct Builds {
     pub cache: Option<ImageRepository> = None,
 }
 
-#[record]
+#[record(strum::EnumTryAs)]
 #[schemars(description = "Builder of container images, chosen independently of the machines that run them.")]
 pub enum Builder {
     #[schemars(description = "Docker of the computer that deploys, such as a CI runner.")]
@@ -47,10 +47,5 @@ pub struct BuildkitTls {
 }
 
 impl Builds {
-    pub fn reserves(&self, machine: &Machine) -> bool {
-        self.builders.iter().flatten().any(|builder| match builder {
-            Builder::Machine(reference) => reference.includes(machine),
-            Builder::Local | Builder::Buildkit(_) => false,
-        })
-    }
+    pub fn reserves(&self, machine: &Machine) -> bool { self.builders.iter().flatten().filter_map(Builder::try_as_machine_ref).any(|reference| reference.includes(machine)) }
 }

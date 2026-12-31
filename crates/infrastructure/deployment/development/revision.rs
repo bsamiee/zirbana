@@ -79,7 +79,7 @@ impl Capture {
         let names = revision.map_or_default(|revision| revision.declared.names.clone());
         let earlier = earlier.or(revision.map(|revision| &revision.capture));
         let (tree, named) = tokio::join!(WorkingTree::read(&host.root, earlier.map(|earlier| &earlier.tree)), names.modified());
-        let tree = tree.map_err(|failure| DeploymentError::foreign(FailureClass::Unavailable, failure).during("capture the files of the checkout"))?;
+        let tree = tree.map_err(|failure| DeploymentError::reported(FailureClass::Unavailable, failure).during("capture the files of the checkout"))?;
         Ok(Self { tree, named: named? })
     }
 
@@ -89,7 +89,7 @@ impl Capture {
 // --- [DECLARATIONS]
 
 pub(super) struct Declared {
-    definition: Arc<Definition>,
+    pub(super) definition: Arc<Definition>,
     accounts: Accounts,
     shared: Arc<Shared>,
     secrets: Secrets,
@@ -97,7 +97,7 @@ pub(super) struct Declared {
     recorded: Arc<Snapshot>,
     shell: Secrets,
     names: Names,
-    pub(super) lease: Option<Lease>,
+    pub(super) lease: Option<Arc<Lease>>,
 }
 
 impl PartialEq for Declared {
@@ -108,7 +108,7 @@ impl PartialEq for Declared {
 }
 
 impl Declared {
-    async fn read(context: &Context<'_>, scope: Scope, definition: &Arc<Definition>, tree: &WorkingTree, lease: Option<Lease>) -> Result<Self, DeploymentError> {
+    async fn read(context: &Context<'_>, scope: Scope, definition: &Arc<Definition>, tree: &WorkingTree, lease: Option<Arc<Lease>>) -> Result<Self, DeploymentError> {
         let opening = async || {
             let settings = Settings::read(context.home(), &context.project.name).await?;
             LocalEnvironment::select(context, scope).await?.supplied(settings).await
@@ -119,8 +119,6 @@ impl Declared {
         let Context { accounts, shared, secrets, .. } = context;
         Ok(Self { definition: Arc::clone(definition), accounts, shared, secrets, selection, recorded, shell, names, lease })
     }
-
-    pub(super) fn definition(&self) -> &Definition { &self.definition }
 
     pub(super) fn environment<'held>(&'held self, run: &'held Run, host: &'held Host) -> LocalEnvironment<'held> {
         LocalEnvironment {
@@ -133,16 +131,16 @@ impl Declared {
         }
     }
 
-    pub(super) fn artifacts(&self) -> impl Iterator<Item = Artifact> { self.definition.document().apps.iter().flat_map(|app| app.processes().map(|(_, process)| Artifact::new(app, process, true))) }
+    pub(super) fn is_whole(&self) -> bool { self.selection.scope == Scope::Session(None) }
 
-    pub(super) fn artifact(&self, process: &Address) -> Option<Artifact> { Artifact::of(self.definition.document(), &ProcessReference::try_from(process).ok()?, true) }
+    pub(super) fn artifact(&self, process: &Address) -> Option<Artifact> { Artifact::of(self.definition.document(), &ProcessReference::try_from(process).ok()?) }
 
     pub(super) fn declares(&self, address: &Address) -> bool {
         let declares = |address: &Address| self.selection.declared.dependencies.declares(address);
         match (address.root(), address.kind(), address.parent()) {
             (Segment::Machine(_), ..) => true,
             (_, Kind::Artifacts | Kind::Release | Kind::Runtime, Some(owner)) => declares(&owner),
-            _ => declares(address) || ExternalRequest::declared(View { document: self.definition.document(), environment: None }).any(|bound| bound.address == *address),
+            _ => declares(address) || ExternalRequest::declared(&View::local(self.definition.document())).any(|bound| bound.address == *address),
         }
     }
 }
@@ -186,8 +184,7 @@ impl Revision {
         let named = declared.names.clone().modified().await?;
         let named = named.into_iter().map(|(place, at)| (place, at.filter(|at| *at <= began))).collect();
         let environment = declared.environment(run, host);
-        let former = earlier.as_ref().map(|earlier| &*earlier.files);
-        let files = run.bounded(async || environment.files(ready(Ok(capture.tree.clone())), former).await).await.map_err(|failure| context.located(failure))?;
+        let files = run.bounded(async || environment.files(ready(Ok(capture.tree.clone()))).await).await.map_err(|failure| context.located(failure))?;
         Ok(Arc::new(Self { capture: Capture { named, ..capture }, declared, files: Arc::new(files) }))
     }
 

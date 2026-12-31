@@ -12,7 +12,8 @@ use temp_env::with_vars;
 use tempfile::TempDir;
 use zirbana_accounts::object_store::{Bucket, Service};
 use zirbana_accounts::{Provider, ProviderError, aws, aws_sdk, aws_sdk::AccessKey, azure, fail_fast, google};
-use zirbana_accounts_tests::{Answers, Cloud, Outcome, Unplugged, online};
+use zirbana_accounts_tests::{Answers, Loss, Outcome, online};
+use zirbana_faults::{Failpoint, Fault};
 
 use crate::fixtures::{answer, serve};
 
@@ -65,55 +66,51 @@ async fn google_token() -> Result<(), ProviderError> { google::Client::connect(g
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::an_sso_session_that_is_gone(Answers(|_| None), aws_credentials, Some(Provider::Aws))]
-#[case::the_azure_cli_without_an_account(Answers(|_| None), azure_token, Some(Provider::Azure))]
-#[case::a_refresh_token_google_refuses(Answers(|_| None), google_token, Some(Provider::Google))]
-#[case::a_token_server_out_of_reach(Unplugged, google_token, None)]
+#[case::an_sso_session_that_is_gone(Failpoint::off(), aws_credentials, Some(Provider::Aws))]
+#[case::the_azure_cli_without_an_account(Failpoint::off(), azure_token, Some(Provider::Azure))]
+#[case::a_refresh_token_google_refuses(Failpoint::off(), google_token, Some(Provider::Google))]
+#[case::a_token_server_out_of_reach(Fault::Unreachable.at(0), google_token, None)]
 fn a_failed_login_is_ended_only_where_somebody_has_to_sign_in_again(
-    #[case] cloud: impl Cloud + 'static,
+    #[case] line: Arc<Failpoint>,
     #[case] issue: impl AsyncFn() -> Result<(), ProviderError>,
     #[case] want: Option<Provider>,
 ) -> Outcome {
     let computer = Computer::with_azure_cli("echo 'no subscription found' >&2; exit 1")?;
     computer.uses(|| {
-        online(cloud, async |_| {
-            let failure = issue().await.err().ok_or("a credential without a login")?;
+        online(Answers(|_| None), async |internet| {
+            let failure = internet.losing(&line, Loss::Closed, issue()).await.err().ok_or("a credential without a login")?;
             assert_eq!(failure.signed_out(), want, "{failure:?}");
             Ok(())
         })
     })
 }
 
-#[test]
-fn the_azure_cli_is_asked_once_per_scope() -> Outcome {
-    let computer = Computer::with_azure_cli(r#"echo '{"accessToken":"token","tokenType":"Bearer","expires_on":4102444800}'"#)?;
-    computer.uses(|| {
-        online(Answers(|_| None), async |_| {
-            let client = azure::Client::connect(azure::Credential::Environment, None)?;
-            let (first, second) = join(client.token(STORAGE), client.token(STORAGE)).await;
-            assert_eq!([first?, second?], ["token", "token"]);
-            client.token(VAULT).await?;
-            client.credential().get_token(&[STORAGE], None).await?;
-            Ok(())
-        })
-    })?;
-    assert_eq!(computer.scopes()?, [STORAGE, VAULT]);
-    Ok(())
-}
-
-#[test]
-fn a_missing_login_is_asked_for_once_while_failing_fast() -> Outcome {
-    let computer = Computer::with_azure_cli("exit 1")?;
-    computer.uses(|| {
-        online(Answers(|_| None), async |_| {
-            let client = azure::Client::connect(azure::Credential::Environment, None)?;
-            let group = "https://management.azure.com/subscriptions/trial/resourceGroups/shop".parse()?;
-            let read = async || client.find::<Value>(&group).await.err().and_then(|refused| refused.signed_out());
-            assert_eq!(fail_fast(async { [read().await, read().await] }).await, [Some(Provider::Azure); 2]);
-            Ok(())
-        })
-    })?;
-    assert_eq!(computer.scopes()?.len(), 1, "{:?}", computer.scopes()?);
+#[rstest]
+#[case::per_scope(
+    r#"echo '{"accessToken":"token","tokenType":"Bearer","expires_on":4102444800}'"#,
+    async |client: &azure::Client| {
+        let (first, second) = join(client.token(STORAGE), client.token(STORAGE)).await;
+        assert_eq!([first?, second?], ["token", "token"]);
+        client.token(VAULT).await?;
+        client.credential().get_token(&[STORAGE], None).await?;
+        Ok(())
+    },
+    &[STORAGE, VAULT]
+)]
+#[case::while_a_missing_login_fails_fast(
+    "exit 1",
+    async |client: &azure::Client| {
+        let group = "https://management.azure.com/subscriptions/trial/resourceGroups/shop".parse()?;
+        let read = async || client.find::<Value>(&group).await.err().and_then(|refused| refused.signed_out());
+        assert_eq!(fail_fast(async { [read().await, read().await] }).await, [Some(Provider::Azure); 2]);
+        Ok(())
+    },
+    &["https://management.core.windows.net//.default"]
+)]
+fn the_azure_cli_is_asked_once(#[case] answer: &str, #[case] work: impl AsyncFn(&azure::Client) -> Outcome, #[case] want: &[&str]) -> Outcome {
+    let computer = Computer::with_azure_cli(answer)?;
+    computer.uses(|| online(Answers(|_| None), async |_| work(&azure::Client::connect(azure::Credential::Environment, None)?).await))?;
+    assert_eq!(computer.scopes()?, want);
     Ok(())
 }
 
@@ -125,7 +122,7 @@ fn a_missing_login_is_asked_for_once_while_failing_fast() -> Outcome {
 #[case::that_lasts(None, 1)]
 #[tokio::test]
 async fn an_s3_bucket_renews_a_credential_shortly_before_its_end(#[case] lifetime: Option<Duration>, #[case] want: usize) -> Outcome {
-    let (server, requests) = serve(repeat_n(answer("404 Not Found", ""), 2))?;
+    let (server, all_answered) = serve(repeat_n(answer("404 Not Found", ""), 2))?;
     let endpoint = format!("http://{}", server.url([])?.authority());
     let key = AccessKey { id: "testing", secret: "testing", session_token: None };
     let ending = lifetime.map(|left| SystemTime::try_from(Timestamp::now() + left)).transpose()?;
@@ -141,6 +138,6 @@ async fn an_s3_bucket_renews_a_credential_shortly_before_its_end(#[case] lifetim
     for _ in 0..2 {
         assert_matches!(store.get(&"report".into()).await, Err(object_store::Error::NotFound { .. }));
     }
-    assert_eq!((issued.load(Ordering::Relaxed), requests()?), (want, 2));
-    Ok(())
+    assert_eq!(issued.load(Ordering::Relaxed), want);
+    all_answered()
 }

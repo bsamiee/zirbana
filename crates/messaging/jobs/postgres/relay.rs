@@ -1,87 +1,20 @@
-use core::{hash::BuildHasher, iter, time::Duration};
+use core::{iter, time::Duration};
 use std::collections::BTreeMap;
 use std::error::Report;
-use std::hash::RandomState;
 use std::sync::Arc;
 
-use backon::{BackoffBuilder, ExponentialBuilder};
-use jiff::Timestamp;
 use serde_json::value::RawValue;
 use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
 use sqlx::{Acquire, PgConnection};
 use tokio::sync::watch;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{sleep, timeout};
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 
 use super::schema::Schema;
-use super::{REQUEST_LIMIT, SILENCE_LIMIT, ask, connect_listener, receive_notification, subscribe_channels, with_application_name, with_request_timeout};
+use super::{REQUEST_LIMIT, RETRY_INTERVAL, Reconnection, ask, connect_listener, receive_notification, subscribe_channels, with_application_name, with_request_timeout};
 use crate::errors::JobsError;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub(super) const RETRY_INTERVAL: Duration = Duration::from_secs(1);
-const REFUSAL_LIMIT: Duration = Duration::from_hours(1);
-
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [RETRIES]
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Clocks {
-    pub monotonic: Instant,
-    pub wall: Timestamp,
-}
-
-impl Clocks {
-    pub fn now() -> Self { Self { monotonic: Instant::now(), wall: Timestamp::now() } }
-
-    fn since(self, earlier: Self) -> Duration {
-        let wall = Duration::try_from(self.wall.duration_since(earlier.wall)).unwrap_or_default();
-        self.monotonic.saturating_duration_since(earlier.monotonic).max(wall)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Reconnection {
-    seed: u64,
-    outages: u8,
-    refusals: u8,
-    connection: Connection,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Connection {
-    Untried,
-    Open { since: Clocks },
-    Lost { at: Clocks, delay: Duration },
-}
-
-impl Reconnection {
-    pub const fn new(seed: u64) -> Self { Self { seed, outages: 0, refusals: 0, connection: Connection::Untried } }
-
-    pub const fn connected(self, now: Clocks) -> Self { Self { connection: Connection::Open { since: now }, ..self } }
-
-    pub fn interrupted(self, error: &JobsError, now: Clocks) -> Self {
-        let has_held = matches!(self.connection, Connection::Open { since } if now.since(since) > REQUEST_LIMIT);
-        let mut next = if has_held { Self::new(self.seed) } else { self };
-        let (failures, limit) = if error.is_transient() { (&mut next.outages, REQUEST_LIMIT) } else { (&mut next.refusals, REFUSAL_LIMIT) };
-        let delays = ExponentialBuilder::new().with_min_delay(RETRY_INTERVAL).with_max_delay(limit / 2).with_jitter().with_jitter_seed(self.seed).without_max_times();
-        let delay = delays.build().nth(usize::from(*failures)).unwrap_or(limit);
-        *failures = failures.saturating_add(1);
-        Self { connection: Connection::Lost { at: now, delay }, ..next }
-    }
-
-    pub fn remaining(self, now: Clocks) -> Option<Duration> {
-        let Connection::Lost { at, delay } = self.connection else { return None };
-        delay.checked_sub(now.since(at)).filter(|remaining| !remaining.is_zero())
-    }
-
-    async fn elapsed(self) {
-        while let Some(remaining) = self.remaining(Clocks::now()) {
-            sleep(remaining.min(SILENCE_LIMIT)).await;
-        }
-    }
-}
 
 // --- [RELAYS]
 
@@ -108,9 +41,9 @@ impl OutboxRelay {
 
     pub fn spawn(source: Login, destinations: impl IntoIterator<Item = (String, Login)>) -> Self {
         let (destinations, logins) = watch::channel(destinations.into_iter().map(|(destination, login)| (destination, Arc::new(login))).collect());
-        let (reporting, failures) = watch::channel(BTreeMap::new());
-        let deliveries = TaskTracker::new();
-        let supervising = tokio::spawn(Arc::new(Source { login: source, failures: reporting, deliveries: deliveries.clone() }).supervise(logins));
+        let ((reporting, failures), deliveries, options) = (watch::channel(BTreeMap::new()), TaskTracker::new(), &source.options);
+        let address = format!("{}:{}/{}", options.get_host(), options.get_port(), options.get_database().unwrap_or(options.get_username()));
+        let supervising = tokio::spawn(Arc::new(Source { address, login: source, failures: reporting, deliveries: deliveries.clone() }).supervise(logins));
         Self { supervising: AbortOnDropHandle::new(supervising), deliveries, destinations, failures }
     }
 
@@ -131,6 +64,7 @@ impl OutboxRelay {
 
 #[derive(Debug)]
 struct Source {
+    address: String,
     login: Login,
     failures: watch::Sender<BTreeMap<String, JobsError>>,
     deliveries: TaskTracker,
@@ -144,44 +78,38 @@ struct Delivery {
 
 impl Source {
     async fn supervise(self: Arc<Self>, mut logins: watch::Receiver<BTreeMap<String, Arc<Login>>>) -> ! {
-        let options = &self.login.options;
-        let address = format!("{}:{}/{}", options.get_host(), options.get_port(), options.get_database().unwrap_or(options.get_username()));
-        let maintained = PgPoolOptions::new().max_connections(1).connect_lazy_with(with_application_name(options));
-        let mut reconnection = Reconnection::new(seed(&address));
-        let mut deliveries = BTreeMap::new();
-        let supervising = async {
+        let maintained = PgPoolOptions::new().max_connections(1).connect_lazy_with(with_application_name(&self.login.options));
+        let (routes, mut routed) = watch::channel(None);
+        let assigning = async {
+            let mut deliveries = BTreeMap::new();
             loop {
-                let Err(error) = Box::pin(self.follow_destinations(&address, &mut logins, &mut deliveries, &mut reconnection)).await;
-                reconnection = self.wait(&address, error, reconnection).await;
+                let (current, destinations) = (logins.borrow_and_update().clone(), routed.borrow_and_update().clone());
+                if let Some(destinations) = destinations {
+                    self.assign(&mut deliveries, destinations, &current).await;
+                }
+                tokio::select! {
+                    _ = logins.changed() => {}
+                    _ = routed.changed() => {}
+                }
             }
         };
         tokio::select! {
-            never = supervising => never,
+            never = Reconnection { .. }.run(|| Box::pin(self.follow_routes(&routes)), |error| self.interrupted(&self.address, error)) => never,
+            never = assigning => never,
             never = self.login.schema.keep_maintained(&maintained) => never,
         }
     }
 
-    async fn follow_destinations(
-        self: &Arc<Self>,
-        address: &str,
-        logins: &mut watch::Receiver<BTreeMap<String, Arc<Login>>>,
-        deliveries: &mut BTreeMap<String, Delivery>,
-        reconnection: &mut Reconnection,
-    ) -> Result<!, JobsError> {
+    async fn follow_routes(&self, routes: &watch::Sender<Option<BTreeMap<String, Option<Vec<String>>>>>) -> Result<!, JobsError> {
         let Login { options, schema } = &self.login;
         let mut listener = connect_listener(options).await?;
         subscribe_channels(schema, &mut listener, &[Some(String::new())]).await?;
         loop {
             let destinations = sqlx::query_as::<_, (String, Option<Vec<String>>)>(schema.sql("SELECT destination, sending FROM jobs.destinations()"));
-            let destinations = with_request_timeout(destinations.fetch_all(&mut listener)).await?.into_iter().collect();
-            *reconnection = reconnection.connected(Clocks::now());
-            self.report(address, None);
-            let current = logins.borrow_and_update().clone();
-            self.assign(deliveries, destinations, &current).await;
-            tokio::select! {
-                _ = logins.changed() => {}
-                redefined = receive_notification(&mut listener) => drop(redefined?),
-            }
+            let destinations = with_request_timeout(destinations.fetch_all(&mut listener)).await?;
+            self.report(&self.address, None);
+            routes.send_replace(Some(destinations.into_iter().collect()));
+            drop(receive_notification(&mut listener).await?);
         }
     }
 
@@ -194,7 +122,8 @@ impl Source {
             delivering.abort();
             drop(delivering.await);
         }
-        self.failures.send_if_modified(|failures| failures.extract_if(.., |destination, _| !deliveries.contains_key(destination) && !destinations.contains_key(destination)).count() > 0);
+        let is_gone = |destination: &String, _: &mut JobsError| *destination != self.address && !deliveries.contains_key(destination) && !destinations.contains_key(destination);
+        self.failures.send_if_modified(|failures| failures.extract_if(.., is_gone).count() > 0);
         for (destination, sending) in destinations {
             match (logins.get(&destination), sending) {
                 (Some(login), _) => {
@@ -217,14 +146,10 @@ impl Source {
     // --- [DELIVERY]
 
     async fn deliver(self: Arc<Self>, destination: String, login: Arc<Login>) -> ! {
-        let mut reconnection = Reconnection::new(seed(&destination));
-        loop {
-            let Err(error) = Box::pin(self.exchange(&destination, &login, &mut reconnection)).await;
-            reconnection = self.wait(&destination, error, reconnection).await;
-        }
+        Reconnection { .. }.run(|| Box::pin(self.exchange(&destination, &login)), |error| self.interrupted(&destination, error)).await
     }
 
-    async fn exchange(&self, destination: &str, Login { options, schema: receiving }: &Login, reconnection: &mut Reconnection) -> Result<!, JobsError> {
+    async fn exchange(&self, destination: &str, Login { options, schema: receiving }: &Login) -> Result<!, JobsError> {
         let Login { options: own, schema: sending } = &self.login;
         let mut source = connect_listener(own).await?;
         while !with_request_timeout(sending.elect_relay(Acquire::acquire(&mut source).await?, destination)).await? {
@@ -247,7 +172,6 @@ impl Source {
                     Some(refusal @ JobsError::UnexpectedReceiver { .. }) if !next.serves => break Err(refusal),
                     unserved => unserved,
                 };
-                *reconnection = reconnection.connected(Clocks::now());
                 unserved.iter().for_each(|error| tracing::warn!(destination, error = %Report::new(error), "Outbox messages wait for their queue"));
                 self.report(destination, unserved);
             }
@@ -258,16 +182,13 @@ impl Source {
 
     // --- [FAILURES]
 
-    async fn wait(&self, destination: &str, error: JobsError, reconnection: Reconnection) -> Reconnection {
-        let next = reconnection.interrupted(&error, Clocks::now());
+    fn interrupted(&self, destination: &str, error: JobsError) {
         if error.is_transient() {
             tracing::warn!(destination, error = %Report::new(&error), "Outbox relay interrupted");
         } else {
             tracing::error!(destination, error = %Report::new(&error), "Outbox relay refused");
         }
         self.report(destination, Some(error));
-        next.elapsed().await;
-        next
     }
 
     fn report(&self, destination: &str, failure: Option<JobsError>) {
@@ -326,8 +247,6 @@ impl Schema {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn seed(address: &str) -> u64 { RandomState::new().hash_one(address) }
 
 async fn changed(source: &mut PgListener, target: &mut PgListener) -> Result<bool, JobsError> {
     tokio::select! {

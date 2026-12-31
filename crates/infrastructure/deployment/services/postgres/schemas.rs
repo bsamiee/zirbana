@@ -7,12 +7,14 @@ use std::sync::Arc;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use zirbana::errors::grouped;
-use zirbana::{names::Name, reference::Address, resource::postgres::Structure};
+use zirbana::reference::Address;
+use zirbana::resource::postgres::Structure;
+use zirbana_docker::ProjectClient;
 use zirbana_placement::catalog::postgres_image;
-use zirbana_placement::services::{Instance, ServicePlacement, Share, ShareKind};
+use zirbana_placement::services::{Instance, ServicePlacement, Share};
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::databases::{Refusal, Subject};
-use zirbana_postgres::docker::{Container, Evaluation};
+use zirbana_postgres::docker::Evaluation;
 use zirbana_postgres::hazards::Hazard;
 use zirbana_postgres::installation::QualifiedName;
 use zirbana_postgres::partitions::Partitioning;
@@ -27,16 +29,14 @@ use crate::containers::pinned;
 use crate::continuity::lost_machine::Awaited;
 use crate::services::postgres::invalid;
 use crate::state::Snapshot;
-use crate::state::release::{Contents, Schema};
+use crate::state::release::Contents;
 use crate::state::retention::OpenJobs;
-use crate::state::work::databases::Endpoint;
 use crate::state::work::{Work, observed};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub(crate) struct DeclaredSchema<'held> {
     pub(crate) owner: Address,
-    pub(crate) instance: Option<&'held Name>,
     pub(crate) database: &'held str,
     pub(crate) structure: Cow<'held, Structure>,
     pub(crate) image: Result<PinnedImage, DeploymentError>,
@@ -47,7 +47,7 @@ impl<'held> DeclaredSchema<'held> {
         SchemaInputs::declarations(instances).filter_map(|(instance, share, structure)| {
             let installation = instance.postgres_installation().map_err(invalid(instance.name())).transpose()?;
             let image = installation.map(|installation| pinned(postgres_image(&installation)));
-            Some(Self { owner: share.owner.clone(), instance: Some(instance.name()), database: share.object(), structure: Cow::Borrowed(structure), image })
+            Some(Self { owner: share.owner.clone(), database: share.object(), structure: Cow::Borrowed(structure), image })
         })
     }
 
@@ -93,9 +93,9 @@ pub(crate) enum SchemaInput {
 }
 
 impl SchemaInput {
-    pub(crate) fn desired<'run>(&'run self, container: Option<Container<'run>>, needed_versions: &'run BTreeSet<String>, former_versions: &'run BTreeSet<String>) -> Option<Desired<'run>> {
+    pub(crate) fn desired<'run>(&'run self, docker: Option<&'run ProjectClient>, needed_versions: &'run BTreeSet<String>, former_versions: &'run BTreeSet<String>) -> Option<Desired<'run>> {
         match self {
-            Self::Captured(captured) => container.map(|Container { docker, .. }| {
+            Self::Captured(captured) => docker.map(|docker| {
                 let evaluation = Evaluation { docker, image: &captured.image };
                 Desired::Declared { declaration: Declaration { needed_versions, former_versions, ..captured.declared() }, evaluation }
             }),
@@ -121,7 +121,7 @@ impl SchemaInput {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SchemaInputs {
-    databases: BTreeMap<Address, (Option<Name>, SchemaInput)>,
+    databases: BTreeMap<Address, SchemaInput>,
     unread: BTreeSet<Address>,
 }
 
@@ -129,20 +129,7 @@ impl SchemaInputs {
     fn declarations<'placement, P: 'placement>(
         instances: impl IntoIterator<Item = &'placement Instance<P>>,
     ) -> impl Iterator<Item = (&'placement Instance<P>, &'placement Share, &'placement Structure)> {
-        instances.into_iter().flat_map(|instance| {
-            instance.shares.iter().filter_map(move |share| {
-                let ShareKind::Database { structure: Some(sql), .. } = &share.kind else { return None };
-                Some((instance, share, sql))
-            })
-        })
-    }
-
-    pub(crate) fn relocate<P>(&mut self, instances: &[Instance<P>]) {
-        for (instance, share, _) in Self::declarations(instances) {
-            if let Some((held, _)) = self.databases.get_mut(&share.owner) {
-                *held = Some(instance.name().clone());
-            }
-        }
+        instances.into_iter().flat_map(|instance| instance.shares.iter().filter_map(move |share| Some((instance, share, share.structure()?))))
     }
 
     pub(crate) async fn capture<'held>(
@@ -155,9 +142,9 @@ impl SchemaInputs {
         let folders = reading.buffered(bound.get()).collect::<Vec<_>>().await;
         let users = folders.into_iter().flat_map(|(read, users)| users.into_iter().map(move |schema| (read.clone(), schema)));
         let captured = users.map(|(read, schema)| {
-            let (owner, instance) = (schema.owner.clone(), schema.instance.cloned());
+            let owner = schema.owner.clone();
             match schema.captured(read) {
-                Ok(captured) => Ok((owner, (instance, SchemaInput::Captured(Box::new(captured))))),
+                Ok(captured) => Ok((owner, SchemaInput::Captured(Box::new(captured)))),
                 Err(error) => Err((owner, error)),
             }
         });
@@ -167,11 +154,11 @@ impl SchemaInputs {
 
     pub(crate) fn applied<'held>(declared: impl IntoIterator<Item = DeclaredSchema<'held>>, state: &Snapshot, returning: impl Fn(&Address) -> Option<String>) -> Self {
         let awaited = Awaited::of(state).addresses(state);
-        let databases = declared.into_iter().filter_map(|DeclaredSchema { owner, instance, .. }| {
+        let databases = declared.into_iter().filter_map(|DeclaredSchema { owner, .. }| {
             let digest = applied(state, &owner)?.to_owned();
             let needed = returning(&owner).unwrap_or_else(|| digest.clone());
             let is_awaited = awaited.contains(&owner);
-            Some((owner, (instance.cloned(), SchemaInput::Applied { digest, needed, is_awaited })))
+            Some((owner, SchemaInput::Applied { digest, needed, is_awaited }))
         });
         Self { databases: databases.collect(), unread: BTreeSet::new() }
     }
@@ -180,12 +167,12 @@ impl SchemaInputs {
 
     pub(crate) fn is_unread(&self, owner: &Address) -> bool { self.unread.contains(owner) }
 
-    pub(crate) fn first(&self) -> impl Iterator<Item = (&Address, ResourceObservation)> {
-        self.databases.iter().filter(|(_, (instance, _))| instance.is_some()).map(|(owner, (_, input))| (owner, input.absent()))
+    pub(crate) fn first<'share, P: 'share>(&self, instances: impl IntoIterator<Item = &'share Instance<P>>) -> impl Iterator<Item = (&'share Address, ResourceObservation)> {
+        Self::declarations(instances).filter_map(move |(_, share, _)| Some((&share.owner, self.get(&share.owner)?.absent())))
     }
 
     pub(crate) fn review(&mut self, mut reviewed: impl FnMut(&Address) -> Result<Option<Review>, DeploymentError>) -> Result<(), DeploymentError> {
-        self.databases.iter_mut().try_for_each(|(owner, (_, input))| {
+        self.databases.iter_mut().try_for_each(|(owner, input)| {
             if let SchemaInput::Captured(captured) = input {
                 captured.reviewed = reviewed(owner)?.map(Arc::new);
             }
@@ -194,27 +181,20 @@ impl SchemaInputs {
     }
 
     pub(crate) fn without_files(&self) -> Self {
-        let databases = self.databases.iter().filter_map(|(owner, (instance, input))| {
+        let databases = self.databases.iter().filter_map(|(owner, input)| {
             let captured = CapturedSchema { files: Arc::default(), reviewed: None, ..input.captured()?.clone() };
-            Some((owner.clone(), (instance.clone(), SchemaInput::Captured(Box::new(captured)))))
+            Some((owner.clone(), SchemaInput::Captured(Box::new(captured))))
         });
         Self { databases: databases.collect(), unread: self.unread.clone() }
     }
 
-    pub(crate) fn digests(&self) -> impl Iterator<Item = Schema> {
-        self.databases.iter().map(|(owner, (instance, input))| Schema { instance: instance.clone().map(Into::into), owner: owner.clone(), digest: input.digest() })
-    }
+    pub(crate) fn digests(&self) -> BTreeMap<Address, String> { self.databases.iter().map(|(owner, input)| (owner.clone(), input.digest())).collect() }
 
     pub(crate) fn folders(&self) -> BTreeMap<PathBuf, Arc<BTreeMap<PathBuf, Vec<u8>>>> {
-        self.databases.values().filter_map(|(_, input)| input.captured()).map(|captured| (captured.source.folder.to_path_buf(), Arc::clone(&captured.files))).collect()
+        self.databases.values().filter_map(SchemaInput::captured).map(|captured| (captured.source.folder.to_path_buf(), Arc::clone(&captured.files))).collect()
     }
 
-    pub(crate) fn at_endpoint(&self, owner: &Address) -> Option<&SchemaInput> { self.databases.get(owner).filter(|(instance, _)| instance.is_none()).map(|(_, input)| input) }
-
-    pub(crate) fn get(&self, instance: &Name, owner: &Address, structure: &Structure) -> Option<&SchemaInput> {
-        let (held, input) = self.databases.get(owner)?;
-        (held.as_ref() == Some(instance) && input.captured().is_none_or(|captured| captured.source == *structure)).then_some(input)
-    }
+    pub(crate) fn get(&self, owner: &Address) -> Option<&SchemaInput> { self.databases.get(owner) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -222,7 +202,7 @@ impl SchemaInputs {
 pub(crate) fn applied<'state>(state: &'state Snapshot, database: &Address) -> Option<&'state str> {
     match state.work(database)? {
         Work::Share(share) => share.schema.as_deref(),
-        Work::Endpoint(Endpoint { declared, .. }) => declared.as_ref()?.schema.as_deref(),
+        Work::Endpoint(endpoint) => endpoint.schema.as_deref(),
         _ => None,
     }
 }

@@ -9,7 +9,7 @@ use zirbana_deployment::host::paths::{EngineHome, Location, RESOURCE_PREFIX};
 use zirbana_deployment::machines::bootstrap::{EngineFiles, timer};
 use zirbana_deployment::machines::daemons::{manager, service};
 use zirbana_machine::Machine;
-use zirbana_machine::files::Entry;
+use zirbana_machine::files::Content;
 use zirbana_service_manager::supervision::Scope;
 use zirbana_service_manager::{Manager, Service, ServiceId, ServiceManager};
 
@@ -28,18 +28,18 @@ enum Unit {
 }
 
 impl Unit {
-    fn files(self, services: &ServiceManager, home: EngineHome<'_>) -> Outcome<BTreeMap<PathBuf, Entry>> {
+    fn files(self, services: &ServiceManager, home: EngineHome<'_>) -> Outcome<BTreeMap<PathBuf, Content>> {
         let running = |program: &Path| Service { id: ServiceId::new(format!("{RESOURCE_PREFIX}sync"), Scope::User), program: program.display().to_string(), .. };
         Ok(match self {
             Self::Timer => services.files(&timer(home, services.manager)?)?,
             Self::ProbedDaemon => {
-                let probe = Ready::from(Ready::exec(["test", "-e", "/run/relay"]).within("30s"));
+                let probe = Ready::exec(["test", "-e", "/run/relay"]).within("30s");
                 let declared = supervised([daemon("relay", ["/opt/relay"]).keep(Supervision::new().ready(probe))])?;
                 let daemon = declared.daemons.first().ok_or("relay daemon")?;
                 services.files(&service(RESOURCE_PREFIX, daemon, &services.home, &services.home))?
             }
             Self::Running(version) => services.files(&running(&home.path(Location::Engine { version })))?,
-            Self::Unreadable => services.files(&running(Path::new("/opt/sync")))?.into_keys().map(|path| (path, Entry::File(b"[Service]\nExecStart=/opt/a \\\n".to_vec()))).collect(),
+            Self::Unreadable => services.files(&running(Path::new("/opt/sync")))?.into_keys().map(|path| (path, Content::file(b"[Service]\nExecStart=/opt/a \\\n", 0o644))).collect(),
         })
     }
 }
@@ -57,17 +57,9 @@ async fn only_engines_unreferenced_by_installed_units_can_be_removed(#[case] nat
     let folder = tempfile::TempDir::new()?;
     let home = folder.path().join("a&b<c> d $v%1");
     let (services, engine_home) = (ServiceManager { manager: native, ..manager(Machine::LOCAL, &home) }, EngineHome::User(&home));
-    let install = |(path, entry): (PathBuf, Entry)| {
-        fs_err::create_dir_all(path.with_file_name(""))?;
-        match entry {
-            Entry::File(bytes) => fs_err::write(path, bytes),
-            Entry::Link(target) => fs_err::os::unix::fs::symlink(target, path),
-        }
-    };
-    units.iter().try_for_each(|unit| -> Outcome {
-        unit.files(&services, engine_home)?.into_iter().try_for_each(install)?;
-        Ok(())
-    })?;
+    for unit in units {
+        Machine::LOCAL.place(unit.files(&services, engine_home)?).await?;
+    }
     let engines = ENGINES.map(|version| (version.to_owned(), engine_home.path(Location::Engine { version })));
     let current = current.map(|version| engine_home.path(Location::Engine { version }));
     let installed = services.installed(RESOURCE_PREFIX, Scope::User).await.map_err(DeploymentError::from)?;

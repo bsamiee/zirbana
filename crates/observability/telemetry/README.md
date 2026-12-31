@@ -62,7 +62,7 @@ pub async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
 
 | [INDEX] | [FEATURE]    | [ADDS]                                                                  |
 | :-----: | :----------- | :---------------------------------------------------------------------- |
-|  [01]   | `export`     | `OtlpExporter`, and with `storage` also `TelemetryStore::deliver`       |
+|  [01]   | `export`     | `OtlpExporter`, and with `storage` also `subscribe` and `deliver`       |
 |  [02]   | `receive`    | `OtlpReceiver`, which hands each batch to a `Sink`                      |
 |  [03]   | `prometheus` | `prometheus::Scraper`, which reads Prometheus and OpenMetrics endpoints |
 |  [04]   | `storage`    | `TelemetryStore` with its queries                                       |
@@ -144,8 +144,9 @@ pub async fn watch_failures(store: &TelemetryStore, session: String) -> Result<(
 - Those that name a trace or a position cover all time, as does `QueueFilter`
 - Each returns every match unless you set `limit`. `Page::omitted` then counts the rest
 - For batches, `Page::omitted` is the sequence to continue from with `BatchFilter::before`
-- Programs that learn the kind of a report at run time pass a `FilterVisitor` to `QueryKind::visit`, which calls it with the filter of that kind
-- `Filter::report` puts the page of any filter into a `QueryReport`
+- `Batch::with_records` keeps the points, log records or spans at the positions you name, in the order the batch lists them
+- Programs that learn the kind of a report at run time make a `Query<AnyFilter>` of its fields with `QueryKind::query`
+- `Query<AnyFilter>` is read, followed and fetched like any other, and its page holds `AnyRecord`
 - `follow` yields the current page, then a page each time records arrive that match. After a failure, it goes on from the last one
 - Pages of routes, releases, copies and queues after a position have those something arrived for since, each over the period of the query
 - What this store or a clone of it writes is reported at once, and what other processes write within a second
@@ -193,6 +194,7 @@ For a release, the proxy counts what it passed on. For all together, it counts w
 - `counted_after` is the last step before those whose requests a period holds. It lies further back when readings were missed
 - Readings of the app stand in for the proxy where they cover all steps its periods hold and share none with a period it judged
 - Requests between the last reading before `since` and the first after it are in no period. Begin 1 step earlier, and leave the first period out
+- What a copy of an app counted after its last reading is in no period, as nobody can read it once the copy is gone. The proxy has these requests
 - `restarts` has the growth of `container.restarts` over all copies, by the start of each step. It is empty where nobody read the counter
 
 Parts of a release can lie in different stores, such as its requests on one machine and its copies on others. Ask each with the same `since` and `step`, and `ReleaseStatistics::joined` adds up what they answer. Where one store holds the histogram of the proxy and another that of the app, the requests count once.
@@ -224,10 +226,10 @@ pub fn slow_share(earlier: &Batch, later: &Batch, limit: f64) -> Option<(f64, f6
 
 ## [05]-[STORE]
 
-`record` returns after the batch and its deliveries are on disk. `record_journal` stores the entries a program reads from a journal and their last position in one transaction. After a restart the program resumes from `position`. `follow_journal` does this for a stream of entries, until the stream ends or fails. When it reads the entry at that position again, everything up to it is skipped. Positions are opaque, so give each entry its own and keep one ordered reader per journal. When entries exceed the size limit together, they are stored in parts. For one that exceeds it alone, the caller supplies a record that takes its place.
+`record` returns after the batch and its deliveries are on disk. `record_journal` stores the entries a program reads from a journal and their last position in one transaction. After a restart the program resumes from `position`. `follow_journal` does this for a stream of entries, until the stream ends or fails. When it reads the entry at that position again, everything up to it is skipped. Positions are opaque and alone tell a repeat, so give each entry its own and keep one ordered reader per journal. When entries exceed the size limit together, they are stored in parts. One that exceeds it alone leaves an error in its place, with its program, time and trace, that names the limit.
 
 - By default each batch expires 7 days after the `received` time you pass, even when a receiver is offline
-- Recording the same batch and ID again locally extends retention. Records without a timestamp keep the first receipt time
+- Recording the same batch and ID again extends retention. Records without a timestamp keep the first receipt time
 - `apply_retention` sets age, size and export backlog of a signal for every program that uses the file, and `retention` returns them
 - Expiration removes the oldest batches first
 - Batches larger than the size limit fail with `StoreError::Oversized`
@@ -236,7 +238,9 @@ pub fn slow_share(earlier: &Batch, later: &Batch, limit: f64) -> Option<(f64, f6
 - `Retention::backlog` defaults to 256 MiB per signal and destination. Full queues drop the oldest deliveries and keep the batches until expiry
 - Both size limits count compressed payload bytes. Destinations share a batch on disk. Allow additional space for indexes and the SQLite journal
 - Writes, deliveries and `expire` enforce retention. A running receiver also expires batches between writes
-- Without an `identity`, a repeated `record` stores a second copy. With one, the same content is stored once, and other content replaces it
+- Each batch is stored once, however often it is recorded. Under one `identity`, content recorded later replaces what was there
+- Without an `identity`, a batch takes one from its content and its latest time
+- Records that state no time take that of their arrival, so batches of them stay apart
 - Processes on one computer can share the file. A write that waits for more than 5 seconds fails
 - Use one package version across processes sharing the file
 - Schema changes copy rows by column name. Unmapped populated columns or constraint conflicts leave the original file intact
@@ -260,9 +264,9 @@ pub fn slow_share(earlier: &Batch, later: &Batch, limit: f64) -> Option<(f64, f6
 |  [07]   | None, as the stored batch cannot be unpacked                           | In `refused`, never sent again          |
 
 - Only this one call names a refused batch, so log it. The store owes it to that destination no longer
-- `Destinations::identify_batches` sends a batch identity so a `TelemetryServer` keeps one copy when a sender retries after a lost reply
+- `Destinations::identify_batches` states the ID and the age of each batch to a store with the same history. `Destinations::of_store` sets it
 - `Acceptance::store` is the ID of the store behind a `TelemetryServer`, which `TelemetryStore::identity` returns there
-- Call `abandon` to cancel deliveries for a retired destination
+- Call `abandon` for a retired destination. Its queue goes, and a batch recorded for that name afterwards is owed again
 
 `QueueFilter` reports each queue: pending batches and bytes, history among them, the oldest pending receipt, the last attempt, next availability, failure and cumulative dropped and refused batch counts. The origin and period of the query choose the pending batches that count.
 
@@ -270,30 +274,50 @@ pub fn slow_share(earlier: &Batch, later: &Batch, limit: f64) -> Option<(f64, f6
 
 ### [06.1]-[STORES_WITH_THE_SAME_HISTORY]
 
-`subscribe` declares who receives the batches of a store, and returns the stores that left the declaration and still wait for some.
+`subscribe` declares who receives the batches of a store, in order, and returns the `Forwarding` for a `TelemetryServer`.
 
-| [INDEX] | [SUBSCRIPTION] | [RECEIVES]                                          |
-| :-----: | :------------- | :-------------------------------------------------- |
-|  [01]   | `Arrivals`     | Batches recorded for it                             |
-|  [02]   | `History`      | Those too, and what the store held at first contact |
+```rust
+use std::error::Error;
 
-- Give the exporter of a `History` subscription `identify_batches`. Copies are recognized by their ID
+use jiff::Timestamp;
+use reqwest::Url;
+use zirbana_telemetry::TelemetryStore;
+use zirbana_telemetry::receive::Limits;
+use zirbana_telemetry::serve::TelemetryServer;
+use zirbana_telemetry::storage::Subscription;
+
+pub async fn replicate(store: TelemetryStore, stores: Vec<(String, Url)>, shutdown: impl Future<Output = ()> + Send) -> Result<(), Box<dyn Error>> {
+    let subscriptions = stores.into_iter().map(|(name, endpoint)| (name, Subscription::History(endpoint)));
+    let forwarding = store.subscribe(subscriptions, std::env::vars_os(), Timestamp::now()).await?;
+    TelemetryServer::new(store, Limits::default(), forwarding).forward(shutdown).await;
+    Ok(())
+}
+```
+
+| [INDEX] | [SUBSCRIPTION]           | [RECEIVES]                                          |
+| :-----: | :----------------------- | :-------------------------------------------------- |
+|  [01]   | `Arrivals(Destinations)` | Batches recorded for it                             |
+|  [02]   | `History(Url)`           | Those too, and what the store held at first contact |
+
 - New batches go first, then the history from the newest batch backwards
 - Another store ID behind the endpoint is another history, as after the loss of a machine. It gets everything again
 - What exceeds the backlog limit becomes history for a store, and is dropped for any other destination
-- Stores that left the declaration are served from the endpoint `subscribe` returns, until they have all or the batches expire
-- What waits for any other destination that left goes as new batches to the declared store with the lowest position
-- Without a declared store, such batches are lost
+- What waits for a destination that left goes as new batches to the first declared store
+- Without a declared store, what waits for a store that left goes to each destination that is declared, and what waits for any other one is lost
+- Call `subscribe` on a new first store before the collectors that send to it
+- New batches that a store takes before it knows a destination outside are stored and passed on to nobody
+- While nothing is declared, the stores that left stand in `Forwarding::former`
+- Stores in `Forwarding::former` get what waits for them until they have all or it expires, and no new batch
 - `QueueStatus::history` counts the batches still to be copied. A store has everything when `pending` is 0
 
-Stores with the same history can pass it on to one collector outside, which gets each batch once. State their order in `Subscription::History::position`. The store with the lowest position takes a batch together with the debt to the destinations behind it. The others get a copy afterwards, which they store and pass on to nobody. While the first one does not answer, the next one takes new batches with their debt, and the first gets copies of these once it is back.
+Stores with the same history can pass it on to one collector outside, which gets each batch once. Their order in the declaration counts. The first store takes a batch together with the debt to the destinations behind it. The others get a copy afterwards, which they store and pass on to nobody. While the first one does not answer, the next one takes new batches with their debt, and the first gets copies of these once it is back.
 
 - Batches this store itself owes to a destination without a store, such as the collector outside, go to all stores as copies
 - What a store took and had not passed on when it was lost waits there until it is back. The other stores hold it, and do not pass it on
 - Batches can go to the collector twice when the first store took them and its answer was lost
 - When no store answered for a time, those that come back together can each take what waited, so the collector gets it from each
 
-Receivers compare source receipt times, so an older copy cannot replace a newer batch with the same identity. New batches age from first receipt there. History keeps its original receipt time and skips onward delivery.
+Receivers compare source receipt times, so an older copy cannot replace a newer batch with the same identity. New batches age from their last receipt there. History keeps its original receipt time and skips onward delivery.
 
 Batches a store passed on under an ID are owed by the store that took them. When one of them comes back as new, because that store lost its way to the next destination, this store owes it again. Batches that a last destination accepted are never owed twice while the store holds them.
 
@@ -318,7 +342,7 @@ pub async fn send(exporter: &OtlpExporter, batch: &Batch) -> Result<(), Box<dyn 
 }
 ```
 
-`Payload` holds a batch as an OTLP message in protobuf, with the identity and age it was recorded under. Pass on the `payload` of an `Arrival` to relay a batch without decoding it, with fields this version does not know.
+`Payload` holds a batch as an OTLP message in protobuf, with the ID and time it was recorded under. Pass on the one a `Sink` gets to relay a batch without decoding it, with fields this version does not know.
 
 ## [07]-[RECEIVER]
 
@@ -329,14 +353,14 @@ use std::error::Error;
 
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-use zirbana_telemetry::receive::{Arrival, Limits, OtlpReceiver, Refusal, Sink, serve};
-use zirbana_telemetry::{Acceptance, Batch, Protocol};
+use zirbana_telemetry::receive::{Limits, OtlpReceiver, Refusal, Sink, serve};
+use zirbana_telemetry::{Acceptance, Batch, Payload, Protocol};
 
 struct Queue(mpsc::Sender<Batch>);
 
 impl Sink for Queue {
-    async fn accept(&self, arrival: Arrival) -> Result<Acceptance, Refusal> {
-        self.0.send(arrival.batch).await.map(|()| Acceptance::default()).map_err(|closed| Refusal::Storage(closed.into()))
+    async fn accept(&self, batch: Batch, _: Payload) -> Result<Acceptance, Refusal> {
+        self.0.send(batch).await.map(|()| Acceptance::default()).map_err(|closed| Refusal::Storage(closed.into()))
     }
 }
 
@@ -352,8 +376,9 @@ pub async fn receive(batches: mpsc::Sender<Batch>, shutdown: impl Future<Output 
 - Senders get their answer once `accept` returns
 - `Refusal::Size` and `Refusal::Content` end their retries, and `Refusal::Storage` asks for the batch again
 - `Acceptance` tells the sender how many records your sink left out, a warning for it, and the ID of the store that has the batch
-- `Arrival::payload` is the readable part of the message, with fields this version does not know
-- `Payload::provenance` has the ID and age that an `OtlpExporter` with `identify_batches` states
+- `Payload` is the readable part of the message, with fields this version does not know
+- `Payload::provenance` is what an `OtlpExporter` with `identify_batches` states
+- Provenance holds the ID, the time of the recording and, for a copy, the time of its first receipt
 - Records that cannot be read are left out, and the answer tells the sender how many and why
 - Batches that arrived whole reach the sink even when their sender has left. `finish` waits for the last one
 - `metrics` counts accepted records and refusals by reason, as Prometheus text
@@ -376,7 +401,8 @@ use std::path::Path;
 use tokio::net::TcpListener;
 use zirbana_telemetry::export::{Destination, Destinations};
 use zirbana_telemetry::receive::Limits;
-use zirbana_telemetry::serve::{Forwarding, TelemetryServer};
+use zirbana_telemetry::serve::TelemetryServer;
+use zirbana_telemetry::storage::Forwarding;
 use zirbana_telemetry::{OtlpExporter, TelemetryStore};
 
 pub async fn collect(shutdown: impl Future<Output = ()> + Send + 'static) -> Result<(), Box<dyn Error>> {
@@ -392,7 +418,7 @@ pub async fn collect(shutdown: impl Future<Output = ()> + Send + 'static) -> Res
 
 One port accepts OTLP and answers queries at `/query/<kind>`. It has no login and no TLS, so whoever reaches the address can read and write the store. For another address than loopback, put `TelemetryServer::router` behind a login in your own `axum` server.
 
-`serve::fetch` puts a query to a server by its URL and returns what `TelemetryStore::read` returns there. `Limits` bound the time and the size of the response. Over HTTP, the fields of the query are its parameters, and a report refuses a parameter it does not have. `route` is an HTTP path such as `/orders`, or a host and path such as `api.example.org/orders`.
+`serve::fetch` puts a query to servers with the same history, in the order of the URLs you give, and returns what `TelemetryStore::read` returns at the first one that answers. When none does, `StoreError::Unanswered` says why for each. A refused query ends there, as every server would refuse it. `Limits` bound the time and the size of the response. Over HTTP, the fields of the query are its parameters, and a report refuses a parameter it does not have. `route` is an HTTP path such as `/orders`, or a host and path such as `api.example.org/orders`.
 
 Requests for `text/event-stream` follow the query. Each event holds a page and its position as the event ID, so an `EventSource` resumes where it stopped. The streams end when the server shuts down.
 
@@ -402,18 +428,18 @@ Bind the listener before you serve, and `local_addr` tells its address. `Destina
 
 ### [07.2]-[FORWARDING]
 
-Each new batch is stored as owed to every destination in `Forwarding`. One that came from another store under an ID is owed only to destinations that get no IDs, as its sender delivers to the others itself. Copied history is owed to none.
+Each new batch is stored as owed to every destination in `Forwarding::destinations`. One that came from another store under an ID is owed only to destinations that get no IDs, as its sender delivers to the others itself. Copied history is owed to none.
 
-While `serve` runs, it calls `deliver` independently for each destination. It drains a healthy queue immediately and polls idle or failing destinations every `Forwarding::interval`, 5 seconds by default. Refused batches and failures go to `tracing`. `serve` rejects a destination that points to its own address by IP or `localhost`. A different name for the same address can create a loop.
+While `serve` runs, it calls `deliver` independently for each destination. It drains a healthy queue immediately and polls idle or failing destinations every `Forwarding::interval`, 5 seconds by default. Refused batches and failures go to `tracing`. `serve` rejects a destination that points to its own address by IP or `localhost`. Behind a different name for the same address, and between servers that name each other, a batch comes back once and is known by its content. Batches whose records state no time are the exception, as each pass gives them another one, and go round without end.
 
-`serve` runs forwarding until open connections end. With `router`, await `TelemetryServer::forward(shutdown)` beside your server. Both stop claiming deliveries on shutdown and allow up to `Limits::timeout` for active deliveries and expiry to finish. Dropping either future interrupts that wait. Unsettled batches stay in the store until expiry or the next `serve` or `deliver` with the same name. A batch interrupted in transit can arrive twice.
+`serve` runs forwarding until open connections end. With `router`, await `TelemetryServer::forward(shutdown)` beside your server. Both stop claiming deliveries on shutdown and allow up to `Limits::timeout` for active deliveries and expiry to finish. Dropping either future interrupts that wait. Unsettled batches stay in the store until expiry or the next `serve` or `deliver` with the same name. A batch interrupted in transit can arrive twice, and a `TelemetryServer` stores it once.
 
 Senders get a success once their batch is stored. They can lose records when the server refuses data or accepts only part of it.
 
 - They drop a malformed batch, one over 64 MiB and one in another format. `Limits` changes the size
 - One whose ID and age cannot be read is refused as well, since it would be stored a second time without them
 - They send it again after HTTP 503, when it took over 10 seconds or the write failed, as on a full disk
-- Repeating a batch without its identity after a lost answer leaves both copies in the store
+- Batches they send again after a lost answer are stored once
 - `/metrics` adds pending batches and bytes, dropped deliveries and export refusals per signal and destination
 - After `shutdown`, `serve` stores each batch that arrived whole and returns
 

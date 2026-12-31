@@ -1,0 +1,102 @@
+openapi: 3.2.0
+info: { title: Descriptions as frameworks write them, version: '1' }
+servers: [{ url: 'https://api.example.com/{stage}/', variables: { stage: { default: v2 } } }]
+paths:
+  /health:
+    get: { operationId: health, responses: { default: { description: Whatever it says, content: { application/json: {} } }, '503': { description: Closed } } }
+  /lines/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+      - { name: trace, in: header, schema: { type: integer } }
+    query:
+      operationId: findLines
+      summary: Finds lines of an order.
+      parameters:
+        - { name: trace, in: header, required: true, schema: { type: string } }
+        - { name: Authorization, in: header, schema: { type: string } }
+        - { name: tag, in: query, schema: { type: array, items: { type: string } } }
+        - { name: id, in: query, explode: false, schema: { type: array, items: { type: integer } } }
+        - { name: filter, in: query, content: { application/json: { schema: { $ref: 'schemas/line.yaml' } } } }
+        - { name: session, in: cookie, style: cookie, schema: { type: string } }
+      responses:
+        '200': { description: Lines, content: { application/json: { schema: { type: array, items: { $ref: 'schemas/line.yaml' } } } } }
+        404: { $ref: '#/components/responses/Missing' }
+    delete:
+      responses: { '204': { description: Removed, content: { application/json: { schema: { type: string } } } } }
+  /profile:
+    get:
+      operationId: read_profile_profile_get
+      responses: { '200': { description: Profile, content: { '*/*': { schema: { $ref: '#/components/schemas/Profile' } } } } }
+  /either:
+    get:
+      operationId: either
+      responses: { '200': { description: Text or more, content: { '*/*': { schema: { oneOf: [{ type: string }, { type: object, properties: { name: { type: string } } }] } } } } }
+  /word:
+    get: { operationId: word, responses: { '200': { description: One of two, content: { '*/*': { schema: { enum: [open, shut] } } } } } }
+  /users:
+    post:
+      operationId: createUser
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/User' } } } }
+      responses: { '201': { description: Stored, content: { application/json: { schema: { $ref: '#/components/schemas/User' } } } } }
+  /pet:
+    get: { operationId: getPet, responses: { '200': { description: Pet, content: { application/json: { schema: { $ref: '#/components/schemas/Pet' } } } } } }
+  /numbers:
+    get:
+      operationId: numbers
+      responses: { '200': { description: Listed, content: { application/x-ndjson: { schema: { type: array, items: { type: integer } } } } } }
+  /marks:
+    get: { operationId: marks, responses: { '200': { description: Each alone, content: { application/x-ndjson: { schema: { type: boolean } } } } } }
+  /texts:
+    get: { operationId: texts, responses: { '200': { description: Texts, content: { text/event-stream: { schema: { type: string } } } } } }
+  /flags:
+    get:
+      operationId: flags
+      responses:
+        '200':
+          description: Flags
+          content: { text/event-stream: { x-oai-itemSchema: { type: object, required: [data], properties: { data: { type: boolean }, event: { type: string } } } } }
+  /values:
+    get:
+      operationId: values
+      responses:
+        '200': { description: Values, content: { text/event-stream: { itemSchema: { properties: { data: { allOf: [{ type: string }, { contentMediaType: application/json }] } } } } } }
+  /chats:
+    post:
+      operationId: createChat
+      responses:
+        '200':
+          description: Reply
+          content:
+            application/json: { schema: { type: integer } }
+            text/event-stream: { itemSchema: { properties: { delta: { type: string } } } }
+        '429': { description: Later }
+components:
+  responses:
+    Missing: { description: No such order, content: { application/problem+json: { schema: { $ref: 'schemas/line.yaml#/$defs/Problem' } } } }
+  schemas:
+    Profile:
+      type: object
+      required: [age, buyer, note, owner, payment, rank]
+      properties:
+        age: { type: ['null', integer, string], format: int32, pattern: '^-?[0-9]+$' }
+        buyer: { oneOf: [{ nullable: true }, { $ref: '#/components/schemas/Cash' }] }
+        note: { type: string, nullable: true }
+        owner: { nullable: true, allOf: [{ $ref: '#/components/schemas/Cash' }] }
+        payment:
+          oneOf: [{ $ref: '#/components/schemas/Card' }, { $ref: '#/components/schemas/Cash' }]
+          discriminator: { propertyName: kind, mapping: { credit: Card } }
+        rank: { type: [integer, string] }
+    Card: { type: object, required: [number], properties: { kind: { type: string }, number: { type: integer } } }
+    Cash: { type: object, required: [kind, paid], properties: { kind: { const: cash }, paid: { type: integer } } }
+    User:
+      allOf:
+        - { type: object, properties: { id: { type: string, readOnly: true }, name: { type: string }, password: { $ref: '#/components/schemas/Password' } } }
+      required: [id, name, password]
+    Password: { type: string, writeOnly: true }
+    Pet:
+      type: object
+      required: [kind]
+      properties: { kind: { type: string, enum: [feline, Dog] }, parent: { $ref: '#/components/schemas/Pet' } }
+      discriminator: { propertyName: kind, mapping: { feline: '#/components/schemas/Cat' } }
+    Cat: { allOf: [{ $ref: '#/components/schemas/Pet' }, { type: object, required: [lives], properties: { lives: { type: integer } } }] }
+    Dog: { allOf: [{ $ref: '#/components/schemas/Pet' }, { type: object, required: [tricks], properties: { tricks: { type: integer } } }] }

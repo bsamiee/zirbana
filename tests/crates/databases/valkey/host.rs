@@ -9,7 +9,7 @@ use bollard::models::{ContainerCreateBody, ExecConfig};
 use futures::future::join_all;
 use itertools::{Itertools, izip};
 use jiff::Timestamp;
-use nonempty_collections::nev;
+use nonempty_collections::{NEVec, nev};
 use rcgen::{CertifiedKey, KeyPair, generate_simple_self_signed};
 use redis::aio::MultiplexedConnection;
 use redis::{AsyncConnectionConfig, Cmd, ErrorKind, FromRedisValue, RedisError, RedisResult, ServerErrorKind, ToRedisArgs, Value, pipe};
@@ -21,10 +21,10 @@ use uuid::Uuid;
 use zirbana_docker::containers::files::{FileOwner, Upload};
 use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Host, Label, Namespace, Project, ProjectClient};
-use zirbana_docker_tests::{Object, Proxy, engine_socket, own, unique_name};
+use zirbana_docker_tests::{Call, Object, engine_socket, intercepted, own, unique_name};
 use zirbana_faults::Fault;
 use zirbana_registry::PinnedImage;
-use zirbana_valkey::container::{Capacity, Certificate, Container, Dataset, Restoration, ServerConfig, Stage, Storage};
+use zirbana_valkey::container::{Capacity, Certificate, Container, Dataset, Refusal, Restoration, ServerConfig, Storage};
 use zirbana_valkey::{ADMINISTRATOR, Access, Changes, Endpoint, Engine, Grant, Login, LoginState, PORT, Scope, Server, Snapshot, Subject, TLS_PORT, Tls, ValkeyError, key_prefix};
 
 use crate::{PASSWORD, bootstrap, config};
@@ -66,7 +66,7 @@ impl Started {
     }
 
     async fn output(&self, command: &[&str]) -> Result<Vec<u8>, DockerError> {
-        self.docker.output(&self.id, ExecConfig { cmd: Some(command.iter().map(|&word| word.to_owned()).collect()), user: Some("0".to_owned()), ..ExecConfig::default() }).await
+        self.docker.commands(&self.id).with(ExecConfig { user: Some("0".to_owned()), ..ExecConfig::default() }).exec(command).await
     }
 
     // --- [SESSIONS]
@@ -99,7 +99,7 @@ impl Started {
 
     async fn call<T: FromRedisValue>(&self, words: impl ToRedisArgs) -> Result<T, Box<dyn Error>> { Ok(call(&self.session(bootstrap()).await?, words).await?) }
 
-    async fn change(&self, changes: Changes<'_>) -> Result<(), Box<dyn Error>> { Ok(self.administrator().await?.reconcile(&changes).await.map_err(|failures| format!("{failures:?}"))?) }
+    async fn change(&self, changes: Changes<'_>) -> Result<(), Box<dyn Error>> { Ok(self.administrator().await?.reconcile(&changes).await?) }
 
     async fn permissions(&self, user: &Tenant) -> Result<Option<String>, Box<dyn Error>> {
         let prefix = format!("user {} ", user.name);
@@ -206,10 +206,10 @@ async fn judged<'line>(administrator: &MultiplexedConnection, Tenant { name, .. 
 
 #[rstest]
 #[tokio::test]
-async fn a_user_reaches_its_own_keys_and_channels_and_nothing_of_another(#[values(Engine::Valkey, Engine::Redis)] engine: Engine) -> Result<(), Box<dyn Error>> {
+async fn a_user_reaches_its_own_keys_and_channels_and_nothing_of_another_and_a_reader_changes_none(#[values(Engine::Valkey, Engine::Redis)] engine: Engine) -> Result<(), Box<dyn Error>> {
     let (server, base) = (Started::cache(engine).await?, unique("scope"));
-    let [user, other] = neighbors(&base);
-    server.change(Changes { users: [user.granted(), other.granted()].into(), .. }).await?;
+    let ([user, other], reader) = (neighbors(&base), Tenant::new("reader"));
+    server.change(Changes { users: [user.granted(), other.granted(), reader.reaching(&user, Access::Read)].into(), .. }).await?;
     let (administrator, session, owner) = (server.session(bootstrap()).await?, server.session(user.login()).await?, server.session(other.login()).await?);
     let (own, key, value) = (user.key("key"), other.key("key"), unique("value"));
     call::<()>(&owner, ("SET", &key, &value)).await?;
@@ -236,10 +236,21 @@ async fn a_user_reaches_its_own_keys_and_channels_and_nothing_of_another(#[value
     let undeclared = async |caller: &MultiplexedConnection| call::<String>(caller, ("EVAL", "return redis.call('GET', ARGV[1])", 0, &key)).await;
     assert_eq!(undeclared(&owner).await?, value);
     assert_matches!(undeclared(&session).await, Err(refused) if matches!(refused.kind(), ErrorKind::Server(ServerErrorKind::NoPerm | ServerErrorKind::ResponseError)));
-    assert_eq!(server.dataset(&base).await?, before, "keys after every attempt of {}", user.name);
 
     let category = async |name: &str| call::<BTreeSet<String>>(&administrator, &["COMMAND", "LIST", "FILTERBY", "ACLCAT", name]).await;
     let (dangerous, read, write) = (category("dangerous").await?, category("read").await?, category("write").await?);
+    let reading = server.session(reader.login()).await?;
+    let writing = aimed.iter().filter(|(command, _)| write.contains(*command)).map(|(_, line)| line.replace(&key, &own));
+    let beyond = [format!("EVAL return(redis.call('SET',KEYS[1],'changed')) 1 {own}"), format!("PUBLISH {own} changed"), "SCAN 0".to_owned(), format!("GET {key}")];
+    let withheld = writing.chain(beyond).collect::<Vec<_>>();
+    assert_eq!(admitted(&reading, withheld.iter().map(String::as_str)).await?, [""; 0], "commands of a reader that change the keys of {} or go beyond them", user.name);
+    assert_eq!(call::<String>(&reading, ("GET", &own)).await?, "own", "a key that a reader may read");
+    let uncategorized = [format!("EVAL_RO return(1) 1 {own}"), format!("VCARD {own}")];
+    let uncategorized = uncategorized.iter().map(String::as_str);
+    assert_eq!(admitted(&reading, uncategorized.clone()).await?, uncategorized.collect::<Vec<_>>(), "reads that the server counts to no category of reads");
+    assert_eq!(Server::from(reading).statistics().await?.max_memory(), Some(0), "clients of a reader send INFO when they connect");
+    assert_eq!(server.dataset(&base).await?, before, "keys after every attempt of {} and its reader", user.name);
+
     let scoped = aimed.iter().map(|(command, _)| *command).collect::<BTreeSet<_>>();
     let withheld = &scoped - &judged(&administrator, &other, &aimed, true).await?;
     assert_eq!(withheld.into_iter().filter(|command| !dangerous.contains(*command)).collect::<Vec<_>>(), [""; 0], "commands refused to {} on {key}", other.name);
@@ -269,8 +280,9 @@ async fn a_retired_namespace_loses_its_keys_and_every_login_of_its_own_and_no_ot
     let found = (session.other_prefixes(&namespace, beside.len()).await?, session.other_prefixes(&namespace, 2).await?.len());
     assert_eq!(found, (foreign, 2), "prefixes in use beside that of {}, up to a limit", retired.name);
 
-    let [former, next] = ["former", "next"].map(Tenant::new);
-    let users = [former.reaching(&retired, Access::Write), next.reaching(&retired, Access::Write), retired.reaching(&neighbor, Access::Write)].into();
+    let [former, next, granted] = ["former", "next", "granted"].map(Tenant::new);
+    let staying = granted.reaching(&retired, Access::Read);
+    let users = [former.reaching(&retired, Access::Write), next.reaching(&retired, Access::Read), staying.clone(), retired.reaching(&neighbor, Access::Write)].into();
     server.change(Changes { users, .. }).await?;
     let (binary, lookalike, mixed) = (b"binary\xff".as_slice(), "binary\u{fffd}".as_bytes(), b"mixed".as_slice());
     for (user, keys, channels) in [(binary, &retired, &retired), (lookalike, &neighbor, &neighbor), (mixed, &retired, &neighbor)] {
@@ -278,39 +290,15 @@ async fn a_retired_namespace_loses_its_keys_and_every_login_of_its_own_and_no_ot
     }
     let (peer, counter, before) = (server.session(retired.login()).await?, neighbor.key("counter"), session.users().await?);
     assert_eq!(call::<u64>(&peer, ("INCR", &counter)).await?, 1);
-    server.change(Changes { retired_namespaces: namespace.clone(), erased_namespaces: namespace, .. }).await?;
-    assert_eq!(&before - &session.users().await?, BTreeSet::from([former.name.into_bytes(), next.name.into_bytes(), binary.to_vec()]), "logins that left with {}", retired.name);
+    server.change(Changes { users: [staying].into(), retired_namespaces: namespace.clone(), erased_namespaces: namespace }).await?;
+    assert_eq!(
+        &before - &session.users().await?,
+        BTreeSet::from([former.name.into_bytes(), next.name.into_bytes(), binary.to_vec()]),
+        "logins that left with {}, where one was granted again",
+        retired.name
+    );
     assert_eq!(call::<u64>(&peer, ("INCR", &counter)).await?, 2, "the open session of a login named {} that serves {}", retired.name, neighbor.name);
     assert_eq!(server.dataset(&base).await?.into_keys().collect::<BTreeSet<_>>(), BTreeSet::from(beside), "keys beside those of {}", retired.name);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_reader_gets_the_keys_of_its_namespace_alone_and_changes_none() -> Result<(), Box<dyn Error>> {
-    let (server, [owner, reader, other]) = (Started::cache(Engine::Valkey).await?, ["owner", "reader", "other"].map(Tenant::new));
-    let [key, beside] = [&owner, &other].map(|tenant| tenant.key("key"));
-    server.call::<()>(("MSET", &[(&key, "kept"), (&beside, "kept")])).await?;
-    let reads = || reader.reaching(&owner, Access::Read);
-    server.change(Changes { users: [owner.granted(), reads()].into(), .. }).await?;
-
-    let reading = server.session(reader.login()).await?;
-    assert_eq!(Server::from(reading.clone()).statistics().await?.max_memory(), Some(0), "clients send INFO when they connect");
-    let withheld = [
-        format!("SET {key} changed"),
-        format!("DEL {key}"),
-        format!("EVAL return(redis.call('SET',KEYS[1],'changed')) 1 {key}"),
-        format!("PUBLISH {key} changed"),
-        "SCAN 0".to_owned(),
-        format!("GET {beside}"),
-    ];
-    assert_eq!(admitted(&reading, withheld.iter().map(String::as_str)).await?, [""; 0], "commands a reader may run");
-    assert_eq!(call::<String>(&reading, ("GET", &key)).await?, "kept");
-
-    let retired = BTreeSet::from([owner.name.as_str()]);
-    server.change(Changes { users: [reads()].into(), retired_namespaces: retired.clone(), .. }).await?;
-    assert_eq!([server.refuses(owner.login()).await?, server.refuses(reader.login()).await?], [true, false], "a granted reader outlives the owner");
-    server.change(Changes { retired_namespaces: retired, .. }).await?;
-    assert!(server.refuses(reader.login()).await?, "a reader leaves with its namespace");
     Ok(())
 }
 
@@ -390,18 +378,18 @@ async fn a_user_altered_by_hand_returns_to_its_scope(#[case] engine: Engine, #[c
 async fn a_refused_change_is_named_and_holds_back_no_other() -> Result<(), Box<dyn Error>> {
     let (server, invalid) = (Started::cache(Engine::Valkey).await?, Tenant { name: "a name with spaces".to_owned(), ..Tenant::new("") });
     let ([user, limited], namespaces) = (["beside", "limited"].map(Tenant::new), ["first", "second"].map(Tenant::new));
-    let failures = server.administrator().await?.reconcile(&Changes { users: [invalid.granted(), user.granted()].into(), .. }).await.map_err(Vec::from);
+    let refused = server.administrator().await?.reconcile(&Changes { users: [invalid.granted(), user.granted()].into(), .. }).await;
     assert_matches!(
-        failures.as_ref().map_err(Vec::as_slice),
-        Err([ValkeyError::Command { subject: Some(Subject::User(refused)), command: "ACL SETUSER", source }])
-            if *refused == invalid.name && source.kind() == ErrorKind::Server(ServerErrorKind::ResponseError)
+        refused,
+        Err(ValkeyError::Command { subject: Some(Subject::User(user)), command: "ACL SETUSER", source })
+            if user == invalid.name && source.kind() == ErrorKind::Server(ServerErrorKind::ResponseError)
     );
     assert!(!server.refuses(user.login()).await?, "the user beside the refused one signs in");
 
     server.call::<()>(("ACL", "SETUSER", &limited.name, "on", format!(">{}", limited.password.expose_secret()), "~*", "+@all", "-unlink")).await?;
     server.call::<()>(("MSET", &namespaces.each_ref().map(|namespace| (namespace.key("key"), "kept")))).await?;
     let erasing = Changes { erased_namespaces: namespaces.iter().map(|namespace| namespace.name.as_str()).collect(), .. };
-    let failures = Server::from(server.session(limited.login()).await?).reconcile(&erasing).await.err().into_iter().flatten();
+    let failures = Server::from(server.session(limited.login()).await?).reconcile(&erasing).await.err().into_iter().flat_map(NEVec::<ValkeyError>::from);
     let named = failures.map(|failure| match failure {
         ValkeyError::Command { command: "UNLINK", subject: Some(Subject::Namespace(namespace)), .. } => Ok(namespace),
         other => Err(other),
@@ -433,7 +421,7 @@ async fn users_of_a_server_outlive_its_restart_or_are_reported_as_unsaved(
     let [user, erased] = ["granted", "erased"].map(Tenant::new);
     server.call::<()>(("SET", erased.key("key"), "gone")).await?;
     let changes = Changes { users: [user.granted()].into(), erased_namespaces: [erased.name.as_str()].into(), .. };
-    let failures = server.administrator().await?.reconcile(&changes).await.err().into_iter().flatten().map(|failure| match failure {
+    let failures = server.administrator().await?.reconcile(&changes).await.err().into_iter().flat_map(NEVec::<ValkeyError>::from).map(|failure| match failure {
         ValkeyError::Command { command, subject: None, .. } => Ok(command),
         ValkeyError::Unsaved => Ok("nothing"),
         other => Err(other),
@@ -448,51 +436,23 @@ async fn users_of_a_server_outlive_its_restart_or_are_reported_as_unsaved(
 }
 
 #[tokio::test]
-async fn a_server_in_memory_keeps_its_settings_and_its_administrator_alone_over_a_restart() -> Result<(), Box<dyn Error>> {
-    let user = Tenant::new("forgotten");
-    let settings = BTreeMap::from([("io-threads", "2"), ("lazyfree-lazy-expire", "no")].map(|(option, value)| (option.to_owned(), value.to_owned())));
-    let server = Started::of(ServerConfig { max_memory: NonZero::new(64 << 20), settings: settings.clone(), ..config(Engine::Valkey, Storage::Memory) }).await?;
-    server.change(Changes { users: [user.granted()].into(), .. }).await?;
-    server.call::<()>(("SET", user.key("key"), "forgotten")).await?;
-    server.restart().await?;
-    assert_eq!((server.call::<u64>("DBSIZE").await?, server.refuses(user.login()).await?), (0, true));
-    let configured = server.call::<BTreeMap<String, String>>(("CONFIG", "GET", "io-threads", "lazyfree-lazy-expire", "maxmemory")).await?;
-    assert_eq!(configured, settings.into_iter().chain([("maxmemory".to_owned(), "67108864".to_owned())]).collect(), "options the server runs with");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_withdrawn_administrator_stays_away_after_a_failed_save_and_a_restart() -> Result<(), Box<dyn Error>> {
-    let (server, [first, second]) = (Started::cache(Engine::Valkey).await?, ["withdrawn", "successor"].map(Tenant::new));
-    let (container, session, withdrawn, successor) = (server.container(), server.session(bootstrap()).await?, first.login(), second.login());
-    container.issue_administrator(bootstrap(), withdrawn, LIMIT).await.map_err(|failures| format!("{failures:?}"))?;
-    assert_eq!(call::<String>(&session, "PING").await?, "PONG", "the former administrator works until it retires");
-    container.retire_administrator(withdrawn, ADMINISTRATOR, LIMIT).await.map_err(|failures| format!("{failures:?}"))?;
-    container.issue_administrator(withdrawn, successor, LIMIT).await.map_err(|failures| format!("{failures:?}"))?;
-    server.output(&["chmod", "a-w", "/data"]).await?;
-    let unsaved = container.retire_administrator(successor, withdrawn.user, LIMIT).await.map_err(Vec::from);
-    server.output(&["chmod", "u+w", "/data"]).await?;
-    assert_matches!(unsaved.as_ref().map_err(Vec::as_slice), Err([ValkeyError::Command { command: "ACL SAVE", .. }]));
-
-    server.restart().await?;
-    for (login, is_refused) in [(bootstrap(), true), (withdrawn, true), (successor, false)] {
-        assert_eq!(server.refuses(login).await?, is_refused, "whether {} is refused", login.user);
-    }
-    assert_eq!(container.administrator().await?.map(|(user, _)| user).as_deref(), Some(successor.user));
-    Ok(())
-}
-
-#[tokio::test]
-async fn the_first_administrator_ends_with_a_later_one_when_nobody_had_retired_it() -> Result<(), Box<dyn Error>> {
+async fn administrators_before_the_last_one_stay_away_after_a_failed_save_and_a_restart() -> Result<(), Box<dyn Error>> {
     let (server, [first, second]) = (Started::cache(Engine::Valkey).await?, ["recorded", "successor"].map(Tenant::new));
     let (container, recorded, successor) = (server.container(), first.login(), second.login());
-    container.issue_administrator(bootstrap(), recorded, LIMIT).await.map_err(|failures| format!("{failures:?}"))?;
-    container.issue_administrator(recorded, successor, LIMIT).await.map_err(|failures| format!("{failures:?}"))?;
-    assert!(!server.refuses(bootstrap()).await?, "the first administrator works until a later one retires");
-    container.retire_administrator(successor, recorded.user, LIMIT).await.map_err(|failures| format!("{failures:?}"))?;
+    for (active, next) in [(bootstrap(), recorded), (recorded, successor)] {
+        container.issue_administrator(active, next, LIMIT).await?;
+        assert!(!server.refuses(bootstrap()).await?, "the first administrator works until a later one retires");
+    }
+    server.output(&["chmod", "a-w", "/data"]).await?;
+    let unsaved = container.retire_administrator(successor, recorded.user, LIMIT).await;
+    server.output(&["chmod", "u+w", "/data"]).await?;
+    assert_matches!(unsaved, Err(ValkeyError::Command { command: "ACL SAVE", .. }));
+
+    server.restart().await?;
     for (login, is_refused) in [(bootstrap(), true), (recorded, true), (successor, false)] {
         assert_eq!(server.refuses(login).await?, is_refused, "whether {} is refused", login.user);
     }
+    assert_eq!(container.administrator().await?.map(|(user, _)| user).as_deref(), Some(successor.user));
     Ok(())
 }
 
@@ -504,10 +464,12 @@ async fn a_renewed_certificate_serves_new_clients_once_the_server_accepts_it_and
     let (project, image) = (project()?, image(engine)?);
     let spec = |issued: &CertifiedKey<KeyPair>, key: &KeyPair| {
         let (chain, key) = (issued.cert.pem(), SecretString::from(key.serialize_pem()));
-        ServerConfig { certificate: Some(Certificate { chain: &chain, key: &key }), ..config(engine, Storage::Memory) }.container(&project, "secured", image.clone(), None)
+        let settings = BTreeMap::from([("hash-max-listpack-entries".to_owned(), "7".to_owned())]);
+        ServerConfig { certificate: Some(Certificate { chain: &chain, key: &key }), settings, ..config(engine, Storage::Memory) }.container(&project, "secured", image.clone(), None)
     };
     let [first, renewed] = [(), ()].try_map(|()| generate_simple_self_signed(["127.0.0.1".to_owned()]))?;
     let server = Started::new(engine, &project, spec(&first, &first.signing_key)?).await?;
+    assert_eq!(server.call::<(String, u64)>(("CONFIG", "GET", "hash-max-listpack-entries")).await?.1, 7, "an option of the caller");
     let secured = async |server: &Started, tls| server.endpoint(TLS_PORT).await.map(|endpoint| Endpoint { tls, ..endpoint });
     let connect = async |server: &Started, tls| Ok::<_, Box<dyn Error>>(Server::connect(&secured(server, tls).await?, bootstrap(), LIMIT).await);
     let trusting = |authorities: &[&CertifiedKey<KeyPair>]| Tls::Authority(authorities.iter().map(|issued| issued.cert.pem()).collect());
@@ -564,74 +526,77 @@ async fn a_restored_server_holds_the_copy_and_what_is_written_after_it(#[values(
     let (server, later) = (target.container(), format!("{base}:later"));
     assert_matches!(server.rehearse(&described, opened(&damaged)?).await, Err(ValkeyError::Docker(refused)) if matches!(*refused, DockerError::Exited { .. }), "a copy whose checksum is wrong");
 
-    let write = async |value: &str| target.call::<()>(("SET", &later, value)).await;
-    let read = async || target.call::<Option<String>>(("GET", &later)).await;
-    let [withdrawn, first, stopped, broken, second, whole] = [(); 6].map(|()| Restoration { id: Uuid::new_v4() });
-    assert_matches!(first.stage(source.container(), opened(&copy)?).await, Err(ValkeyError::NotDurable { container }) if container == source.id, "a cache empties itself at its next start");
-    assert_matches!(first.install(server).await, Err(ValkeyError::Restore { stage: Stage::Absent, .. }), "an installation before its copy is there");
-    write("replaced").await?;
+    let write = async |target: &Started, value: &str| target.call::<()>(("SET", &later, value)).await;
+    let read = async |target: &Started| target.call::<Option<String>>(("GET", &later)).await;
+    assert_matches!(Restoration::of(source.container()).await, Err(ValkeyError::NotDurable { container }) if container == source.id, "a cache empties itself at its next start");
+    let (withdrawn, first) = (Restoration::of(server).await?, Restoration::of(server).await?);
+    assert_matches!(first.install(server).await, Err(ValkeyError::Restore { refusal: Refusal::Unstaged, .. }), "an installation before its copy is there");
+    write(&target, "replaced").await?;
     withdrawn.stage(server, opened(&copy)?).await?;
-    let (lost, waiting) = (Fault::LostRequest.at(0), format!("/containers/{}/exec", target.id));
-    let proxy = Proxy::new(engine_socket()?, &lost, move |_, uri| uri.path().ends_with(&waiting))?;
-    let disconnected = ProjectClient { docker: Docker::connect(Host::socket(&proxy.socket))?, ..target.docker.clone() };
+    let (disconnected, _wire) = intercepted(&target.docker, &Fault::LostRequest.at(3), Call::is_exec)?;
     let undone = withdrawn.undo(Container { docker: &disconnected, ..server }).await;
     assert_matches!(undone, Err(ValkeyError::Docker(unanswered)) if unanswered.is_disconnected(), "a restoration is not undone while nobody knows whether the server answers");
-    target.output(&["mkdir", &withdrawn.former()]).await?;
     target.docker.stop(&target.id).await?;
     for _ in 0..2 {
         withdrawn.undo(server).await?;
-        assert_eq!(withdrawn.admit(server).await?, Stage::Absent, "a restoration that is undone leaves no copy");
+        assert_matches!(withdrawn.staged(server).await, Err(ValkeyError::Restore { refusal: Refusal::Unstaged, .. }), "a restoration that is undone leaves no copy");
     }
-    assert_eq!(read().await?.as_deref(), Some("replaced"), "a server its installation had stopped runs again, with its data");
+    assert_eq!(read(&target).await?.as_deref(), Some("replaced"), "a stopped server runs again, with its data");
 
     first.stage(server, opened(&copy)?).await?;
-    assert_matches!(first.forget(server).await, Err(ValkeyError::Restore { stage: Stage::Staged, .. }), "nothing was replaced yet");
+    assert_matches!(first.forget(server).await, Err(ValkeyError::Restore { refusal: Refusal::Open { .. }, .. }), "nothing was replaced yet");
     first.install(server).await?;
-    assert_eq!((target.dataset(&base).await?, read().await?), (seeded.clone(), None), "the copy replaces what the server held");
-    assert_matches!(first.undo(server).await, Err(ValkeyError::Restore { stage: Stage::Installed, .. }), "the only copy of the former data stays");
-    write("written").await?;
+    assert_eq!((target.dataset(&base).await?, read(&target).await?), (seeded.clone(), None), "the copy replaces what the server held");
+    assert_matches!(first.undo(server).await, Err(ValkeyError::Restore { refusal: Refusal::Installed, .. }), "the only copy of the former data stays");
+    write(&target, "written").await?;
     for _ in 0..2 {
         first.forget(server).await?;
         first.stage(server, opened(&copy)?).await?;
         first.install(server).await?;
     }
-    assert_eq!((read().await?.as_deref(), first.admit(server).await?), (Some("written"), Stage::Gone), "a repeated restoration keeps what was written after it");
+    assert_eq!((first.settle(server).await?, read(&target).await?.as_deref()), (true, Some("written")), "a repeated restoration keeps what was written after it");
 
+    let stopped = Restoration::of(server).await?;
     for _ in 0..2 {
-        stopped.undo(server).await?;
-        assert_eq!(read().await?.as_deref(), Some("written"), "data an exchange had begun to move is back");
+        assert!(!stopped.settle(server).await?, "an exchange that was cut before the server started again is given up");
+        assert_eq!(read(&target).await?.as_deref(), Some("written"), "the former data serve on");
         stopped.stage(server, opened(&copy)?).await?;
-        target.output(&["sh", "-ec", r#"mkdir "$1"; mv /data/appendonlydir "$1/""#, "sh", &stopped.former()]).await?;
+        let (disconnected, _wire) = intercepted(&target.docker, &Fault::LostRequest.at(0), Call::is_restart)?;
+        assert_matches!(stopped.install(Container { docker: &disconnected, ..server }).await, Err(ValkeyError::Docker(cut)) if cut.is_disconnected());
     }
     target.docker.remove(&target.id).await?;
     let target = Started::new(engine, &target.docker.project, target.spec).await?;
     let server = target.container();
-    let read = async || target.call::<Option<String>>(("GET", &later)).await;
     assert_eq!(target.dataset(&base).await?, seeded, "a container made again finishes the exchange its predecessor began");
-    target.call::<()>(("SET", &later, "written")).await?;
+    write(&target, "written").await?;
     stopped.install(server).await?;
-    assert_eq!(read().await?.as_deref(), Some("written"), "the restoration goes on behind the exchange");
+    assert_eq!(read(&target).await?.as_deref(), Some("written"), "the restoration goes on behind the exchange");
 
-    let unloaded = async |restoration: Restoration| {
+    let unloaded = async |restoration: &Restoration| {
         restoration.stage(server, opened(&damaged)?).await?;
         let outcome = timeout(LIMIT, restoration.install(server)).await?;
         assert_matches!(outcome, Err(ValkeyError::Unloaded { id, .. }) if id == restoration.id, "a server that ends while it loads the copy ends the wait");
-        assert_matches!(stopped.forget(server).await, Err(ValkeyError::Restore { id, stage: Stage::Exchanged }) if id == restoration.id, "data that may be the last to load stays");
+        assert_matches!(stopped.forget(server).await, Err(ValkeyError::Restore { refusal: Refusal::Open { awaited }, .. }) if awaited.ends_with(&restoration.id.to_string()), "data that may be the last to load stays");
         Ok::<_, Box<dyn Error>>(())
     };
-    unloaded(broken).await?;
-    unloaded(second).await?;
+    let broken = Restoration::of(server).await?;
+    unloaded(&broken).await?;
+    let second = Restoration::of(server).await?;
+    unloaded(&second).await?;
     second.undo(server).await?;
     broken.undo(server).await?;
-    assert_eq!(read().await?.as_deref(), Some("written"), "the data below two copies that do not load serves again");
-    unloaded(broken).await?;
+    assert_eq!(read(&target).await?.as_deref(), Some("written"), "the data below two copies that do not load serves again");
+    unloaded(&broken).await?;
+    let whole = Restoration::of(server).await?;
     whole.stage(server, opened(&copy)?).await?;
     whole.install(server).await?;
     assert_eq!(target.dataset(&base).await?, seeded, "a server that could not load a copy takes another one");
-    assert_matches!(broken.undo(server).await, Err(ValkeyError::Restore { stage: Stage::Installed, .. }), "the data of a later restoration stays");
-    broken.forget(server).await?;
-    first.forget(server).await?;
-    assert_eq!(first.admit(server).await?, Stage::Gone, "a finished restoration stays so behind later ones");
+    for earlier in [&broken, &first] {
+        assert_matches!(earlier.undo(server).await, Err(ValkeyError::Restore { refusal: Refusal::Changed { .. }, .. }), "the data of a later restoration stays");
+        earlier.forget(server).await?;
+    }
+    target.restart().await?;
+    assert_eq!(target.dataset(&base).await?, seeded, "data that nobody returns to are not needed at a start");
     Ok(())
 }
 
@@ -660,7 +625,7 @@ async fn a_rehearsal_says_what_its_server_does_with_a_copy_beyond_its_memory() -
     let full = limited(Storage::Durable { volume: None }, Some(MEMORY), None).await?;
     let exhausted = full.container().rehearse(&described, opened(&copy)?).await?;
     assert_eq!([evicting, exhausted].map(|rehearsal| (rehearsal.keys, rehearsal.capacity)), [(160, Capacity::Evicting { limit: MEMORY }), (160, Capacity::Exhausted { limit: MEMORY })]);
-    let restoration = Restoration { id: Uuid::new_v4() };
+    let restoration = Restoration::of(full.container()).await?;
     restoration.stage(full.container(), opened(&copy)?).await?;
     restoration.install(full.container()).await?;
     let session = full.session(bootstrap()).await?;

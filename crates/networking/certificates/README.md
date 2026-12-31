@@ -111,7 +111,7 @@ Store `Account::credentials`, encrypted. `Account::open` takes them from then on
 
 `Account::set_contacts` replaces the addresses the authority writes to.
 
-`Account::admits_new_keys` says whether an authority answers and lets accounts change their key. `Account::replace_key` puts a new key in the place of the current one. The account keeps its ID, its limits and its orders. Store the new key before the call, and call again with the same one until it answers, as either key can be the valid one in between. `Account::deactivate` ends the account for good.
+`Account::admits_new_keys` says whether an authority answers and lets accounts change their key. `Account::replace_key` puts a new key in the place of the current one. The account keeps its ID, its limits and its orders. Store the new key before the call, and call again with the same one until it answers, as either key can be the valid one in between. `Account::deactivate` ends the account for good, and succeeds again for one that has ended, so repeat it after a lost reply.
 
 ### [03.2]-[ORDER]
 

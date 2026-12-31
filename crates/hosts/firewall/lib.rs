@@ -13,5 +13,6 @@ mod ruleset;
 pub use errors::FirewallError;
 pub use listing::Difference;
 pub use owners::{Change, Firewall, Installed, Manager, Owners};
-pub use policy::{Admission, Forwarding, HostPolicy, Policy, Protocol, Source};
+pub use policy::{Forwarding, HostPolicy, Policy};
 pub use ruleset::{Family, Observation, Ruleset, Table};
+pub use zirbana_reachability::rules::{IngressRule, Ports, Protocol, Source};

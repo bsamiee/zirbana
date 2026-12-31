@@ -27,28 +27,22 @@ async fn converse(asking: &mut (impl AsyncRead + AsyncWrite + Unpin), answering:
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn cancelling_a_remote_forward_at_any_await_releases_the_port() -> Result<(), Box<dyn Error>> {
-    let (_container, client) = Container::start().await?;
-    let port = Endpoint::from(SocketAddr::from((Ipv4Addr::LOCALHOST, 7_400)));
-    let bind = || client.listen(port.clone());
-    let work = async {
-        for polls in 0.. {
-            match cancel_after(polls, bind()).await.transpose()? {
-                Some(listener) => return listener.close().await,
-                None => bind().await?.close().await?,
-            }
-        }
-        Ok(())
-    };
-    Ok(timeout(DEADLINE, work).await??)
-}
-
-#[tokio::test]
-async fn a_remote_listener_holds_its_address_alone_until_it_is_closed_or_dropped() -> Result<(), Box<dyn Error>> {
+async fn a_remote_listener_holds_its_address_alone_until_it_is_cancelled_closed_or_dropped() -> Result<(), Box<dyn Error>> {
     let (container, _) = Container::start().await?;
     container.configure("StreamLocalBindUnlink yes", "")?;
     let client = container.connect().await?;
     timeout(DEADLINE, async {
+        let port = Endpoint::from(SocketAddr::from((Ipv4Addr::LOCALHOST, 7_400)));
+        for polls in 0.. {
+            let bound = cancel_after(polls, client.listen(port.clone())).await.transpose()?;
+            let is_whole = bound.is_some();
+            drop(bound);
+            client.listen(port.clone()).await?.close().await?;
+            if is_whole {
+                break;
+            }
+        }
+
         let target = TcpListener::bind(LOOPBACK).await?;
         let destination = Endpoint::from(target.local_addr()?);
         for bind in [LOOPBACK.into(), Endpoint::Unix("/tmp/service.sock".into())] {

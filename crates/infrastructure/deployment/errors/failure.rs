@@ -1,8 +1,9 @@
+use core::error::Error;
 use core::fmt;
 use std::collections::BTreeSet;
-use std::error::Report;
 use std::path::{Path, PathBuf};
 
+use itertools::Itertools;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -10,9 +11,10 @@ use uuid::Uuid;
 use zirbana::diagnostics::Diagnostic;
 use zirbana::names::Name;
 use zirbana::reference::Address;
+use zirbana_provisioning::errors::StepError;
 
-use super::DeploymentError;
 use super::class::FailureClass;
+use super::{Cause, DeploymentError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -29,6 +31,8 @@ pub struct Failure<T = ()> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub partial: Option<T>,
     pub cancelled: bool,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub awaited: bool,
     #[serde(default)]
     pub diagnostics: Vec<Diagnostic<String>>,
 }
@@ -43,58 +47,33 @@ pub struct RunHandle {
 
 impl<T> Failure<T> {
     pub fn new(error: &DeploymentError, partial: Option<T>) -> Self {
+        let runs = error.causes().filter_map(Cause::exact::<Failure<Value>>).filter_map(|failure| failure.run.as_ref());
         Self {
-            message: Report::new(error).to_string(),
+            message: error.recorded().map_or_else(|| error.to_string(), |failure| failure.message.clone()),
             class: error.class(),
             next: error.advice().map(Box::new),
-            run: error.retained_run().cloned(),
+            run: runs.exactly_one().ok().cloned(),
             partial,
             cancelled: error.is_cancelled(),
+            awaited: error.awaited().is_some(),
             diagnostics: error.diagnostics(),
         }
     }
 
-    pub const fn diagnostic(class: FailureClass, message: String) -> Self { Self { message, class, next: None, run: None, partial: None, cancelled: false, diagnostics: Vec::new() } }
-
     pub fn in_directory(self, directory: Option<&Path>) -> Self { Self { next: self.next.map(|call| Box::new(call.in_directory(directory))), ..self } }
 }
 
-impl Failure<Value> {
-    pub fn from_error(error: &DeploymentError, partial: Option<Value>) -> Self {
-        match error.retained_failure().cloned() {
-            Some(retained) => Self { partial: partial.or(retained.partial), ..retained },
-            None => Self::new(error, partial),
-        }
+impl<T> fmt::Display for Failure<T> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.run.iter().try_for_each(|run| write!(out, "run {}: ", run.id))?;
+        out.write_str(&self.message)
     }
 }
 
-impl<T> fmt::Display for Failure<T> {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.write_str(&self.message) }
-}
-
-impl From<&DeploymentError> for Failure {
-    fn from(error: &DeploymentError) -> Self { error.retained_failure().map_or_else(|| Self::new(error, None), |retained| Self { partial: None, ..retained.clone() }) }
-}
+impl<T: fmt::Debug> Error for Failure<T> {}
 
 impl From<DeploymentError> for Failure {
-    fn from(error: DeploymentError) -> Self { Self::from(&error) }
-}
-
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(untagged, deny_unknown_fields)]
-#[schemars(rename = "Evidence_of_{T}")]
-pub(crate) enum Evidence<T> {
-    Failed { failure: Failure },
-    Read(T),
-}
-
-impl<T> From<Evidence<T>> for Result<T, Failure> {
-    fn from(evidence: Evidence<T>) -> Self {
-        match evidence {
-            Evidence::Failed { failure } => Err(failure),
-            Evidence::Read(value) => Ok(value),
-        }
-    }
+    fn from(error: DeploymentError) -> Self { Self::new(&error, None) }
 }
 
 // --- [SUGGESTIONS]
@@ -139,12 +118,20 @@ impl From<Name> for SuggestedArguments {
 #[serde(deny_unknown_fields)]
 pub struct SuggestedRemoval {
     pub environment: Name,
-    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
-    pub workloads: bool,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub delete: BTreeSet<Address>,
+    pub selection: RemovalSelection,
     #[serde(rename = "in", skip_serializing_if = "Option::is_none")]
     pub place: Option<SuggestedPlace>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub enum RemovalSelection {
+    Obsolete { delete: BTreeSet<Address> },
+    Workloads,
+}
+
+impl Default for RemovalSelection {
+    fn default() -> Self { Self::Obsolete { delete: BTreeSet::new() } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display)]
@@ -169,40 +156,24 @@ pub struct SuggestedPlace {
 
 impl fmt::Display for SuggestedRemoval {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { environment, workloads, delete, place } = self;
-        write!(out, "{environment}{}{}", if *workloads { " --workloads" } else { "" }, located(place.as_ref()))?;
-        delete.iter().try_for_each(|data| write!(out, " --delete {}", shlex::try_quote(&data.to_string()).map_err(|_| fmt::Error)?))
+        let Self { environment, selection, place } = self;
+        write!(out, "{environment}{}", located(place.as_ref()))?;
+        match selection {
+            RemovalSelection::Obsolete { delete } => delete.iter().try_for_each(|data| write!(out, " --delete {}", shlex::try_quote(&data.to_string()).map_err(|_| fmt::Error)?)),
+            RemovalSelection::Workloads => out.write_str(" --workloads"),
+        }
     }
 }
 
 impl SuggestedCall {
     pub fn in_directory(mut self, directory: Option<&Path>) -> Self {
-        let (Self::Plan(SuggestedArguments { place, .. })
-        | Self::StateInspect(SuggestedArguments { place, .. })
-        | Self::StateHistory(SuggestedArguments { place, .. })
-        | Self::StateRepair(SuggestedArguments { place, .. })
-        | Self::BackupList(SuggestedArguments { place, .. })
-        | Self::ReleaseStatus(SuggestedArguments { place, .. })
-        | Self::Destroy(SuggestedRemoval { place, .. })
-        | Self::RunResume(SuggestedRun { place, .. })
-        | Self::RunCancel(SuggestedRun { place, .. })) = &mut self;
+        let place = match &mut self {
+            Self::Plan(on) | Self::StateInspect(on) | Self::StateHistory(on) | Self::StateRepair(on) | Self::BackupList(on) | Self::ReleaseStatus(on) => &mut on.place,
+            Self::Destroy(on) => &mut on.place,
+            Self::RunResume(on) | Self::RunCancel(on) => &mut on.place,
+        };
         *place = directory.map(|directory| SuggestedPlace { directory: directory.to_owned() }).or(place.take());
         self
-    }
-}
-
-#[derive(Debug, Clone, derive_more::From)]
-pub(crate) enum Suggestion {
-    Call(SuggestedCall),
-    Here(fn(SuggestedArguments) -> SuggestedCall),
-}
-
-impl Suggestion {
-    pub(super) fn call(&self, environment: Option<&Name>) -> Option<SuggestedCall> {
-        match self {
-            Self::Call(call) => Some(call.clone()),
-            Self::Here(call) => environment.cloned().map(SuggestedArguments::from).map(call),
-        }
     }
 }
 

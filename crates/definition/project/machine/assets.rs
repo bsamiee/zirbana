@@ -1,8 +1,8 @@
-use core::{iter, num::NonZero};
+use core::num::NonZero;
 
 use crate::machine::Machine;
 use crate::provider::{AssetOption, ProviderScope};
-use crate::reference::{Address, Id, Kind, Origin, ResourceOptions};
+use crate::reference::{Address, Id, Kind, Origin};
 use crate::schema::{builder, record, words};
 use crate::{names::VariableName, provider::ProviderName, quantities::Size};
 
@@ -30,15 +30,33 @@ pub(crate) struct AssetReferences<'environment> {
     pub(crate) credential: Option<&'environment VariableName> = None,
     pub(crate) on: Option<(&'static str, &'environment Id<{ Kind::Machine }>)> = None,
     pub(crate) source: Option<(&'static str, Address)> = None,
+    pub(crate) placement: Option<&'environment str> = None,
+    pub(crate) options: [Option<(&'static str, AssetOption)>; 3] = [None; 3],
     attached: bool = false,
 }
 
 impl<'environment> Asset<'environment> {
     pub(crate) fn references(self) -> AssetReferences<'environment> {
         match self {
-            Self::Disk(Disk { id, on, snapshot, detached, credential, origin, .. }) => {
-                let source = snapshot.as_ref().map(|snapshot| ("snapshot", Address::from(snapshot)));
-                AssetReferences { address: id.into(), origin, credential: credential.as_ref(), on: Some(("on", on)), source, attached: !detached }
+            Self::Disk(Disk { id, on, snapshot, detached, slot, placement, kind, credential, origin, .. }) => {
+                let slot = slot.as_ref().map(|slot| match slot {
+                    DiskSlot::Device(_) => ("slot", AssetOption::Device),
+                    DiskSlot::Lun(_) => ("slot", AssetOption::Lun),
+                });
+                let placement = placement.as_ref().map(|placement| match placement {
+                    DiskPlacement::ResourceGroup(name) => (&**name, ("placement", AssetOption::ResourceGroup)),
+                    DiskPlacement::StoragePool(name) => (&**name, ("placement", AssetOption::StoragePool)),
+                });
+                AssetReferences {
+                    address: id.into(),
+                    origin,
+                    credential: credential.as_ref(),
+                    on: Some(("on", on)),
+                    source: snapshot.as_ref().map(|snapshot| ("snapshot", Address::from(snapshot))),
+                    placement: placement.map(|(name, _)| name),
+                    options: [slot, placement.map(|(_, option)| option), kind.as_ref().map(|_| ("kind", AssetOption::DiskKind))],
+                    attached: !detached,
+                }
             }
             Self::Snapshot(DiskSnapshot { id, source, credential, origin, .. }) => {
                 let (on, source) = match source {
@@ -47,8 +65,20 @@ impl<'environment> Asset<'environment> {
                 };
                 AssetReferences { address: id.into(), origin, credential: credential.as_ref(), on, source, .. }
             }
-            Self::Address(ReservedAddress { id, on, detached, credential, origin, .. }) =>
-                AssetReferences { address: id.into(), origin, credential: credential.as_ref(), on: Some(("on", on)), attached: !detached, .. },
+            Self::Address(ReservedAddress { id, on, detached, resource_group, interface, family, credential, origin, .. }) => AssetReferences {
+                address: id.into(),
+                origin,
+                credential: credential.as_ref(),
+                on: Some(("on", on)),
+                placement: resource_group.as_deref(),
+                options: [
+                    resource_group.as_ref().map(|_| ("resourceGroup", AssetOption::ResourceGroup)),
+                    interface.as_ref().map(|_| ("interface", AssetOption::Interface)),
+                    (*family == AddressFamily::Ipv6 && *origin == Origin::Create).then_some(("family", AssetOption::Ipv6)),
+                ],
+                attached: !detached,
+                ..
+            },
             Self::Image(Image { id, machine, origin, .. }) => AssetReferences { address: id.into(), origin, on: Some(("machine", machine)), .. },
         }
     }
@@ -65,43 +95,11 @@ impl<'environment> Asset<'environment> {
     }
 
     pub fn dependency(self) -> Option<Address> { self.references().source.map(|(_, source)| source) }
-
-    pub(crate) fn placement(self) -> Option<&'environment str> {
-        match self {
-            Self::Disk(disk) => disk.placement.as_ref().map(|(DiskPlacement::ResourceGroup(name) | DiskPlacement::StoragePool(name))| &**name),
-            Self::Address(reserved) => reserved.resource_group.as_deref(),
-            Self::Snapshot(_) | Self::Image(_) => None,
-        }
-    }
-
-    pub(crate) fn provider_options(self) -> Vec<(&'static str, AssetOption)> {
-        match self {
-            Self::Disk(Disk { slot, placement, kind, .. }) => {
-                let kind = kind.as_ref().map(|_| ("kind", AssetOption::DiskKind));
-                let slot = slot.as_ref().map(|slot| match slot {
-                    DiskSlot::Device(_) => ("slot", AssetOption::Device),
-                    DiskSlot::Lun(_) => ("slot", AssetOption::Lun),
-                });
-                let placement = placement.as_ref().map(|placement| match placement {
-                    DiskPlacement::ResourceGroup(_) => ("placement", AssetOption::ResourceGroup),
-                    DiskPlacement::StoragePool(_) => ("placement", AssetOption::StoragePool),
-                });
-                iter::chain(slot, placement).chain(kind).collect()
-            }
-            Self::Address(ReservedAddress { resource_group, interface, family, origin, .. }) => {
-                let group = resource_group.as_ref().map(|_| ("resourceGroup", AssetOption::ResourceGroup));
-                let interface = interface.as_ref().map(|_| ("interface", AssetOption::Interface));
-                let family = (*family == AddressFamily::Ipv6 && *origin == Origin::Create).then_some(("family", AssetOption::Ipv6));
-                iter::chain(group, interface).chain(family).collect()
-            }
-            Self::Snapshot(_) | Self::Image(_) => Vec::new(),
-        }
-    }
 }
 
 // --- [DISKS]
 
-#[record]
+#[record(managed)]
 #[schemars(description = "Block storage that outlives its machine.", transform = builder(&["id"]))]
 pub struct Disk {
     pub id: Id<{ Kind::Disk }>,
@@ -122,10 +120,6 @@ pub struct Disk {
     pub placement: Option<DiskPlacement> = None,
     #[schemars(description = "Credential variable prefix for a detached disk. Omit to use the account selected by `on`, which an attached disk always does.")]
     pub credential: Option<VariableName> = None,
-    #[serde(flatten)]
-    pub origin: Origin = Origin::Create,
-    #[serde(flatten)]
-    pub options: ResourceOptions = ResourceOptions { .. },
 }
 
 impl Disk {
@@ -149,7 +143,7 @@ pub struct DiskKind {
     pub throughput: Option<NonZero<u32>> = None,
 }
 
-#[record(PartialOrd, Ord)]
+#[record(PartialOrd, Ord, derive_more::Display)]
 #[schemars(description = "Position at which the provider attaches the disk.")]
 pub enum DiskSlot {
     Device(ProviderName),
@@ -163,17 +157,13 @@ pub enum DiskPlacement {
     StoragePool(ProviderName),
 }
 
-#[record]
+#[record(managed)]
 #[schemars(description = "Point-in-time copy of a disk.", transform = builder(&["id", "source"]))]
 pub struct DiskSnapshot {
     pub id: Id<{ Kind::Snapshot }>,
     pub source: SnapshotSource,
     #[schemars(description = "Credential variable prefix for a snapshot that a machine locates. Omit to use the account selected by `source`. A snapshot of a disk is in the account of the disk.")]
     pub credential: Option<VariableName> = None,
-    #[serde(flatten)]
-    pub origin: Origin = Origin::Create,
-    #[serde(flatten)]
-    pub options: ResourceOptions = ResourceOptions { .. },
 }
 
 #[record(derive_more::From)]
@@ -186,7 +176,7 @@ pub enum SnapshotSource {
 
 // --- [ADDRESSES]
 
-#[record]
+#[record(managed)]
 #[schemars(description = "Public address that outlives its machine.", transform = builder(&["id"]))]
 pub struct ReservedAddress {
     pub id: Id<{ Kind::Address }>,
@@ -202,10 +192,6 @@ pub struct ReservedAddress {
     pub resource_group: Option<ProviderName> = None,
     #[schemars(description = "Credential variable prefix for a detached address. Omit to use the account selected by `on`, which an attached address always does.")]
     pub credential: Option<VariableName> = None,
-    #[serde(flatten)]
-    pub origin: Origin = Origin::Create,
-    #[serde(flatten)]
-    pub options: ResourceOptions = ResourceOptions { .. },
 }
 
 #[words]
@@ -216,14 +202,10 @@ pub enum AddressFamily {
 
 // --- [IMAGES]
 
-#[record]
+#[record(managed)]
 #[schemars(rename = "MachineImage", description = "Machine image captured from a boot disk.", transform = builder(&["id", "machine"]))]
 pub struct Image {
     pub id: Id<{ Kind::Image }>,
     #[schemars(description = "Stopped machine whose boot disk becomes the image. For an image that already exists, any machine in its account and location.")]
     pub machine: Id<{ Kind::Machine }>,
-    #[serde(flatten)]
-    pub origin: Origin = Origin::Create,
-    #[serde(flatten)]
-    pub options: ResourceOptions = ResourceOptions { .. },
 }

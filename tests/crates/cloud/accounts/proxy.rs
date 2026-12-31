@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
-use core::{error::Error, fmt::Debug, net::Ipv4Addr};
+use core::{error::Error, fmt::Debug, future::ready, net::Ipv4Addr};
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -17,11 +17,11 @@ use hyper_util::rt::TokioIo;
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
 use serde_json::Value;
 use tempfile::{NamedTempFile, TempDir};
-use tokio::net::UnixListener;
+use tokio::net::{TcpStream, UnixListener};
 use tokio::runtime::{Builder, Runtime};
 use tokio::{task::spawn_blocking, time::advance};
 use tokio_rustls::{TlsAcceptor, rustls::ServerConfig, rustls::crypto::aws_lc_rs, rustls::pki_types::PrivateKeyDer};
-use zirbana_faults::{Failpoint, Fault};
+use zirbana_faults::{Failpoint, Fault, sweep, wire};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -41,25 +41,30 @@ pub trait Cloud: Debug + Send + Sync {
 
     fn is_near(&self) -> bool { true }
 
-    fn is_reached(&self) -> bool { true }
-
     fn refusal(&self, status: StatusCode) -> Reply { reply(status, "{}") }
 
     fn writes(&self, request: &Request<Bytes>) -> bool { !is_read(request) }
 
+    fn interposed(self, times: usize, step: impl for<'call> Fn(&'call Self, &'call Request<Bytes>) -> Option<BoxFuture<'call, Reply>> + Send + Sync + 'static) -> Interposed<Self>
+    where Self: Sized {
+        Interposed { is_near: self.is_near(), cloud: self, times, left: AtomicUsize::new(times), step: Box::new(step) }
+    }
+
     fn answering(self, times: usize, answer: impl Fn(&Request<Bytes>) -> Option<Reply> + Send + Sync + 'static) -> Interposed<Self>
     where Self: Sized {
-        Interposed { cloud: self, times, left: AtomicUsize::new(times), step: Step::Answer(Box::new(answer)) }
+        self.interposed(times, move |_, request| Some(ready(answer(request)?).boxed()))
     }
 
     fn preceded(self, times: usize, rival: impl Fn(&Request<Bytes>) -> Option<Request<Bytes>> + Send + Sync + 'static) -> Interposed<Self>
     where Self: Sized {
-        Interposed { cloud: self, times, left: AtomicUsize::new(times), step: Step::Rival(Box::new(rival)) }
-    }
-
-    fn altered(self, alter: impl Fn(&Request<Bytes>, Reply) -> Reply + Send + Sync + 'static) -> Interposed<Self>
-    where Self: Sized {
-        Interposed { cloud: self, times: usize::MAX, left: AtomicUsize::new(usize::MAX), step: Step::Alteration(Box::new(alter)) }
+        self.interposed(times, move |cloud, request| {
+            let rival = rival(request)?;
+            let answered = async move {
+                cloud.answer(rival).await;
+                cloud.answer(request.clone()).await
+            };
+            Some(answered.boxed())
+        })
     }
 }
 
@@ -71,47 +76,73 @@ pub enum Loss {
     Denied,
 }
 
-impl Loss {
-    pub const EVERY: [(Fault, Self); 5] =
-        [(Fault::LostReply, Self::Closed), (Fault::LostReply, Self::Garbled), (Fault::LostRequest, Self::Closed), (Fault::LostRequest, Self::Throttled), (Fault::LostRequest, Self::Denied)];
-}
-
 // --- [PROXY]
+
+struct Interposition {
+    point: Arc<Failpoint>,
+    loss: Loss,
+    selects: Box<dyn Fn(&dyn Cloud, &Request<Bytes>) -> bool + Send + Sync>,
+}
 
 #[derive(derive_more::Debug)]
 pub struct Internet {
     cloud: Box<dyn Cloud>,
     #[debug(skip)]
     authority: CertifiedIssuer<'static, KeyPair>,
-    fault: Mutex<Option<(Arc<Failpoint>, Loss, bool)>>,
+    #[debug(skip)]
+    fault: Mutex<Option<Interposition>>,
     connections: AtomicUsize,
     written: AtomicUsize,
+    #[debug(skip)]
+    standing: Mutex<Vec<Bytes>>,
     pub address: String,
     pub socket: PathBuf,
 }
 
 impl Internet {
-    pub async fn losing<T>(&self, point: &Arc<Failpoint>, loss: Loss, work: impl Future<Output = T>) -> T { self.inject(point, loss, false, work).await }
+    pub async fn losing<T>(&self, point: &Arc<Failpoint>, loss: Loss, work: impl Future<Output = T>) -> T { self.inject(point, loss, |_, _| true, work).await }
 
-    pub async fn losing_writes<T>(&self, point: &Arc<Failpoint>, loss: Loss, work: impl Future<Output = T>) -> T { self.inject(point, loss, true, work).await }
+    pub async fn losing_writes<T>(&self, point: &Arc<Failpoint>, loss: Loss, work: impl Future<Output = T>) -> T { self.inject(point, loss, |cloud, request| cloud.writes(request), work).await }
 
-    async fn inject<T>(&self, point: &Arc<Failpoint>, loss: Loss, writes_only: bool, work: impl Future<Output = T>) -> T {
-        *self.fault.lock() = Some((Arc::clone(point), loss, writes_only));
+    pub async fn losing_those<T>(&self, is_selected: impl Fn(&Request<Bytes>) -> bool + Send + Sync + 'static, point: &Arc<Failpoint>, loss: Loss, work: impl Future<Output = T>) -> T {
+        self.inject(point, loss, move |_, request| is_selected(request), work).await
+    }
+
+    pub async fn sweep(&self, trial: impl AsyncFn(&Injection<'_>) -> Outcome) -> Outcome {
+        let losses: &[_] = if self.cloud.is_near() {
+            &[(Fault::LostReply, Loss::Closed), (Fault::LostReply, Loss::Garbled), (Fault::LostRequest, Loss::Closed), (Fault::LostRequest, Loss::Throttled), (Fault::LostRequest, Loss::Denied)]
+        } else {
+            &[(Fault::LostReply, Loss::Closed), (Fault::LostRequest, Loss::Denied)]
+        };
+        for &(fault, loss) in losses {
+            swept(fault, async |point| trial(&Injection { internet: self, point, loss }).await).await?;
+        }
+        Ok(())
+    }
+
+    async fn inject<T>(&self, point: &Arc<Failpoint>, loss: Loss, selects: impl Fn(&dyn Cloud, &Request<Bytes>) -> bool + Send + Sync + 'static, work: impl Future<Output = T>) -> T {
+        *self.fault.lock() = Some(Interposition { point: Arc::clone(point), loss, selects: Box::new(selects) });
         let answer = work.await;
         *self.fault.lock() = None;
         answer
     }
 
-    pub fn losses(&self) -> &'static [(Fault, Loss)] { if self.cloud.is_near() { &Loss::EVERY } else { &[(Fault::LostReply, Loss::Closed), (Fault::LostRequest, Loss::Throttled)] } }
-
-    pub fn misreads(&self) -> &'static [(Fault, Loss)] {
-        const MISREADS: [(Fault, Loss); 3] = [(Fault::LostRequest, Loss::Closed), (Fault::LostRequest, Loss::Denied), (Fault::LostReply, Loss::Garbled)];
-        if self.cloud.is_near() { &MISREADS } else { MISREADS.split_at(2).0 }
-    }
-
     pub fn connections(&self) -> usize { self.connections.load(Ordering::Relaxed) }
 
-    pub fn written(&self) -> usize { self.written.swap(0, Ordering::Relaxed) }
+    pub fn written(&self) -> usize {
+        self.standing.lock().clear();
+        self.written.swap(0, Ordering::Relaxed)
+    }
+
+    pub fn standing(&self) -> usize { self.standing.lock().len() }
+
+    fn note(&self, removed: Option<&str>, answer: &Reply) {
+        let mut standing = self.standing.lock();
+        let made = removed.filter(|_| answer.status().is_success()).and_then(|id| standing.iter().position(|made| String::from_utf8_lossy(made).contains(id)));
+        if made.and_then(|made| standing.try_remove(made)).is_none() {
+            standing.push(answer.body().clone());
+        }
+    }
 
     pub async fn reset(&self) -> Outcome {
         self.cloud.reset().await?;
@@ -127,9 +158,6 @@ impl Internet {
     async fn respond(self: Arc<Self>, request: Request<Incoming>) -> io::Result<Response<Full<Bytes>>> {
         if request.method() == Method::CONNECT {
             self.connections.fetch_add(1, Ordering::Relaxed);
-            if !self.cloud.is_reached() {
-                return Ok(reply(StatusCode::BAD_GATEWAY, "").map(Full::new));
-            }
             let acceptor = self.acceptor(request.uri().host().unwrap_or_default().to_owned()).map_err(io::Error::other)?;
             drop(tokio::spawn(async move {
                 if let Ok(tunnel) = hyper::upgrade::on(request).await
@@ -142,15 +170,19 @@ impl Internet {
         }
         let (head, body) = request.into_parts();
         let whole = Request::from_parts(head, body.collect().await.map_err(io::Error::other)?.to_bytes());
-        let is_write = self.cloud.writes(&whole);
-        let fault = self.fault.lock().as_ref().filter(|(.., writes_only)| is_write || !writes_only).cloned();
+        let (is_write, removed) = (self.cloud.writes(&whole), removal(&whole));
+        let fault = self.fault.lock().as_ref().filter(|fault| (fault.selects)(&*self.cloud, &whole)).map(|fault| (Arc::clone(&fault.point), fault.loss));
         let answering = async {
             self.written.fetch_add(usize::from(is_write), Ordering::Relaxed);
-            Ok::<_, Option<Reply>>(self.cloud.answer(whole).await)
+            let answer = self.cloud.answer(whole).await;
+            if is_write {
+                self.note(removed.as_deref(), &answer);
+            }
+            Ok::<_, Option<Reply>>(answer)
         };
         let answer = match fault {
             None => answering.await,
-            Some((point, loss, _)) => point.call(answering, || self.fault_response(loss)).await,
+            Some((point, loss)) => point.call(answering, || self.fault_response(loss)).await,
         };
         answer.or_else(|lost| lost.ok_or_else(|| io::ErrorKind::ConnectionAborted.into())).map(|answer| answer.map(Full::new))
     }
@@ -179,6 +211,18 @@ impl Internet {
             .with_single_cert(vec![certificate.der().clone()], PrivateKeyDer::try_from(key.serialize_der())?)?;
         Ok(TlsAcceptor::from(Arc::new(config)))
     }
+}
+
+#[derive(Debug, derive_more::Display)]
+#[display("{point} {loss}")]
+pub struct Injection<'internet> {
+    internet: &'internet Internet,
+    point: &'internet Arc<Failpoint>,
+    pub loss: Loss,
+}
+
+impl Injection<'_> {
+    pub async fn during<T>(&self, work: impl Future<Output = T>) -> T { self.internet.losing(self.point, self.loss, work).await }
 }
 
 // --- [RESPONSES]
@@ -216,50 +260,30 @@ impl<const COUNT: usize> Cloud for Suppliers<COUNT> {
         }
         Ok(())
     }
-}
 
-#[derive(Debug)]
-pub struct Unplugged;
-
-#[async_trait]
-impl Cloud for Unplugged {
-    async fn answer(&self, _: Request<Bytes>) -> Reply { reply(StatusCode::NOT_FOUND, "") }
-
-    fn is_reached(&self) -> bool { false }
+    fn is_near(&self) -> bool { self.0.iter().all(|(_, cloud)| cloud.is_near()) }
 }
 
 #[derive(derive_more::Debug)]
 pub struct Interposed<Under> {
+    is_near: bool,
     cloud: Under,
     times: usize,
     left: AtomicUsize,
     #[debug(skip)]
-    step: Step,
+    step: Box<dyn for<'call> Fn(&'call Under, &'call Request<Bytes>) -> Option<BoxFuture<'call, Reply>> + Send + Sync>,
 }
 
-enum Step {
-    Answer(Box<dyn Fn(&Request<Bytes>) -> Option<Reply> + Send + Sync>),
-    Rival(Box<dyn Fn(&Request<Bytes>) -> Option<Request<Bytes>> + Send + Sync>),
-    Alteration(Box<dyn Fn(&Request<Bytes>, Reply) -> Reply + Send + Sync>),
+impl<Under> Interposed<Under> {
+    pub fn in_real_time(self) -> Self { Self { is_near: false, ..self } }
 }
 
 #[async_trait]
 impl<Under: Cloud> Cloud for Interposed<Under> {
     async fn answer(&self, request: Request<Bytes>) -> Reply {
         let is_due = || self.left.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1)).is_ok();
-        match &self.step {
-            Step::Answer(answer) => match answer(&request).filter(|_| is_due()) {
-                Some(answer) => answer,
-                None => self.cloud.answer(request).await,
-            },
-            Step::Rival(rival) => {
-                if let Some(rival) = rival(&request).filter(|_| is_due()) {
-                    self.cloud.answer(rival).await;
-                }
-                self.cloud.answer(request).await
-            }
-            Step::Alteration(alter) => alter(&request, self.cloud.answer(request.clone()).await),
-        }
+        let interposed = (self.step)(&self.cloud, &request).filter(|_| is_due());
+        interposed.unwrap_or_else(|| self.cloud.answer(request.clone())).await
     }
 
     async fn reset(&self) -> Outcome {
@@ -267,9 +291,7 @@ impl<Under: Cloud> Cloud for Interposed<Under> {
         self.cloud.reset().await
     }
 
-    fn is_near(&self) -> bool { self.cloud.is_near() }
-
-    fn is_reached(&self) -> bool { self.cloud.is_reached() }
+    fn is_near(&self) -> bool { self.is_near }
 
     fn refusal(&self, status: StatusCode) -> Reply { self.cloud.refusal(status) }
 
@@ -286,10 +308,21 @@ pub fn reply(status: StatusCode, body: impl Into<Bytes>) -> Reply {
 
 pub(crate) fn is_read(request: &Request<Bytes>) -> bool {
     let is_query = ["Action=Describe", "Action=Get"].iter().any(|action| request.body().starts_with(action.as_bytes()));
-    let is_action = ["/providers/", "/locations/"].iter().all(|part| request.uri().path().contains(part));
+    let path = request.uri().path();
+    let is_action = ["/providers/", "/locations/"].iter().all(|part| path.contains(part)) || path.ends_with("/validate");
     let operation = request.headers().get("x-amz-target").and_then(|target| Some(target.to_str().ok()?.split_once('.')?.1));
     request.method() == Method::GET || request.method() == Method::POST && is_action || is_query || operation.is_some_and(|operation| ["Get", "List"].iter().any(|verb| operation.starts_with(verb)))
 }
+
+fn removal(request: &Request<Bytes>) -> Option<String> {
+    let body = String::from_utf8_lossy(request.body());
+    let is_query = ["Action=Delete", "Action=Release"].iter().any(|action| body.starts_with(action));
+    let named = || body.split('&').filter_map(|field| field.split_once('=')).find_map(|(name, id)| name.ends_with("Id").then_some(id));
+    let target = if is_query { named() } else { request.uri().path().rsplit('/').next().filter(|_| *request.method() == Method::DELETE) };
+    target.filter(|id| !id.is_empty()).map(str::to_owned)
+}
+
+pub async fn swept(fault: Fault, run: impl AsyncFn(&Arc<Failpoint>) -> Outcome) -> Outcome { sweep(fault, 1, run).await.map_err(|broken| broken.to_string().into()) }
 
 pub fn online(cloud: impl Cloud + 'static, run: impl AsyncFnOnce(&Internet) -> Outcome) -> Outcome { connected(cloud, |internet, runtime| runtime.block_on(run(internet))) }
 
@@ -306,24 +339,19 @@ pub fn connected(cloud: impl Cloud + 'static, run: impl FnOnce(&Internet, &Runti
     let variables =
         [("https_proxy", Some(OsString::from(&address))), ("HTTPS_PROXY", Some(OsString::from(&address))), ("SSL_CERT_FILE", Some(trusted.path().into())), ("NO_PROXY", None), ("no_proxy", None)];
     let is_near = cloud.is_near();
-    let internet = Arc::new(Internet { cloud: Box::new(cloud), authority, fault: Mutex::default(), connections: AtomicUsize::new(0), written: AtomicUsize::new(0), address, socket });
+    let internet =
+        Arc::new(Internet { cloud: Box::new(cloud), authority, fault: Mutex::default(), connections: AtomicUsize::new(0), written: AtomicUsize::new(0), standing: Mutex::default(), address, socket });
     temp_env::with_vars(variables, || {
         let runtime = Builder::new_current_thread().enable_all().start_paused(is_near).build()?;
         runtime.block_on(async {
             let (listener, local) = (tokio::net::TcpListener::from_std(listener)?, UnixListener::bind(&internet.socket)?);
             let [server, neighbor] = [&internet; 2].map(Arc::clone);
-            drop(tokio::spawn(async move {
-                while let Ok((stream, _)) = listener.accept().await
-                    && stream.set_nodelay(true).is_ok()
-                {
-                    drop(tokio::spawn(Arc::clone(&server).serve(TokioIo::new(stream))));
-                }
-            }));
-            drop(tokio::spawn(async move {
-                while let Ok((stream, _)) = local.accept().await {
-                    drop(tokio::spawn(Arc::clone(&neighbor).serve(TokioIo::new(stream))));
-                }
-            }));
+            let accept = move |stream: TcpStream| {
+                drop(stream.set_nodelay(true));
+                Arc::clone(&server).serve(TokioIo::new(stream))
+            };
+            drop(tokio::spawn(wire::serve(listener, accept)));
+            drop(tokio::spawn(wire::serve(local, move |stream| Arc::clone(&neighbor).serve(TokioIo::new(stream)))));
             drop(tokio::spawn(async move {
                 while is_near && spawn_blocking(|| thread::sleep(CLOCK_TICK)).await.is_ok() {
                     advance(CLOCK_TICK * 1_000).await;

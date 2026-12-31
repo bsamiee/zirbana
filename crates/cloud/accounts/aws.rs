@@ -30,6 +30,10 @@ pub mod ec2;
 #[cfg(feature = "aws-quotas")]
 mod quotas;
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub const PROVIDER: Provider = Provider::Aws;
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -64,48 +68,33 @@ impl Account {
     pub async fn account_id(&self) -> Result<String, ProviderError> {
         let identify = async || {
             let caller = aws_sdk_sts::Client::new(&self.config).get_caller_identity().send().await.map_err(read_error)?;
-            caller.account.filter(|id| !id.is_empty()).ok_or_else(|| ProviderError::incomplete(Provider::Aws, "the caller identity"))
+            caller.account.filter(|id| !id.is_empty()).ok_or_else(|| ProviderError::incomplete(PROVIDER, "the caller identity"))
         };
         self.cache.get("account", identify).await
     }
 
-    pub fn zone(&self, AvailabilityZone { id, name }: AvailabilityZone<&str>) -> Option<String> { name.filter(|name| self.location.zone.as_deref() == Some(*name)).or(id).or(name).map(str::to_owned) }
-
-    pub fn zone_reference(&self, zone: Option<&str>) -> AvailabilityZone<String> {
-        let region = self.config.region().map(AsRef::<str>::as_ref);
-        let is_name = |zone: &str| region.is_some_and(|region| zone.starts_with(region));
-        match zone.map(str::to_owned) {
-            Some(name) if is_name(&name) => AvailabilityZone { id: None, name: Some(name) },
-            id => AvailabilityZone { id, name: None },
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct AvailabilityZone<Text> {
-    pub id: Option<Text>,
-    pub name: Option<Text>,
+    pub fn zone(&self, id: Option<&str>, name: Option<&str>) -> Option<String> { name.filter(|name| self.location.zone.as_deref() == Some(*name)).or(id).or(name).map(str::to_owned) }
 }
 
 #[async_trait]
 impl Scope for Account {
-    fn provider(&self) -> Provider { Provider::Aws }
+    fn provider(&self) -> Provider { PROVIDER }
 
     fn location(&self) -> &Location { &self.location }
 
-    fn region(&self) -> Result<&str, ProviderError> { self.config.region().map(AsRef::as_ref).ok_or_else(|| Provider::Aws.refuse("the request", "it needs a region")) }
+    fn region(&self) -> Result<&str, ProviderError> { self.config.region().map(AsRef::as_ref).ok_or_else(|| PROVIDER.refuse("the request", "it needs a region")) }
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { self.account_id().await.map(Some) }
 
     async fn progress(&self, receipt: &serde_json::Value) -> Result<Progress, ProviderError> {
-        let change = Provider::Aws.decode::<String>(receipt)?;
+        let change = PROVIDER.decode::<String>(receipt)?;
         let answer = present(aws_sdk_route53::Client::new(&self.config).get_change().id(&change).send().await.map_err(read_error))?;
         match answer.map(|answer| answer.change_info.map(|info| info.status)) {
             None => Ok(Progress::Expired),
             Some(Some(aws_sdk_route53::types::ChangeStatus::Insync)) => Ok(Progress::Finished),
             Some(Some(aws_sdk_route53::types::ChangeStatus::Pending)) => Ok(Progress::Pending { after: None }),
-            Some(Some(status)) => Ok(Progress::unrecognized(Provider::Aws, &change, status)),
-            Some(None) => Err(ProviderError::incomplete(Provider::Aws, &change)),
+            Some(Some(status)) => Ok(Progress::unrecognized(PROVIDER, &change, status)),
+            Some(None) => Err(ProviderError::incomplete(PROVIDER, &change)),
         }
     }
 }
@@ -125,7 +114,7 @@ impl HttpConnector for ReachabilityConnector {
         HttpConnectorFuture::new(async move {
             match answering.await {
                 Err(failure) if is_last && !matches!(reachability(&host), Some(Ok(()))) && causes(&failure).any(is_unconnected) =>
-                    Err(given(record_unreachable(Provider::Aws, &host, ProviderError::sdk(Provider::Aws, "connect")(failure)))),
+                    Err(given(record_unreachable(PROVIDER, &host, ProviderError::sdk(PROVIDER, "connect")(failure)))),
                 answer => answer.inspect(|_| record_reachable(&host)),
             }
         })
@@ -141,7 +130,7 @@ pub async fn secret(config: &SdkConfig, name: &str, stage: Option<&str>) -> Resu
     let request = aws_sdk_secretsmanager::Client::new(config).get_secret_value().secret_id(name).set_version_stage(stage.map(str::to_owned));
     let found = present(request.send().await.map_err(read_error))?.map(|found| {
         let value = found.secret_string.map(String::into_bytes).or_else(|| found.secret_binary.map(aws_smithy_types::Blob::into_inner));
-        crate::SecretVersion::of(Provider::Aws, name, value.map(SecretSlice::from), found.version_id)
+        crate::SecretVersion::of(PROVIDER, name, value.map(SecretSlice::from), found.version_id)
     });
     found.transpose()
 }
@@ -180,7 +169,7 @@ pub fn regional_domain(region: &str) -> Result<String, ProviderError> {
     let params = aws_sdk_sts::config::endpoint::Params::builder().region(region).build().ok();
     let endpoint = params.and_then(|params| resolved(aws_sdk_sts::config::endpoint::ResolveEndpoint::resolve_endpoint(&*RESOLVER, &params)));
     let domain = endpoint.as_ref().and_then(|endpoint| endpoint.url().strip_prefix("https://sts."));
-    domain.map(str::to_owned).ok_or_else(|| Provider::Aws.refuse(region, "it names no AWS region"))
+    domain.map(str::to_owned).ok_or_else(|| PROVIDER.refuse(region, "it names no AWS region"))
 }
 
 fn resolved(endpoint: EndpointFuture<'_>) -> Option<Endpoint> { endpoint.now_or_never()?.ok() }
@@ -196,17 +185,15 @@ where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
 
 pub fn read_error<E>(source: SdkError<E>) -> ProviderError
 where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
-    aws_sdk::read_error(Provider::Aws)(source)
+    aws_sdk::read_error(PROVIDER)(source)
 }
 
 pub fn write_error<E>(source: SdkError<E>) -> ProviderError
 where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
-    aws_sdk::write_error(Provider::Aws)(source)
+    aws_sdk::write_error(PROVIDER)(source)
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub(crate) use credentials::answer;
 pub use credentials::{Credential, connect};
-#[cfg(feature = "aws-quotas")]
-pub use quotas::ServiceQuotas;

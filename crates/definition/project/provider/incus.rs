@@ -3,7 +3,7 @@ use core::ops::Deref;
 use std::path::Path;
 
 use crate::names::{HttpsEndpoint, VariableName, text};
-use crate::provider::{AssetOption, Offering, ProviderLocation, ProviderName, ProviderScope};
+use crate::provider::{AssetOption, BootDiskOption, LaunchTerms, Offering, ProviderAccount, ProviderName, ProviderScope};
 use crate::quantities::Size;
 use crate::reference::Kind;
 use crate::schema::record;
@@ -28,12 +28,11 @@ pub struct Machine {
 impl Machine {
     pub(crate) fn offering(&self) -> Offering<'_> {
         Offering {
-            scope: ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Incus { endpoint: &self.endpoint, project: &self.project }, placement: self.pool.as_deref() },
-            launches: self.launch.is_some(),
-            private: true,
+            scope: ProviderScope { placement: self.pool.as_deref(), ..ProviderAccount::Incus { endpoint: &self.endpoint, project: &self.project }.scope(self.credential.as_ref(), None) },
+            launch: self.launch.as_ref().map(|_| LaunchTerms { private: Some(true), .. }),
+            boot: BootDiskOption::Size,
             assets: &[Kind::Disk, Kind::Snapshot, Kind::Image],
             options: &[AssetOption::StoragePool, AssetOption::Device],
-            ..
         }
     }
 }
@@ -61,8 +60,6 @@ pub enum Endpoint {
 text! {
     SocketPath(withheld "the path of a Unix socket such as `/var/lib/incus/unix.socket`, from `/`", r"/[^\x00]+");
 }
-
-crate::Rewrite! { SocketPath }
 
 impl Deref for SocketPath {
     type Target = Path;

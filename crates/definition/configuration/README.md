@@ -19,7 +19,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let rendered = reader?.render(&document, app, Inputs { .. }).map_err(|refusals| refusals.first().clone())?;
         files.extend(rendered.into_iter().map(|(path, text)| (app.id.name(), path, text)));
     }
-    let written = tree.write(&document.apps, files).await.map_err(|refusals| refusals.first().1.clone())?;
+    let written = tree.write(&document.apps, files).await?;
     written.files.iter().for_each(|path| println!("{}", path.display()));
     Ok(())
 }
@@ -37,10 +37,10 @@ Each project answers for itself, in the form its own tools use:
 | :-----: | :--------------------- | :--------------------------------------------------------------------------------------- |
 |  [01]   | TypeScript, JavaScript | Compiler of the app, asked which folder its projects would include the file in           |
 |  [02]   | Python                 | `pyproject.toml` with the settings of uv, Hatch, Poetry and setuptools, and the lockfile |
-|  [03]   | C#                     | MSBuild, evaluated for each target framework, and what NuGet restored for it             |
+|  [03]   | C#                     | MSBuild for each target framework, and what NuGet restored or would restore              |
 |  [04]   | Rust                   | `cargo metadata` without dependencies, so it needs no network and writes no `Cargo.lock` |
 
-`ProjectError` names the file at fault: a setting of another form, a project that leaves the generated file out, or a referenced project that cannot be evaluated.
+`ProjectError` names the `path` at fault, with a `reason` for people and a `kind` for programs. `InvalidInput` asks the author for a change, such as in a project that leaves the generated file out. `Other` is a tool that is missing or gave no answer.
 
 For a C# app with a private project SDK, supply its build secrets through the second argument to `locate`, a function of the app and the ID of a secret. MSBuild receives each as an environment variable of that ID. A missing value affects only the app that requests it.
 
@@ -48,7 +48,7 @@ These programs have to be installed:
 - Node 26 or later and TypeScript 7.1 or later, for Node apps with a `tsconfig.json` or `jsconfig.json`
 - `dotnet` for C# apps, and `cargo` for Rust apps
 
-`Toolchain::path` replaces `PATH` for them. `compiler_root` names a folder with TypeScript for apps that have none.
+`path` replaces `PATH` for them. Apps without TypeScript use the one installed at `root`.
 
 ## [02]-[WRITING]
 
@@ -60,10 +60,10 @@ These programs have to be installed:
 |  [02]   | Yes        | Changed           | Replaced, with the change                   | Stays, in `Written::kept` |
 |  [03]   | Yes        | Gone              | Written                                     | Forgotten                 |
 |  [04]   | No         | With our heading  | Replaced                                    | Stays                     |
-|  [05]   | No         | Anything else     | Refused as `Taken`                          | Stays                     |
+|  [05]   | No         | Anything else     | Refused                                     | Stays                     |
 |  [06]   | No         | Gone              | Written, unless the folder holds other code | Nothing happens           |
 
-One call returns all its refusals, each with the app it is about, and changes no file while one is left. Nor does a full disk or a missing right. A kill or a failed rename can leave some new and others old, and the next call completes them.
+`WriteError` holds all refusals of a call, each a `ProjectError` with the app it is about, and no file changes while one is left. Nor does a full disk or a missing right. A kill or a failed rename can leave some new and others old, and the next call completes them.
 
 Other files can stand beside the reader, for its [connection types](#031-connection_types) and [messages](#04-messages). They move and go with it. `write` adds a `.gitignore` beside them. Switching between JavaScript and TypeScript in one folder keeps that rule. Delete it to commit the reader. Regeneration preserves that choice.
 
@@ -214,46 +214,36 @@ Unknown cases keep their whole content, so a worker can store them or pass them 
 
 ## [05]-[SQL_QUERIES]
 
-Give `Reader::render` the SQL statements of a server app in `Inputs::queries`, each with its [description](../../databases/postgres/README.md#061-statement_description) from PostgreSQL. It then also writes a file with a typed function for each, grouped by resource. The functions are for [Postgres.js, Psycopg, Npgsql or `sqlx`](../../../docs/design/postgresql.md#07-named_queries). It returns every `QueryError` of the statements together: repeated columns, names that become one, types `sqlx` cannot read with the features of the app, and an app without `sqlx`.
+Give `Reader::render` the SQL statements of a server app in `Inputs::queries`, each with its [description](../../databases/postgres/README.md#061-statement_description) from PostgreSQL. It then also writes a file with a typed function for each, grouped by resource. The functions are for [Postgres.js, Psycopg, Npgsql or `sqlx`](../../../docs/design/postgresql.md#07-named_queries). It returns every `RenderError` of the statements together: repeated columns, names that become one, types `sqlx` cannot read with the features of the app, and an app without `sqlx`.
 
 ## [06]-[LANGUAGES]
 
-`Reader` is where a file goes and in which `Language`. What it contains is computed once from the definition: resources, settings, processes, messages and queries, with what a test can lease of them. Each language has one `Writer` that states its file names and turns this description into text. Queries go through one `Driver` per language, which says how a PostgreSQL type is sent and read.
+`Reader` is where a file goes and in which `Language`. What it contains is computed once from the definition: resources, settings, processes, messages and queries, with what a test can lease of them. Each language has one `Layout`, which states its file names and the function that turns this description into files. Queries go through one `Driver` per language, which says how a PostgreSQL type is sent and read.
+
+Calls of a described process are decided once too, in `openapi`: the arguments with their types, what a call accepts, and each answer and event as a case with its name, key and description. Languages state how they spell these, and which type bytes have in each place.
 
 - New kinds of resources are an `Interface` of the [project model](../project/README.md). All languages write their connection from there
-- New kinds of generated files are a case of `Content`. One rule covers place, record and removal of all kinds
-- Each writer has to answer for a new case before the crate compiles
-- Code that is equal for all apps stands in whole files, such as `typescript/reading.js`. Writers copy them unchanged and add what differs
-- `Language::library` writes the connection types that the SDK of a language ships
-- `Language::client_types` writes those of typed clients where they stand apart
+- Code that is equal for all apps stands in whole files, such as `typescript/reading.js`. Languages copy them unchanged and add what differs
+- Generated names meet those of the runtime in one scope each, such as `Sql` in C# and `zirbana` in the clients of TypeScript
+- `Language::library` writes the files that the SDK of a language ships, with its connection types
 
 ## [07]-[DESCRIPTIONS]
 
-`SourceTree::interfaces` reads what the processes of an app answer, from the `api` they declare. Each `Interface` has a digest that changes with the description, and its `Calls` over OpenAPI or gRPC. `refresh_interfaces` runs the declared `print` commands and returns each document whose content changed. It takes the `Variables` of a process from you, with the names of those you cannot supply, for the message of a command that fails.
+`SourceTree::interfaces` reads what the processes of an app answer, from the `api` they declare: an OpenAPI document with the files it refers to, or a folder of `.proto` files. Each `Interface` has a digest that changes with its calls. `refresh_interfaces` runs the declared `print` commands and returns each document whose content changed. It takes the `Variables` of a process from you, with the names of those you cannot supply, for the message of a command that fails.
 
-Programs that keep their files elsewhere call the modules below:
-- `openapi::Documents` reads a document and the files it refers to through a function you supply
-- `openapi::Description` holds the operations of a document with parameters, body, results and failures
-- Each operation names its schemas by `Reference`, in `requests` or `answers`
-- `protobuf::Protos` compiles `.proto` files. `calls` states how to call the official generator of a language, with its input
-- `protobuf::Plugin::files` reads what a plugin answers, and `Protos::modules` generates Rust itself
-
-`Description::omissions` lists what the operations leave out. Each `Omission` has its file and JSON pointer, a typed `Reason`, and the operation that is missing because of it.
+`Interface::omissions` lists what the clients of a process lack. Each `Omission` has its file and JSON pointer, a `reason` for people, and the operation that is missing because of it.
 
 ```rust
-use std::io;
 use std::path::Path;
 
-use zirbana_configuration::openapi::{Description, DocumentError, Documents};
+use zirbana::app::App;
+use zirbana_configuration::{ProjectError, SourceTree};
 
-fn describe(folder: &Path) -> Result<Description, Box<dyn std::error::Error>> {
-    let read = |path: &Path| match std::fs::read(folder.join(path)) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        read => read.map(Some).map_err(|_| DocumentError::Absent { file: path.to_owned() }),
-    };
-    let description = Description::from(&Documents::read(Path::new("openapi.json"), read)?);
-    description.omissions.iter().for_each(|omission| eprintln!("{omission}"));
-    Ok(description)
+async fn report(root: &Path, apps: &[App]) -> Result<(), ProjectError> {
+    for (process, interface) in (SourceTree { root, .. }).interfaces(apps).await {
+        interface?.omissions().iter().for_each(|omission| eprintln!("{process}: {omission}"));
+    }
+    Ok(())
 }
 ```
 
@@ -264,22 +254,24 @@ Give `Reader::render` the interfaces in `Inputs::interfaces`, each with the addr
 ```rust
 use zirbana::app::App;
 use zirbana::project::Document;
-use zirbana_configuration::{Inputs, InterfaceError, Reader, SourceTree};
+use zirbana_configuration::{Inputs, ProjectError, Reader, SourceTree};
 
 async fn write(tree: &SourceTree<'_>, document: &Document, app: &App, reader: &Reader) -> Result<(), Box<dyn std::error::Error>> {
     let read = tree.interfaces(&document.apps).await.into_iter();
-    let interfaces = read.map(|(process, interface)| Ok((process, interface?))).collect::<Result<Vec<_>, InterfaceError>>()?;
+    let interfaces = read.map(|(process, interface)| Ok((process, interface?))).collect::<Result<Vec<_>, ProjectError>>()?;
     let generated = tree.stubs(&[(app, reader)], &interfaces, |_, _| None).await.into_iter();
     let stubs = generated.map(|(_, process, files)| files.map(|files| (process, files))).collect::<Result<Vec<_>, _>>()?;
     let files = reader.render(document, app, Inputs { interfaces: &interfaces, stubs: &stubs, .. }).map_err(|refusals| refusals.first().clone())?;
-    let written = tree.write(&document.apps, files.into_iter().map(|(path, text)| (app.id.name(), path, text))).await;
-    written.map(drop).map_err(|refusals| refusals.first().1.clone().into())
+    tree.write(&document.apps, files.into_iter().map(|(path, text)| (app.id.name(), path, text))).await?;
+    Ok(())
 }
 ```
 
 `Reader::features` holds what a client may use: the packages of the app, and `allowImportingTsExtensions` when files may import each other with `.ts`, as in every JavaScript app. `locate` fills it. `RenderError::MissingDependency` names a package that is not there.
 
 What all clients of an app share stands once, in `zirbana/clients.ts`, `app_resources/clients/_http.py`, `zirbana/Clients.g.cs` or `resources/clients/http.rs`, also with the SDK, so that it fits the clients beside it. The options of a call, an event and a failure are types of the SDK where the app has it. A library can take them as parameters then.
+
+Each operation that a client lacks stands in its documentation, with the reason and the place in the description.
 
 ### [07.2]-[RUST_CLIENTS]
 
@@ -308,14 +300,15 @@ pub async fn note(orders: &Client, id: i64, tags: &[String]) -> Result<Option<St
 |  [07]   | More successful answers        | `CreateOrderAnswer`, with a case per status                          |
 |  [08]   | Documented failure             | `CallError::Documented(status, failure)`, a case per status          |
 |  [09]   | Any other answer               | `CallError::Unexpected`, with status, headers and body               |
-|  [10]   | JSON Lines, server-sent events | `Items`, a `futures_core::Stream` with a `next` of its own           |
+|  [10]   | JSON Lines, server-sent events | `Items`, a `BoxStream`, for `StreamExt` and `TryStreamExt`           |
 |  [11]   | Events with names              | `WatchOrdersEvent`, with `Unrecognized` for all other names          |
 
-Answers without content are cases without a value. When the description also has events without a name, all other names arrive as `Message`, with their type.
+Answers without content are cases without a value. When the description also has events without a name, all other names arrive as `Default`, with their type.
 
 Name each file with `Part::file_name`, as many servers read a part without a name as text. Its type is the one the description states, or that of the `Part`.
 
-- `Client::new` builds a `reqwest::Client` that follows no redirect. When the process has an `authority`, it trusts that one alone
+- `Client::from_environment` reads the address of the process as `resources::ORDERS` does
+- `Client::new` takes the process and follows no redirect. When the process has an `authority`, it trusts that one alone
 - Files of an `authority` that cannot be read are an `io::Error` with their name
 - With its feature `system-proxy`, one of its defaults, `reqwest` calls through the proxy that the environment names
 - `Client::with_http` takes your `reqwest::Client`, to share its connections and time limits. Give it the `authority` yourself
@@ -328,7 +321,7 @@ Name each file with `Part::file_name`, as many servers read a part without a nam
 - `serde_json` writes a number that is not finite as `null`, so such a parameter is not sent
 - Dropping a call or a stream cancels it. Its future is `Send`, for `tokio::spawn`
 
-Each operation the client lacks stands in the documentation of `Client`, with the reason. Records whose fields can all be absent have a `Default`.
+Records whose fields can all be absent have a `Default`.
 
 In a test that [leases the app](../fixtures/README.md#04-running_app), its variables have the address of each process it calls:
 
@@ -339,12 +332,11 @@ let orders = Client::new(&resources::ORDERS.read_from(|name| shop.variables().ge
 For gRPC, the messages and the client of `tonic` stand in modules named after their package:
 
 ```rust
-use crate::resources::STOCK;
-use crate::resources::clients::grpc::endpoint;
+use crate::resources::clients::stock;
 use crate::resources::clients::stock::stock::v1::{Item, stock_client::StockClient};
 
 pub async fn count(id: String) -> Result<i64, Box<dyn std::error::Error>> {
-    let mut stock = StockClient::new(endpoint(&STOCK.read()?)?.connect_lazy());
+    let mut stock = StockClient::new(stock::connect()?);
     Ok(stock.get(Item { id, count: 0 }).await?.into_inner().count)
 }
 ```
@@ -356,14 +348,16 @@ Clients need these dependencies under their own names, and not optional. Another
 |  [01]   | OpenAPI              | `reqwest` 0.13                            | `rustls`, `native-tls` or the defaults               |
 |  [02]   | OpenAPI              | `serde`, `serde_json`                     | `derive` of `serde`                                  |
 |  [03]   | OpenAPI with uploads | `reqwest` 0.13                            | `multipart`                                          |
-|  [04]   | OpenAPI with streams | `futures-core`                            | None                                                 |
+|  [04]   | OpenAPI with streams | `futures-util` 0.3                        | `std`, one of its defaults                           |
 |  [05]   | OpenAPI with the SDK | `zirbana-resources`                       | `clients`                                            |
 |  [06]   | Every gRPC client    | `tonic` 0.14                              | `channel`, `codegen`, and `tls-ring` or `tls-aws-lc` |
 |  [07]   | Every gRPC client    | `tonic` 0.14                              | `tls-native-roots` or `tls-webpki-roots`             |
 |  [08]   | Every gRPC client    | `prost` 0.14, `tonic-prost` 0.14          | `derive` of `prost`                                  |
 |  [09]   | Every gRPC client    | `prost-types` 0.14, for `google.protobuf` | None                                                 |
 
-`endpoint` uses TLS where the process does. It trusts the `authority`, or else the roots of `tonic`. Without the feature in row 07 it would trust nobody there.
+`connect` reads the address of the process as `resources::STOCK` does. For the process of a test or another option of `tonic`, take `clients::grpc::endpoint(&process)?` and connect it yourself.
+
+Both use TLS where the process does. They trust the `authority`, or else the roots of `tonic`. Without the feature in row 07 they would trust nobody there.
 
 Clients compile on stable Rust, also when the app denies lints that are off by default.
 
@@ -468,7 +462,7 @@ export const note = async (id: bigint, signal: AbortSignal): Promise<string | un
 | [INDEX] | [DESCRIPTION]           | [TYPESCRIPT]                                                                         |
 | :-----: | :---------------------- | :----------------------------------------------------------------------------------- |
 |  [01]   | Parameter, body         | Field of the input. The body is `body`                                               |
-|  [02]   | Form                    | Record such as `AddPhotosBody`, whose files are `File`, `Blob` or `Uint8Array`       |
+|  [02]   | Form                    | Record such as `AddPhotosForm`, whose files are `File`, `Blob` or `Uint8Array`       |
 |  [03]   | One successful answer   | Promise of its content, `void` without one, `Uint8Array` for bytes                   |
 |  [04]   | More successful answers | `Answer<201, Order>` or `Answer<202, Job>`, told apart by `status`                   |
 |  [05]   | Documented failure      | Error that `isOrdersFailure` recognizes. `operation` and `status` decide its `body`  |

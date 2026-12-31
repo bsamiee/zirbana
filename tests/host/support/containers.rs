@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::models::ContainerSummaryStateEnum::RUNNING;
 use bollard::models::EventMessageTypeEnum::{CONTAINER, VOLUME};
-use bollard::models::{ContainerSummary, ExecConfig, VolumeCreateRequest};
+use bollard::models::{ContainerSummary, VolumeCreateRequest};
 use bollard::query_parameters::{EventsOptions, RemoveVolumeOptions};
 use futures::TryStreamExt;
 use itertools::Itertools;
@@ -14,6 +14,8 @@ use jiff::Timestamp;
 use zirbana::reference::Address;
 use zirbana_accounts_tests::Outcome;
 use zirbana_deployment::host::ownership::Component;
+#[cfg(target_os = "linux")]
+use zirbana_docker::DockerError;
 #[cfg(target_os = "linux")]
 use zirbana_docker::containers::names;
 use zirbana_docker::{Docker, Project, ProjectClient};
@@ -52,8 +54,17 @@ impl Containers {
 
     pub(crate) async fn newest(&self, process: &str) -> Outcome<Option<String>> {
         let process = process.parse::<Address>()?;
-        let copies = self.started().await?.into_iter().filter(|held| Component::read(held.labels.as_ref()).is_some_and(|component| process.contains(&Address::from(&component))));
+        let is_copy = |component: &Component| {
+            let address = Address::from(component);
+            address == process || component.app().is_some() && process.contains(&address)
+        };
+        let copies = self.started().await?.into_iter().filter(|held| Component::read(held.labels.as_ref()).is_some_and(|component| is_copy(&component)));
         Ok(copies.min_by_key(|held| Reverse(held.created)).and_then(|held| held.id))
+    }
+
+    pub(crate) async fn copy(&self, component: impl AsRef<str>) -> Outcome<String> {
+        let component = component.as_ref();
+        Ok(self.newest(component).await?.ok_or_else(|| format!("{component} of {} does not run", self.project))?)
     }
 
     pub(crate) async fn volumes(&self) -> Outcome<BTreeSet<String>> {
@@ -63,9 +74,20 @@ impl Containers {
         Ok(listed.into_iter().filter(|volume| volume.name.starts_with(&prefix) || self.project.owns(Some(&volume.labels))).map(|volume| volume.name).collect())
     }
 
-    pub(crate) async fn run(&self, container: &str, command: &[&str]) -> Outcome<String> {
-        let cmd = Some(command.iter().map(|&word| word.to_owned()).collect());
-        Ok(String::from_utf8(self.output(container, ExecConfig { cmd, ..ExecConfig::default() }).await?)?)
+    pub(crate) async fn run(&self, container: &str, command: &[&str]) -> Outcome<String> { Ok(String::from_utf8(self.commands(container).exec(command).await?)?) }
+
+    pub(crate) async fn inside(&self, component: impl AsRef<str>, script: &str) -> Outcome<String> {
+        let container = self.copy(component).await?;
+        Ok(self.run(&container, &["sh", "-c", script]).await?.trim().to_owned())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn psql(&self, component: impl AsRef<str>, url: &str, statement: &str) -> Outcome<String> {
+        let (container, ask) = (self.copy(component).await?, format!(r#"PGCONNECT_TIMEOUT=10 exec psql "{url}" -XAtq --set=ON_ERROR_STOP=1 --command "$0""#));
+        match self.commands(&container).exec(["sh", "-c", &ask, statement]).await {
+            Err(DockerError::Exited { source, .. }) => Err(source.diagnostic.into()),
+            answer => Ok(String::from_utf8(answer?)?.trim().to_owned()),
+        }
     }
 
     pub(crate) async fn changes<T>(&self, work: impl Future<Output = Outcome<T>>) -> Outcome<(T, Vec<String>)> {

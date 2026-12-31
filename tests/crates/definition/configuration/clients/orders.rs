@@ -2,6 +2,7 @@ use core::time::Duration;
 use std::error::Error;
 use std::io;
 
+use futures_util::{StreamExt, TryStreamExt};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::multipart::Part;
 use tokio::time::timeout;
@@ -9,7 +10,7 @@ use tokio::time::timeout;
 use crate::resources::clients::orders::{
     AddPhotosBodySize, AddPhotosForm, CancelOrderError, Client, CreateOrderAnswer, ExportOrders, GetOrder, GetOrderError, Job, Order, OrderInput, OrderInputState, OrderState, WatchOrdersEvent,
 };
-use crate::resources::clients::{CallError, Event, Items};
+use crate::resources::clients::{CallError, Event};
 use crate::resources::{ORDERS, Process};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -23,16 +24,6 @@ fn headers<const COUNT: usize>(stated: [(&'static str, &'static str); COUNT]) ->
 }
 
 fn order(id: i64, note: Option<&str>) -> Order { Order { id, note: note.map(str::to_owned), state: OrderState::Open, total: None } }
-
-fn stream<Item>(items: impl futures_core::Stream<Item = Item> + Send + 'static) -> impl futures_core::Stream<Item = Item> + Send + 'static { items }
-
-async fn collected<Item>(mut items: Items<Item>) -> Result<Vec<Item>, CallError> {
-    let mut taken = Vec::new();
-    while let Some(item) = items.next().await {
-        taken.push(item?);
-    }
-    Ok(taken)
-}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -87,7 +78,7 @@ async fn fail(orders: &Client) -> Result<(), Box<dyn Error>> {
 
 async fn follow(orders: &Client) -> Result<(), Box<dyn Error>> {
     let event = |name: &str, data| Event { name: name.to_owned(), id: "7".to_owned(), data };
-    assert_eq!(collected(orders.watch_orders().await?).await?, [
+    assert_eq!(orders.watch_orders().await?.try_collect::<Vec<_>>().await?, [
         event("changed", WatchOrdersEvent::Changed(order(LARGE, Some("é")))),
         event("added", WatchOrdersEvent::Unrecognized("unknown".to_owned())),
         event("closed", WatchOrdersEvent::Closed("bye".to_owned())),
@@ -98,14 +89,14 @@ async fn follow(orders: &Client) -> Result<(), Box<dyn Error>> {
             break;
         }
     }
-    drop(stream(endless));
+    drop(endless);
 
-    let exported = collected(orders.export_orders(ExportOrders::default()).await?).await?;
+    let exported = orders.export_orders(ExportOrders::default()).await?.try_collect::<Vec<_>>().await?;
     assert_eq!(exported.iter().map(|order| order.id).collect::<Vec<_>>(), [1, LARGE, 3]);
     let mut cut = orders.export_orders(ExportOrders { cut: Some(true) }).await?;
     let (first, broken, end) = (cut.next().await, cut.next().await, cut.next().await);
     assert!(matches!((&first, &broken, &end), (Some(Ok(Order { id: 1, .. })), Some(Err(CallError::Transport(_))), None)), "{first:?}, {broken:?}, {end:?}");
-    let broken = collected(orders.with_headers(headers([("x-broken", "yes")])).export_orders(ExportOrders::default()).await?).await;
+    let broken = orders.with_headers(headers([("x-broken", "yes")])).export_orders(ExportOrders::default()).await?.try_collect::<Vec<_>>().await;
     assert!(matches!(&broken, Err(CallError::Unexpected { answer, source: Some(_) }) if answer.body == br#"{"id":3,"state":"open""#), "{broken:?}");
 
     for (status, media_type) in [("200", "text/plain"), ("203", "application/jsonl"), ("203", "text/event-stream")] {
@@ -120,9 +111,9 @@ async fn follow(orders: &Client) -> Result<(), Box<dyn Error>> {
 
 pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
     let plain = ORDERS.read()?;
-    let secure = Process { url: std::env::var("SECURE_URL")?, tls: true, authority: std::env::var("AUTHORITY").ok(), ..plain.clone() };
+    let secure = Process { url: std::env::var("ORDERS_SECURE_URL")?, tls: true, authority: std::env::var("AUTHORITY").ok(), ..plain.clone() };
     let clients =
-        [(Client::new(&plain)?, ""), (Client::with_http(reqwest::Client::new(), &plain), ""), (Client::new(&secure)?.with_headers(headers([("authorization", "Bearer amber")])), " Bearer amber")];
+        [(Client::from_environment()?, ""), (Client::with_http(reqwest::Client::new(), &plain), ""), (Client::new(&secure)?.with_headers(headers([("authorization", "Bearer amber")])), " Bearer amber")];
     for (orders, token) in &clients {
         call(orders, token).await?;
         fail(orders).await?;

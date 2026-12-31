@@ -1,4 +1,4 @@
-use core::iter;
+use core::{iter, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -6,11 +6,12 @@ use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use itertools::iproduct;
 use nonempty_collections::NEVec;
-use zirbana_machine::{Machine, files::Entry};
+use zirbana_machine::{Machine, files::Content};
 
+use crate::errors::ServiceError;
 use crate::service::{Activation, FileKind, Service, ServiceId};
 use crate::supervision::{Field, Manager, Scope};
-use crate::{errors::ServiceError, units};
+use crate::units::{self, UnitName, UnitType};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -37,13 +38,15 @@ impl ServiceManager {
         Self { machine, manager, home, user, system }
     }
 
+    pub const fn group<'run>(&'run self, prefix: &'run str) -> ServiceGroup<'run> { ServiceGroup { manager: self, prefix, is_selected: &|_| true, bound: const { NonZero::new(4).unwrap() } } }
+
     // --- [HOST]
 
     pub(crate) async fn while_locked<T: 'static, E: From<ServiceError> + 'static>(&self, locks: BTreeMap<Scope, PathBuf>, work: LocalBoxFuture<'_, Result<T, E>>) -> Result<T, E> {
         let locked = locks
             .into_iter()
             .rev()
-            .fold(work, |work, (scope, lock)| async move { self.machine.with_privilege(scope.into()).while_locked(&lock, work, |source| ServiceError::from(source).into()).await }.boxed_local());
+            .fold(work, |work, (scope, lock)| async move { self.machine.with_privilege(scope.into()).while_locked(&lock, work).await.map_err(ServiceError::from)? }.boxed_local());
         locked.await
     }
 
@@ -69,7 +72,7 @@ impl ServiceManager {
         }
     }
 
-    pub fn unit_path(&self, id: &ServiceId, start: Activation) -> PathBuf {
+    pub(crate) fn unit_path(&self, id: &ServiceId, start: Activation) -> PathBuf {
         match (self.manager, start) {
             (Manager::Launchd, Activation::OnRequest | Activation::Stopped) => self.state_path(id, "plist"),
             (Manager::Launchd, Activation::Automatic) => self.unit_folder(id.scope).join(format!("{}.plist", id.name)),
@@ -78,14 +81,19 @@ impl ServiceManager {
     }
 
     pub fn owned_paths(&self, id: &ServiceId) -> BTreeMap<PathBuf, FileKind> {
-        let unit = self.unit_path(id, Activation::Automatic);
         let (programs, record) = ((self.program_directory(id), FileKind::Programs), (self.record_path(id), FileKind::Record));
         match self.manager {
-            Manager::Launchd => [programs, record, (unit, FileKind::Plist), (self.unit_path(id, Activation::OnRequest), FileKind::Plist), (self.state_path(id, "logs"), FileKind::Logs)].into(),
+            Manager::Launchd => {
+                let lists = [Activation::Automatic, Activation::OnRequest].map(|start| (self.unit_path(id, start), FileKind::Plist));
+                lists.into_iter().chain([programs, record, (self.state_path(id, "logs"), FileKind::Logs)]).collect()
+            }
             Manager::Systemd => {
-                let timer = unit.with_extension("timer");
-                let links = [&unit, &timer].map(|unit| (units::wants_link(unit, id.scope), FileKind::Link));
-                links.into_iter().chain([programs, record, (unit, FileKind::Service), (timer, FileKind::Timer), (self.state_path(id, "env"), FileKind::Env)]).collect()
+                let folder = self.unit_folder(id.scope);
+                let own = [(UnitType::Service, FileKind::Service), (UnitType::Timer, FileKind::Timer)].into_iter().flat_map(|(unit_type, kind)| {
+                    let unit = UnitName::new(&id.name, unit_type);
+                    [(folder.join(unit.to_string()), kind), (unit.link(&folder, &unit.install_target(id.scope)), FileKind::Link)]
+                });
+                own.chain([programs, record, (self.state_path(id, "env"), FileKind::Env)]).collect()
             }
         }
     }
@@ -145,7 +153,7 @@ exec "$@""#
         self.upload_paths(service).map_or_else(|| Ok(service.program.clone()), |(copy, _)| self.text(&service.id.name, &copy))
     }
 
-    pub(crate) async fn read_units(&self, scope: Scope, prefix: &str) -> Result<BTreeMap<PathBuf, Entry>, ServiceError> {
+    pub(crate) async fn read_units(&self, scope: Scope, prefix: &str) -> Result<BTreeMap<PathBuf, Content>, ServiceError> {
         let owned = self.owned_paths(&ServiceId::new(prefix.to_owned(), scope));
         let folders = owned.iter().filter(|(_, kind)| **kind != FileKind::Programs).filter_map(|(path, _)| path.parent()).collect::<BTreeSet<_>>();
         Ok(self.machine.with_privilege(scope.into()).read_folders(folders, prefix).await?)
@@ -161,4 +169,37 @@ exec "$@""#
     }
 
     pub(crate) fn unsupported(&self, name: &str, field: Field, value: String) -> ServiceError { ServiceError::Unsupported { service: name.to_owned(), field, manager: self.manager, value } }
+}
+
+impl Manager {
+    pub(crate) fn login(self, user: Option<&str>) -> impl Iterator<Item = &str> {
+        let switch: &[&str] = match self {
+            Self::Launchd => &["sudo", "-n", "-H", "-u"],
+            Self::Systemd => &["runuser", "--user"],
+        };
+        user.into_iter().flat_map(move |user| switch.iter().copied().chain([user, "--"]))
+    }
+}
+
+#[derive(Clone, Copy, derive_more::Debug)]
+pub struct ServiceGroup<'run> {
+    pub manager: &'run ServiceManager,
+    pub prefix: &'run str,
+    #[debug(skip)]
+    pub is_selected: &'run dyn Fn(&ServiceId) -> bool,
+    pub bound: NonZero<usize>,
+}
+
+impl ServiceGroup<'_> {
+    pub(crate) fn owns(&self, name: &str) -> bool {
+        match (self.prefix.ends_with('.'), name.strip_prefix(self.prefix).map(str::as_bytes)) {
+            (false, Some([])) => name.split('.').all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'@' | b':'))),
+            (true, Some([b'a'..=b'z', rest @ ..])) => rest.iter().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-')),
+            (false, Some(_)) | (true, Some([] | [_, ..])) | (_, None) => false,
+        }
+    }
+
+    pub(crate) fn identify(&self, path: &Path) -> Option<(ServiceId, FileKind)> { self.manager.identify(path).filter(|(id, _)| self.owns(&id.name)) }
+
+    pub(crate) fn selected<'id>(&self, ids: impl IntoIterator<Item = &'id ServiceId>) -> BTreeSet<&'id str> { ids.into_iter().filter(|id| (self.is_selected)(id)).map(|id| id.name.as_str()).collect() }
 }

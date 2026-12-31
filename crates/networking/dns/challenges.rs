@@ -65,8 +65,8 @@ impl ZoneClient {
     pub fn challenge(&self, owner: Uuid, location: &ChallengeLocation, proofs: impl IntoIterator<Item = impl AsRef<str>>) -> Result<Publication, DnsError> {
         let texts = proofs.into_iter().map(|proof| TXT::try_new(iter::once(proof.as_ref().as_bytes())).map(RData::TXT)).collect::<Result<Vec<_>, _>>();
         let texts = texts.map_err(DnsError::protocol(format_args!("write the proofs at {}", location.name)))?;
-        let shortest = iter::chain([self], self.mirror.as_deref()).map(|zone| zone.capabilities().ttl.minimum).max();
+        let shortest = self.copies().map(|zone| zone.capabilities().ttl.minimum).max();
         let records = RecordSet::new(location.name.clone(), Ttl::Seconds(shortest.unwrap_or_default()), texts)?;
-        Ok(Publication::new(self.zone.clone(), owner, []).beside_others().revised([records]))
+        Ok(Publication::new(self, owner, []).beside_others().revised([records]))
     }
 }

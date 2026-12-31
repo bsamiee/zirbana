@@ -18,7 +18,7 @@ use aws_types::sdk_config::{self, RequestChecksumCalculation, ResponseChecksumVa
 use aws_types::{SdkConfig, region::Region};
 use reqwest::StatusCode;
 
-use crate::errors::{Answer, ProviderError, Refusal, causes, completion};
+use crate::errors::{Answer, ProviderError, Refusal, Status, causes, completion};
 use crate::http::retry_after;
 use crate::provider::{Login, Provider};
 
@@ -64,7 +64,7 @@ impl ClassifyRetry for SafeMutationRetries {
     fn classify_retry(&self, _: &InterceptorContext) -> RetryAction { RetryAction::NoActionIndicated }
 
     fn classify_retry_v2(&self, context: &InterceptorContext, previous: &RetryAction) -> RetryAction {
-        let is_unsent = || context.output_or_error().and_then(Result::err).and_then(OrchestratorError::as_connector_error).is_some_and(|failure| Answer::of(failure).is_unsent);
+        let is_unsent = || context.output_or_error().and_then(Result::err).and_then(OrchestratorError::as_connector_error).is_some_and(|failure| Answer::of(failure).status == Status::Unsent);
         match previous {
             RetryAction::RetryIndicated(RetryReason::RetryableError { kind: ErrorKind::ThrottlingError, .. }) => RetryAction::NoActionIndicated,
             RetryAction::RetryIndicated(_) if is_unsent() => RetryAction::NoActionIndicated,
@@ -117,17 +117,17 @@ pub async fn credentials(provider: Provider, config: &SdkConfig) -> Result<Crede
     issuer.provide_credentials().await.map_err(ProviderError::sdk(provider, "issue credentials"))
 }
 
-pub fn status(code: &str) -> Option<StatusCode> {
+pub fn status(code: &str) -> Option<Status> {
     match code {
-        "AuthFailure" | "ExpiredToken" | "ExpiredTokenException" | "InvalidAccessKeyId" | "InvalidClientTokenId" | "UnrecognizedClientException" => Some(StatusCode::UNAUTHORIZED),
-        "AccessDenied" | "AccessDeniedException" | "SignatureDoesNotMatch" | "UnauthorizedOperation" => Some(StatusCode::FORBIDDEN),
-        "MethodNotAllowed" => Some(StatusCode::METHOD_NOT_ALLOWED),
-        "NotImplemented" => Some(StatusCode::NOT_IMPLEMENTED),
-        "PreconditionFailed" => Some(StatusCode::PRECONDITION_FAILED),
-        "ConditionalRequestConflict" | "DependencyViolation" => Some(StatusCode::CONFLICT),
-        code if code.starts_with("Incorrect") || code.ends_with("InUse") => Some(StatusCode::CONFLICT),
-        code if code.contains("NotFound") || code.starts_with("NoSuch") => Some(StatusCode::NOT_FOUND),
-        code => THROTTLING_ERRORS.contains(&code).then_some(StatusCode::TOO_MANY_REQUESTS),
+        "AuthFailure" | "ExpiredToken" | "ExpiredTokenException" | "InvalidAccessKeyId" | "InvalidClientTokenId" | "UnrecognizedClientException" => Some(Status::Unauthenticated),
+        "AccessDenied" | "AccessDeniedException" | "SignatureDoesNotMatch" | "UnauthorizedOperation" => Some(Status::Forbidden),
+        "MethodNotAllowed" | "NotImplemented" => Some(Status::Unsupported),
+        "PreconditionFailed" => Some(Status::Changed),
+        "ConditionalRequestConflict" | "DependencyViolation" => Some(Status::Conflict),
+        code if code.starts_with("Incorrect") || code.ends_with("InUse") => Some(Status::Conflict),
+        code if code.contains("NotFound") || code.starts_with("NoSuch") => Some(Status::Absent),
+        code if code.starts_with("Insufficient") => Some(Status::Exhausted),
+        code => THROTTLING_ERRORS.contains(&code).then_some(Status::Throttled),
     }
 }
 
@@ -136,14 +136,17 @@ pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
     let is_refused = causes(failure).filter_map(<dyn error::Error>::downcast_ref).any(|failure: &CredentialsError| {
         matches!(failure, CredentialsError::CredentialsNotLoaded(_) | CredentialsError::InvalidConfiguration(_) | CredentialsError::NonRecoverable(_) | CredentialsError::SourceExpired(_))
     });
-    Some(Answer::unissued(is_refused))
+    Some(if is_refused { Status::Unauthenticated } else { Status::Unsent }.into())
 }
 
 pub fn read_error<E>(provider: Provider) -> impl Fn(SdkError<E, HttpResponse>) -> ProviderError
 where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
     move |source| {
         let answer = Answer::of(&source);
-        let status = response_status(&source).or(answer.status);
+        let status = match (response_status(&source), answer.status) {
+            (None, Status::Unknown) if matches!(source, SdkError::ConstructionFailure(_)) => Status::Invalid,
+            (Some(status), _) | (None, status) => status,
+        };
         let after = source.raw_response().and_then(|response| retry_after(|name| response.headers().get(name))).or(answer.after);
         Answer { status, after, ..answer }.error(provider, completion::<E>("Error"), source)
     }
@@ -151,15 +154,11 @@ where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
 
 pub fn write_error<E>(provider: Provider) -> impl Fn(SdkError<E, HttpResponse>) -> ProviderError
 where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
-    move |source| {
-        let is_refused = matches!(source, SdkError::ConstructionFailure(_)) || code(&source).is_some_and(|code| code.starts_with("Insufficient"));
-        let error = read_error(provider)(source);
-        if is_refused { error } else { error.mutation() }
-    }
+    let failed = read_error(provider);
+    move |source| failed(source).mutation()
 }
 
-fn code<E: ProvideErrorMetadata>(source: &SdkError<E, HttpResponse>) -> Option<&str> { source.as_service_error()?.code() }
-
-pub(crate) fn response_status<E: ProvideErrorMetadata>(source: &SdkError<E, HttpResponse>) -> Option<StatusCode> {
-    code(source).and_then(status).or_else(|| StatusCode::from_u16(source.raw_response()?.status().as_u16()).ok())
+pub(crate) fn response_status<E: ProvideErrorMetadata>(source: &SdkError<E, HttpResponse>) -> Option<Status> {
+    let answered = || Some(StatusCode::from_u16(source.raw_response()?.status().as_u16()).ok()?.into());
+    source.as_service_error().and_then(|error| status(error.code()?)).or_else(answered)
 }

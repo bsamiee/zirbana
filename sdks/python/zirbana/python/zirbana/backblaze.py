@@ -1,8 +1,4 @@
-"""Builders of a definition, and the types they accept.
-
-`zirbana-bindings` writes this file from the schema of the definition. Change a type or a description
-where the schema declares it, and the form of this file in the generator's `python.rs`.
-"""
+"""Builders of a definition and the types they take, written by `cargo xtask generate` from the schema of the definition."""
 
 from zirbana import _values
 lazy import zirbana
@@ -18,6 +14,7 @@ class B2(_values.Declaration):
     """Existing Backblaze B2 bucket for backups. The bucket region comes from the account credentials."""
 
     __slots__ = ()
+
 
 
 def b2(bucket: str, /, *, credential: str | None = None) -> B2:

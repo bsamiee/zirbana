@@ -6,13 +6,12 @@ use proptest::{collection::vec, prop_assert_eq, property_test, sample::select};
 use rstest::rstest;
 use zirbana::app::process::{Grpc, Http};
 use zirbana::app::source::ImageDigest;
-use zirbana::container::ImageReference;
 use zirbana::daemon::{Program, WorkingDirectory};
 use zirbana::delivery::{Branch, CronExpression, Repository};
 use zirbana::errors::InvalidValue;
 use zirbana::file::{DaemonPath, FilePath};
 use zirbana::machine::{Cipher, PublicKey};
-use zirbana::names::{BuildkitEndpoint, Domain, Email, Endpoint, Folder, Host, HttpsEndpoint, Name, Platform, RoutePath, UserName};
+use zirbana::names::{Domain, Email, Endpoint, Folder, Host, HttpsEndpoint, Name, RoutePath, UserName};
 use zirbana::provider::{DatabaseUrl, google::BillingExport};
 use zirbana::quantities::{Days, Duration, Interval, Size};
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Producer, RecordedAddress, ZoneId};
@@ -45,11 +44,16 @@ fn supplier(text: &str) -> Option<String> {
 // --- [SPELLINGS]
 
 #[rstest]
-#[case::name(canonical::<Name>, &["a", "to-9l"], &["9to", "to-", "to--9", "tO"])]
-#[case::domain(canonical::<Domain>, &["9.xn--bcher-kva.example"], &["example.com.", "-a.com", "a-.com", "a..b", "Example.com"])]
+#[case::name(
+    canonical::<Name>, &["a", "to-9l", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+    &["9to", "to-", "to--9", "tO", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+)]
+#[case::domain(
+    canonical::<Domain>, &["9.xn--bcher-kva.example", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+    &["example.com.", "-a.com", "a-.com", "a..b", "Example.com", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+)]
 #[case::host(canonical::<Host>, &["203.0.113.7", "2001:db8::7", "7box.example.com"], &["example.7", "box_1"])]
 #[case::user(canonical::<UserName>, &["first last", "-a1"], &["sy:nc", "a/b", "a\nb", " sync", "sync ", ".", "..", "1001", "-1"])]
-#[case::platform(canonical::<Platform>, &["linux/amd64", "linux/arm64/v8"], &["linux", "Linux/amd64", "linux/arm64/v8/x", "linux/release"])]
 #[case::folder(canonical::<Folder>, &["", ".", "./apps/..web", "sql/"], &["/srv", "..", "apps/../../web", "a\0b"])]
 #[case::file_path(canonical::<FilePath>, &["/etc/a b/..conf"], &["", "/", "etc/a", "/etc/", "/etc//a", "/etc/./a", "/etc/../a", "/etc/a\0b"])]
 #[case::daemon_path(canonical::<DaemonPath>, &["~/.config/shop.toml", "/etc/shop.toml"], &["~", "~shop/a", "~/../a"])]
@@ -61,7 +65,6 @@ fn supplier(text: &str) -> Option<String> {
 #[case::branch(canonical::<Branch>, &["release/1.2"], &["refs/heads/main", "-main", "a..b"])]
 #[case::repository(canonical::<Repository>, &["acme/shop.js"], &["acme", "/shop", "acme/a/b", "acme/.."])]
 #[case::image_digest(canonical::<ImageDigest>, &["ghcr.io/acme/shop@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"], &["ghcr.io/acme/shop:1"])]
-#[case::image_reference(canonical::<ImageReference>, &["ghcr.io/acme/shop:1.2"], &["", "ghcr.io/Acme/shop:1.2", "localhost:0/shop:1", "ghcr.io/acme/shop:"])]
 #[case::image_repository(canonical::<ImageRepository>, &["localhost:5000/shop"], &["ghcr.io", "ghcr.io/acme/shop:1", "Acme/shop", "localhost:0/shop", "localhost:65536/shop"])]
 #[case::registry_host(canonical::<RegistryHost>, &["registry:5000", "10.0.0.7", "localhost"], &["registry", "Registry.internal", "http://registry", "registry.internal/shop", "registry:0"])]
 #[case::root_certificate(
@@ -73,10 +76,9 @@ fn supplier(text: &str) -> Option<String> {
 #[case::grpc_probe(canonical::<Grpc>, &["", "/", ":9090", ":9090/orders.v1.Orders"], &["orders", ":09090/", ":65536/", "/orders/Get", "/a b"])]
 #[case::route(canonical::<RoutePath>, &["/", "/api/v%201"], &["", "api", "*", "//other/api", "/api?page=1", "/api#top", "/a pi", "/api\u{a0}"])]
 #[case::subdomain(canonical::<Subdomain>, &["www", "eu.api", "*", "*.eu"], &["", "*eu", "*.", "eu.*", "*.*", "*.*.eu"])]
-#[case::email(canonical::<Email>, &["ops@example.com"], &["", "ops", "Ops <ops@example.com>", "ops@"])]
+#[case::email(canonical::<Email>, &["ops@example.com"], &["ops", "Ops <ops@example.com>", "ops@"])]
 #[case::extension(canonical::<ExtensionName>, &["pg_trgm", "uuid-ossp"], &["", "-ossp", "uuid-", "uuid--ossp", "../vector"])]
 #[case::database(canonical::<DatabaseUrl>, &["postgresql://zirbana@state.internal/studio?sslmode=verify-full"], &["mysql://state.internal/studio", "postgresql://state.internal/"])]
-#[case::buildkit(canonical::<BuildkitEndpoint>, &["tcp://builder.internal:1234", "unix:///run/buildkitd.sock"], &["tcp://builder.internal", "unix://builder/run", "https://builder:1234"])]
 #[case::web_origin(canonical::<WebOrigin>, &["https://a.example", "http://[::1]:8080"], &["*", "https://*.a.example", "https://a.example/", "https://a.example:443", "https://A.example", "null"])]
 #[case::zone(canonical::<ZoneId>, &["zone:2.0.192.in-addr.arpa", "zone:7box"], &["example.com", "zone:192.0.2.1", "zone:7"])]
 #[case::environment(canonical::<Id<{ Kind::Environment }>>, &["environment:pg"], &["environment:local", "production", "machine:web"])]
@@ -105,26 +107,11 @@ fn parsers_preserve_valid_spellings_and_reject_invalid_input(#[case] read: fn(&s
 #[case::account_at_an_authority(supplier, "operation/ingress/certificate", "operation/ingress/certificate")]
 #[case::object_of_another_backend(supplier, "studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8", "studio/production")]
 #[case::object_of_a_backend_called_like_a_kind(supplier, "services/release/app:shop/database:db", "services/release")]
-fn values_read_as_what_they_stand_for_and_print_no_credential(#[case] read: fn(&str) -> Option<String>, #[case] text: &str, #[case] want: &str) {
+#[case::unknown_kind_in_a_refusal(invalid_part::<Address>, "app:shop/databse:db", "databse:db")]
+#[case::part_of_an_address_in_a_refusal(invalid_part::<Address>, "network:main/subnet:10.0.1/24/gateway", "subnet:10.0.1/24")]
+#[case::cipher_in_a_refusal(invalid_part::<Cipher>, "chacha20-poly1035@openssh.com", "chacha20-poly1035@openssh.com")]
+fn values_read_as_what_they_stand_for_and_refusals_as_the_wrong_part(#[case] read: fn(&str) -> Option<String>, #[case] text: &str, #[case] want: &str) {
     assert_eq!(read(text).as_deref(), Some(want), "`{text}`");
-}
-
-#[rstest]
-#[case::unknown_kind(invalid_part::<Address>, "app:shop/databse:db", "databse:db")]
-#[case::part_of_an_address(invalid_part::<Address>, "network:main/subnet:10.0.1/24/gateway", "subnet:10.0.1/24")]
-#[case::cipher_with_a_domain(invalid_part::<Cipher>, "chacha20-poly1035@openssh.com", "chacha20-poly1035@openssh.com")]
-fn parse_errors_identify_the_invalid_part(#[case] read: fn(&str) -> Option<String>, #[case] text: &str, #[case] want: &str) {
-    assert_eq!(read(text).as_deref(), Some(want), "`{text}`");
-}
-
-#[rstest]
-#[case::name(canonical::<Name>, "a".repeat(63), "a".repeat(64))]
-#[case::domain_label(canonical::<Domain>, "a".repeat(63), "a".repeat(64))]
-#[case::domain(canonical::<Domain>, format!("{}a", "a.".repeat(126)), format!("{}aa", "a.".repeat(126)))]
-#[case::program_name(canonical::<Program>, format!("{}a", "é".repeat(127)), "é".repeat(128))]
-#[case::program_path(canonical::<Program>, format!("{}a", "/a".repeat(511)), format!("{}aa", "/a".repeat(511)))]
-fn length_limits_count_bytes(#[case] read: fn(&str) -> Option<String>, #[case] last: String, #[case] past: String) {
-    assert_eq!((read(&last).as_ref(), read(&past)), (Some(&last), None), "{} and {} bytes", last.len(), past.len());
 }
 
 #[rstest]

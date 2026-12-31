@@ -9,7 +9,7 @@ where L: Lang<Config: Default> {
 }
 
 #[expect(clippy::expect_used, reason = "Balanced tokens format into an in-memory string")]
-pub(crate) fn format_line<L>(tokens: &Tokens<L>) -> String
+pub(crate) fn format_body<L>(tokens: &Tokens<L>) -> String
 where L: Lang<Config: Default> {
     tokens.to_string().expect("generated source has balanced tokens")
 }

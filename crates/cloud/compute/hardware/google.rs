@@ -1,10 +1,9 @@
 use google_cloud_compute_v1::client::MachineTypes;
 use google_cloud_compute_v1::model::{MachineType, machine_type::Architecture};
-use rust_decimal::Decimal;
 use zirbana_accounts::ProviderError;
-use zirbana_accounts::google::{Project, optional};
+use zirbana_accounts::google::{PROVIDER, Project, optional};
 
-use super::{Hardware, architecture};
+use super::{Hardware, architecture, unlisted};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -12,43 +11,13 @@ pub(crate) const STANDARD_DISK: &str = "pd-standard";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn machine_type(project: &Project, zone: &str, name: &str) -> Result<Option<MachineType>, ProviderError> {
-    match predefined(project, zone, name).await? {
-        None => custom(project, zone, name).await,
-        machine => Ok(machine),
-    }
-}
-
-async fn predefined(project: &Project, zone: &str, name: &str) -> Result<Option<MachineType>, ProviderError> {
+pub(crate) async fn machine_type(project: &Project, zone: &str, name: &str) -> Result<MachineType, ProviderError> {
     let read = async || {
         let types = project.client.open(MachineTypes::builder()).await?;
-        optional(types.get().set_project(&project.id).set_zone(zone).set_machine_type(name).send().await, "read the Compute Engine machine type")
+        let listed = types.get().set_project(&project.id).set_zone(zone).set_machine_type(name).send().await;
+        optional(listed, "read the Compute Engine machine type")?.ok_or_else(|| unlisted(PROVIDER, name))
     };
     project.client.cache.get(&format!("{}/{zone}/{name}", project.id), read).await
-}
-
-async fn custom(project: &Project, zone: &str, name: &str) -> Result<Option<MachineType>, ProviderError> {
-    let shape = || {
-        let (family, shape) = name.split_once("custom-")?;
-        let (cpus, memory) = shape.strip_suffix("-ext").unwrap_or(shape).split_once('-')?;
-        let is_shared = shared_cores(name).is_some();
-        let machine = MachineType::new().set_name(name).set_guest_cpus(if is_shared { 2 } else { cpus.parse().ok()? }).set_memory_mb(memory.parse::<i32>().ok()?).set_is_shared_cpu(is_shared);
-        Some((machine, (family == "g2-").then(|| format!("g2-standard-{cpus}"))))
-    };
-    match shape() {
-        Some((machine, Some(sibling))) => Ok(predefined(project, zone, &sibling).await?.map(|sibling| machine.set_accelerators(sibling.accelerators))),
-        shape => Ok(shape.map(|(machine, _)| machine)),
-    }
-}
-
-pub(crate) fn shared_cores(name: &str) -> Option<Decimal> {
-    let kind = name.strip_prefix("e2-")?;
-    match kind.strip_prefix("custom-").unwrap_or(kind).split('-').next()? {
-        "micro" => Some(Decimal::new(25, 2)),
-        "small" => Some(Decimal::new(5, 1)),
-        "medium" => Some(Decimal::ONE),
-        _ => None,
-    }
 }
 
 pub(crate) fn hardware(machine: &MachineType) -> Hardware {

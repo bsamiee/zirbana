@@ -18,10 +18,10 @@ cfg_select! {
         mod peers;
         mod receivers;
 
-        pub use deliveries::{Delivery, DeliveryFailure, DeliveryReport, DeliveryState, Recipient, Resend};
+        pub use deliveries::{Delivery, DeliveryFailure, DeliveryReport, DeliveryState, Recipient, Resend, Withheld};
         pub use occurrences::{History, Occurrence, Silence};
         pub use peers::Peers;
-        pub use receivers::{DeliveryError, Notice, Notification, Receiver};
+        pub use receivers::{DeliveryError, Notification, Receiver};
     }
     _ => {}
 }

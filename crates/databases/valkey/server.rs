@@ -2,15 +2,14 @@ use core::{future::ready, iter, time::Duration};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use futures::future::join;
-use futures::stream::{self, StreamExt, TryChunksError, TryStreamExt};
+use futures::stream::{self, Stream, StreamExt, TryStreamExt};
 use jiff::Timestamp;
-use nonempty_collections::NEVec;
 use redis::aio::MultiplexedConnection;
-use redis::{AsyncCommands, AsyncConnectionConfig, Cmd, ErrorKind, FromRedisValue, RedisConnectionInfo, RedisResult, ScanOptions, ServerErrorKind, Value, cmd, pipe};
+use redis::{AsyncConnectionConfig, Cmd, ErrorKind, FromRedisValue, RedisConnectionInfo, RedisError, RedisResult, ServerErrorKind, Value, cmd, pipe};
 use secrecy::ExposeSecret;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::acl::{Listing, pattern};
+use crate::acl::{Listing, Request, pattern};
 use crate::{Changes, Endpoint, Grant, Login, LoginState, ServerSample, Subject, ValkeyError, key_prefix};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -42,16 +41,19 @@ impl Server {
         Ok(Self(connection))
     }
 
-    async fn request<T: FromRedisValue>(&self, name: &'static str, request: &Cmd) -> Result<T, ValkeyError> { request.query_async(&mut self.0.clone()).await.map_err(ValkeyError::command(name)) }
+    async fn request<T: FromRedisValue>(&self, command: &'static str) -> Result<T, ValkeyError> {
+        let request = Request { command, .. };
+        request.encode().query_async(&mut self.0.clone()).await.map_err(|source| request.refused(source))
+    }
 
     pub async fn statistics(&self) -> Result<ServerSample, ValkeyError> {
-        let info = self.request::<String>("INFO ALL", cmd("INFO").arg("ALL")).await?;
+        let info = self.request::<String>("INFO ALL").await?;
         Ok(ServerSample::from_info(&info, Timestamp::now()))
     }
 
     // --- [USERS]
 
-    pub async fn users(&self) -> Result<BTreeSet<Vec<u8>>, ValkeyError> { self.request("ACL USERS", &Cmd::acl_users()).await }
+    pub async fn users(&self) -> Result<BTreeSet<Vec<u8>>, ValkeyError> { self.request("ACL USERS").await }
 
     pub async fn login_states<'name>(&self, grants: &BTreeMap<&'name str, Grant<'_>>) -> Result<BTreeMap<&'name str, LoginState>, ValkeyError> { Ok(self.listing().await?.states(grants)) }
 
@@ -64,50 +66,43 @@ impl Server {
     }
 
     async fn listing(&self) -> Result<Listing, ValkeyError> {
-        let (overrides, entries) = join(self.request("COMMAND", &cmd("COMMAND")), self.request("ACL LIST", &Cmd::acl_list())).await;
+        let (overrides, entries) = join(self.request("COMMAND"), self.request("ACL LIST")).await;
         Ok(Listing { overrides: overrides?, entries: entries? })
     }
 
-    pub async fn reconcile(&self, changes: &Changes<'_>) -> Result<(), NEVec<ValkeyError>> {
+    pub async fn reconcile(&self, changes: &Changes<'_>) -> Result<(), ValkeyError> {
         let refusals = match (changes.users.len(), changes.retired_namespaces.len()) {
             (0, 0) => Vec::new(),
-            _ => self.change_users(changes).await.map_err(NEVec::new)?,
+            _ => self.change_users(changes).await?,
         };
-        let is_applied = !refusals.iter().any(|refusal| matches!(refusal, ValkeyError::Command { subject: Some(Subject::User(_)), .. }));
+        let is_applied = refusals.iter().all(|refusal| refusal.user().is_none());
         let erasing = stream::iter(changes.erased_namespaces.iter().filter(|_| is_applied)).then(async |&namespace| {
             let erased = self.erase(namespace).await;
             erased.err().map(|source| ValkeyError::Command { command: "UNLINK", subject: Some(Subject::Namespace(namespace.to_owned())), source })
         });
         let unerased = erasing.collect::<Vec<_>>().await;
-        NEVec::try_from_vec(refusals.into_iter().chain(unerased.into_iter().flatten()).collect()).map_or(Ok(()), Err)
+        ValkeyError::all(refusals.into_iter().chain(unerased.into_iter().flatten()))
     }
 
     async fn change_users(&self, changes: &Changes<'_>) -> Result<Vec<ValkeyError>, ValkeyError> {
         let (listing, saving) = join(self.listing(), self.saving()).await;
-        let unsaved = saving.is_none().then_some(ValkeyError::Unsaved);
-        let saving = saving.map(|(command, request)| ((command, None), request));
-        let (subjects, requests): (Vec<_>, Vec<_>) = listing?.requests(changes).into_iter().chain(saving).unzip();
+        let (listing, unsaved) = (listing?, saving.is_none().then_some(ValkeyError::Unsaved));
+        let requests = listing.requests(changes).into_iter().chain(saving.map(|command| Request { command, .. })).collect::<Vec<_>>();
         let mut batch = pipe();
-        requests.into_iter().for_each(|request| _ = batch.add_command(request));
-        batch.atomic().ignore_errors();
-        let replies = batch.query_async::<Vec<RedisResult<Value>>>(&mut self.0.clone()).await.map_err(ValkeyError::command("EXEC"))?;
-        let refusals = iter::zip(subjects, replies).filter_map(|((command, subject), reply)| Some(ValkeyError::Command { command, subject, source: reply.err()? }));
+        requests.iter().for_each(|request| _ = batch.add_command(request.encode()));
+        let replies = batch.atomic().ignore_errors().query_async::<Vec<RedisResult<Value>>>(&mut self.0.clone()).await.map_err(ValkeyError::command("EXEC"))?;
+        let refusals = iter::zip(requests, replies).filter_map(|(request, reply)| Some(request.refused(reply.err()?)));
         Ok(refusals.chain(unsaved).collect())
     }
 
-    async fn saving(&self) -> Option<(&'static str, Cmd)> {
-        let (settings, modules) =
-            join(self.request::<BTreeMap<String, String>>("CONFIG GET", cmd("CONFIG").arg(("GET", "aclfile"))), self.request::<Vec<BTreeMap<String, Value>>>("MODULE LIST", cmd("MODULE").arg("LIST")))
-                .await;
-        let is_from_file = |module: &BTreeMap<String, Value>| {
-            let path = module.get("path").filter(|path| !matches!(path, Value::BulkString(path) if path.is_empty()));
-            path.is_some() && path != module.get("name")
-        };
+    async fn saving(&self) -> Option<&'static str> {
+        let (settings, modules) = join(self.request::<BTreeMap<String, String>>("CONFIG GET aclfile"), self.request::<Vec<BTreeMap<String, Value>>>("MODULE LIST")).await;
+        let is_from_file = |module: &BTreeMap<String, Value>| module.get("path").is_some_and(|path| *path != Value::BulkString(Vec::new()) && Some(path) != module.get("name"));
         let has_acl_file = !settings.is_ok_and(|settings| settings.get("aclfile").is_some_and(String::is_empty));
         let is_rewritable = modules.is_ok_and(|modules| !modules.iter().any(is_from_file));
         match (has_acl_file, is_rewritable) {
-            (true, _) => Some(("ACL SAVE", Cmd::acl_save())),
-            (false, true) => Some(("CONFIG REWRITE", cmd("CONFIG").arg("REWRITE").take())),
+            (true, _) => Some("ACL SAVE"),
+            (false, true) => Some("CONFIG REWRITE"),
             (false, false) => None,
         }
     }
@@ -116,19 +111,22 @@ impl Server {
 
     pub async fn other_prefixes(&self, namespaces: &BTreeSet<&str>, limit: usize) -> Result<BTreeSet<String>, ValkeyError> {
         let mut prefixes = namespaces.iter().map(|namespace| key_prefix(namespace).into_bytes()).collect::<HashSet<_>>();
-        let mut scanning = self.0.clone();
-        let keys = scanning.scan_options::<Vec<u8>>(ScanOptions::default().with_count(SCAN_COUNT)).await.map_err(ValkeyError::command("SCAN"))?;
-        let others = keys.try_filter_map(|key| {
+        let keys = self.scan("*", SCAN_COUNT).map_ok(|keys| stream::iter(keys.into_iter().map(Ok::<_, RedisError>))).try_flatten();
+        let others = keys.try_filter_map(|key: Vec<u8>| {
             let prefix = key.split_inclusive(|&byte| byte == b':').next().unwrap_or_default();
             ready(Ok(prefixes.insert(prefix.to_vec()).then(|| String::from_utf8_lossy(prefix).into_owned())))
         });
         others.take(limit).try_collect().await.map_err(ValkeyError::command("SCAN"))
     }
 
-    async fn erase(&self, namespace: &str) -> RedisResult<()> {
-        let mut scanning = self.0.clone();
-        let matching = ScanOptions::default().with_pattern(pattern(namespace)).with_count(SCAN_COUNT);
-        let batches = scanning.scan_options::<Vec<u8>>(matching).await?.try_chunks(SCAN_COUNT).map_err(|TryChunksError(_, source)| source);
-        batches.try_for_each(async |batch| Cmd::unlink(batch).query_async(&mut self.0.clone()).await).await
+    async fn erase(&self, namespace: &str) -> RedisResult<()> { self.scan(&pattern(namespace), SCAN_COUNT).try_for_each(async |keys| Cmd::unlink(keys).query_async(&mut self.0.clone()).await).await }
+
+    fn scan(&self, pattern: &str, count: usize) -> impl Stream<Item = RedisResult<Vec<Vec<u8>>>> {
+        let batches = stream::try_unfold((self, pattern, count, Some(0_u64)), async |(server, pattern, count, cursor)| {
+            let Some(cursor) = cursor else { return Ok(None) };
+            let (next, keys) = cmd("SCAN").arg((cursor, "MATCH", pattern, "COUNT", count)).query_async::<(u64, Vec<Vec<u8>>)>(&mut server.0.clone()).await?;
+            Ok::<_, RedisError>(Some((keys, (server, pattern, count, Some(next).filter(|&next| next != 0)))))
+        });
+        batches.try_filter(|keys| ready(!keys.is_empty()))
     }
 }

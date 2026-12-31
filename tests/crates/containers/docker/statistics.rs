@@ -17,7 +17,7 @@ fn at(seconds: u32) -> Timestamp { Timestamp::constant(1_797_678_000, 0) + Signe
 
 fn inspected(state: &Value, host: &Value) -> io::Result<ContainerState> {
     let report = serde_path_to_error::deserialize::<_, ContainerInspectResponse>(json!({ "Id": "web", "State": state, "HostConfig": host })).map_err(io::Error::other)?;
-    Container::try_from(report).and_then(|container| ContainerState::new(container, at(100))).map_err(io::Error::other)
+    Container::try_from(report).map(|container| ContainerState::new(container, at(100))).map_err(io::Error::other)
 }
 
 fn sampled(seconds: u32, spent: u32, container: &ContainerState, previous: Option<&Measurements>) -> io::Result<Measurements> {
@@ -61,7 +61,8 @@ fn the_cpu_limit_is_the_minimum_of_quotas_and_pinned_cores(#[case] limits: Value
 #[case::of_another_container("container:96fc588427be", false)]
 fn interfaces_are_counted_for_the_container_that_owns_them(#[case] mode: &str, #[case] owned: bool) -> io::Result<()> {
     let sample = sampled(1, 0, &inspected(&json!({ "Status": "running" }), &json!({ "NetworkMode": mode }))?, None)?;
-    assert_eq!((sample.networks.is_some(), sample.working_set_bytes, sample.minor_faults, sample.tasks), (owned, Some(1792), Some(87), None));
+    let memory = sample.memory.ok_or_else(|| io::Error::other("a measured memory"))?;
+    assert_eq!((sample.networks.is_some(), memory.working_set_bytes, memory.minor_faults, sample.tasks), (owned, Some(1792), Some(87), None));
     Ok(())
 }
 

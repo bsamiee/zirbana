@@ -11,12 +11,13 @@ use zirbana::quantities::Size;
 use zirbana::reference::{Address, Segment};
 use zirbana::values::View;
 use zirbana::{Document, Environment, literal};
-use zirbana_costs::rates::{Period, Rate};
+use zirbana_costs::quotas::QuotaDemand;
+use zirbana_costs::rates::{Cost, Period, Rate};
 use zirbana_declarations::{App, Autoscale, Machine, Process, ScalingTarget, Vpc};
 use zirbana_declarations::{app, autoscale, backend, environment, machine, node, ssh, subnet, vpc};
 use zirbana_placement::candidates::Assignment;
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_placement::inventory::{Compute, Evidence, Limits, Quota};
+use zirbana_placement::inventory::{Compute, Evidence, Limits, Server, Workload};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::selection::Change;
 use zirbana_placement::{PlacementConflict, PlanError};
@@ -28,6 +29,7 @@ use zirbana_project_tests::document;
 mod assignments;
 mod clusters;
 mod connections;
+mod evidence;
 mod names;
 mod network;
 mod scaling;
@@ -72,12 +74,12 @@ impl Fleet {
         Ok(Backend { environment, document }.into())
     }
 
-    const fn view(&self) -> View<'_> { View { document: &self.document, environment: Some(&self.environment) } }
+    fn view(&self) -> View<'_> { View::new(&self.document, &self.environment) }
 
     // --- [OBSERVATIONS]
 
     fn with(mut self, machine: &str, change: impl FnOnce(&mut Limits)) -> Self {
-        change(self.evidence.machines.entry(literal!(Name, machine)).or_default());
+        change(self.evidence.machines.entry(literal!(Id<Machine>, machine)).or_default());
         self
     }
 
@@ -86,58 +88,44 @@ impl Fleet {
         self
     }
 
-    fn running(mut self, workload: Address, on: Assignment) -> Self {
-        self.evidence.running.insert(workload, on);
+    fn known(mut self, workload: Address, change: impl FnOnce(&mut Workload)) -> Self {
+        change(self.evidence.workloads.entry(workload).or_default());
         self
     }
+
+    fn running(self, workload: Address, on: Assignment) -> Self { self.known(workload, |known| known.running = Some(on)) }
 
     fn stopped(mut self) -> Self {
-        self.evidence.running.clear();
+        self.evidence.workloads.values_mut().for_each(|known| known.running = None);
         self
     }
 
-    fn limited(mut self, workload: Address, machine: &str, mebibytes: u64) -> Self {
+    fn limited(self, workload: Address, machine: &str, mebibytes: u64) -> Self {
         let limits = Compute { memory: NonZero::new(mebibytes << 20).map(Size), .. };
-        self.evidence.compute.entry(workload).or_default().insert(literal!(Name, machine), limits);
-        self
+        self.known(workload, |known| _ = known.compute.insert(literal!(Id<Machine>, machine).into(), limits))
     }
 
-    fn storing(mut self, workload: Address, machines: &[&str]) -> Self {
-        self.evidence.retained.insert(workload, machines.iter().map(|machine| literal!(Name, machine)).collect());
-        self
-    }
+    fn storing(self, workload: Address, machines: &[&str]) -> Self { self.known(workload, |known| known.stored = machines.iter().map(|machine| literal!(Id<Machine>, machine)).collect()) }
 
-    fn assigned(mut self, workload: Address, on: Assignment) -> Self {
-        self.evidence.assigned.insert(workload, on);
-        self
-    }
+    fn assigned(self, workload: Address, on: Assignment) -> Self { self.known(workload, |known| known.assigned = Some(on)) }
 
     fn unlisted(mut self, owner: &Address) -> Self {
-        self.evidence.present.retain(|address| !owner.contains(address));
+        let owned = self.evidence.workloads.iter_mut().filter(|(workload, _)| owner.contains(workload));
+        owned.for_each(|(_, known)| drop(known.running.take_if(|on| on.0.is_empty())));
         self
     }
 
-    fn desiring(mut self, workload: Address, copies: usize) -> Self {
-        self.evidence.desired.insert(workload, copies);
-        self
+    fn desiring(self, workload: Address, copies: usize) -> Self { self.known(workload, |known| known.desired = Some(copies)) }
+
+    fn holding(self, database: Address, messages: &[&str]) -> Self { self.known(database, |known| known.messages = Some(messages.iter().map(ToString::to_string).collect())) }
+
+    fn connecting(self, database: Address, most: usize) -> Self { self.known(database, |known| known.connections = Some(most)) }
+
+    fn keeping(self, server: Address, (kind, engine): (ResourceKind, ServiceEngine), machine: &str) -> Self {
+        self.known(server.clone(), |known| known.server = Some(Server { category: kind.into(), engine, installation: None })).storing(server, &[machine])
     }
 
-    fn holding(mut self, database: Address, messages: &[&str]) -> Self {
-        self.evidence.messages.insert(database, messages.iter().map(ToString::to_string).collect());
-        self
-    }
-
-    fn connecting(mut self, database: Address, most: usize) -> Self {
-        self.evidence.connections.insert(database, most);
-        self
-    }
-
-    fn keeping(mut self, server: Address, (kind, engine): (ResourceKind, ServiceEngine), machine: &str) -> Self {
-        self.evidence.servers.insert(server.clone(), (kind.into(), engine));
-        self.storing(server, &[machine])
-    }
-
-    fn within(mut self, quota: Quota) -> Self {
+    fn within(mut self, quota: QuotaDemand<Address>) -> Self {
         self.evidence.quotas.push(quota);
         self
     }
@@ -157,12 +145,7 @@ impl Fleet {
 
     fn applied(&self, chosen: Address) -> Result<Placement, PlanError> { self.changed(Change { chosen: Some(nebts![chosen]), .. }) }
 
-    fn admission(&self, placement: &Placement) -> Result<Vec<PlacementConflict>, PlanError> {
-        match placement.admit(&self.evidence).result {
-            Err(PlanError::Conflicts(conflicts)) => Ok(conflicts.into_iter().collect()),
-            admitted => admitted.map(|()| Vec::new()),
-        }
-    }
+    fn admission(&self, placement: &Placement) -> Vec<PlacementConflict> { placement.admit(None, &self.evidence).result.err().into_iter().flatten().collect() }
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -200,4 +183,4 @@ fn refusals(outcome: Result<Placement, PlanError>) -> Result<Vec<PlacementConfli
     }
 }
 
-fn hourly(amount: i64, currency: &str) -> Option<Rate> { Rate::new(amount.into(), currency.parse().ok()?, Period::Hour).ok() }
+fn hourly(amount: i64, currency: &str) -> Option<Cost> { Some(Rate { amount: amount.into(), currency: currency.parse().ok()?, per: Period::Hour }.into()) }

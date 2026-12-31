@@ -15,10 +15,9 @@ use crate::errors::JobsError;
 
 // --- [COUNTS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Statistics {
-    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    #[schemars(with = "String")]
     pub at: Timestamp,
     pub runs_schedules: bool,
     pub queues: Vec<QueueStatistics>,
@@ -28,8 +27,7 @@ pub struct Statistics {
     pub workers: Vec<WorkerStatistics>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct QueueStatistics {
     pub name: String,
     pub ready: u64,
@@ -39,12 +37,11 @@ pub struct QueueStatistics {
     pub paused: bool,
     pub retired: bool,
     pub dead: u64,
-    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
+    #[schemars(with = "Option<String>")]
     pub oldest_ready: Option<SignedDuration>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct StreamStatistics {
     pub name: String,
     pub paused: bool,
@@ -54,8 +51,7 @@ pub struct StreamStatistics {
     pub pending: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GroupStatistics {
     pub stream: String,
     pub name: String,
@@ -69,22 +65,20 @@ pub struct GroupStatistics {
     pub dead: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct OutboxStatistics {
     pub queue: String,
     pub destination: Option<String>,
     pub is_relayed: bool,
     pub pending: u64,
     pub conflicts: u64,
-    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
+    #[schemars(with = "Option<String>")]
     pub oldest_pending: Option<SignedDuration>,
 }
 
 // --- [WORKERS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WorkerStatistics {
     pub id: Uuid,
     pub queue: String,
@@ -94,7 +88,7 @@ pub struct WorkerStatistics {
     pub version: Option<String>,
     pub slots: u16,
     pub settled: u64,
-    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    #[schemars(with = "String")]
     pub handled: SignedDuration,
     pub handling: Vec<Uuid>,
     pub settling: Vec<Uuid>,
@@ -103,12 +97,11 @@ pub struct WorkerStatistics {
     pub drain: Option<WorkerDrain>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WorkerDrain {
-    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    #[schemars(with = "String")]
     pub handling_remaining: SignedDuration,
-    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    #[schemars(with = "String")]
     pub remaining: SignedDuration,
 }
 
@@ -148,8 +141,7 @@ impl Backlog {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct OpenWork {
     pub queue: String,
     pub group: Option<String>,
@@ -157,7 +149,7 @@ pub struct OpenWork {
     pub leased: u64,
     pub suspended: u64,
     pub waiting: u64,
-    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
+    #[schemars(with = "Option<String>")]
     pub next_visible: Option<SignedDuration>,
     pub origins: Vec<WorkerOrigin>,
 }

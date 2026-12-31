@@ -6,11 +6,11 @@ use secrecy::SecretString;
 use sqlx::{AssertSqlSafe, PgConnection};
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::replication::{
-    Activity, Election, ElectionError, Former, Isolation, LastPosition, Loss, Lsn, Member, Policy, Position, Promotion, Quorum, Read, Reading, Unreached, archived_through, install, is_followed,
+    Activity, Election, ElectionError, Former, Isolation, LastPosition, Loss, Lsn, Member, Policy, Position, Promotion, Quorum, Reading, Unreached, archived_through, install, is_followed,
 };
-use zirbana_postgres::schema::backfill::{Backfill, Batch, Obstruction, Outcome};
+use zirbana_postgres::schema::backfill::{Backfill, Batch, Obstruction};
 use zirbana_postgres::schema::changes::Fill;
-use zirbana_postgres::schema::{installation, versions};
+use zirbana_postgres::schema::versions;
 use zirbana_postgres::statistics::{Sample, ServerSample};
 use zirbana_postgres_tests::{eventually, login, replicated_server};
 
@@ -44,25 +44,20 @@ async fn execute(connection: &mut PgConnection, statement: &'static str) -> Resu
 
 async fn holds(connection: &mut PgConnection, condition: &'static str) -> Result<bool, sqlx::Error> { sqlx::query_scalar(condition).fetch_one(connection).await }
 
-async fn pause_replay(standby: &mut PgConnection) -> Result<(), Box<dyn Error>> {
-    execute(standby, "SELECT pg_wal_replay_pause()").await?;
-    eventually(async || Ok(ServerSample::observe(standby).await?.standby.is_some_and(|standby| !standby.is_replaying()).ok_or("no sample says that the replay stands still"))).await
-}
-
 async fn rows_at(connection: &mut PgConnection, position: Position, within: Duration) -> Result<Result<i64, Unreached>, sqlx::Error> {
     match position.wait(connection, Isolation::RepeatableRead, within).await {
-        Read::Here(mut transaction) => {
+        Ok(mut transaction) => {
             let rows = sqlx::query_scalar("SELECT count(*) FROM written").fetch_one(&mut *transaction).await?;
             transaction.commit().await.map(|()| Ok(rows))
         }
-        Read::OnWriter(reason) => Ok(Err(reason)),
+        Err(reason) => Ok(Err(reason)),
     }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_read_sees_the_write_before_it_or_goes_to_the_writer() -> Result<(), Box<dyn Error>> {
+async fn a_read_sees_the_write_before_it_or_goes_to_the_writer_and_a_backfill_waits_for_the_standby() -> Result<(), Box<dyn Error>> {
     let [mut main, mut standby, _] = servers().await?;
     execute(&mut main, "CREATE TABLE written (at timestamptz DEFAULT now())").await?;
     for rows in 1..=20 {
@@ -87,14 +82,30 @@ async fn a_read_sees_the_write_before_it_or_goes_to_the_writer() -> Result<(), B
     assert_matches!(rows_at(&mut standby, position, PATIENCE).await?, Ok(20), "rows for a role without the rights of a monitor, after a repeated installation");
     execute(&mut standby, "RESET ROLE").await?;
 
-    pause_replay(&mut standby).await?;
+    let filled = async |main: &mut PgConnection| sqlx::query_scalar::<_, i64>("SELECT count(remark) FROM noted").fetch_one(main).await;
+    execute(&mut main, "CREATE TABLE noted (note int, remark int); INSERT INTO noted SELECT n FROM generate_series(1, 10000) n").await?;
+    versions::SCHEMA.install(&mut main).await?;
+    execute(&mut standby, "SELECT pg_wal_replay_pause()").await?;
+    eventually(async || Ok(ServerSample::observe(&mut standby).await?.standby.is_some_and(|standby| !standby.is_replaying()).ok_or("no sample says that the replay stands still"))).await?;
+    let columns = [Fill { column: "remark".to_owned(), expression: "note".to_owned() }];
+    let mut backfill = Backfill::new("public.noted", &columns, Duration::from_secs(5));
+    assert_matches!(backfill.advance(&mut main).await?, Some(Batch::Filled { rows: 1.., .. }), "first batch");
+    let ahead = filled(&mut main).await?;
+    for _ in 0..3 {
+        assert_matches!(backfill.advance(&mut main).await?, Some(Batch::Waiting(Obstruction::Replication(_))), "next batch while the standby stands still");
+    }
+    assert_eq!(filled(&mut main).await?, ahead, "rows filled while the standby stands still");
+
     execute(&mut main, "INSERT INTO written DEFAULT VALUES").await?;
     let position = Position::current(&mut main).await?;
     assert_matches!(rows_at(&mut standby, position, Duration::ZERO).await?, Err(Unreached::Timeout), "a standby that pauses its replay");
     assert_matches!((rows_at(&mut main, position, Duration::ZERO).await?, is_followed(&mut main, position.lsn).await?), (Ok(21), false), "rows on the writer, and whether all follow it");
     execute(&mut standby, "SELECT pg_wal_replay_resume()").await?;
     assert_matches!(rows_at(&mut standby, position, PATIENCE).await?, Ok(21), "rows on the session whose earlier wait ended without an answer");
-    eventually(async || Ok(is_followed(&mut main, position.lsn).await?.ok_or("the standby has not reported its replay"))).await
+    eventually(async || Ok(is_followed(&mut main, position.lsn).await?.ok_or("the standby has not reported its replay"))).await?;
+    backfill.run(&mut main, PATIENCE, |_| ()).await?;
+    assert_eq!(filled(&mut main).await?, 10_000, "once the standby follows");
+    Ok(())
 }
 
 #[tokio::test]
@@ -131,33 +142,13 @@ async fn wal_that_a_standby_or_the_archive_lacks_is_not_followed() -> Result<(),
 }
 
 #[tokio::test]
-async fn a_backfill_writes_no_further_than_one_batch_ahead_of_a_standby() -> Result<(), Box<dyn Error>> {
-    let filled = async |main: &mut PgConnection| sqlx::query_scalar::<_, i64>("SELECT count(remark) FROM written").fetch_one(main).await;
-    let [mut main, mut standby, _] = servers().await?;
-    execute(&mut main, "CREATE TABLE written (note int, remark int); INSERT INTO written SELECT n FROM generate_series(1, 10000) n").await?;
-    installation::install(&mut main, &versions::SCHEMA).await?;
-    pause_replay(&mut standby).await?;
-    let columns = [Fill { column: "remark".to_owned(), expression: "note".to_owned() }];
-    let mut backfill = Backfill::new("public.written", &columns, Duration::from_secs(5));
-    assert_matches!(backfill.advance(&mut main).await?, Batch::Filled { rows: 1.., .. }, "first batch");
-    let ahead = filled(&mut main).await?;
-    for _ in 0..3 {
-        assert_matches!(backfill.advance(&mut main).await?, Batch::Waiting(Obstruction::Replication(_)), "next batch while the standby stands still");
-    }
-    assert_eq!(filled(&mut main).await?, ahead, "rows filled while the standby stands still");
-    execute(&mut standby, "SELECT pg_wal_replay_resume()").await?;
-    assert_eq!((backfill.run(&mut main, PATIENCE, |_| ()).await?, filled(&mut main).await?), (Outcome::Complete, 10_000), "once the standby follows");
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_quorum_is_recorded_before_it_weakens_and_after_it_holds() -> Result<(), Box<dyn Error>> {
     let ([port, _], password) = (replicated_server()?, SecretString::from(""));
     let session = async || login(port, "postgres", &password, "postgres").await;
     let (mut main, mut other, mut beside) = (session().await?, session().await?, session().await?);
     let of = |voters: &[&str], synchronous| Ok::<_, Box<dyn Error>>(Policy::new(voters.iter().map(|voter| voter.parse()).collect::<Result<_, _>>()?, synchronous)?);
-    let ([none, one], [neither, either, all]) = ([0, 1].try_map(|synchronous| of(&["standby"], synchronous))?, [0, 1, 2].try_map(|synchronous| of(&["2nd", "standby"], synchronous))?);
-    let mut change = async |policy: &Policy, recorded: Option<&Quorum>| {
+    let ([none, one], [either, all]) = ([0, 1].try_map(|synchronous| of(&["standby"], synchronous))?, [1, 2].try_map(|synchronous| of(&["2nd", "standby"], synchronous))?);
+    let mut change = async |policy: &Policy, recorded: Option<&Policy>| {
         let steps = RefCell::new(Vec::new());
         let configure = async |names: &str| {
             steps.borrow_mut().push(Step::Configure(names.to_owned()));
@@ -168,37 +159,34 @@ async fn a_quorum_is_recorded_before_it_weakens_and_after_it_holds() -> Result<(
             steps.borrow_mut().push(Step::Record(quorum.policy().clone()));
             Ok(())
         };
-        let enforced = policy.clone().enforce(recorded, &mut main, Duration::from_secs(5), configure, record).await;
+        let recorded = recorded.map(|policy| Quorum::new(1, policy.clone()));
+        let enforced = policy.clone().enforce(recorded.as_ref(), &mut main, Duration::from_secs(5), configure, record).await;
         (enforced, steps.into_inner())
     };
-    let configured = |names: &str| Step::Configure(names.to_owned());
-
-    let (first, steps) = change(&one, None).await;
-    assert_eq!(steps, [Step::Record(none.clone()), configured(r#"ANY 1 ("standby")"#), Step::Record(one.clone())], "to the first quorum");
-    let (joined, steps) = change(&either, Some(&first?)).await;
-    assert_eq!(steps, [Step::Record(either), configured(r#"ANY 1 ("2nd", "standby")"#)], "for a voter that joins, which weakens the quorum");
-    let (left, steps) = change(&one, Some(&joined?)).await;
-    assert_eq!(steps, [configured(r#"ANY 1 ("standby")"#), Step::Record(one.clone())], "for a voter that leaves");
-    execute(&mut beside, "ALTER SYSTEM SET synchronous_standby_names = ''").await?;
-    execute(&mut beside, "SELECT pg_reload_conf()").await?;
-    eventually(async || Ok(holds(&mut beside, "SELECT current_setting('synchronous_standby_names') = ''").await?.ok_or("commits still wait for a standby"))).await?;
-    let (left, steps) = change(&one, Some(&left?)).await;
-    assert_eq!(steps, [Step::Record(none.clone()), configured(r#"ANY 1 ("standby")"#), Step::Record(one)], "where the writer does not run with what was recorded");
-    let (lowered, steps) = change(&none, Some(&left?)).await;
-    assert_eq!(steps, [Step::Record(none), configured("")], "to no quorum");
-    let (unreached, steps) = change(&all, Some(&lowered?)).await;
-    assert_eq!(steps, [Step::Record(neither), configured(r#"ANY 2 ("2nd", "standby")"#)], "to a quorum that one absent standby prevents");
+    let (configured, record) = (|names: &str| Step::Configure(names.to_owned()), |policy: &Policy| Step::Record(policy.clone()));
+    let changes = [
+        ("to the first quorum", &one, None, vec![record(&none), configured(r#"ANY 1 ("standby")"#), record(&one)]),
+        ("for a voter that joins, which weakens the quorum", &either, Some(&one), vec![record(&either), configured(r#"ANY 1 ("2nd", "standby")"#)]),
+        ("for a voter that leaves", &one, Some(&either), vec![configured(r#"ANY 1 ("standby")"#), record(&one)]),
+        ("to no quorum", &none, Some(&one), vec![record(&none), configured("")]),
+        ("where the writer does not run with what was recorded", &one, Some(&one), vec![record(&none), configured(r#"ANY 1 ("standby")"#), record(&one)]),
+    ];
+    for (occasion, policy, recorded, expected) in changes {
+        let (enforced, steps) = change(policy, recorded).await;
+        assert_eq!((enforced?.policy(), steps), (policy, expected), "{occasion}");
+    }
+    let (unreached, steps) = change(&all, Some(&one)).await;
+    assert_eq!(steps, [record(&either), configured(r#"ANY 2 ("2nd", "standby")"#)], "to a quorum that one absent standby prevents");
     assert_matches!(unreached, Err(PostgresError::Refused { .. }));
 
-    let nobody = || Policy::new([].into(), 0);
     let nested = async |_: &str| {
-        let second = nobody()?.enforce(None, &mut beside, PATIENCE, async |_: &str| Ok(()), async |_: &Quorum| Ok::<_, PostgresError>(())).await;
+        let second = Policy::default().enforce(None, &mut beside, PATIENCE, async |_: &str| Ok(()), async |_: &Quorum| Ok::<_, PostgresError>(())).await;
         assert_matches!(second, Err(PostgresError::Refused { .. }), "while another caller changes the quorum");
         execute(&mut other, "ALTER SYSTEM RESET synchronous_standby_names").await?;
         Ok(execute(&mut other, "SELECT pg_reload_conf()").await?)
     };
-    nobody()?.enforce(None, &mut main, PATIENCE, nested, async |_: &Quorum| Ok::<_, Box<dyn Error>>(())).await?;
-    nobody()?.enforce(None, &mut beside, PATIENCE, async |_: &str| Ok(()), async |_: &Quorum| Ok::<_, Box<dyn Error>>(())).await.map(drop)
+    Policy::default().enforce(None, &mut main, PATIENCE, nested, async |_: &Quorum| Ok::<_, Box<dyn Error>>(())).await?;
+    Policy::default().enforce(None, &mut beside, PATIENCE, async |_: &str| Ok(()), async |_: &Quorum| Ok::<_, Box<dyn Error>>(())).await.map(drop)
 }
 
 #[tokio::test]
@@ -213,7 +201,7 @@ async fn a_promotion_needs_the_right_fence_and_ends_the_former_timeline_once() -
     execute(&mut main, "COPY (SELECT) TO PROGRAM 'touch /tmp/unreachable'").await?;
     drop(execute(&mut main, CRASH).await);
 
-    let last = LastPosition::heard_by(&heard).ok_or("no position of the writer")?;
+    let last = LastPosition::latest(&heard.last_positions).ok_or("no position of the writer")?;
     let former = Former { last, quorum: None, ancestors: &BTreeMap::new() };
     let fence = Stopped(lost);
     let elect = async |connection: &mut PgConnection, limit, within| {

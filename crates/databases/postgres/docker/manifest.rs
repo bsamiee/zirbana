@@ -1,4 +1,4 @@
-use core::mem;
+use core::{iter, mem};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
@@ -13,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zirbana_docker::DockerError;
 
 use super::programs::Session;
-use crate::backup::{ExcludedExtension, Inventory, Snapshot};
+use crate::backup::{ExcludedExtension, Holding, Inventory, Object, Snapshot, VerifiedRestore};
 use crate::errors::{NeededExtension, PostgresError};
 use crate::server::{identifier, literal};
 
@@ -27,31 +27,27 @@ pub(super) const TRANSFER_SETTINGS: &[(&str, &str)] = &[("lc_monetary", "C"), ("
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, derive_more::Display)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[non_exhaustive]
-#[serde(rename_all = "kebab-case")]
-pub enum ArchiveReader {
-    #[display("PostgreSQL {major} or later with pg_restore, directory format, Zstandard and statistics support")]
-    PgRestoreDirectoryZstdStatistics { major: u16 },
+#[derive(Debug, Deserialize)]
+pub(super) struct Capabilities {
+    pub(super) major: u16,
+    pub(super) extensions: BTreeSet<String>,
+    pub(super) roles: BTreeMap<String, Option<String>>,
+    pub(super) databases: BTreeMap<String, Option<String>>,
+    pub(super) max_wal_size: u64,
 }
 
-impl ArchiveReader {
-    pub const fn major(self) -> u16 {
-        let Self::PgRestoreDirectoryZstdStatistics { major } = self;
-        major
-    }
+impl Capabilities {
+    pub(super) const QUERY: &str = "SELECT jsonb_build_object('major', current_setting('server_version_num')::int / 10000, 'max_wal_size', pg_size_bytes(current_setting('max_wal_size')),
+        'extensions', (SELECT jsonb_agg(name) FROM pg_available_extensions), 'roles', (SELECT jsonb_object_agg(rolname, shobj_description(oid, 'pg_authid')) FROM pg_roles),
+        'databases', (SELECT jsonb_object_agg(datname, shobj_description(oid, 'pg_database')) FROM pg_database))";
 
-    fn require(self, available: i32) -> Result<(), PostgresError> {
-        let Self::PgRestoreDirectoryZstdStatistics { major } = self;
-        (available >= i32::from(major)).ok_or_else(|| PostgresError::refused("archive", format_args!("requires {self}, found PostgreSQL {available}")))
-    }
+    pub(super) const fn beside_wal(&self, bytes: u64) -> u64 { bytes.saturating_add(self.max_wal_size) }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ArchivedDatabase {
     pub snapshot: Snapshot,
-    pub reader: ArchiveReader,
+    pub major: u16,
     pub bytes: u64,
     pub compressed_bytes: u64,
     pub(super) replica: Replica,
@@ -61,9 +57,60 @@ pub struct ArchivedDatabase {
 impl ArchivedDatabase {
     pub fn comment(&self) -> Option<&str> { self.replica.comment.as_deref() }
 
-    pub(super) fn excluded(&self, major: i32, available: &BTreeSet<String>) -> Result<BTreeSet<ExcludedExtension>, PostgresError> {
-        self.reader.require(major)?;
-        Ok(&self.snapshot.excluded | &self.replica.excluded(available)?)
+    // --- [EXTENSIONS]
+
+    pub(super) fn narrowed(self, server: &Capabilities) -> Result<Self, PostgresError> {
+        let is_recent = server.major >= self.major;
+        is_recent.ok_or_else(|| PostgresError::refused("archive", format_args!("needs PostgreSQL {} or later, and the server is PostgreSQL {}", self.major, server.major)))?;
+        let (replica, missing) = self.replica.narrowed(&server.extensions)?;
+        Ok(Self { replica, ..self }.without(&missing))
+    }
+
+    pub(super) fn without(self, missing: &[ReplicaExtension]) -> Self {
+        let relations = missing.iter().flat_map(|extension| &extension.relations).collect::<BTreeSet<_>>();
+        let is_present = |object: &Object| match object {
+            Object::Table(name) | Object::MaterializedView(name) => !relations.contains(name),
+            Object::Extension(name) => missing.iter().all(|extension| extension.name != *name),
+            Object::LargeObjects | Object::Locale(_) | Object::Sequence(_) | Object::Subscription(_) => true,
+        };
+        let excluded = missing.iter().map(|ReplicaExtension { name, version, tables, .. }| ExcludedExtension { name: name.clone(), version: version.clone(), tables: tables.clone() });
+        let excluded = chain!(self.snapshot.excluded, excluded).collect();
+        Self { snapshot: Snapshot { excluded, ..self.snapshot }, inventory: Inventory(self.inventory.0.into_iter().filter(|(object, _)| is_present(object)).collect()), ..self }
+    }
+
+    // --- [CONTENTS]
+
+    pub(super) async fn restore(&self, session: Session<'_>, jobs: usize, rows: Option<Session<'_>>) -> Result<VerifiedRestore, PostgresError> {
+        let Self { snapshot: Snapshot { excluded, .. }, replica, inventory, .. } = self;
+        let settings = [session.settings, &[TRANSFER_SETTINGS]].concat();
+        let loading = Session { settings: &settings, ..session };
+        loading.psql(replica.preparation(|_| true).as_bytes(), &[]).await?;
+        let listed = String::from_utf8_lossy_owned(loading.run("pg_restore", &["--list", DIRECTORY], None).await?);
+        let is_missing = |entry: &&str| entry.split_once("; ").is_none_or(|(_, object)| !replica.entries.iter().any(|prefix| object.starts_with(prefix)));
+        let is_view = |entry: &&str| entry.splitn(4, ' ').nth(3).is_some_and(|object| object.starts_with("MATERIALIZED VIEW DATA "));
+        let (views, objects) = listed.lines().filter(is_missing).partition::<Vec<_>, _>(is_view);
+        let parallel = format!("--jobs={jobs}");
+        let load = async |entries: Vec<&str>, on_error: &[&str]| {
+            let arguments = [&["--dbname=", "--use-list=/dev/stdin", &parallel, "--no-subscriptions", "--no-tablespaces", "--statistics", DIRECTORY], on_error].concat();
+            loading.run("pg_restore", &arguments, Some(entries.join("\n").as_bytes())).await
+        };
+        match rows {
+            None => drop(load(objects, &["--exit-on-error"]).await?),
+            Some(source) => {
+                load(objects.clone(), &["--exit-on-error", "--section=pre-data"]).await?;
+                let (settings, omitted) = ([source.settings, &[TRANSFER_SETTINGS]].concat(), exclusions(excluded.iter().map(|extension| &extension.name)));
+                let dump = chain!(["pg_dump", "--format=custom", "--compress=none", "--section=data", "--statistics"], omitted.iter().map(String::as_str));
+                let dumped = Session { settings: &settings, ..source }.commands().open(dump).await?;
+                loading.commands().open(["pg_restore", "--dbname=", "--exit-on-error", "--no-tablespaces", "--statistics"]).await?.success(dumped).await?;
+                load(objects, &["--exit-on-error", "--section=post-data"]).await?;
+            }
+        }
+        match load(views, &[]).await {
+            Err(PostgresError::Docker(failure)) if matches!(*failure, DockerError::Exited { .. }) => (),
+            refreshed => drop(refreshed?),
+        }
+        let verified = inventory.verify(&session.inventory(jobs, None).await?)?;
+        Ok(VerifiedRestore { excluded: excluded.clone(), ..verified })
     }
 
     // --- [TRANSFER]
@@ -107,7 +154,7 @@ pub(super) struct Replica {
     pub(super) prepare: Vec<String>,
     pub(super) extensions: Vec<ReplicaExtension>,
     comment: Option<String>,
-    schemas: Vec<u32>,
+    entries: Vec<String>,
     access: Vec<String>,
 }
 
@@ -125,6 +172,11 @@ pub(super) struct ReplicaExtension {
 
 impl ReplicaExtension {
     pub(super) fn is_creatable(&self, available: &BTreeSet<String>) -> bool { self.requires.is_subset(available) }
+
+    pub(super) fn needed(&self) -> Option<NeededExtension> {
+        let objects = NEVec::try_from_vec(self.dependents.clone())?;
+        Some(NeededExtension { name: self.name.clone(), version: self.version.clone(), objects })
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -139,35 +191,20 @@ impl Replica {
         Ok(sqlx::query_scalar::<_, Json<Self>>(include_str!("manifest/replica.sql")).bind(is_template).bind(has_settings).fetch_one(connection).await?.0)
     }
 
-    pub(super) fn excluded(&self, available: &BTreeSet<String>) -> Result<BTreeSet<ExcludedExtension>, PostgresError> {
-        let missing = self.extensions.iter().filter(|extension| !extension.is_creatable(available));
-        let needed = missing.clone().filter_map(|extension| {
-            let objects = NEVec::try_from_vec(extension.dependents.clone())?;
-            Some(NeededExtension { name: extension.name.clone(), version: extension.version.clone(), objects })
-        });
-        NEVec::try_from_vec(needed.collect()).map_or(Ok(()), |needed| Err(PostgresError::Extensions(needed)))?;
-        Ok(missing.map(|ReplicaExtension { name, version, tables, .. }| ExcludedExtension { name: name.clone(), version: version.clone(), tables: tables.clone() }).collect())
+    pub(super) fn narrowed(self, available: &BTreeSet<String>) -> Result<(Self, Vec<ReplicaExtension>), PostgresError> {
+        let (extensions, missing) = self.extensions.into_iter().partition::<Vec<_>, _>(|extension| extension.is_creatable(available));
+        NEVec::try_from_vec(missing.iter().filter_map(ReplicaExtension::needed).collect()).map_or(Ok(()), |needed| Err(PostgresError::Extensions(needed)))?;
+        let entries = chain!(self.entries, missing.iter().flat_map(|extension| extension.entries.iter().cloned())).collect();
+        Ok((Self { extensions, entries, ..self }, missing))
     }
 
-    pub(super) fn included(&self, inventory: Inventory, excluded: &BTreeSet<ExcludedExtension>) -> Inventory {
-        let relations = self.without(excluded).flat_map(|extension| &extension.relations).collect::<BTreeSet<_>>();
-        Inventory {
-            relations: inventory.relations.into_iter().filter(|(name, _)| !relations.contains(name)).collect(),
-            extensions: inventory.extensions.into_iter().filter(|(name, _)| !is_excluded(excluded, name)).collect(),
-            views: inventory.views.into_iter().filter(|(name, _)| !relations.contains(name)).collect(),
-            ..inventory
-        }
-    }
-
-    fn without(&self, excluded: &BTreeSet<ExcludedExtension>) -> impl Iterator<Item = &ReplicaExtension> { self.extensions.iter().filter(|extension| is_excluded(excluded, &extension.name)) }
-
-    pub(super) fn create_roles(&self, existing: &BTreeSet<String>) -> String {
-        let missing = self.roles.iter().filter(|(name, _)| !existing.contains(*name)).map(|(_, role)| role);
+    pub(super) fn create_roles(&self, exists: impl Fn(&String) -> bool) -> String {
+        let missing = self.roles.iter().filter(|(name, _)| !exists(name)).map(|(_, role)| role);
         missing.clone().map(|role| &role.create).chain(missing.flat_map(|role| &role.finish)).format_with("", |statement, write| write(&format_args!("{statement};\n"))).to_string()
     }
 
-    pub(super) async fn create<'session>(&self, administrator: Session<'session>, target: &'session str, existing: &BTreeSet<String>) -> Result<Session<'session>, PostgresError> {
-        let created = format!("{}SELECT format({}, :'target') \\gexec\n", self.create_roles(existing), literal(&self.create));
+    pub(super) async fn create<'session>(&self, administrator: Session<'session>, target: &'session str, exists: impl Fn(&String) -> bool) -> Result<Session<'session>, PostgresError> {
+        let created = format!("{}SELECT format({}, :'target') \\gexec\n", self.create_roles(exists), literal(&self.create));
         administrator.psql(created.as_bytes(), &["-v", &format!("target={target}")]).await?;
         Ok(Session { database: target, ..administrator })
     }
@@ -176,37 +213,6 @@ impl Replica {
         let extensions = self.extensions.iter().filter(|extension| includes(extension)).map(|extension| &extension.create);
         chain!(&self.prepare, extensions, &self.access).join(";\n")
     }
-
-    pub(super) async fn load(&self, session: Session<'_>, jobs: usize, excluded: &BTreeSet<ExcludedExtension>, rows: Option<Session<'_>>) -> Result<(), PostgresError> {
-        let settings = [session.settings, &[TRANSFER_SETTINGS]].concat();
-        let session = Session { settings: &settings, ..session };
-        session.psql(self.preparation(|extension| !is_excluded(excluded, &extension.name)).as_bytes(), &[]).await?;
-        let listed = String::from_utf8_lossy_owned(session.run("pg_restore", &["--list", DIRECTORY], None).await?);
-        let present = self.schemas.iter().map(|oid| format!("2615 {oid} SCHEMA ")).chain(self.without(excluded).flat_map(|extension| extension.entries.iter().cloned())).collect_vec();
-        let is_missing = |entry: &&str| entry.split_once("; ").is_none_or(|(_, object)| !present.iter().any(|prefix| object.starts_with(prefix)));
-        let is_view = |entry: &&str| entry.splitn(4, ' ').nth(3).is_some_and(|object| object.starts_with("MATERIALIZED VIEW DATA "));
-        let (views, objects) = listed.lines().filter(is_missing).partition::<Vec<_>, _>(is_view);
-        let parallel = format!("--jobs={jobs}");
-        let load = async |entries: Vec<&str>, on_error: &[&str]| {
-            let arguments = [&["--dbname=", "--use-list=/dev/stdin", &parallel, "--no-subscriptions", "--no-tablespaces", "--statistics", DIRECTORY], on_error].concat();
-            session.run("pg_restore", &arguments, Some(entries.join("\n").as_bytes())).await
-        };
-        match rows {
-            None => drop(load(objects, &["--exit-on-error"]).await?),
-            Some(source) => {
-                load(objects.clone(), &["--exit-on-error", "--section=pre-data"]).await?;
-                let (sent, received) = (["--format=custom", "--compress=none", "--section=data", "--statistics"], ["--dbname=", "--exit-on-error", "--no-tablespaces", "--statistics"]);
-                let (settings, omitted) = ([source.settings, &[TRANSFER_SETTINGS]].concat(), exclusions(excluded));
-                let sent = sent.into_iter().chain(omitted.iter().map(String::as_str)).collect_vec();
-                Session { settings: &settings, ..source }.pipe(("pg_dump", &sent), session, ("pg_restore", &received)).await?;
-                load(objects, &["--exit-on-error", "--section=post-data"]).await?;
-            }
-        }
-        match load(views, &[]).await {
-            Err(PostgresError::Docker(failure)) if matches!(*failure, DockerError::Exited { .. }) => Ok(()),
-            refreshed => refreshed.map(drop),
-        }
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -214,29 +220,23 @@ impl Replica {
 impl Session<'_> {
     pub(super) async fn inventory(self, sessions: usize, exported: Option<&str>) -> Result<Inventory, PostgresError> {
         let query = format!("{}{}", transaction(exported), include_str!("manifest/inventory.sql"));
-        let (catalog, relations) = join(self.read::<Inventory>(query.as_bytes()), self.count_rows(sessions, &adoption(exported))).await;
-        Ok(Inventory { relations: relations?, ..catalog? })
+        let (catalog, tables) = join(self.read::<Inventory>(query.as_bytes()), self.count_rows(sessions, &adoption(exported))).await;
+        Ok(Inventory(iter::chain(catalog?.0, tables?).collect()))
     }
 
-    pub(super) async fn capabilities(self) -> Result<(i32, BTreeSet<String>), PostgresError> {
-        self.read(b"SELECT jsonb_build_array(current_setting('server_version_num')::int / 10000, (SELECT jsonb_agg(name) FROM pg_available_extensions))").await
-    }
-
-    async fn count_rows(self, sessions: usize, snapshot: &str) -> Result<BTreeMap<String, (u64, String)>, PostgresError> {
+    async fn count_rows(self, sessions: usize, snapshot: &str) -> Result<impl Iterator<Item = (Object, Holding)> + use<>, PostgresError> {
         let counting = (0..sessions).map(async |session| {
             let variables = format!("\\set sessions {sessions}\n\\set session {session}\n\\set snapshot {}\n", literal(snapshot));
-            self.read_lines::<Vec<(String, u64, i128)>>(&[variables.as_bytes(), include_bytes!("manifest/relations.sql")].concat(), &[]).await
+            self.read_lines::<Vec<(String, u64, i128, bool)>>(&[variables.as_bytes(), include_bytes!("manifest/relations.sql")].concat(), &[]).await
         });
         let counted = join_all(counting).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-        let partitions = counted.into_iter().flatten().flatten().map(|(relation, rows, contents)| (relation, (rows, contents)));
-        let relations = partitions.into_grouping_map().reduce(|(rows, contents), _, (more, others)| (rows + more, contents + others));
-        Ok(relations.into_iter().map(|(relation, (rows, contents))| (relation, (rows, contents.to_string()))).collect())
+        let partitions = counted.into_iter().flatten().flatten().map(|(table, rows, contents, is_supplied)| ((table, is_supplied), (rows, contents)));
+        let tables = partitions.into_grouping_map().reduce(|(rows, contents), _, (more, others)| (rows + more, contents + others));
+        Ok(tables.into_iter().map(|((table, is_supplied), (rows, contents))| (Object::Table(table), Holding::Rows { rows, contents: contents.to_string(), is_supplied })))
     }
 }
 
-fn is_excluded(excluded: &BTreeSet<ExcludedExtension>, extension: &str) -> bool { excluded.iter().any(|ExcludedExtension { name, .. }| name == extension) }
-
-pub(super) fn exclusions(excluded: &BTreeSet<ExcludedExtension>) -> Vec<String> { excluded.iter().map(|extension| format!("--exclude-extension={}", identifier(&extension.name))).collect() }
+pub(super) fn exclusions<'names>(names: impl Iterator<Item = &'names String>) -> Vec<String> { names.map(|name| format!("--exclude-extension={}", identifier(name))).collect() }
 
 pub(super) fn transaction(exported: Option<&str>) -> String { format!("SET search_path = '';\nBEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n{};\n", adoption(exported)) }
 

@@ -1,320 +1,219 @@
-use core::{error::Error, num::NonZero, pin::pin, time::Duration};
-use std::{collections::BTreeSet, sync::Arc};
+use core::{error::Error, time::Duration};
 
 use futures::FutureExt;
-use proptest::{prelude::prop_assert_eq, property_test};
+use proptest::collection::vec;
+use proptest::prelude::{Strategy, prop_assert_eq};
+use proptest::sample::select;
+use proptest::{option, property_test};
 use rstest::rstest;
-use serde::{Deserialize, Serialize};
-use tokio::time::{Instant, sleep, sleep_until};
-use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
-use zirbana_accounts::{Idempotency, ObjectReference, Observation, Owner};
-use zirbana_faults::{Fault, Pause, Schedule, SweepError, Unreached, block_on_paused, sweep};
-use zirbana_provisioning::errors::{self, ChangeError, Failure};
-use zirbana_provisioning::execution::{Execution, Finding, Run, Unfinished};
-use zirbana_provisioning::graph::{Action, Change, Graph};
-use zirbana_provisioning::outputs::Outputs;
-use zirbana_provisioning::record::Record;
+use tokio::time::sleep;
+use zirbana_accounts::{Guarantees, Idempotency, Ownership};
+use zirbana_faults::{Fault, Schedule, SweepError, block_on_paused, sweep};
+use zirbana_provisioning::graph::{Change, Conflict};
+use zirbana_provisioning::record::{Record, Request};
 use zirbana_provisioning::resources::Resources;
-use zirbana_state::{Partition, Scope, StateFailure};
-use zirbana_state_tests::{Memory, holder, over};
+use zirbana_provisioning::supplier::Origin;
+use zirbana_state::{Scope, StateFailure};
 
-use crate::servers::{Server, Servers, Update};
-use crate::{TestError, TestResources, change};
+use crate::procedures::{Command, Replacement};
+use crate::servers::{Answer, NO_CAPACITY, Server, Servers};
+use crate::site::{CREATE, Call, HOUR, MINUTE, Machines, Outcome, Signal, Site, Work, address};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const INTERRUPTIONS: [(Fault, Option<Signal>); 7] = [
+    (Fault::LostRequest, None),
+    (Fault::LostReply, None),
+    (Fault::CrashBefore, None),
+    (Fault::CrashAfter, None),
+    (Fault::DelayedRequest, Some(Signal::Stop)),
+    (Fault::DelayedRequest, Some(Signal::Drain)),
+    (Fault::DelayedRequest, Some(Signal::TakeOver)),
+];
+
+const GUARANTEES: [Guarantees; 3] = [Guarantees { idempotency: Idempotency::Name, .. }, Guarantees { .. }, Guarantees { ownership: Ownership::Unrecorded, .. }];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Fleet;
-
-impl Resources for Fleet {
-    type Address = String;
-    type Work = Stage;
-    type Outputs = Option<ObjectReference>;
-    type Supplied = ObjectReference;
-
-    fn supplied(outputs: &Outputs<Self>) -> Option<ObjectReference> { outputs.values.clone() }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-enum Stage {
-    Create,
-    Resize,
-    Remove,
-}
-
-impl Stage {
-    async fn plan(self, environment: &Partition) -> Result<Graph<Fleet>, TestError> {
-        let state = environment.inspect::<String, Record<Fleet>>().await?.state;
-        let action = match self {
-            Self::Create => Action::Create,
-            Self::Resize => Action::Update,
-            Self::Remove => Action::Remove,
-        };
-        let resource = |address: String| Change::<Fleet> { basis: state.get(&address).and_then(Record::basis), scope: Some("account".to_owned()), ..change(address, action, self) };
-        let disk = resource("disk".to_owned());
-        let inputs = (self != Self::Remove).then(|| disk.address.clone()).into_iter().collect();
-        Ok(Graph::new([Change { inputs, ..resource("server".to_owned()) }, disk], state.iter())?)
-    }
-
-    fn expected_servers(self) -> Vec<Server> {
-        match self {
-            Self::Create => vec![Server::new(1); 2],
-            Self::Resize => vec![Server::new(2); 2],
-            Self::Remove => Vec::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Order {
-    Adopt,
-    Release,
-    Repeat,
-}
-
-#[derive(Default)]
-struct Signals {
-    stop: CancellationToken,
-    drain: CancellationToken,
+#[derive(Debug, Clone)]
+struct Attempt {
+    work: Work,
+    answers: Vec<Answer>,
+    interruption: Option<((Fault, Option<Signal>), usize)>,
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-async fn run(environment: &Partition, servers: &Servers, graph: &Graph<Fleet>, signals: &Signals, settles: Option<Finding>) -> Result<Execution<Fleet, TestError>, StateFailure> {
-    let claim = environment.claim::<String, Record<Fleet>>(Scope::everything(), &holder("ann")).await?;
-    let run = Run { limit: NonZero::<usize>::MIN, stop: signals.stop.clone(), drain: Some(signals.drain.clone()), records: Some(&claim), settles, .. };
-    let execution = graph.clone().execute(&run, async |step| {
-        let current = step.current().and_then(|outputs| outputs.values.clone());
-        match (step.change.work, current) {
-            (Stage::Create, _) => {
-                let (server, _) = step.create(servers, 1).await?;
-                Ok(Outputs::new(server))
-            }
-            (Stage::Resize, Some(recorded)) => {
-                for update in [Update::Stop, Update::Resize(2), Update::Start] {
-                    step.change(servers, &recorded, update, None).await?;
-                }
-                Ok(Outputs::new(recorded))
-            }
-            (Stage::Remove, Some(recorded)) => step.remove(servers, &recorded).await.map(|()| Outputs::default()).map_err(TestError::from),
-            (Stage::Resize | Stage::Remove, None) => Err(TestError::Fixture),
+fn declared(size: u32) -> Work { [Call::Clear, CREATE, Call::Resize(size)].into() }
+
+fn attempts() -> impl Strategy<Value = Attempt> {
+    let works = vec![declared(1), declared(2), declared(3), Replacement { size: 2, .. }.into(), Replacement { size: 3, .. }.into(), [Call::Remove].into()];
+    let answers = vec![
+        Answer::Done,
+        Answer::Done,
+        Answer::After(MINUTE),
+        Answer::Refused,
+        Answer::Failed,
+        Answer::Ignored,
+        Answer::Expired,
+        Answer::Awaiting(HOUR),
+        Answer::Vanishing(MINUTE),
+        Answer::Vanishing(MINUTE / 60),
+    ];
+    let interruptions = option::of((select(INTERRUPTIONS.to_vec()), 0_usize..50));
+    (select(works), vec(select(answers), 0..6), interruptions).prop_map(|(work, answers, interruption)| Attempt { work, answers, interruption })
+}
+
+fn is_in_order(commands: &[Command]) -> bool {
+    const FORWARD: [Command; 5] = [Command::Ordering, Command::Reviewing, Command::Stopping, Command::Switching, Command::Removing];
+    commands.split_inclusive(|command| *command == Command::Restoring).all(|attempt| {
+        let mut passed = attempt.to_vec();
+        passed.dedup();
+        match passed.as_slice() {
+            [forward @ .., Command::Restoring] => FORWARD[..3].starts_with(forward),
+            forward => FORWARD.starts_with(forward),
         }
-    });
-    let result = execution.await;
-    claim.release().await?;
-    Ok(result)
+    })
 }
-
-async fn recover(environment: &Partition, servers: &Servers, graph: &Graph<Fleet>) -> Result<(), TestError> {
-    let running = Signals::default();
-    let initial = run(environment, servers, graph, &running, None).await?;
-    let unresolved = initial.unfinished.values().filter_map(|unfinished| match unfinished {
-        Unfinished::Failed(TestError::Supplier(Failure::Change(ChangeError { request, fault: errors::Fault::Unresolved(_), .. }))) => *request,
-        _ => None,
-    });
-    let unresolved = unresolved.collect::<BTreeSet<_>>();
-    let result = if unresolved.is_empty() {
-        initial
-    } else {
-        assert_eq!(servers.idempotency, Idempotency::None, "repeatable requests require no operator decision");
-        assert!(servers.objects().iter().filter_map(Observation::owning_request).all(|owner| !unresolved.contains(&owner)), "the supplier shows a server of {unresolved:?}");
-        run(environment, servers, graph, &running, Some(Finding::Nothing("the supplier holds no server of it".to_owned()))).await?;
-        run(environment, servers, graph, &running, None).await?
-    };
-    assert!(result.unfinished.is_empty(), "recovery failed: {result:?}");
-    let snapshot = async || Ok::<_, TestError>((servers.sent().len(), environment.inspect::<String, Record<Fleet>>().await?.state.basis()?));
-    let before = snapshot().await?;
-    let repeated = run(environment, servers, graph, &running, None).await?;
-    assert_eq!((repeated.completed.len(), snapshot().await?), (2, before), "replaying the graph must preserve requests and records");
-    Ok(())
-}
-
-async fn prepare(stage: Stage, idempotency: Idempotency) -> Result<(Memory, Servers), TestError> {
-    let (memory, servers) = (Memory::default(), Servers::new(idempotency));
-    let environment = over(memory.clone());
-    for earlier in [Stage::Create, Stage::Resize].into_iter().filter(|earlier| *earlier < stage) {
-        recover(&environment, &servers, &earlier.plan(&environment).await?).await?;
-    }
-    Ok((memory, servers))
-}
-
-fn observed(servers: &Servers) -> Vec<Server> { servers.objects().into_iter().map(|found| found.observed).collect() }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
+#[case::a_creation(vec![], |_: &Servers| (), [CREATE].into(), Ok(vec![Server { size: 1, .. }]))]
+#[case::a_creation_that_takes_its_time(vec![], |servers: &Servers| servers.answer([Answer::After(MINUTE); 2]), [CREATE, Call::Resize(2)].into(), Ok(vec![Server { size: 2, .. }]))]
+#[case::two_creations(vec![], |_: &Servers| (), [Call::Clear, Call::Create(1), Call::Create(2)].into(), Ok(vec![Server { size: 1, .. }, Server { size: 2, .. }]))]
+#[case::a_change(vec![[CREATE].into()], |_: &Servers| (), [Call::Resize(2)].into(), Ok(vec![Server { size: 2, .. }]))]
+#[case::a_change_of_a_stopped_server(vec![[CREATE, Call::Stop].into()], |_: &Servers| (), [Call::Resize(2)].into(), Ok(vec![Server { size: 2, .. }]))]
+#[case::a_change_that_has_to_force_its_stop(vec![[CREATE].into()], |servers: &Servers| {
+        servers.alter(|server| server.observed.has_agent = false);
+        servers.answer([Answer::Refused]);
+    }, [Call::Resize(2)].into(), Ok(vec![Server { size: 2, has_agent: false, .. }]))]
+#[case::a_change_beyond_the_limit(vec![[CREATE].into()], |servers: &Servers| servers.limit(1), [Call::Resize(2)].into(), Err(vec![Server { size: 1, .. }]))]
+#[case::a_removal(vec![[CREATE].into()], |_: &Servers| (), [Call::Remove].into(), Ok(vec![]))]
+#[case::a_release(vec![[CREATE].into()], |_: &Servers| (), [Call::Obtain(Origin::Existing("object-1".to_owned()))].into(), Ok(vec![Server { size: 1, .. }]))]
+#[case::a_replacement_after_a_broken_offer(vec![[CREATE].into()], |servers: &Servers| servers.answer([Answer::Failed]), Replacement { size: 2, offers: 3, .. }.into(),
+    Ok(vec![Server { size: 2, .. }]))]
+#[case::a_replacement_without_an_offer(vec![[CREATE].into()], |servers: &Servers| servers.limit(0), Replacement { size: 2, .. }.into(), Err(vec![Server { size: 1, .. }]))]
+#[case::a_replacement_beyond_the_limit(vec![[CREATE].into()], |servers: &Servers| servers.limit(1), Replacement { size: 2, .. }.into(), Err(vec![Server { size: 1, .. }]))]
 #[tokio::test(start_paused = true)]
-async fn interrupted_changes_recover_without_duplicate_servers(
-    #[values(Stage::Create, Stage::Resize, Stage::Remove)] stage: Stage,
-    #[values(Idempotency::Name, Idempotency::None)] idempotency: Idempotency,
-    #[values(Fault::LostRequest, Fault::LostReply, Fault::CrashBefore, Fault::CrashAfter)] fault: Fault,
-) -> Result<(), SweepError<TestError>> {
-    sweep(fault, 1, async |point| {
-        let (memory, servers) = prepare(stage, idempotency).await?;
-        let environment = over(memory.clone());
-        let graph = stage.plan(&environment).await?;
-        drop(point.run(run(&over(memory.behind(point)), &servers.behind(point), &graph, &Signals::default(), None)).await);
-        sleep(environment.lease * 2).await;
-        recover(&environment, &servers, &graph).await?;
-        assert_eq!(observed(&servers), stage.expected_servers(), "{point}");
-        Ok(())
-    })
-    .await
-    .map(drop)
-}
-
-#[rstest]
-#[tokio::test(start_paused = true)]
-async fn cancellation_stops_submissions_and_records_late_replies(#[values(Stage::Create, Stage::Resize, Stage::Remove)] stage: Stage) -> Result<(), TestError> {
-    for seconds in 0.. {
-        let (memory, servers) = prepare(stage, Idempotency::None).await?;
-        let (environment, slow) = (over(memory), servers.delayed(Duration::from_secs(2), Duration::from_secs(5)));
-        let (graph, signals, before) = (stage.plan(&environment).await?, Signals::default(), servers.sent().len());
-        let stopped = Instant::now() + Duration::from_millis(seconds * 1_000 + 500);
-        let stopping = async {
-            sleep_until(stopped).await;
-            signals.stop.cancel();
-        };
-        let (result, ()) = tokio::join!(run(&environment, &slow, &graph, &signals, None), stopping);
-        let result = result?;
-        assert!(servers.sent().iter().all(|at| *at < stopped), "stopped after {seconds} s: {result:?}");
-        let records = environment.inspect::<String, Record<Fleet>>().await?.state;
-        let held = records.iter().filter_map(|(_, record)| Some(record.outputs()?.values.as_ref()?.identity.id.as_str()));
-        let ordered = records.iter().flat_map(|(_, record)| record.live()).flat_map(|request| &request.orders).filter_map(|order| order.native_id());
-        let recorded = held.chain(ordered).collect::<BTreeSet<_>>();
-        assert!(servers.objects().iter().all(|found| recorded.contains(found.identity.id.as_str())), "stopped after {seconds} s, an answer is missing in {recorded:?}");
-        let is_done = result.unfinished.is_empty();
-        recover(&environment, &slow, &graph).await?;
-        assert_eq!((observed(&servers), is_done || servers.sent().len() > before), (stage.expected_servers(), true), "stopped after {seconds} s");
-        if is_done {
-            assert!(seconds > 7, "graph completed within {seconds} s");
-            break;
-        }
+async fn an_interrupted_change_ends_like_a_whole_one(
+    #[case] earlier: Vec<Work>,
+    #[case] prepared: fn(&Servers),
+    #[case] work: Work,
+    #[case] expected: Result<Vec<Server>, Vec<Server>>,
+    #[values(Guarantees { idempotency: Idempotency::Name, .. }, Guarantees { .. }, Guarantees { ownership: Ownership::Unrecorded, .. })] guarantees: Guarantees,
+) -> Result<(), Box<dyn Error>> {
+    let prepare = async || {
+        let site = Site::with(guarantees, earlier.clone()).await?;
+        prepared(&site.servers);
+        let change = site.change(work.clone()).await?;
+        Ok::<_, StateFailure>((site, change))
+    };
+    let (whole, change) = prepare().await?;
+    whole.perform(&change).await?;
+    for (fault, signal) in INTERRUPTIONS {
+        let sweeping = sweep(fault, 1, async |point| {
+            let (site, change) = prepare().await?;
+            let (later, begun) = (site.interrupted(&change, signal, point).await?, site.record().await?);
+            let is_refused = begun.last().is_some_and(|request| request.rejection().is_some());
+            assert!(later == 0 || signal == Some(Signal::Drain) && is_refused, "{point}: {later} orders after {signal:?}");
+            assert_eq!(site.unrecorded(&begun), [], "{point}: servers without a record after {signal:?}");
+            let (_, finding) = site.finish(&change).await?;
+            let is_unanswered = guarantees.idempotency == Idempotency::None && !matches!(signal, Some(Signal::Stop | Signal::Drain));
+            assert!(finding.is_none() || is_unanswered, "{point}, {signal:?}: an operator had to say {finding:?}");
+            let record = site.record().await?;
+            let is_undone = record.last().and_then(Request::rejection).is_some_and(|reason| reason.contains(NO_CAPACITY));
+            let ended = site.settled().await?.map(|servers| if is_undone { Err(servers) } else { Ok(servers) });
+            assert_eq!(ended, Ok(expected.clone()), "{point}, {signal:?}");
+            let (commands, route) = (site.commands.lock().clone(), site.route.lock().clone());
+            assert!(is_in_order(&commands), "{point}, {signal:?}: {commands:?}");
+            assert!(route.is_none() || route == record.outputs().and_then(Machines::supplied), "{point}, {signal:?}: visitors go to {route:?}");
+            if !is_undone {
+                assert!(!is_refused || matches!(fault, Fault::LostRequest | Fault::LostReply), "{point}, {signal:?}: a change that nothing refused was undone");
+                let id = |record: &Record<Machines>| record.last().map(|request| request.id);
+                assert!(id(&begun) != id(&record) || site.servers.history() == whole.servers.history(), "{point}, {signal:?}: {:?}", site.servers.history());
+                let sent = site.servers.sent();
+                assert_eq!((site.perform(&change).await?, site.record().await?, site.servers.sent()), (Outcome::Completed, record, sent), "{point}, {signal:?}: a finished change does nothing again");
+            }
+            Ok::<_, StateFailure>(())
+        });
+        sweeping.await?;
     }
     Ok(())
 }
 
+#[rstest]
 #[tokio::test(start_paused = true)]
-async fn cancellation_while_writing_an_order_leaves_only_dispatched_requests_open() -> Result<(), Box<dyn Error>> {
-    let sweeping = Pause::before_each(1, async |pause| {
-        let point = Arc::clone(&pause.point);
-        let (memory, servers, signals) = (Memory::default(), Servers::new(Idempotency::None), Signals::default());
-        let environment = over(memory.behind(&point));
-        let graph = Stage::Create.plan(&over(memory.clone())).await?;
-        let mut running = pin!(run(&environment, &servers, &graph, &signals, None));
-        let interruption = pause.during(running.as_mut()).await;
-        match interruption {
-            Ok(paused) => {
-                signals.stop.cancel();
-                paused.resume();
-                running.await?;
-            }
-            Err(Unreached { output, .. }) => drop(output?),
-        }
-        let state = over(memory).inspect::<String, Record<Fleet>>().await?.state;
-        let live = state.iter().flat_map(|(_, record)| record.live().map(|request| request.id)).collect::<BTreeSet<_>>();
-        let owners = servers.objects().iter().filter_map(Observation::owning_request).collect::<BTreeSet<_>>();
-        assert_eq!(live, owners, "{point}");
-        Ok::<_, TestError>(())
-    });
-    sweeping.await?;
-    Ok(())
+async fn a_cut_request_goes_on_for_amended_work(#[values(Fault::CrashBefore, Fault::CrashAfter)] fault: Fault) -> Result<(), SweepError<StateFailure>> {
+    sweep(fault, 1, async |point| {
+        let site = Site::new(Guarantees { idempotency: Idempotency::Name, .. });
+        site.interrupted(&site.change([CREATE, Call::Resize(2)]).await?, None, point).await?;
+        let begun = site.record().await?.open().map(|open| open.id);
+        let amended = Change { conflict: Conflict::Amend, ..site.change([CREATE, Call::Resize(3)]).await? };
+        assert_eq!((site.perform(&amended).await?, site.settled().await?), (Outcome::Completed, Ok(vec![Server { size: 3, .. }])), "{point}");
+        assert!(begun.is_none() || site.record().await?.basis() == begun, "{point}: another request took the place of {begun:?}");
+        Ok(())
+    })
+    .await
 }
 
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn a_draining_run_sends_no_order_after_the_one_under_way(#[values(Stage::Create, Stage::Resize, Stage::Remove)] stage: Stage) -> Result<(), SweepError<TestError>> {
-    Pause::before_each(1, async |pause| {
-        let point = Arc::clone(&pause.point);
-        let ((memory, servers), signals) = (prepare(stage, Idempotency::None).await?, Signals::default());
-        let environment = over(memory.clone());
-        let graph = stage.plan(&environment).await?;
-        let (store, supplier) = (over(memory.behind(&point)), servers.behind(&point));
-        let mut running = pin!(run(&store, &supplier, &graph, &signals, None));
-        let interruption = pause.during(running.as_mut()).await;
-        match interruption {
-            Ok(paused) => {
-                let sent = servers.sent().len();
-                signals.drain.cancel();
-                paused.resume();
-                running.await?;
-                assert_eq!(servers.sent().len(), sent, "{point}");
-            }
-            Err(Unreached { output, .. }) => drop(output?),
-        }
-        recover(&environment, &servers, &graph).await?;
-        assert_eq!(observed(&servers), stage.expected_servers(), "{point}");
+async fn a_step_that_could_not_save_orders_nothing_more(#[values(Fault::LostRequest, Fault::LostReply)] fault: Fault) -> Result<(), SweepError<StateFailure>> {
+    sweep(fault, 1, async |point| {
+        let site = Site::new(Guarantees { .. });
+        site.servers.insert(None);
+        let change = site.change([Call::AdoptOrCreate("object-1".to_owned())]).await?;
+        drop(Site { memory: site.memory.behind(point), ..site.clone() }.perform(&change).await);
+        assert_eq!(site.servers.objects().len(), 1, "{point}: a second server was ordered");
         Ok(())
     })
     .await
-    .map(drop)
-}
-
-#[rstest]
-#[tokio::test(start_paused = true)]
-async fn a_draining_run_marks_and_repeats_nothing_after_reading_the_object(#[values(Order::Adopt, Order::Release, Order::Repeat)] order: Order) -> Result<(), SweepError<TestError>> {
-    Pause::before_each(1, async |pause| {
-        let point = Arc::clone(&pause.point);
-        let (environment, servers, signals) = (over(Memory::default()), Servers::new(Idempotency::None), Signals::default());
-        let owner = (order != Order::Adopt).then(|| Owner::Request(Uuid::from_u128(7)));
-        let object = servers.insert(Server::new(1), owner);
-        let graph = Graph::<TestResources<String, ()>>::new([change("server".to_owned(), Action::Update, ())], [])?;
-        let attempt = async |supplier: &Servers, during: &Signals| {
-            let claim = environment.claim::<String, Record<TestResources<String, ()>>>(Scope::everything(), &holder("ann")).await?;
-            let run = Run { limit: NonZero::<usize>::MIN, stop: during.stop.clone(), drain: Some(during.drain.clone()), records: Some(&claim), .. };
-            let execution = graph.clone().execute(&run, async |step| {
-                match order {
-                    Order::Adopt => drop(step.adopt(supplier, &object.identity.id, None).await?),
-                    Order::Release => step.release(supplier, &object).await?,
-                    Order::Repeat => drop(step.change(supplier, &object, Update::Stop, None).await?),
-                }
-                Ok::<_, TestError>(Outputs::default())
-            });
-            let result = execution.await;
-            claim.release().await?;
-            Ok::<_, TestError>(result)
-        };
-        if order == Order::Repeat {
-            let cut = Fault::CrashBefore.at(1);
-            assert!(cut.run(attempt(&servers.behind(&cut), &Signals::default())).await.is_none(), "the first run ended before {cut}");
-            sleep(environment.lease * 2).await;
-        }
-        let supplier = servers.behind(&point);
-        let mut running = pin!(attempt(&supplier, &signals));
-        let interruption = pause.during(running.as_mut()).await;
-        match interruption {
-            Ok(paused) => {
-                let sent = servers.sent().len();
-                signals.drain.cancel();
-                paused.resume();
-                running.await?;
-                assert_eq!(servers.sent().len(), sent, "{point}");
-            }
-            Err(Unreached { output, .. }) => drop(output?),
-        }
-        let resumed = attempt(&servers, &Signals::default()).await?;
-        assert_eq!(resumed.completed.len(), 1, "{point}: {resumed:?}");
-        Ok(())
-    })
-    .await
-    .map(drop)
 }
 
 #[property_test]
-fn claim_takeover_creates_each_server_once(schedule: Schedule, is_repeatable: bool) {
-    let servers = block_on_paused(async {
-        let servers = Servers::new(if is_repeatable { Idempotency::Name } else { Idempotency::None });
-        let (environment, running) = (over(Memory::default()), Signals::default());
-        let graph = Stage::Create.plan(&environment).await?;
-        let takeover = async {
-            environment.take_over(&Scope::everything()).await?;
-            run(&environment, &servers, &graph, &running, None).await
-        };
-        schedule.run([run(&environment, &servers, &graph, &running, None).boxed_local(), takeover.boxed_local()]).await;
-        recover(&environment, &servers, &graph).await?;
-        Ok::<_, TestError>(servers)
+fn whatever_happened_to_an_environment_its_next_declaration_holds(#[strategy = select(GUARANTEES.to_vec())] guarantees: Guarantees, #[strategy = vec(attempts(), 0..6)] attempts: Vec<Attempt>) {
+    let ended = block_on_paused(async {
+        let site = Site { patience: Some(Duration::ZERO), ..Site::new(guarantees) };
+        for Attempt { work, answers, interruption } in attempts {
+            site.servers.answer(answers);
+            let change = site.change(work).await?;
+            match interruption {
+                Some(((fault, signal), call)) => _ = site.interrupted(&change, signal, &fault.at(call)).await?,
+                None => drop(site.perform(&change).await?),
+            }
+            assert_eq!(site.unrecorded(&site.record().await?), [], "servers without a record after {change:?}");
+        }
+        site.servers.answer([]);
+        for _ in 0..8 {
+            let record = site.record().await?;
+            let Some(open) = record.open() else { break };
+            site.finish(&open.resumed(address())).await?;
+            sleep(HOUR).await;
+        }
+        Ok::<_, StateFailure>((site.apply(declared(9)).await?, site.settled().await?))
     })??;
-    let owners = servers.objects().iter().filter_map(Observation::owning_request).collect::<BTreeSet<_>>();
-    prop_assert_eq!((observed(&servers), owners.len()), (Stage::Create.expected_servers(), 2));
+    prop_assert_eq!(ended, (Outcome::Completed, Ok(vec![Server { size: 9, .. }])));
+}
+
+#[property_test]
+fn a_takeover_at_any_moment_leaves_one_server(
+    schedule: Schedule,
+    #[strategy = select(GUARANTEES.to_vec())] guarantees: Guarantees,
+    #[strategy = select(vec![(vec![], Work::from([CREATE, Call::Resize(2)])), (vec![[CREATE].into()], Replacement { size: 2, .. }.into())])] works: (Vec<Work>, Work),
+) {
+    let ended = block_on_paused(async {
+        let (earlier, work) = works;
+        let site = Site::with(guarantees, earlier).await?;
+        let change = site.change(work).await?;
+        let takeover = async {
+            site.environment().take_over(&Scope::everything()).await?;
+            site.perform(&change).await
+        };
+        schedule.run([site.perform(&change).boxed_local(), takeover.boxed_local()]).await;
+        let (outcome, _) = site.finish(&change).await?;
+        let sizes = site.settled().await?.map(|servers| servers.iter().map(|server| server.size).collect::<Vec<_>>());
+        Ok::<_, StateFailure>((outcome, sizes))
+    })??;
+    prop_assert_eq!(ended, (Outcome::Completed, Ok(vec![2])));
 }

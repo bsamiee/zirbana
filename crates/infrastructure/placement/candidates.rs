@@ -18,7 +18,7 @@ use crate::services::{Hosting, ServicePlacement};
 // --- [STAGES]
 
 pub trait Located {
-    fn places(&self) -> Assignment;
+    fn places(&self) -> Assignment { Assignment::default() }
 }
 
 pub trait Stage: Located + fmt::Debug + Clone + Eq {
@@ -26,18 +26,14 @@ pub trait Stage: Located + fmt::Debug + Clone + Eq {
     type Server: Located + ServicePlacement + fmt::Debug + Clone + Eq;
 }
 
-impl Located for () {
-    fn places(&self) -> Assignment { Assignment::default() }
-}
+impl Located for () {}
 
 impl Stage for () {
     type Program = Self;
     type Server = ServiceEngine;
 }
 
-impl Located for ServiceEngine {
-    fn places(&self) -> Assignment { Assignment::default() }
-}
+impl Located for ServiceEngine {}
 
 impl Located for Id<{ Kind::Machine }> {
     fn places(&self) -> Assignment { iter::once((self.clone(), 1)).collect() }
@@ -124,8 +120,6 @@ impl Assignment {
     pub fn machines(&self) -> impl Iterator<Item = &Id<{ Kind::Machine }>> + Clone { self.0.keys().filter_map(ComputeTarget::try_as_machine_ref) }
 
     pub fn clusters(&self) -> impl Iterator<Item = &Id<{ Kind::Cluster }>> + Clone { self.0.keys().filter_map(ComputeTarget::try_as_cluster_ref) }
-
-    pub fn or(self, earlier: Self) -> Self { Self(earlier.0.into_iter().chain(self.0).collect()) }
 }
 
 impl<Target: Into<ComputeTarget>> Extend<(Target, usize)> for Assignment {

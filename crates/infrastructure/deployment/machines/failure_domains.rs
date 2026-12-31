@@ -11,14 +11,13 @@ use zirbana::names::Name;
 use zirbana::provider::Store;
 use zirbana::reference::{Address, ComputeTarget, Id, Kind};
 use zirbana_accounts::{Location, Provider};
-use zirbana_k3s::membership::Exposure;
+use zirbana_k3s::membership::Quorum;
 use zirbana_placement::catalog::interface;
 use zirbana_placement::inventory::FailureDomain;
 use zirbana_placement::placement::Placement;
 use zirbana_reachability::networks::Host;
 
 use crate::accounts::compute::provider;
-use crate::clusters::k3s::node_name;
 use crate::plan::notes::Note;
 use crate::state::Snapshot;
 
@@ -45,7 +44,7 @@ impl Snapshot {
 // --- [LOSSES]
 
 pub(crate) fn shared_losses(named: &Environment, placement: &Placement, domains: &BTreeMap<Name, FailureDomain>) -> Vec<Note> {
-    let copies = placement.allocations().filter(|held| matches!(held.workload.kind(), Kind::Process | Kind::Instance)).map(|held| (held.workload.clone(), [held.machine]));
+    let copies = placement.allocations.iter().filter(|held| matches!(held.workload.kind(), Kind::Process | Kind::Instance)).map(|held| (held.workload.clone(), [&held.machine]));
     let copies = grouped::<_, _, BTreeSet<_>>(copies);
     let quorums = named.clusters.iter().filter_map(|cluster| Some((Address::from(&cluster.id), cluster.k3s()?.servers.iter().collect::<BTreeSet<_>>()))).collect_vec();
     let spread = copies.iter().chain(quorums.iter().map(|(cluster, servers)| (cluster, servers))).filter(|(_, machines)| machines.len() > 1);
@@ -54,7 +53,8 @@ pub(crate) fn shared_losses(named: &Environment, placement: &Placement, domains:
     let doubt = (!doubted.is_empty())
         .then(|| Note::UnknownSites { machines: doubted.iter().flat_map(|(_, machines)| machines).cloned().collect(), workloads: doubted.iter().map(|(workload, _)| workload.clone()).collect() });
     let lost = quorums.iter().filter(|(_, servers)| servers.len() > 1).flat_map(|(cluster, servers)| {
-        let Exposure { quorum, fatal, .. } = Exposure::new(servers.iter().map(|server| (node_name(server), domains.get(server.name()))));
+        let quorum = Quorum { voters: servers.len() };
+        let fatal = quorum.fatal(servers.iter().filter_map(|server| Some((domains.get(server.name())?, *server))));
         fatal.into_iter().map(move |(domain, servers)| Note::SharedQuorum { cluster: cluster.clone(), domain: domain.to_string(), servers: servers.len(), of: quorum.voters })
     });
     doubt.into_iter().chain(lost).collect()

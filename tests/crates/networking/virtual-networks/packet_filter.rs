@@ -28,7 +28,7 @@ const fn range(address: [u8; 4], length: u8) -> IpNet {
 }
 
 fn protocols() -> impl Strategy<Value = Protocol> {
-    let ports = (0..=LAST_PORT, 0..=LAST_PORT).prop_filter_map("the first port is the lower one", |(first, last)| Some(Protocol::Tcp(Ports::new(first, last).ok()?)));
+    let ports = (0..=LAST_PORT, 0..=LAST_PORT).prop_filter_map("the first port is the lower one", |(first, last)| Some(Protocol::Tcp(Ports::new(first, last)?)));
     prop_oneof![1 => Just(Protocol::Any), 1 => Just(Protocol::Icmp), 2 => ports]
 }
 

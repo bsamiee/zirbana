@@ -9,7 +9,7 @@ use zirbana_postgres::PostgresError;
 use zirbana_postgres::hazards::{HazardKind, InvalidRenames, Renamed};
 use zirbana_postgres::schema::{Declaration, read};
 
-use super::fixtures::{hazards, renames, same, sql_files};
+use super::host::{hazards, renames, same};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -51,7 +51,7 @@ async fn a_folder_supplies_all_of_its_sql_or_the_failure_that_hides_some() -> Re
         fs_err::write(path, text)?;
     }
     fs_err::os::unix::fs::symlink("missing", root.join("notes"))?;
-    assert_eq!(read(root).await?, sql_files(&held), "SQL beside a repository, notes and a link that leads nowhere");
+    assert_eq!(read(root).await?, held.map(|(path, text)| (path.into(), text.into())).into(), "SQL beside a repository, notes and a link that leads nowhere");
     assert_matches!(read(&root.join("init.sql")).await, Err(PostgresError::Io(source)) if source.kind() == io::ErrorKind::NotADirectory);
     fs_err::os::unix::fs::symlink("missing", root.join("views.sql"))?;
     assert_matches!(read(root).await, Err(PostgresError::Io(source)) if source.kind() == io::ErrorKind::NotFound, "a declaration whose link leads nowhere");

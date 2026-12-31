@@ -61,8 +61,11 @@ impl Network {
     }
 
     pub fn join(&self, container: &str) -> io::Result<Endpoint> {
-        let address = self.next_address();
-        docker(&["network", "connect", "--ip", &address.to_string(), &self.name, container], "")?;
+        const DEFAULT: &str = "bridge";
+        let chosen = (*self.name != *DEFAULT).then(|| format!("--ip={}", self.next_address()));
+        docker(&["network", "connect"].into_iter().chain(chosen.as_deref()).chain([&*self.name, container]).collect::<Vec<_>>(), "")?;
+        let placed = format!("{{{{(index .NetworkSettings.Networks {:?}).IPAddress}}}}", self.name);
+        let address = docker(&["container", "inspect", "--format", &placed, container], "")?.parse().map_err(io::Error::other)?;
         Ok(Endpoint { address, network: Arc::clone(&self.name), container: container.to_owned() })
     }
 
@@ -182,13 +185,23 @@ impl SystemContainer {
 
     pub fn interrupt(&self, outage: Outage) -> io::Result<Interruption> {
         const PARTITION: &str = r#"mkdir -p /etc/partitions && cat >"/etc/partitions/$1" && nft --file "/etc/partitions/$1""#;
-        let table = format!("partition_{}", Uuid::new_v4().simple());
-        let (begun, end) = match outage {
-            Outage::PowerLoss => (self.silenced(&["kill", &self.container]), End::Start),
-            Outage::Freeze => (docker(&["pause", &self.container], "").map(drop), End::Thaw),
-            Outage::Partition(peers) => (self.exec(&["sh", "-ec", PARTITION, "sh", &table], &partition(&table, &peers)).map(drop), End::Rejoin { table }),
-        };
-        begun.map(|()| Interruption { system: self.clone(), end })
+        const REUNION: &str = r#"rm "/etc/partitions/$1" && nft destroy table inet "$1""#;
+        let system = self.clone();
+        Ok(Interruption(match outage {
+            Outage::PowerLoss => {
+                self.silenced(&["kill", &self.container])?;
+                Box::new(move || system.start())
+            }
+            Outage::Freeze => {
+                docker(&["pause", &self.container], "")?;
+                Box::new(move || docker(&["unpause", &system.container], "").map(drop))
+            }
+            Outage::Partition(peers) => {
+                let table = format!("partition_{}", Uuid::new_v4().simple());
+                self.exec(&["sh", "-ec", PARTITION, "sh", &table], &partition(&table, &peers))?;
+                Box::new(move || system.exec(&["sh", "-ec", REUNION, "sh", &table], "").map(drop))
+            }
+        }))
     }
 }
 
@@ -199,29 +212,12 @@ pub enum Outage {
     Partition(Vec<Ipv4Net>),
 }
 
-#[derive(Debug)]
-enum End {
-    Start,
-    Thaw,
-    Rejoin { table: String },
-}
-
-#[must_use]
-#[derive(Debug)]
-pub struct Interruption {
-    system: SystemContainer,
-    end: End,
-}
+#[derive(derive_more::Debug)]
+#[must_use = "the outage lasts until `end`"]
+pub struct Interruption(#[debug(skip)] Box<dyn FnOnce() -> io::Result<()> + Send>);
 
 impl Interruption {
-    pub fn end(self) -> io::Result<()> {
-        let Self { system, end } = self;
-        match end {
-            End::Start => system.start(),
-            End::Thaw => docker(&["unpause", &system.container], "").map(drop),
-            End::Rejoin { table } => system.exec(&["sh", "-ec", r#"rm "/etc/partitions/$1" && nft destroy table inet "$1""#, "sh", &table], "").map(drop),
-        }
-    }
+    pub fn end(self) -> io::Result<()> { (self.0)() }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

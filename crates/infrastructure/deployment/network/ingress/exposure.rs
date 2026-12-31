@@ -7,7 +7,8 @@ use std::collections::BTreeSet;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use zirbana::errors::Subject;
-use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana::machine::Machine;
+use zirbana::reference::{Address, Segment};
 use zirbana::route::{Addressed, Ingress, Visibility};
 use zirbana_docker::ports::PublishedPort;
 use zirbana_reachability::networks::Host;
@@ -16,9 +17,11 @@ use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Shutdown, Tls};
 use super::LedRoute;
 use crate::DeploymentError;
 use crate::errors::refused;
+use crate::machines::storage::reserved;
+use crate::network::connectivity::hosts::Reported;
 use crate::operator::Operator;
 use crate::state::claimed;
-use crate::state::work::routes::{Exposure, Proxy, Routes};
+use crate::state::work::routes::{Exposure, Proxy};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -77,16 +80,16 @@ impl Entry {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Operator<'_> {
-    pub(crate) fn exposure(&self, routes: &[Addressed], host: &Host<Address>, machine: &Id<{ Kind::Machine }>, own: BTreeSet<IpAddr>, reserved: Option<BTreeSet<IpAddr>>) -> Option<Exposure> {
-        let public = match self.environment.public_ingress(routes).map(|ingress| Proxy::new(ingress, machine).addresses) {
+    pub(crate) fn exposure(&self, host: &Host<Address>, machine: &Machine, reported: Reported<'_>, address: impl Fn(Address) -> Option<IpAddr>) -> Option<Exposure> {
+        let public = match self.public_ingress().map(|ingress| Proxy::new(ingress, &machine.id).addresses) {
             None => BTreeSet::new(),
             Some(translated) if !translated.is_empty() => translated.into_iter().collect(),
             Some(_) => {
-                let reserved = reserved?;
-                own.into_iter().filter(|address| reserved.iter().all(|other| other.is_ipv4() != address.is_ipv4())).chain(reserved.iter().copied()).collect()
+                let reserved = reserved(self.environment, &machine.id).map(address).collect::<Option<BTreeSet<_>>>()?;
+                reported.public(machine).unwrap_or_default().into_iter().filter(|address| reserved.iter().all(|other| other.is_ipv4() != address.is_ipv4())).chain(reserved.iter().copied()).collect()
             }
         };
-        let has_private = routes.iter().any(|routed| routed.route.visibility == Visibility::Private);
+        let has_private = self.view.routes().any(|routed| routed.route.visibility == Visibility::Private);
         Some(Exposure { public, private: host.interfaces.iter().filter(|_| has_private).filter_map(|interface| interface.attachment.address).collect() })
     }
 }
@@ -99,9 +102,7 @@ impl Exposure {
         private.chain(public).filter_map(|(entry, address)| entry.publish(address))
     }
 
-    pub(crate) fn admits(&self, routes: &Routes) -> bool { routes.led().any(|led| self.refusal(led).is_none()) }
-
-    pub(super) fn refusal(&self, LedRoute { hostname, route, edge }: LedRoute<'_>) -> Option<DeploymentError> {
+    pub(crate) fn refusal(&self, LedRoute { hostname, route, edge }: LedRoute<'_>) -> Option<DeploymentError> {
         let reason = match (route.visibility, edge) {
             (Visibility::Private, _) if self.private.is_empty() => "is private, and no entrance holds an address in a declared subnet or in the mesh, so nobody could reach it",
             (Visibility::Public, None) if self.public.is_empty() => "is public, and no entrance shows a public address. State the one that leads to an entrance beside its machine in `ingress`",

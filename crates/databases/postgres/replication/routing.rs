@@ -5,7 +5,7 @@ use rustix::time::{ClockId, clock_gettime};
 use sqlx::PgConnection;
 use sqlx::types::Text;
 
-use super::{Lsn, MemberName, Position, SWITCHOVER};
+use super::{Lsn, MemberName, Position, SWITCHOVER, Timeline};
 use crate::errors::PostgresError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -41,35 +41,27 @@ pub enum Activity {
     Following,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Writer<'routing> {
-    Serving(&'routing MemberName),
-    Leaving(&'routing MemberName),
-    Absent,
-    Several(Vec<&'routing MemberName>),
-}
-
 #[derive(Debug, Clone)]
 pub struct Routing {
-    system: u64,
-    timeline: u32,
+    timeline: Timeline,
     window: Duration,
     written: Vec<(BootTime, Lsn)>,
     readings: BTreeMap<MemberName, Reading>,
 }
 
 impl Routing {
-    pub const fn new(system: u64, timeline: u32, window: Duration) -> Self { Self { system, timeline, window, written: Vec::new(), readings: BTreeMap::new() } }
+    pub const fn new(timeline: Timeline, window: Duration) -> Self { Self { timeline, window, written: Vec::new(), readings: BTreeMap::new() } }
 
     pub fn observe(self, readings: BTreeMap<MemberName, Reading>) -> Self {
-        let is_member = |(name, reading): &(MemberName, Reading)| reading.position.system == self.system && reading.name.as_ref().is_none_or(|own| own == name);
+        let is_member = |(name, reading): &(MemberName, Reading)| reading.position.system == self.timeline.system && reading.name.as_ref().is_none_or(|own| own == name);
         let readings = readings.into_iter().filter(is_member).collect::<BTreeMap<_, _>>();
-        let timeline = readings.values().map(|reading| reading.position.timeline).fold(self.timeline, u32::max);
+        let latest = readings.values().map(|reading| reading.position.timeline).fold(self.timeline.id, u32::max);
+        let timeline = Timeline { id: latest, ..self.timeline };
         let next = Self { timeline, written: Vec::new(), readings, ..self };
-        let latest = match next.writer() {
-            Writer::Leaving(_) if timeline != self.timeline || self.written.is_empty() => None,
-            Writer::Serving(name) | Writer::Leaving(name) => next.readings.get(name).map(|reading| (reading.asked, reading.position.lsn)),
-            Writer::Absent | Writer::Several(_) => None,
+        let latest = match next.writers().as_slice() {
+            [(name, activity)] if *activity == Activity::Writing || timeline == self.timeline && !self.written.is_empty() =>
+                next.readings.get(*name).map(|reading| (reading.asked, reading.position.lsn)),
+            _ => None,
         };
         let now = next.readings.values().map(|reading| reading.asked).max();
         let is_needed = |&(time, lsn): &(BootTime, Lsn)| now.is_none_or(|now| now.since(time) <= next.window) && latest.is_none_or(|(_, end)| lsn < end);
@@ -77,27 +69,23 @@ impl Routing {
         Self { written: earlier.chain(latest).collect(), ..next }
     }
 
-    pub const fn timeline(&self) -> u32 { self.timeline }
+    pub const fn timeline(&self) -> Timeline { self.timeline }
 
-    pub fn writer(&self) -> Writer<'_> {
-        let writers = self.readings.iter().filter(|(_, reading)| reading.position.timeline == self.timeline && reading.activity != Activity::Following).collect::<Vec<_>>();
-        match writers.as_slice() {
-            [] => Writer::Absent,
-            [(name, Reading { activity: Activity::Leaving, .. })] => Writer::Leaving(name),
-            [(name, _)] => Writer::Serving(name),
-            _ => Writer::Several(writers.into_iter().map(|(name, _)| name).collect()),
-        }
+    pub fn writers(&self) -> Vec<(&MemberName, Activity)> {
+        let writers = self.readings.iter().filter(|(_, reading)| reading.position.timeline == self.timeline.id && reading.activity != Activity::Following);
+        writers.map(|(name, reading)| (name, reading.activity)).collect()
     }
 
     pub fn age(&self, member: &MemberName, now: BootTime) -> Option<Duration> {
         let &Reading { position, activity, .. } = self.readings.get(member)?;
-        let is_following = activity == Activity::Following && position.timeline == self.timeline;
+        let is_following = activity == Activity::Following && position.timeline == self.timeline.id;
         let passed = self.written.iter().rfind(|(_, lsn)| *lsn <= position.lsn).filter(|_| is_following);
         passed.map(|&(time, _)| now.since(time))
     }
 
     pub fn reader<K: Ord>(&self, max_staleness: Duration, now: BootTime, distance: impl Fn(&MemberName) -> K) -> Option<&MemberName> {
-        self.readings.keys().filter(|name| self.age(name, now).is_some_and(|age| age <= max_staleness)).min_by_key(|name| distance(name))
+        let is_led = self.writers().len() < 2;
+        self.readings.keys().filter(|name| is_led && self.age(name, now).is_some_and(|age| age <= max_staleness)).min_by_key(|name| distance(name))
     }
 }
 

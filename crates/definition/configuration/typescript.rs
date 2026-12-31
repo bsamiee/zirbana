@@ -1,15 +1,15 @@
+use core::iter;
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use heck::{AsLowerCamelCase, AsUpperCamelCase};
 use itertools::Itertools;
 use strum::VariantArray;
-use zirbana::resource::connection::{Capability, Encoding, Interface};
+use zirbana::resource::connection::{Attributes, Capability, Encoding, Interface};
 use zirbana_bindings::typescript::{Spelling, documentation, literal, text};
 
 use crate::access::{Access, Audience, Connection, Entry, Fixtures, Form, LIBRARY, Lease, Library, WHOLE, request_words, unions};
-use crate::errors::unwritten;
-use crate::writer::{Content, Files, Layout, Writer};
+use crate::reader::{Files, Language, Layout};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -20,12 +20,9 @@ mod queries;
 
 pub(crate) const SOURCE_IMPORTS: &str = "allowImportingTsExtensions";
 
-const TYPESCRIPT: Layout =
-    Layout { folder: "zirbana", reader: "resources.ts", beside: &[(Content::Messages, "messages.ts"), (Content::Queries, "queries.ts"), (Content::Clients, "clients.ts")], copies_fixtures: true };
+pub(crate) const LAYOUT: Layout = Layout { folder: "zirbana", reader: "resources.ts", library: "zirbana", copies_fixtures: true, sources: || vec![("connections.ts", library())], render };
 
 const CONNECTIONS: &str = "zirbana/connections";
-
-const UNCHECKED: &str = "\n// @ts-nocheck";
 
 const READING: &str = include_str!("typescript/reading.js");
 
@@ -33,55 +30,26 @@ const LOADING: &str = include_str!("typescript/loading.js");
 
 const SPELLING: Spelling = Spelling { json: "object | string | number | bigint | boolean | null" };
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-pub(crate) struct TypeScript;
-
-impl Writer for TypeScript {
-    fn layout(&self) -> &'static Layout { &TYPESCRIPT }
-
-    fn library(&self) -> String { library() }
-
-    fn write(&self, content: Content, file: PathBuf, access: &Access<'_>) -> Files { written(content, &file, access, "") }
-}
-
-pub(crate) struct JavaScript;
-
-impl Writer for JavaScript {
-    fn layout(&self) -> &'static Layout { &TYPESCRIPT }
-
-    fn library(&self) -> String { library() }
-
-    fn write(&self, content: Content, file: PathBuf, access: &Access<'_>) -> Files {
-        let script = matches!((content, access.audience), (Content::Reader, Audience::Browser)).then(|| (file.with_extension("js"), titled(access, "Resources", UNCHECKED, &script(access))));
-        Ok(written(content, &file, access, UNCHECKED)?.into_iter().chain(script).collect())
-    }
-}
-
-struct Module {
-    file: PathBuf,
-    title: String,
-    source: String,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn written(content: Content, file: &Path, access: &Access<'_>, checks: &str) -> Files {
-    let module = |title: &str, source| vec![Module { file: file.to_owned(), title: title.to_owned(), source }];
-    let modules = match content {
-        Content::Reader => module("Resources", reader(access)),
-        Content::Connections => module("Connections", connections(&access.interfaces(), access.audience)),
-        Content::Messages => module("Messages", SPELLING.declarations(&access.messages.types)),
-        Content::Queries => module("Queries", queries::render(access).map_err(unwritten)?),
-        Content::Clients => clients::modules(access, file)?,
-    };
-    let stubs = matches!(content, Content::Clients).then(|| clients::stubs(access, file)).into_iter().flatten();
-    Ok(modules.into_iter().map(|Module { file, title, source }| (file, titled(access, &title, checks, &source))).chain(stubs).collect())
+fn render(file: &Path, access: &Access<'_>) -> Files {
+    let beside = |name: &str, title: &str, source: &str| (file.with_file_name(name), titled(access, title, source));
+    let messages = access.messages.declared().map(|types| beside("messages.ts", "Messages", &SPELLING.declarations(types)));
+    let queries = access.queries.map(queries::render).transpose()?.map(|source| beside("queries.ts", "Queries", &source));
+    let clients = access.clients.as_ref().map(|clients| clients::render(&file.with_file_name("clients.ts"), access, clients)).transpose()?;
+    let is_script = access.language == Language::JavaScript && access.audience == Audience::Browser;
+    let script = is_script.then(|| (file.with_extension("js"), titled(access, "Resources", &script(access))));
+    Ok(iter::once((file.to_owned(), titled(access, "Resources", &reader(access)))).chain(messages).chain(queries).chain(clients.into_iter().flatten()).chain(script).collect())
 }
 
-fn titled(access: &Access<'_>, title: &str, checks: &str, source: &str) -> String { format!("// {}\n/* eslint-disable */{checks}\n\n{source}", access.heading(title)) }
+fn titled(access: &Access<'_>, title: &str, source: &str) -> String {
+    let checks = if access.language == Language::JavaScript { "\n// @ts-nocheck" } else { "" };
+    format!("// {}\n/* eslint-disable */{checks}\n\n{source}", access.heading(title))
+}
 
 // --- [TEXT]
+
+pub(crate) fn extension(features: &BTreeSet<String>) -> &'static str { if features.contains(SOURCE_IMPORTS) { "ts" } else { "js" } }
 
 fn join(blocks: impl IntoIterator<Item = String>) -> String { format!("{}\n", blocks.into_iter().filter(|block| !block.is_empty()).format_with("\n\n", |block, format| format(&block.trim_end()))) }
 
@@ -91,22 +59,20 @@ fn exported(description: Option<&str>, name: &str, annotation: &str, value: &str
 
 // --- [CONNECTIONS]
 
-const fn form(encoding: Encoding) -> (&'static str, &'static str) {
+const fn scalar(encoding: Encoding) -> &'static str {
     match encoding {
-        Encoding::Text => ("text", "string"),
-        Encoding::Secret => ("secret", "string"),
-        Encoding::Port => ("port", "number"),
-        Encoding::Flag => ("flag", "boolean"),
-        Encoding::Integer => ("integer", "number"),
+        Encoding::Text | Encoding::Secret => "string",
+        Encoding::Port | Encoding::Integer => "number",
+        Encoding::Flag => "boolean",
     }
 }
 
 fn fields_name(interface: Interface) -> String { format!("{}Fields", AsLowerCamelCase(interface.to_string())) }
 
 fn fields(interface: Interface, audience: Audience) -> String {
-    let fields = audience.fields(interface).map(|field| {
-        let absent = if field.property.is_nullable() { r#", "absent""# } else { "" };
-        format!("{}    {}: [{}, {}{absent}],\n", documentation("    ", field.description), field.property.member(), text(&field.property.to_string()), text(form(field.encoding).0))
+    let fields = audience.fields(interface).map(|(property, Attributes { encoding, description, .. })| {
+        let absent = if property.is_nullable() { r#", "absent""# } else { "" };
+        format!("{}    {}: [{}, {}{absent}],\n", documentation("    ", description), property.member(), text(&property.to_string()), text(encoding.into_str()))
     });
     let role = interface.role().map(|role| format!("    role: {},\n", text(role)));
     format!("{{\n{}}}", fields.chain(role).join(""))
@@ -114,21 +80,20 @@ fn fields(interface: Interface, audience: Audience) -> String {
 
 fn connection(interface: Interface, audience: Audience) -> String {
     let capabilities = audience.capabilities(interface);
-    let (sends, receives) = (capabilities.contains(&Capability::Sender), capabilities.iter().any(|capability| matches!(capability, Capability::Receiver | Capability::Subscriber)));
-    let (parameters, carried) = match (sends, receives) {
-        (true, true) => ("<in out Message = Payload>", Some("(message: Message) => Message")),
-        (true, false) => ("<in Message = Payload>", Some("(message: Message) => void")),
-        (false, true) => ("<out Message = Payload>", Some("() => Message")),
-        (false, false) => ("", None),
-    };
-    let message = carried.map_or_default(|carried| {
+    let sends = capabilities.contains(&Capability::Sender);
+    let receives = capabilities.iter().any(|capability| *capability != Capability::Sender);
+    let variance = iter::chain(sends.then_some("in "), receives.then_some("out ")).join("");
+    let parameters = if capabilities.is_empty() { String::new() } else { format!("<{variance}Message = Payload>") };
+    let message = capabilities.first().map_or_default(|_| {
         format!(
             "
     /** JSON Schema of its messages. Absent where the definition declares none. */
     readonly message?: MessageSchema<Message>;
     /** Type of its messages alone, never a value. */
-    readonly [carried]?: {carried};
-"
+    readonly [carried]?: ({}) => {};
+",
+            if sends { "message: Message" } else { "" },
+            if receives { "Message" } else { "void" }
         )
     });
     let (name, fields, description) = (fields_name(interface), fields(interface, audience), documentation("", Some(interface.description())));
@@ -175,14 +140,14 @@ fn annotation(entry: &Entry<'_>, interface: Interface) -> String {
 
 fn entry_type(entry: &Entry<'_>) -> String {
     match &entry.form {
-        Form::Setting(encoding) => form(*encoding).1.to_owned(),
+        Form::Setting(encoding) => scalar(*encoding).to_owned(),
         Form::Connection(connection) => annotation(entry, connection.interface),
     }
 }
 
 fn entry_form(entry: &Entry<'_>) -> String {
     match &entry.form {
-        Form::Setting(encoding) => text(form(*encoding).0),
+        Form::Setting(encoding) => text(encoding.into_str()),
         Form::Connection(Connection { interface, message: None, .. }) => fields_name(*interface),
         Form::Connection(Connection { interface, message: Some(message), .. }) => format!("{{ ...{}, message: {} }}", fields_name(*interface), literal(&message.schema)),
     }
@@ -241,20 +206,15 @@ fn fixtures(access: &Access<'_>, Fixtures { local, processes }: &Fixtures<'_>) -
     let members = access.leases().map(|(entry, connection, Lease { interface, request })| {
         let own = format!("entries.{}[1]", entry.key);
         let form = if *interface == connection.interface { own } else { format!("{{ ...{own}, ...{} }}", fields_name(*interface)) };
-        let members = [
-            format!("key: {},", text(entry.key.as_ref())),
-            format!("request: {},", request.replace('\n', "\n        ")),
-            format!("read: (values) => read({app}, [\"\", {form}], values),"),
-            "local,".to_owned(),
-        ];
-        format!("{}: {},", entry.key, object(members.into_iter(), "    "))
+        format!("{}: {{ ...lease({}, {form}), request: {}, local: {local} }},", entry.key, text(entry.key.as_ref()), request.replace('\n', "\n    "))
     });
     let members = members.collect_vec();
-    let declared = if members.is_empty() { String::new() } else { format!("const local = {local} as const;\n\n") };
-    let read = processes.iter().map(|(name, interface)| {
-        let read = interface.map_or_else(|| "() => ({})".to_owned(), |interface| format!("(values) => read({app}, [\"\", {}], values)", fields_name(interface)));
-        format!("{name}: {{ key: {name}, read: {read} }},", name = text(name.as_ref()))
-    });
+    let read = processes.iter().map(|(name, interface)| format!("{name}: lease({name}, {}),", interface.map_or_else(|| "{}".to_owned(), fields_name), name = text(name.as_ref())));
+    let lease = if members.is_empty() && processes.is_empty() {
+        String::new()
+    } else {
+        format!("const lease = <Form extends object>(key: string, form: Form) => ({{ key, read: (values: Values) => read({app}, [\"\", form], values) }});\n\n")
+    };
     format!(
         r#"interface Leases {}
 
@@ -264,7 +224,7 @@ export interface Fixtures extends Omit<Leases, "app"> {{
     readonly app: {{ readonly app: string; readonly resources: Leases; readonly processes: Processes }};
 }}
 
-{declared}const leases: Leases = {};
+{lease}const leases: Leases = {};
 
 /** What a test leases with `fixture` of the Zirbana SDK: a resource, several together, or `app` with its processes. */
 export const fixtures: Fixtures = {{

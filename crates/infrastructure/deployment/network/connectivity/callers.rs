@@ -8,9 +8,10 @@ use serde::{Deserialize, Serialize};
 use zirbana::errors::grouped;
 use zirbana::machine::Machine;
 use zirbana::reference::{Address, ComputeTarget, EnvironmentAddress, Id, Kind, Segment};
+use zirbana::route::Addressed;
 use zirbana_placement::services::{Hosting, Instance};
 use zirbana_reachability::networks::{Reach, Route};
-use zirbana_reachability::paths::{Encryption, Path, Server};
+use zirbana_reachability::paths::{Encryption, Path, Server, Trust};
 
 use super::Connectivity;
 use super::filesystems::MountPath;
@@ -57,10 +58,10 @@ pub(crate) enum Relocation {
 impl Connectivity<'_> {
     pub(crate) fn relocation(&self, member: &Member, is_reported: impl Fn(&Id<{ Kind::Machine }>) -> bool) -> Option<Relocation> {
         let bound = member.addresses.as_ref().filter(|_| !member.ports.is_empty()).zip(member.on.try_as_machine_ref());
-        let position = self.position(&member.on);
+        let callers = self.callers_on(&member.on);
         let is_misled = |(server, path): (&Address, &Path<Address>)| {
             let answering = self.answering_for(server, &is_reported).unwrap_or_default();
-            let current = answering.iter().filter_map(|answering| self.common_paths(&position, answering).ok()).flatten().flatten().flat_map(|path| path.endpoints);
+            let current = answering.iter().filter_map(|answering| self.hosts.common_paths(&callers, answering).ok()).flatten().flatten().flat_map(|path| path.endpoints);
             let current = grouped::<_, _, BTreeSet<_>>(current.map(|(name, endpoint)| (name, endpoint.socket)));
             let sockets = path.endpoints.iter().filter_map(|(name, endpoint)| Some((name, endpoint.socket.as_ref()?)));
             let mut dialed = sockets.filter(|(_, socket)| !current.is_empty() && socket.address().is_some_and(|address| !address.ip().is_loopback()));
@@ -75,7 +76,7 @@ impl Connectivity<'_> {
     fn answering_for(&self, server: &Address, is_reported: impl Fn(&Id<{ Kind::Machine }>) -> bool) -> Option<Vec<Server<Address, EnvironmentAddress>>> {
         if let Some(StepKind::Proxy(entrance)) = StepKind::of(server) {
             let entrance = &self.find::<Machine>(entrance)?.id;
-            return self.private_entrance(entrance).filter(|_| is_reported(entrance)).map(|entrance| vec![entrance]);
+            return is_reported(entrance).then(|| vec![self.private_entrance(entrance, Trust::Public, None)]);
         }
         let instance = self.placement.resources.instances.iter().find(|instance| self.services().address(instance.name()) == *server)?;
         let members = if self.state.replication(instance.name()).is_some() { instance.hosting.machines().collect_vec() } else { self.state.writer_of(instance).into_iter().collect() };
@@ -88,12 +89,21 @@ impl Connectivity<'_> {
     }
 
     pub(crate) fn caller_paths(&self) -> Vec<CallerPath> {
-        let services = self.placement.resources.instances.iter().flat_map(|instance| self.service_paths(instance));
-        let calls = self.placement.dependencies.calls().flat_map(|(called, caller)| self.copy_paths(caller, &self.declared_targets(caller), called));
-        let entrances = self.placement.entrances.iter().cloned().map(ComputeTarget::from).collect();
-        let visits = self.placement.routes.iter().filter_map(|routed| Some((Address::from(Segment::Route(routed.hostname.clone())), routed.route.target.declared()?)));
-        let visits = visits.flat_map(|(route, target)| self.copy_paths(&route, &entrances, target));
-        services.chain(calls).chain(visits).chain(self.entrance_paths()).chain(self.mount_paths()).filter(|path| path.encryption != Encryption::Local).collect::<BTreeSet<_>>().into_iter().collect()
+        let placement = self.placement;
+        let services = placement.resources.instances.iter().flat_map(|instance| self.service_paths(instance));
+        let calls = placement.dependencies.calls().flat_map(|(called, caller)| self.crossing(caller, &self.declared_targets(caller), called, &self.copies(called)));
+
+        let route = |routed: &Addressed| Address::from(Segment::Route(routed.hostname.clone()));
+        let private = placement.entrances.iter().map(|entrance| (ComputeTarget::from(entrance.clone()), self.private_entrance(entrance, Trust::Public, None))).collect_vec();
+        let entrances = private.iter().map(|(entrance, _)| entrance.clone()).collect::<BTreeSet<_>>();
+        let visits = placement.routes.iter().filter_map(|routed| Some((route(routed), routed.route.target.declared()?)));
+        let visits = visits.flat_map(|(route, target)| self.crossing(&route, &entrances, target, &self.copies(target)));
+        let programs = placement.dependencies.links().iter().map(|link| &link.from).collect::<BTreeSet<_>>();
+        let reading = programs.into_iter().flat_map(|program| self.read_routes(program).map(move |routed| (program, route(routed))));
+        let reading = reading.flat_map(|(program, route)| self.crossing(program, &self.declared_targets(program), &route, &private));
+
+        let paths = services.chain(calls).chain(visits).chain(reading).chain(self.mount_paths());
+        paths.filter(|path| path.encryption != Encryption::Local).collect::<BTreeSet<_>>().into_iter().collect()
     }
 
     fn service_paths(&self, instance: &Instance<Hosting>) -> Vec<CallerPath> {
@@ -115,19 +125,18 @@ impl Connectivity<'_> {
         })
     }
 
-    fn copy_paths(&self, caller: &Address, places: &BTreeSet<ComputeTarget>, called: &Address) -> Vec<CallerPath> {
-        let copies = self.declared_targets(called);
-        let crossing = places.iter().cartesian_product(&copies).filter(|(place, on)| place != on);
-        let answering = crossing.flat_map(|(place, on)| self.machines(on).into_iter().map(move |machine| (place, machine)));
-        let paths = answering.flat_map(|(place, machine)| {
-            let copy = self.listening(machine, "copy", NonZero::<u16>::MIN, None);
-            self.paths_from(caller, place, called, &copy, Encryption::None)
-        });
-        paths.collect()
+    fn copies(&self, process: &Address) -> Vec<(ComputeTarget, Server<Address, EnvironmentAddress>)> {
+        let listening = |on: ComputeTarget| self.machines(&on).into_iter().map(|machine| (on.clone(), self.listening(machine, "copy", NonZero::<u16>::MIN, None))).collect_vec();
+        self.declared_targets(process).into_iter().flat_map(listening).collect()
     }
 
-    pub(super) fn paths_from(&self, caller: &Address, place: &ComputeTarget, server: &Address, answering: &Server<Address, EnvironmentAddress>, planned: Encryption) -> Vec<CallerPath> {
-        let paths = iter::zip(self.position(place), self.first_paths(place, answering)).map(|(from, path)| {
+    fn crossing(&self, caller: &Address, places: &BTreeSet<ComputeTarget>, server: &Address, answering: &[(ComputeTarget, Server<Address, EnvironmentAddress>)]) -> Vec<CallerPath> {
+        let crossing = places.iter().cartesian_product(answering).filter(|(place, (on, _))| *place != on);
+        crossing.flat_map(|(place, (_, answering))| self.paths_from(caller, place, server, answering, Encryption::None)).collect()
+    }
+
+    fn paths_from(&self, caller: &Address, place: &ComputeTarget, server: &Address, answering: &Server<Address, EnvironmentAddress>, planned: Encryption) -> Vec<CallerPath> {
+        let paths = iter::zip(self.callers_on(place), self.first_paths(place, answering)).map(|(from, path)| {
             let encryption = path.encryption().min(planned);
             CallerPath { caller: caller.clone(), server: server.clone(), from: from.host, to: answering.host.clone(), route: path.route, encryption }
         });

@@ -14,25 +14,21 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use url::Host;
 use uuid::Uuid;
-use zirbana_accounts::azure::{Resource, ResourceType, Sku, Subscription};
-use zirbana_accounts::{Condition, Deadline, Guarantees, Idempotency, Kind, Mutations, Observation, Operation, Ownership, Provider, ProviderError, Refusal, Scope, Submission, present};
-use zirbana_costs::prices::{Estimate, PriceList, Product, Query};
+use zirbana_accounts::azure::{PROVIDER, Resource, ResourceType, Sku, Subscription};
+use zirbana_accounts::{Condition, Deadline, Kind, Mutations, Observation, Operation, ProviderError, Refusal, Scope, Submission, present};
+use zirbana_costs::Partial;
+use zirbana_costs::prices::{Price, PriceList, Product, Quantity, Query};
 
-use super::instances::{EXPIRY, capacity, expiry, marks};
+use super::instances::{capacity, expiry, marks};
 use super::{DatabaseService, nonempty};
 use crate::offers::{Offer, Restriction, Terms};
 use crate::servers::{
-    AdministratorLogin, AdministratorSource, Backup, Billing, Capabilities, Capacity, Change, CopyMethod, Copying, Endpoint, Engine, Login, Missing, Network, Origin, Point, Request, Role, Server,
-    Source,
+    AdministratorLogin, AdministratorSource, Backup, Billing, Capacity, CopyMethod, Copying, Endpoint, Engine, Login, Network, Origin, Point, Request, Role, Server, Setting, Source,
 };
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const PROVIDER: Provider = Provider::Azure;
-
 const SERVERS: ResourceType = ResourceType { namespace: "Microsoft.DBforPostgreSQL", name: "flexibleServers", version: "2026-10-01" };
-
-const AZURE_SERVICES: &str = "AllowAllAzureServicesAndResourcesWithinAzureIps";
 
 const OVERRIDDEN: &str = "user-override";
 
@@ -96,12 +92,12 @@ impl ServerNetwork {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Retention {
-    earliest_restore_date: Option<String>,
+    earliest_restore_date: Option<Timestamp>,
 }
 
 // --- [CHILDREN]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 struct FirewallRule {
     #[serde(rename = "startIpAddress")]
     start: Ipv4Addr,
@@ -110,21 +106,16 @@ struct FirewallRule {
 }
 
 impl FirewallRule {
-    const AZURE: Self = Self { start: Ipv4Addr::UNSPECIFIED, end: Ipv4Addr::UNSPECIFIED };
-
     fn admitting(source: &Source) -> Option<Self> {
         match source {
             Source::Network(IpNet::V4(network)) if network.trunc() == *network => Some(Self { start: network.network(), end: network.broadcast() }),
-            Source::Other(name) if name == AZURE_SERVICES => Some(Self::AZURE),
             Source::Network(_) | Source::Machine(_) | Source::Tag(_) | Source::SecurityGroup(_) | Source::Other(_) => None,
         }
     }
 
-    fn name(self) -> String { if self == Self::AZURE { AZURE_SERVICES.to_ascii_lowercase() } else { format!("admit-{}-{}", self.start.to_bits(), self.end.to_bits()) } }
+    fn name(self) -> String { format!("admit-{}-{}", self.start.to_bits(), self.end.to_bits()) }
 
-    fn sources(self) -> Vec<Source> {
-        if self == Self::AZURE { vec![Source::Other(AZURE_SERVICES.to_owned())] } else { Ipv4Subnets::new(self.start, self.end, 0).map(|subnet| Source::Network(subnet.into())).collect() }
-    }
+    fn sources(self) -> impl Iterator<Item = Source> { Ipv4Subnets::new(self.start, self.end, 0).map(|subnet| Source::Network(subnet.into())) }
 }
 
 #[derive(Deserialize)]
@@ -141,7 +132,7 @@ struct Parameter {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CompletedBackup {
-    completed_time: Option<String>,
+    completed_time: Option<Timestamp>,
 }
 
 // --- [OFFERS]
@@ -165,25 +156,22 @@ struct Capability {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait]
 impl Kind<Subscription> for Server {
     type Native = Resource<FlexibleServer>;
 
     const ENDPOINT: ResourceType = SERVERS;
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
 
     async fn complete(subscription: &Subscription, native: Resource<FlexibleServer>) -> Result<Resource<FlexibleServer>, ProviderError> {
-        let network = native.properties.as_ref().and_then(|server| server.network.as_ref());
-        let is_shut = network.is_some_and(|network| network.delegated_subnet_resource_id.is_some() || network.is_private() == Some(true));
+        let is_shut = native.properties.network.as_ref().is_some_and(|network| network.delegated_subnet_resource_id.is_some() || network.is_private() == Some(true));
         let rules = if is_shut { None } else { present(children::<FirewallRule>(subscription, native.path()?, "firewallRules").await)? };
-        let firewall = rules.map(|rules| rules.into_iter().filter_map(|rule| rule.properties).collect());
-        Ok(Resource { properties: native.properties.map(|server| FlexibleServer { firewall, ..server }), ..native })
+        let firewall = rules.map(|rules| rules.into_iter().map(|rule| rule.properties).collect());
+        Ok(Resource { properties: FlexibleServer { firewall, ..native.properties }, ..native })
     }
 
     fn observe(_: &Subscription, native: Resource<FlexibleServer>, (): &()) -> Result<Observation<Self>, ProviderError> {
         let created = native.created_at().map(str::to_owned);
-        let (expires_at, size, immutable) = (native.tag(EXPIRY).and_then(expiry), native.sku.as_ref().and_then(|sku| sku.name.clone()), created.clone().or_else(|| native.id.clone()));
-        let (envelope, server) = native.into_parts()?;
+        let (expires_at, size, immutable) = (native.tag(Self::EXPIRY).and_then(expiry), native.sku.as_ref().and_then(|sku| sku.name.clone()), created.clone().or_else(|| native.id.clone()));
+        let (envelope, server) = native.into_parts();
         let role = match server.replication_role.as_deref() {
             Some("Primary" | "None") => Role::Primary,
             Some("AsyncReplica" | "GeoAsyncReplica") => Role::Replica,
@@ -220,7 +208,6 @@ impl Kind<Subscription> for Server {
     // --- [ORDERS]
 
     fn check(_: &Subscription, request: &Request<'_>) -> Result<(), ProviderError> {
-        request.check(PROVIDER, Capabilities { .. })?;
         let refuse = |reason| Err(PROVIDER.refuse(request.name, Refusal::Unsupported(reason)));
         let rules = request.sources.map(firewall_rules).transpose()?.unwrap_or_default();
         match (request.origin, request.network) {
@@ -233,7 +220,7 @@ impl Kind<Subscription> for Server {
 
     fn id(_: &Subscription, request: &Request<'_>, _: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(request.name.to_owned())) }
 
-    async fn create(subscription: &Subscription, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(subscription: &Subscription, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let Request { origin, capacity, network, expires_at, .. } = request;
         let (login, version, capacity, restored) = match origin {
             Origin::Empty { version, administrator, .. } => (administrator, version, capacity.clone(), None),
@@ -266,18 +253,18 @@ impl Kind<Subscription> for Server {
 
     // --- [CHANGES]
 
-    async fn apply(subscription: &Subscription, server: &Observation<Self>, change: &Change<'_>, request: Uuid) -> Result<Operation, ProviderError> {
+    async fn apply(subscription: &Subscription, server: &Observation<Self>, change: &Self::Change<'_>, request: Uuid) -> Result<Operation, ProviderError> {
         let id = &server.identity.id;
-        match change.missing(Some(&server.observed)) {
-            Missing { expires_at: Some(at), .. } => subscription.merge_tags(SERVERS, id, &marks(PROVIDER.owner(server)?, Some(at)).collect::<BTreeMap<_, _>>(), request).await,
-            Missing { sources: Some(_), .. } if server.observed.sources.is_none() => Err(PROVIDER.refuse(id, Refusal::Unsupported("a private server has no firewall"))),
-            Missing { sources: Some(sources), .. } => change_firewall(subscription, id, &sources, request).await,
-            Missing { capacity: Some(capacity), .. } => {
+        match change.lacking(Some(&server.observed)).first() {
+            Some(Setting::ExpiresAt(at)) => subscription.merge_tags(SERVERS, id, &marks(PROVIDER.owner(server)?, Some(*at)).collect::<BTreeMap<_, _>>(), request).await,
+            Some(Setting::Sources(_)) if server.observed.sources.is_none() => Err(PROVIDER.refuse(id, Refusal::Unsupported("a private server has no firewall"))),
+            Some(Setting::Sources(sources)) => change_firewall(subscription, id, sources, request).await,
+            Some(Setting::Capacity(capacity)) => {
                 let region = server.location.region.as_deref().unwrap_or_default();
-                let (sku, availability, storage) = capacity_settings(subscription, region, &capacity).await?;
+                let (sku, availability, storage) = capacity_settings(subscription, region, capacity).await?;
                 subscription.patch(server, request, json!({ "sku": sku, "properties": { "highAvailability": availability, "storage": storage } })).await
             }
-            Missing { .. } => Ok(Operation::default()),
+            Some(Setting::Administrator(_)) | None => Ok(Operation::default()),
         }
     }
 }
@@ -303,17 +290,13 @@ impl DatabaseService for Subscription {
 
     async fn window(&self, server: &Observation<Server>) -> Result<RangeInclusive<Timestamp>, ProviderError> {
         let native = <Server as Kind<Self>>::current(self, server).await?;
-        let earliest = native.properties.and_then(|server| server.backup?.earliest_restore_date?.parse().ok());
+        let earliest = native.properties.backup.and_then(|backup| backup.earliest_restore_date);
         Ok(earliest.ok_or_else(|| ProviderError::incomplete(PROVIDER, &server.identity.id))?..=Timestamp::now())
     }
 
     async fn backups(&self, server: &str) -> Result<Vec<Backup>, ProviderError> {
-        let completed = children::<CompletedBackup>(self, server, "backups").await?.into_iter().filter_map(|backup| backup.properties?.completed_time);
-        let backups = completed.map(|id| {
-            let created_at = id.parse().ok();
-            Backup { id, created_at, bytes: None, ready: true }
-        });
-        Ok(backups.collect())
+        let completed = children::<CompletedBackup>(self, server, "backups").await?.into_iter().filter_map(|backup| backup.properties.completed_time);
+        Ok(completed.map(|at| Backup { id: at.to_string(), created_at: Some(at), bytes: None, ready: true }).collect())
     }
 
     async fn latest(&self, _: &Observation<Server>) -> Result<(Point, Timestamp), ProviderError> {
@@ -331,7 +314,7 @@ impl DatabaseService for Subscription {
         let current = parameters(self, id).await?;
         let changing = desired.iter().filter(|(name, value)| current.get(*name).and_then(|parameter| parameter.value.as_ref()) != Some(*value)).map(Ok);
         let changing = stream::iter(changing).try_for_each(async |(name, value)| {
-            let url = self.below(SERVERS, id, &["configurations", name], SERVERS.version)?;
+            let url = self.below(SERVERS, id, &["configurations", name])?;
             let operation = self.client.change(Method::PUT, &url, None, request, Some(&json!({ "properties": { "value": value, "source": OVERRIDDEN } }))).await?;
             self.finish(&operation, "change the PostgreSQL parameter", deadline.left()).await.map_err(ProviderError::unconfirmed)
         });
@@ -357,7 +340,7 @@ impl DatabaseService for Subscription {
                 high_availability: sku.supported_ha_mode.as_ref().map(|modes| !modes.is_empty()),
                 memory_bytes: sku.supported_memory_per_vcore_mb.zip(sku.v_cores).and_then(|(mebibytes, cores)| mebibytes.checked_mul(MIB)?.checked_mul(cores.into())),
                 vcpus: sku.v_cores,
-                estimate: estimate(size, sku.v_cores, &products),
+                estimate: products.as_ref().map(|products| estimate(size, sku.v_cores, products)).into(),
                 restrictions: restriction.map(|reason| Restriction::Restricted { reason }).into_iter().collect(),
                 ..
             }
@@ -369,12 +352,12 @@ impl DatabaseService for Subscription {
 
 async fn children<P>(subscription: &Subscription, server: &str, kind: &str) -> Result<Vec<Resource<P>>, ProviderError>
 where P: DeserializeOwned + Send + 'static {
-    subscription.client.rows(subscription.below(SERVERS, server, &[kind], SERVERS.version)?).try_collect().await
+    subscription.client.rows(subscription.below(SERVERS, server, &[kind])?).try_collect().await
 }
 
 async fn parameters(subscription: &Subscription, server: &str) -> Result<BTreeMap<String, Parameter>, ProviderError> {
     let listed = children::<Parameter>(subscription, server, "configurations").await?;
-    Ok(listed.into_iter().filter_map(|parameter| Some((parameter.name?, parameter.properties?))).collect())
+    Ok(listed.into_iter().filter_map(|parameter| Some((parameter.name?, parameter.properties))).collect())
 }
 
 async fn capacity_settings(
@@ -395,7 +378,7 @@ async fn capacity_settings(
 
 async fn capabilities(subscription: &Subscription, region: &str) -> Result<Arc<[Capability]>, ProviderError> {
     let read = async || {
-        let url = subscription.resource_url(["providers", SERVERS.namespace, "locations", region, "capabilities"], SERVERS.version)?;
+        let url = subscription.provider_url(SERVERS, ["locations", region, "capabilities"])?;
         subscription.client.rows::<Capability>(url).try_collect::<Vec<_>>().await.map(Arc::from)
     };
     subscription.client.cache.get(&format!("{}/{region}", subscription.id), read).await
@@ -411,13 +394,13 @@ fn offering<'locations>(locations: &'locations [Capability], size: &str, tier: O
     })
 }
 
-fn estimate(size: &str, cores: Option<u32>, products: &Result<Arc<[Product]>, ProviderError>) -> Estimate {
+fn estimate(size: &str, cores: Option<u32>, products: &[Product]) -> Partial<Price> {
     let shape = size.trim_start_matches("Standard_");
-    let whole = Estimate::new(size, products, |product| product.has("armSkuName", size) || product.has("armSkuName", shape));
-    let Some(cores) = cores.filter(|_| whole.prices.is_empty()) else { return whole };
+    let whole = Partial::of(size, products.iter().filter(|product| product.has("armSkuName", size) || product.has("armSkuName", shape)), Quantity::ONE);
+    let Some(cores) = cores.filter(|_| whole.items.is_empty()) else { return whole };
     let series = shape.split_once('_').map_or_else(|| shape.to_owned(), |(family, version)| format!("{}{version}", family.replace(|letter: char| letter.is_ascii_digit(), "")));
     let is_of_series = |product: &Product| product.attribute("productName").is_some_and(|name| name.split(' ').any(|word| word.eq_ignore_ascii_case(&series)));
-    Estimate::new(size, products, |product| product.has("skuName", "1 vCore") && is_of_series(product)).times(cores.into())
+    Partial::of(size, products.iter().filter(|product| product.has("skuName", "1 vCore") && is_of_series(product)), Quantity::Pieces(cores.into()))
 }
 
 // --- [FIREWALL]
@@ -428,13 +411,14 @@ fn firewall_rules(sources: &BTreeSet<Source>) -> Result<Vec<FirewallRule>, Provi
 
 async fn change_firewall(subscription: &Subscription, server: &str, desired: &BTreeSet<Source>, request: Uuid) -> Result<Operation, ProviderError> {
     let current = children::<FirewallRule>(subscription, server, "firewallRules").await?;
-    let current = current.into_iter().map(|rule| Some((rule.name?, rule.properties?.sources()))).collect::<Option<Vec<_>>>().ok_or_else(|| ProviderError::incomplete(PROVIDER, server))?;
+    let current =
+        current.into_iter().map(|rule| Some((rule.name?, rule.properties.sources().collect::<Vec<_>>()))).collect::<Option<Vec<_>>>().ok_or_else(|| ProviderError::incomplete(PROVIDER, server))?;
     let (leaving, retained): (Vec<_>, Vec<_>) = current.into_iter().partition(|(_, sources)| sources.iter().any(|source| !desired.contains(source)));
     let admitted = retained.into_iter().flat_map(|(_, sources)| sources).collect::<BTreeSet<_>>();
-    let opened = firewall_rules(desired)?.into_iter().filter(|rule| rule.sources().iter().any(|source| !admitted.contains(source)));
+    let opened = firewall_rules(desired)?.into_iter().filter(|rule| rule.sources().any(|source| !admitted.contains(&source)));
     let changes = iter::chain(opened.map(|rule| (rule.name(), Some(rule))), leaving.into_iter().map(|(name, _)| (name, None)));
     let sending = changes.unique_by(|(name, _)| name.clone()).map(async |(name, rule)| {
-        let url = subscription.below(SERVERS, server, &["firewallRules", &name], SERVERS.version)?;
+        let url = subscription.below(SERVERS, server, &["firewallRules", &name])?;
         let (method, body) = rule.map_or((Method::DELETE, None), |rule| (Method::PUT, Some(json!({ "properties": rule }))));
         subscription.client.change(method, &url, None, request, body.as_ref()).await
     });

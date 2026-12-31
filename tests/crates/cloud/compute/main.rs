@@ -17,7 +17,6 @@ cfg_select! {
         mod inventory;
         mod logins;
         mod offers;
-        mod quotas;
         mod suppliers;
     }
     _ => {}

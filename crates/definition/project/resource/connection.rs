@@ -1,15 +1,17 @@
+use core::num::NonZero;
 use std::collections::BTreeMap;
 
-use heck::{AsUpperCamelCase, ToLowerCamelCase};
-use itertools::Itertools;
+use heck::ToLowerCamelCase;
+use percent_encoding::percent_decode_str;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::VariantArray;
+use url::Url;
 
 use crate::errors::grouped;
 use crate::hosting::{ResourceKind, ServiceKind};
-use crate::names::{DOTNET_MEMBERS, Key, VariableName};
-use crate::reference::Kind;
+use crate::names::{Key, VariableName};
+use crate::reference::{Kind, Segment};
 use crate::resource::queue::Queue;
 use crate::resource::{Identity, Request};
 use crate::schema::{Annotation, Outputs};
@@ -32,7 +34,7 @@ impl<'app> Connection<'app> {
             .properties()
             .iter()
             .filter_map(|&property| {
-                let encoding = interface.encoding(property);
+                let encoding = interface.attributes(property).encoding;
                 (encoding.is_public() || client == Client::Confidential).then(|| Field { property, variable: variable.suffixed(property), encoding })
             })
             .collect();
@@ -72,7 +74,7 @@ pub enum Interface {
 
 pub(crate) struct Facts {
     kind: ServiceKind,
-    segment: Option<Kind> = None,
+    pub(super) segment: Option<(Kind, fn(&Key) -> Segment)> = None,
     role: Option<&'static str> = None,
     description: &'static str,
     capabilities: &'static [Capability] = &[],
@@ -82,14 +84,25 @@ pub(crate) struct Facts {
     pub(crate) user: Option<&'static str> = None,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct Attributes {
+    pub encoding: Encoding = Encoding::Text,
+    pub description: Option<&'static str> = None,
+    pub is_database_url: bool = false,
+    pub(crate) is_dialed: bool = false,
+    pub(crate) derivation: Option<fn(&Location<'_>) -> Result<Option<String>, String>> = None,
+}
+
 impl Interface {
     pub fn outputs() -> Annotation<'static> {
-        let requested = Self::VARIANTS.iter().filter_map(|interface| {
-            let builder = interface.request_word().unwrap_or_else(|| interface.kind().to_string());
-            Some(((builder, interface.segment()?), interface.properties().iter().map(|&property| (property, interface.encoding(property))).collect_vec()))
+        let outputs = offered().map(|(kind, interface, properties)| {
+            let builder = match interface {
+                Self::Endpoint => kind.to_string(),
+                interface => interface.request_word().unwrap_or_else(|| interface.kind().to_string()),
+            };
+            ((builder, kind), properties.iter().map(move |&property| (property.member(), interface.attributes(property).encoding)))
         });
-        let declared = DECLARED.iter().map(|&(kind, fields)| ((kind.to_string(), kind), fields.to_vec()));
-        let outputs = grouped::<_, _, BTreeMap<_, _>>(requested.chain(declared).map(|(producer, fields)| (producer, fields.into_iter().map(|(property, encoding)| (property.member(), encoding)))));
+        let outputs = grouped::<_, _, BTreeMap<_, _>>(outputs);
         Annotation::Outputs(outputs.into_iter().map(|((builder, segment), fields)| (builder, Outputs { segment: segment.to_string(), fields })).collect())
     }
 
@@ -100,7 +113,7 @@ impl Interface {
         };
         const KEYS: Facts = Facts {
             kind: ServiceKind::Resource(ResourceKind::Kv),
-            segment: Some(Kind::Kv),
+            segment: Some((Kind::Kv, |key| Segment::Kv(key.clone()))),
             description: "Keys and channels that stay until they are deleted or expire.",
             properties: &[Host, Port, User, Password, Prefix, Url, Tls, Authority],
             port: Some(zirbana_valkey::PORT.get()),
@@ -109,7 +122,7 @@ impl Interface {
         };
         const QUEUE: Facts = Facts {
             kind: ServiceKind::Queue,
-            segment: Some(Kind::Queue),
+            segment: Some((Kind::Queue, |key| Segment::Queue(key.into()))),
             role: Some("private"),
             description: "Queue of this app alone, which sends and receives.",
             capabilities: &[Capability::Sender, Capability::Receiver],
@@ -118,7 +131,7 @@ impl Interface {
         };
         const IDENTITY: Facts = Facts {
             kind: ServiceKind::Resource(ResourceKind::Identity),
-            segment: Some(Kind::Identity),
+            segment: Some((Kind::Identity, |key| Segment::Identity(key.clone()))),
             description: "Identity provider whose tokens this app verifies.",
             properties: &[Issuer, DiscoveryUrl, JwksUrl, Audience, Tls],
             address: Issuer,
@@ -127,7 +140,7 @@ impl Interface {
         match self {
             Self::RelationalDatabase => Facts {
                 kind: ServiceKind::Resource(ResourceKind::Postgres),
-                segment: Some(Kind::Database),
+                segment: Some((Kind::Database, |key| Segment::Database(key.clone()))),
                 description: "PostgreSQL database.",
                 properties: &[Host, Port, User, Password, Database, Url, PoolUrl, ReadUrl, Tls, Authority],
                 port: Some(zirbana_postgres::installation::PORT.get()),
@@ -135,20 +148,25 @@ impl Interface {
             },
             Self::ObjectStorage => Facts {
                 kind: ServiceKind::Resource(ResourceKind::Bucket),
-                segment: Some(Kind::Bucket),
+                segment: Some((Kind::Bucket, |key| Segment::Bucket(key.into()))),
                 description: "Bucket behind the S3 API.",
                 properties: &[Endpoint, Region, Bucket, AccessKeyId, SecretAccessKey, Tls, Authority, ForcePathStyle, RequestChecksumCalculation],
                 address: Endpoint,
                 ..
             },
-            Self::Cache => Facts { kind: ServiceKind::Resource(ResourceKind::Cache), segment: Some(Kind::Cache), description: "Keys and channels of a cache, which can evict them.", ..KEYS },
+            Self::Cache => Facts {
+                kind: ServiceKind::Resource(ResourceKind::Cache),
+                segment: Some((Kind::Cache, |key| Segment::Cache(key.clone()))),
+                description: "Keys and channels of a cache, which can evict them.",
+                ..KEYS
+            },
             Self::KeyValue => KEYS,
             Self::Queue => QUEUE,
             Self::QueueSender => Facts { role: Some("sender"), description: "Queue this app sends to and another app receives from.", capabilities: &[Capability::Sender], ..QUEUE },
             Self::QueueReceiver => Facts { role: Some("receiver"), description: "Queue this app receives from.", capabilities: &[Capability::Receiver], ..QUEUE },
             Self::Stream => Facts {
                 kind: ServiceKind::Resource(ResourceKind::Stream),
-                segment: Some(Kind::Stream),
+                segment: Some((Kind::Stream, |key| Segment::Stream(key.clone()))),
                 description: "Event stream this app publishes and subscribes to.",
                 capabilities: &[Capability::Sender, Capability::Subscriber],
                 properties: &[Store, Url, PoolUrl, Name, App, Tls],
@@ -172,7 +190,9 @@ impl Interface {
         }
     }
 
-    pub(crate) const fn segment(self) -> Option<Kind> { self.facts().segment }
+    pub(crate) fn segment(self) -> Option<Kind> { self.facts().segment.map(|(kind, _)| kind) }
+
+    pub(crate) fn of(kind: Kind) -> Option<Self> { Self::VARIANTS.iter().copied().find(|interface| interface.segment() == Some(kind)) }
 
     pub(super) const fn new(request: &Request, client: Client) -> Self {
         match (request, client) {
@@ -211,40 +231,42 @@ impl Interface {
 
     pub const fn properties(self) -> &'static [Property] { self.facts().properties }
 
-    pub const fn describe(self, property: Property) -> Option<&'static str> {
+    pub const fn attributes(self, property: Property) -> Attributes {
+        const URL: Attributes = Attributes { encoding: Encoding::Secret, is_dialed: true, .. };
+        const DATABASE: Attributes = Attributes { is_database_url: true, derivation: Some(|at| Ok(Some(at.text.to_owned()))), ..URL };
         match property {
-            Property::Url if matches!(self.kind().server(), ServiceKind::Resource(ResourceKind::Postgres)) => Some("Direct connection, for session state, `LISTEN` and advisory locks."),
-            Property::PoolUrl => Some("Connection through the transaction pool, for request handlers and workers."),
-            Property::ReadUrl => Some("Connection of a role that only reads, to the reader endpoint or the primary."),
-            Property::Prefix => Some("Start of every key and channel this app can use."),
-            Property::Store => Some("Service that holds the messages, such as `postgres`."),
-            Property::App => Some("Name of this app, which starts the name of each of its subscriptions."),
-            Property::Tls => Some("Whether the server proves its name with a certificate."),
-            Property::Authority => Some("File of the certificate authority to trust the server by. Absent without TLS, or when the system trusts the certificate."),
-            Property::RequestChecksumCalculation => Some("When an S3 client sends a checksum, `WHEN_REQUIRED` or `WHEN_SUPPORTED`."),
-            Property::Audience => Some("Value the `aud` claim of a token must hold."),
-            Property::Scopes => Some("Scopes to request, separated by spaces."),
-            Property::PublicUrl if matches!(self, Self::Endpoint) => Some("Address with a host name of its own, which keeps its cookies apart from those of another lease."),
-            Property::PublicUrl => Some("Origin of the public route that reaches it, or its local address on the development computer."),
-            _ => None,
-        }
-    }
-
-    pub(crate) const fn names_authority(self, property: Property) -> bool {
-        match property {
-            Property::Authority => true,
-            Property::Url | Property::PoolUrl | Property::ReadUrl | Property::Tls => matches!(self, Self::RelationalDatabase),
-            _ => false,
-        }
-    }
-
-    pub const fn encoding(self, property: Property) -> Encoding {
-        match property {
-            Property::Url if matches!(self, Self::Process | Self::Endpoint) => Encoding::Text,
-            Property::Password | Property::Url | Property::PoolUrl | Property::ReadUrl | Property::SecretAccessKey | Property::ClientSecret => Encoding::Secret,
-            Property::Port => Encoding::Port,
-            Property::Tls | Property::ForcePathStyle => Encoding::Flag,
-            _ => Encoding::Text,
+            Property::Host => Attributes { is_dialed: true, derivation: Some(|at| at.single()?.read("host", at.url.host_str().unwrap_or_default().trim_matches(['[', ']']))), .. },
+            Property::Port => Attributes { encoding: Encoding::Port, derivation: Some(|at| Ok(at.port()?.map(|port| port.to_string()))), .. },
+            Property::User => Attributes { derivation: Some(login), .. },
+            Property::Password =>
+                Attributes { encoding: Encoding::Secret, derivation: Some(|at| at.read("password", at.url.password().unwrap_or_default()).map(|password| Some(password.unwrap_or_default()))), .. },
+            Property::Database => Attributes { derivation: Some(|at| at.read("dbname", at.url.path().trim_start_matches('/'))?.map_or_else(|| login(at), |database| Ok(Some(database)))), .. },
+            Property::Url if matches!(self.kind(), ServiceKind::Process) => Attributes { encoding: Encoding::Text, ..URL },
+            Property::Url if matches!(self.kind().server(), ServiceKind::Resource(ResourceKind::Postgres)) =>
+                Attributes { description: Some("Direct connection, for session state, `LISTEN` and advisory locks."), ..DATABASE },
+            Property::Url => URL,
+            Property::PoolUrl => Attributes { description: Some("Connection through the transaction pool, for request handlers and workers."), ..DATABASE },
+            Property::ReadUrl => Attributes { description: Some("Connection of a role that only reads, to the reader endpoint or the primary."), ..DATABASE },
+            Property::Endpoint | Property::JwksUrl => Attributes { is_dialed: true, .. },
+            Property::DiscoveryUrl => Attributes { is_dialed: true, derivation: Some(|at| Ok(Some(format!("{}/.well-known/openid-configuration", at.text.trim_end_matches('/'))))), .. },
+            Property::SecretAccessKey | Property::ClientSecret => Attributes { encoding: Encoding::Secret, .. },
+            Property::ForcePathStyle => Attributes { encoding: Encoding::Flag, derivation: Some(|_| Ok(Some(true.to_string()))), .. },
+            Property::RequestChecksumCalculation =>
+                Attributes { description: Some("When an S3 client sends a checksum, `WHEN_REQUIRED` or `WHEN_SUPPORTED`."), derivation: Some(|_| Ok(Some("WHEN_REQUIRED".to_owned()))), .. },
+            Property::Prefix => Attributes { description: Some("Start of every key and channel this app can use."), derivation: Some(|_| Ok(Some(String::new()))), .. },
+            Property::Store => Attributes { description: Some("Service that holds the messages, such as `postgres`."), .. },
+            Property::App => Attributes { description: Some("Name of this app, which starts the name of each of its subscriptions."), .. },
+            Property::Tls =>
+                Attributes { encoding: Encoding::Flag, description: Some("Whether the server proves its name with a certificate."), derivation: Some(|at| Ok(Some(at.has_tls().to_string()))), .. },
+            Property::Authority => Attributes {
+                description: Some("File of the certificate authority to trust the server by. Absent without TLS, or when the system trusts the certificate."),
+                derivation: Some(|at| Ok(at.read("sslrootcert", "")?.filter(|file| file != "system"))),
+                ..
+            },
+            Property::Audience => Attributes { description: Some("Value the `aud` claim of a token must hold."), .. },
+            Property::Scopes => Attributes { description: Some("Scopes to request, separated by spaces."), .. },
+            Property::PublicUrl => Attributes { description: Some("Address with a host name of its own, which keeps its cookies apart from those of another lease."), .. },
+            Property::Region | Property::Bucket | Property::AccessKeyId | Property::Name | Property::Issuer | Property::ClientId | Property::Callback | Property::Value => Attributes { .. },
         }
     }
 }
@@ -256,8 +278,9 @@ pub enum Capability {
     Subscriber,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, JsonSchema, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, JsonSchema, derive_more::Display, strum::IntoStaticStr)]
 #[serde(rename_all = "camelCase")]
+#[strum(serialize_all = "lowercase", const_into_str)]
 pub enum Encoding {
     #[display("text")]
     Text,
@@ -291,9 +314,7 @@ impl Encoding {
     }
 
     pub(crate) fn of(producer: Kind, property: Property) -> Option<Self> {
-        let requested = Interface::VARIANTS.iter().filter(|interface| interface.segment() == Some(producer)).find(|interface| interface.properties().contains(&property));
-        let declared = DECLARED.iter().filter(|(kind, _)| *kind == producer).flat_map(|(_, fields)| fields.iter());
-        requested.map(|interface| interface.encoding(property)).or_else(|| declared.copied().find_map(|(held, encoding)| (held == property).then_some(encoding)))
+        offered().find(|(kind, _, properties)| *kind == producer && properties.contains(&property)).map(|(_, interface, _)| interface.attributes(property).encoding)
     }
 }
 
@@ -341,28 +362,71 @@ impl Property {
     pub fn member(self) -> String { self.to_string().to_lower_camel_case() }
 }
 
+// --- [LOCATIONS]
+
+pub(crate) struct Location<'text> {
+    text: &'text str,
+    url: Url,
+    parameters: BTreeMap<String, String>,
+    names_several: bool,
+    interface: Interface,
+}
+
+impl<'text> Location<'text> {
+    pub(crate) fn new(interface: Interface, text: &'text str) -> Result<Self, String> {
+        let is_relational = interface == Interface::RelationalDatabase;
+        let first = first_server(text).filter(|_| is_relational);
+        let url = Url::parse(first.as_deref().unwrap_or(text)).map_err(|reason| format!("is no URL of one server ({reason})"))?;
+        let pairs = url.query().filter(|_| is_relational).into_iter().flat_map(|query| query.split('&')).filter_map(|pair| pair.split_once('='));
+        let parameters = pairs.map(|(name, value)| (name.to_owned(), value.to_owned())).collect();
+        Ok(Self { text, url, parameters, names_several: first.is_some(), interface })
+    }
+
+    fn read(&self, parameter: &str, component: &str) -> Result<Option<String>, String> {
+        let text = self.parameters.get(parameter).map_or(component, String::as_str);
+        let decoded = percent_decode_str(text).decode_utf8().map_err(|_| "holds text that is not UTF-8".to_owned())?;
+        Ok((!decoded.is_empty()).then(|| decoded.into_owned()))
+    }
+
+    fn single(&self) -> Result<&Self, String> {
+        let is_single = !self.names_several && self.read("host", "")?.is_none_or(|hosts| !hosts.contains(','));
+        is_single.then_some(self).ok_or_else(|| "names more than one server".to_owned())
+    }
+
+    fn port(&self) -> Result<Option<NonZero<u16>>, String> {
+        let stated = self.single()?.read("port", &self.url.port_or_known_default().or(self.interface.facts().port).map_or_default(|port| port.to_string()))?;
+        stated.map(|port| port.parse().map_err(|_| format!("holds a `port` outside 1 to {}", u16::MAX))).transpose()
+    }
+
+    fn has_tls(&self) -> bool {
+        let verified = self.parameters.get("sslrootcert").filter(|roots| *roots == "system").map(|_| "verify-full");
+        let mode = ["sslmode", "ssl"].into_iter().find_map(|parameter| self.parameters.get(parameter).map(String::as_str)).or(verified).unwrap_or_else(|| self.url.scheme());
+        matches!(mode, "require" | "verify-ca" | "verify-full" | "true" | "https" | "rediss" | "valkeys")
+    }
+}
+
 // --- [VALUES] --------------------------------------------------------------------------
 
-const ENDPOINT: &[(Property, Encoding)] = &[(Property::Host, Encoding::Text), (Property::Port, Encoding::Port), (Property::Url, Encoding::Text), (Property::PublicUrl, Encoding::Text)];
-
-pub const DECLARED: &[(Kind, &[(Property, Encoding)])] = &[
-    (Kind::Container, ENDPOINT),
-    (Kind::Machine, &[(Property::Host, Encoding::Text)]),
-    (Kind::Process, ENDPOINT),
-    (Kind::Route, &[(Property::Host, Encoding::Text), (Property::Url, Encoding::Text)]),
+const DECLARED: &[(Kind, &[Property])] = &[
+    (Kind::Container, &[Property::Host, Property::Port, Property::Url, Property::PublicUrl]),
+    (Kind::Machine, &[Property::Host]),
+    (Kind::Process, &[Property::Host, Property::Port, Property::Url, Property::PublicUrl]),
+    (Kind::Route, &[Property::Host, Property::Url]),
 ];
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Key {
-    pub fn is_dotnet_member(&self) -> bool {
-        const GENERATED: &[&str] = &["Load", "ResourceValues", "Resources"];
-        let name = AsUpperCamelCase::<&str>(self.as_ref()).to_string();
-        [DOTNET_MEMBERS, GENERATED].iter().any(|members| members.contains(&name.as_str())) || Interface::VARIANTS.iter().any(|interface| name == format!("{interface}Connection"))
-    }
+fn offered() -> impl Iterator<Item = (Kind, Interface, &'static [Property])> {
+    let requested = Interface::VARIANTS.iter().filter_map(|&interface| Some((interface.segment()?, interface, interface.properties())));
+    requested.chain(DECLARED.iter().map(|&(kind, properties)| (kind, Interface::Endpoint, properties)))
+}
 
-    pub fn is_javascript_member(&self) -> bool {
-        const MEMBERS: &[&str] = &["constructor", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toJSON", "toLocaleString", "toString", "valueOf"];
-        MEMBERS.contains(&self.as_ref())
-    }
+fn login(at: &Location<'_>) -> Result<Option<String>, String> { Ok(at.read("user", at.url.username())?.or_else(|| at.interface.facts().user.map(str::to_owned))) }
+
+fn first_server(address: &str) -> Option<String> {
+    let (scheme, rest) = address.split_once("://")?;
+    let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let (login, hosts) = authority.rsplit_once('@').map_or((None, authority), |(login, hosts)| (Some(login), hosts));
+    let (first, _) = hosts.split_once(',')?;
+    Some(format!("{scheme}://{}{first}{path}", login.map_or_default(|login| format!("{login}@"))))
 }

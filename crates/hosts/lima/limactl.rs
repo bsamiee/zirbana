@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Deserializer, Value};
 use tokio::process::Command;
 use zirbana_filesystem::{Artifact, Download, DownloadError, existing};
-use zirbana_terminal::process::{CommandError, Process, line};
+use zirbana_terminal::process::{CommandError, CommandOutput, Process, line};
 
 use crate::template::{Allocation, Driver};
 
@@ -181,8 +181,8 @@ impl Lima {
         let operation = line(iter::chain([command.as_std().get_program()], command.as_std().get_args().next()));
         command.args(["--log-level", "error", "--log-format", "json"]);
         let process = existing(Process::<LimaError>::spawn(command))?.ok_or_else(|| LimaError::NotInstalled { program: self.program.clone() })?;
-        let ended = process.output(input).await?.success(operation);
-        ended.map_err(|refused| LimaError::Command(CommandError { diagnostic: messages(&refused.diagnostic), ..refused }))
+        let ended = process.output(input).await?;
+        Ok(CommandOutput { stderr: messages(&String::from_utf8_lossy(&ended.stderr)).into_bytes(), ..ended }.success(operation)?)
     }
 
     pub(crate) async fn lines<Item: DeserializeOwned>(&self, arguments: &[&str]) -> Result<Vec<Item>, LimaError> {

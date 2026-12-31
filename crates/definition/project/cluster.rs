@@ -87,8 +87,6 @@ impl K3s {
 }
 
 text! {
-    ContextName(withheld "the name of a context in a kubeconfig", r"[^\x00-\x1F\x7F]+");
-    Version(named "a K3s release such as `v1.37.4+k3s1`", r"v[0-9]+\.[0-9]+\.[0-9]+\+k3s[0-9]+") like "v1.37.4+k3s1";
+    ContextName(withheld "the name of a context in a kubeconfig, such as `studio`", r"[^\x00-\x1F\x7F]+");
+    Version(named "a K3s release such as `v1.37.4+k3s1`", r"v[0-9]+\.[0-9]+\.[0-9]+\+k3s[0-9]+");
 }
-
-crate::Rewrite! { ContextName, Version }

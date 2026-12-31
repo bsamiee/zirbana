@@ -1,228 +1,138 @@
 use core::assert_matches;
-use core::error::Error;
-use std::io;
 
-use hyper::{Method, Uri};
-use rstest::rstest;
-use rustix::process::Signal;
-use serde_json::{Value, json};
-use tokio::time::timeout;
+use sysexits::ExitCode;
 use uuid::Uuid;
-use zirbana::literal;
-use zirbana::reference::{Address, Id, Kind};
-use zirbana_deployment::definition::Definition;
-use zirbana_deployment::host::Run;
+use zirbana::reference::{Id, Kind};
+use zirbana_accounts_tests::Outcome;
+use zirbana_declarations::{App, Backend, Process, ProcessRun, Structure, StructureAllow, app, image, postgres, volume};
 use zirbana_deployment::inspection::History;
-use zirbana_deployment::releases::redeployment::{RedeploymentError, Resumed, VersionChange, VersionPlan};
+use zirbana_deployment::plan::{Provenance, VersionChange};
+use zirbana_deployment::releases::redeployment::Resumed;
 use zirbana_deployment::state::Committed;
+use zirbana_docker_tests::Call;
 use zirbana_faults::Fault;
 
-use crate::support::checkout::with;
-use crate::support::deployment::{Deployment, answering, app, internet, unrouted};
-use crate::support::machines::{creates_a_component, writes_the_routes};
-use crate::support::{WITHIN, interrupt_worker, succeeded};
+use crate::support::deployment::{Deployment, HOST};
+use crate::support::machines::creates_a_component;
+use crate::support::programs::{httpd, idle, site, unrouted};
+use crate::support::{BUSYBOX, Invocation};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const HOST: &str = "example.org";
-
-const SERVE: &str = "app:web/process:serve";
-
-const BLOG: &str = "app:blog/process:serve";
-
 const TASKS: &str = "/history/tasks";
 
-fn keeping_history(process: Value) -> Value { with(process, &json!({ "mounts": { "/history": "volume:history" } })) }
-
-fn task(name: &str, status: u8) -> Value { keeping_history(json!({ "entry": ["sh", "-c", format!("echo {name} >> {TASKS} && exit {status}")], "run": "release" })) }
-
-fn define(shop: &Deployment, word: &str, beside: &Value) -> io::Result<()> {
-    let blog = app("blog", &json!({}), &json!({ "serve": keeping_history(unrouted("blog")) }));
-    let web = app("web", &json!({}), &with(json!({ "serve": answering(word) }), beside));
-    shop.define(&json!([blog, web]), &with(shop.routed(SERVE), &json!({ "volumes": [{ "id": "volume:history" }] })))
-}
-
-async fn released_twice(purpose: &str) -> Result<Deployment, Box<dyn Error>> {
-    let shop = Deployment::start(purpose).await?;
-    define(&shop, "first", &json!({ "index": task("index", 0), "migrate": task("migrate", 0) }))?;
-    shop.converge().await?;
-    define(&shop, "second", &json!({ "index": unrouted("index") }))?;
-    shop.converge().await?;
-    Ok(shop)
-}
-
-// --- [ROLLBACKS]
-
-async fn cut_off(shop: &Deployment, arguments: &[&str], fault: Fault, is_effect: fn(&Method, &Uri) -> bool) -> Result<(), Box<dyn Error>> {
-    let ([web], point) = (&shop.machines, fault.at(0));
-    let _docker = web.intercept(&point, is_effect)?;
-    let is_killed = interrupt_worker(&point, &mut shop.engine(arguments), Signal::KILL).await?;
-    is_killed.ok_or_else(|| format!("{arguments:?} ended before {point}").into())
-}
-
-pub(super) async fn roll_back(shop: &Deployment, arguments: &[&str]) -> Result<(), Box<dyn Error>> {
-    let mut command = shop.engine(&[&["rollback", "production", "--apply"][..], arguments].concat());
-    succeeded(timeout(WITHIN, command.envs(internet()).output()).await??).map(drop)
-}
-
-async fn require_refusal(shop: &Deployment, release: Uuid, is_expected: impl Fn(&RedeploymentError) -> bool) -> Result<(), Box<dyn Error>> {
-    let host = shop.host()?;
-    let run = Run::new("rollback", host.started);
-    let definition = Definition::load(&run, &host).await?;
-    let planned = Box::pin(definition.operate(&run, &host, &literal!(Name, "production"), async |operator| operator.rollback(Some(release)).await)).await;
-    matches!(&planned, Err(error) if error.find::<RedeploymentError>().is_some_and(&is_expected)).ok_or_else(|| format!("expected a refused rollback to {release}, got {planned:?}").into())
-}
-
-fn refused_by(task: &Address) -> impl Fn(&RedeploymentError) -> bool { move |refusal| matches!(refusal, RedeploymentError::UnresolvedEffects(owner) if **owner == *task) }
+fn task(name: &str, status: u8) -> Process { Process::new().entry(["sh", "-c", &format!("echo {name} >>{TASKS} && exit {status}")]).run(ProcessRun::release()).mounts("/history", volume("history")) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-// --- [INTERRUPTIONS]
-
-#[rstest]
-#[case::before_its_task(&json!({ "migrate": task("later", 0) }), Fault::CrashBefore, creates_a_component)]
-#[case::while_it_switched_its_routes(&json!({}), Fault::CrashAfter, writes_the_routes)]
 #[tokio::test]
-async fn a_rollback_after_an_apply_that_was_cut_off_returns_the_last_finished_release(
-    #[case] beside: &Value,
-    #[case] fault: Fault,
-    #[case] is_effect: fn(&Method, &Uri) -> bool,
-) -> Result<(), Box<dyn Error>> {
-    let shop = Deployment::start("unfinished").await?;
+async fn a_rollback_returns_what_it_names_after_an_apply_or_a_rollback_was_cut_off_repeats_none_of_their_tasks_and_holds_the_next_delivery() -> Outcome {
+    const ROLL_BACK: &[&str] = &["rollback", "production", "--apply"];
+    let shop = Deployment::start("returned").await?;
     let [web] = &shop.machines;
-    define(&shop, "finished", &json!({ "migrate": task("migrate", 0) }))?;
-    shop.converge().await?;
-    let blog = web.copy(BLOG).await?;
-    define(&shop, "unfinished", beside)?;
-    cut_off(&shop, &["apply", "production"], fault, is_effect).await?;
+    let blog = app("blog", image(BUSYBOX)).processes("web", httpd("blog").mounts("/history", volume("history")));
+    let declaring = |word: &str, beside: &[(&str, Process)]| {
+        let page = beside.iter().fold(site("web", word), |page, (name, process)| page.processes(*name, process));
+        shop.backend().apps([&blog, &page]).environments(shop.serving(page.select("web"), web).volumes(volume("history")))
+    };
+    shop.deploy(&declaring("first", &[("index", task("index", 0)), ("migrate", task("migrate", 0))])).await?;
+    shop.deploy(&declaring("second", &[("index", idle())])).await?;
+    let copy = web.copy(blog.address()).await?;
+    let returned = async |version: &str| -> Outcome {
+        let seen = [web.served(HOST).await?, web.copy(blog.address()).await?, web.read(&copy, TASKS).await?];
+        assert_eq!(seen, [version, &copy, "index\nmigrate\n"], "the app is back, the one beside it runs on, and each task ran once, with its own release");
+        Ok(())
+    };
 
-    roll_back(&shop, &[]).await?;
-    assert_eq!((web.served(HOST).await?.as_str(), web.copy(BLOG).await?), ("finished", blog.clone()), "the changed app returns, and the one beside it runs on");
-    assert_eq!(web.read(&blog, TASKS).await?, "migrate\n", "the task of the finished release ran once, and that of the other one never");
-    Ok(())
-}
+    let unfinished =
+        [(declaring("third", &[("migrate", task("later", 0))]), Fault::CrashBefore, creates_a_component as fn(&Call) -> bool), (declaring("third", &[]), Fault::CrashAfter, Call::is_upload)];
+    for (version, fault, is_moment) in unfinished {
+        shop.declare(&version)?;
+        web.kill_worker(&mut shop.engine(&["apply", "production"]), &fault.at(0), is_moment).await?;
+        shop.engine(ROLL_BACK).text().await?;
+        returned("second").await?;
+    }
+    web.kill_worker(&mut shop.engine(ROLL_BACK), &Fault::CrashAfter.at(0), Call::is_upload).await?;
+    shop.engine(ROLL_BACK).text().await?;
+    returned("first").await?;
+    assert_eq!(web.newest("app:web/process:index").await?, None, "the first release ran this process as a task");
 
-#[tokio::test]
-async fn a_rollback_that_was_cut_off_goes_on_to_the_same_release_and_repeats_none_of_its_tasks() -> Result<(), Box<dyn Error>> {
-    let shop = released_twice("continued").await?;
-    let [web] = &shop.machines;
-    let blog = web.copy(BLOG).await?;
-    cut_off(&shop, &["rollback", "production", "--apply"], Fault::CrashAfter, writes_the_routes).await?;
-
-    roll_back(&shop, &[]).await?;
-    assert_eq!((web.served(HOST).await?.as_str(), web.copy(BLOG).await?), ("first", blog.clone()), "the changed app returns, and the one beside it runs on");
-    let index = "app:web/process:index".parse::<Address>()?;
-    assert_eq!(web.components().await?.into_keys().find(|address| index.contains(address)), None, "the first release ran this process as a task");
-    assert_eq!(web.read(&blog, TASKS).await?, "index\nmigrate\n", "each task ran once, with its own release");
-    Ok(())
-}
-
-// --- [TARGETS]
-
-#[tokio::test]
-async fn a_reviewed_rollback_returns_the_release_before_and_the_next_one_returns_forward() -> Result<(), Box<dyn Error>> {
-    let shop = released_twice("reviewed").await?;
-    let [web] = &shop.machines;
     shop.saved(&["rollback", "production"]).await?;
-    succeeded(shop.replayed().await?)?;
-    assert_eq!(web.served(HOST).await?, "first");
-    let (_, events) = web.changes(async { succeeded(shop.replayed().await?) }).await?;
-    assert_eq!((events, web.served(HOST).await?.as_str()), (Vec::new(), "first"), "a finished rollback repeats without a change");
-    roll_back(&shop, &[]).await?;
-    assert_eq!(web.served(HOST).await?, "second");
-    Ok(())
-}
+    shop.replay().text().await?;
+    returned("second").await?;
+    let (_, events) = web.changes(async { shop.replay().text().await }).await?;
+    assert_eq!(events, [""; 0], "a finished rollback repeats without a change");
 
-#[tokio::test]
-async fn a_rollback_to_the_release_that_runs_brings_back_a_lost_copy_and_holds_the_next_delivery() -> Result<(), Box<dyn Error>> {
-    let shop = Deployment::start("current").await?;
-    let [web] = &shop.machines;
-    define(&shop, "first", &json!({}))?;
-    shop.converge().await?;
-    let History { revisions, .. } = shop.answer(&["state", "history", "production"]).await?;
-    let current = revisions.iter().find_map(|committed| committed.apps.get(&"app:web".parse::<Id<{ Kind::App }>>().ok()?).copied()).ok_or_else(|| format!("no release of the app in {revisions:?}"))?;
-    web.docker.remove(&web.copy(SERVE).await?).await?;
-
-    roll_back(&shop, &["--to", &current.to_string()]).await?;
-    web.copy(SERVE).await?;
-    assert_eq!(web.served(HOST).await?, "first");
-    let History { revisions, .. } = shop.answer(&["state", "history", "production", "--limit", "1"]).await?;
-    let [Committed { release, .. }] = revisions.as_slice() else { return Err(format!("expected the newest release, found {revisions:?}").into()) };
+    let current = shop.last_release().await?.apps.get(&"app:web".parse::<Id<{ Kind::App }>>()?).copied().ok_or("the newest release has no version of the app")?;
+    let running = web.addresses().await?.len();
+    web.docker.remove(&web.copy("app:web/process:web").await?).await?;
+    shop.engine(ROLL_BACK).args(["--to", &current.to_string()]).text().await?;
+    returned("second").await?;
+    assert_eq!(web.addresses().await?.len(), running, "a rollback to the release that runs brings the lost copy back");
+    let Committed { release, .. } = shop.last_release().await?;
     assert_eq!(release.restores, Some(current), "the history tells the rollback from an apply");
     let Resumed { rollback, .. } = shop.answer(&["release", "resume", "production"]).await?;
     assert_eq!(rollback, Some(release.revision.id), "no delivery replaces what an operator chose until they allow it");
     Ok(())
 }
 
-// --- [REFUSALS]
-
 #[tokio::test]
-async fn an_app_returns_to_a_release_unless_a_later_task_of_its_own_can_have_changed_its_data() -> Result<(), Box<dyn Error>> {
+async fn an_app_returns_to_a_release_unless_a_later_task_of_its_own_can_have_changed_its_data() -> Outcome {
     let shop = Deployment::start("tasks").await?;
-    let plain = |word: &str| app("api", &json!({}), &json!({ "serve": unrouted(word) }));
-    let migrating = |name: &str, word: &str, status: u8| app(name, &json!({}), &json!({ "serve": unrouted(word), "migrate": task(word, status) }));
-    let release = |apps: Value| shop.define(&apps, &json!({ "volumes": [{ "id": "volume:history" }] }));
-    let [api, web, feed] = ["app:api", "app:web", "app:feed"].try_map(str::parse::<Id<{ Kind::App }>>)?;
-    let [web_task, feed_task] = ["app:web/process:migrate", "app:feed/process:migrate"].try_map(str::parse::<Address>)?;
-    release(json!([plain("one"), migrating("web", "one", 0), migrating("feed", "one", 0)]))?;
-    shop.converge().await?;
-    let History { revisions, .. } = shop.answer(&["state", "history", "production"]).await?;
-    let [Committed { apps, .. }] = revisions.as_slice() else { return Err(format!("expected one release, found {revisions:?}").into()) };
-    let [api_release, web_release, feed_release] = [&api, &web, &feed].try_map(|app| apps.get(app).copied().ok_or_else(|| format!("the release misses {app}: {apps:?}")))?;
+    let declaring = |apps: Vec<App>| shop.backend().apps(apps).environments(shop.production().volumes(volume("history")));
+    let migrating = |name: &str, word: &str, status: u8| unrouted(name, word).processes("migrate", task(word, status));
+    let back_to = |release: Uuid| shop.engine(&["rollback", "production", "--to", &release.to_string()]);
+    let require_refusal = async |release: Uuid, task: &str| -> Outcome {
+        let refusal = back_to(release).refused(ExitCode::DataErr).await?;
+        Ok(refusal.contains(task).ok_or_else(|| format!("a rollback is refused for another reason than {task}: {refusal}"))?)
+    };
+    shop.deploy(&declaring(vec![unrouted("api", "one"), migrating("web", "one", 0), migrating("feed", "one", 0)])).await?;
+    let Committed { apps, .. } = shop.last_release().await?;
+    let [web, feed, api] = ["app:web", "app:feed", "app:api"].try_map(str::parse::<Id<{ Kind::App }>>)?;
+    let [web, feed, former] = [&web, &feed, &api].try_map(|app| apps.get(app).copied().ok_or_else(|| format!("the release misses {app}: {apps:?}")))?;
 
-    release(json!([plain("two"), migrating("web", "two", 1), migrating("feed", "two", 0)]))?;
+    shop.declare(&declaring(vec![unrouted("api", "two"), migrating("web", "two", 1), migrating("feed", "two", 0)]))?;
     let report = shop.apply().await?;
-    assert!(report.released.iter().eq(["api", "feed"]), "the failed task holds back its own app alone: {report:?}");
-    let mut returning = shop.engine(&["rollback", "production", "--to", &api_release.to_string(), "--json"]);
-    let returning: VersionPlan = zirbana::decoding::read(succeeded(timeout(WITHIN, returning.envs(internet()).output()).await??)?.as_bytes())?;
-    assert_matches!(returning.apps.get(&api), Some(&VersionChange { from: Some(from), to: Some(to) }) if from != to && to == api_release);
-    require_refusal(&shop, web_release, refused_by(&web_task)).await?;
-    require_refusal(&shop, feed_release, refused_by(&feed_task)).await?;
+    assert!(report.outcome.released.iter().map(AsRef::<str>::as_ref).eq(["api", "feed"]), "the failed task holds back its own app alone: {report:?}");
+    let Provenance { apps, .. } = back_to(former).answer().await?;
+    assert_matches!(apps.get(&api), Some(&VersionChange { from: Some(from), to: Some(to) }) if from != to && to == former);
+    require_refusal(web, "app:web/process:migrate").await?;
+    require_refusal(feed, "app:feed/process:migrate").await?;
 
-    release(json!([plain("two"), migrating("feed", "two", 0)]))?;
-    shop.converge().await?;
-    require_refusal(&shop, web_release, refused_by(&web_task)).await
+    shop.deploy(&declaring(vec![unrouted("api", "two"), migrating("feed", "two", 0)])).await?;
+    require_refusal(web, "app:web/process:migrate").await
 }
 
 #[tokio::test]
-async fn a_rollback_leaves_the_schema_and_returns_only_a_release_that_works_with_it() -> Result<(), Box<dyn Error>> {
+async fn a_rollback_leaves_the_schema_and_returns_only_a_release_that_works_with_it() -> Outcome {
     const FIRST: &str = "create table note (id int primary key);";
     const SECOND: &str = "-- A note has a text\ncreate table note (id int primary key, body text);";
     const UNAPPLIED: &str = "create table note (id int primary key, body text, unapplied text);";
+    const COLUMNS: &str = "SELECT attnum, attname FROM pg_attribute WHERE attrelid = 'note'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum";
     let shop = Deployment::start("schema").await?;
     let [web] = &shop.machines;
-    let folder = shop.root.path().join("sql");
-    fs_err::create_dir(&folder)?;
-    let write = |schema: &str| fs_err::write(folder.join("note.sql"), schema);
-    let resources = json!({ "db": { "postgres": { "structure": { "folder": "sql" } } } });
-    for (word, schema) in [("one", FIRST), ("two", SECOND)] {
-        write(schema)?;
-        shop.define(&json!([app("web", &resources, &json!({ "serve": unrouted(word) }))]), &json!({}))?;
-        shop.converge().await?;
-    }
-    let columns = || web.query("web_db", "SELECT attnum, attname FROM pg_attribute WHERE attrelid = 'note'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum");
-    let served = async || {
-        let copy = web.copy(SERVE).await?;
-        web.read(&copy, "/www/index.html").await
+    let declaring = |word: &str, schema: &str, structure: Structure| -> Outcome<Backend> {
+        shop.write("sql/note.sql", schema)?;
+        Ok(shop.backend().apps(unrouted("web", word).resources("db", postgres().structure(structure))).environments(shop.production()))
     };
+    let standing = async || -> Outcome<[String; 2]> { Ok([web.inside("app:web", "cat /www/index.html").await?, web.query("web_db", COLUMNS).await?]) };
+    for (word, schema) in [("one", FIRST), ("two", SECOND)] {
+        shop.deploy(&declaring(word, schema, Structure::new("sql"))?).await?;
+    }
 
-    write(UNAPPLIED)?;
+    shop.write("sql/note.sql", UNAPPLIED)?;
     shop.saved(&["rollback", "production"]).await?;
-    succeeded(shop.engine(&["apply", "--plan"]).arg(shop.path("plan.json")).envs(internet()).output().await?)?;
-    assert_eq!((served().await?.as_str(), columns().await?.as_str()), ("one", "1|id\n2|body"), "the first release never names the column that came after it");
+    shop.replay().current_dir(&shop.root).text().await?;
+    assert_eq!(standing().await?, ["one", "1|id\n2|body"], "the first release never names the column that came after it");
 
-    write(FIRST)?;
-    let dropping = json!({ "db": { "postgres": { "structure": { "folder": "sql", "allow": { "drop-column": ["public.note.body"] } } } } });
-    shop.define(&json!([app("web", &dropping, &json!({ "serve": unrouted("three") }))]), &json!({}))?;
-    shop.converge().await?;
-    assert_eq!(columns().await?, "1|id\n2|body", "a rollback led to the second release until this one ran, so its column stayed");
+    let dropping = Structure::new("sql").allow(StructureAllow::new().drop_column("public.note.body"));
+    shop.deploy(&declaring("three", FIRST, dropping)?).await?;
+    assert_eq!(standing().await?, ["three", "1|id\n2|body"], "a rollback led to the second release until this one ran, so its column stayed");
     shop.converge().await?;
     let History { revisions, .. } = shop.answer(&["state", "history", "production"]).await?;
-    let app = "app:web".parse::<Id<{ Kind::App }>>()?;
-    let second = revisions.iter().rev().nth(1).and_then(|committed| committed.apps.get(&app)).ok_or_else(|| format!("the history misses the second release: {revisions:?}"))?;
-    let refused = timeout(WITHIN, shop.engine(&["rollback", "production", "--to", &second.to_string(), "--apply"]).envs(internet()).output()).await??;
-    let reported = format!("{}{}", str::from_utf8(&refused.stdout)?, str::from_utf8(&refused.stderr)?);
-    assert_eq!((refused.status.success(), reported.contains("no longer works with the database")), (false, true), "the second release uses that column: {reported}");
-    assert_eq!((served().await?.as_str(), columns().await?.as_str()), ("three", "1|id"), "the release that dropped the column serves on");
+    let second = revisions.iter().rev().nth(1).and_then(|committed| committed.apps.values().next()).ok_or_else(|| format!("the history misses the second release: {revisions:?}"))?;
+    let refusal = shop.engine(&["rollback", "production", "--apply", "--to", &second.to_string()]).refused(ExitCode::DataErr).await?;
+    assert!(refusal.contains("no longer works with the database"), "the second release uses that column: {refusal}");
+    assert_eq!(standing().await?, ["three", "1|id"], "the release that dropped the column serves on");
     Ok(())
 }

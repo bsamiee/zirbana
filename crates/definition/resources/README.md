@@ -71,7 +71,9 @@ fn main() -> Result<(), Unset> {
 - Implement `Scalar` for a type of your own, as for `Seconds`
 - `Scalar` reads one variable. When `parse` returns `None`, the error says which text stands in the variable and what `EXPECTED` asks for
 - Only a scalar can be an `Option`, as a record has no variable of its own that could be absent
-- Types that take more than one variable without being a record implement `Value` and read each with `Variables::property`
+- Types that take more than one variable without being a record implement `Value`
+- Implementations of `Value` read each variable under a name of its own, as in `u32::read(source, &format!("{name}_FROM"))?`
+- They answer with a `Fault` where the parts do not fit together
 
 Read each credential as `Secret`, which prints as `<hidden>` with `{:?}`. Values of other types appear in logs, and in the error when they are malformed. `Secret` derefs to `str` for a driver, and its memory is not erased.
 

@@ -4,8 +4,6 @@ use std::collections::BTreeSet;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use zirbana::errors::grouped;
-use zirbana::reference::Address;
 
 use crate::definition::disclosure::disclosed;
 
@@ -55,6 +53,8 @@ impl fmt::Display for Reading {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Field {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String> = None,
     #[serde(rename = "field")]
     pub name: String,
     pub declared: Reading,
@@ -68,41 +68,18 @@ impl Field {
     }
 
     pub(crate) fn compared(field: impl Into<String>, [declared, recorded, observed]: [Reading; 3]) -> Option<Self> {
-        (declared.differs(&recorded) || recorded.differs(&observed) || declared.differs(&observed)).then(|| Self { name: field.into(), declared, recorded, observed })
+        (declared.differs(&recorded) || recorded.differs(&observed) || declared.differs(&observed)).then(|| Self { name: field.into(), declared, recorded, observed, .. })
     }
+
+    pub(crate) fn about(self, subject: impl fmt::Display) -> Self { Self { subject: Some(subject.to_string()), ..self } }
 
     pub fn is_drifted(&self) -> bool { self.recorded.differs(&self.observed) }
 }
 
 impl fmt::Display for Field {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { name, declared, recorded, observed } = self;
+        let Self { name, declared, recorded, observed, .. } = self;
         write!(out, "{name}: recorded {recorded}, observed {observed}, declared {declared}")
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct Difference {
-    pub address: Address,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub subject: Option<String>,
-    pub fields: Vec<Field>,
-}
-
-impl Difference {
-    pub(crate) fn of(address: Address, subject: Option<String>, fields: impl IntoIterator<Item = Field>) -> Option<Self> {
-        let fields = fields.into_iter().collect::<Vec<_>>();
-        (!fields.is_empty()).then_some(Self { address, subject, fields })
-    }
-
-    pub(crate) fn coalesced(readings: Vec<Self>) -> impl Iterator<Item = Self> {
-        let readings = readings.into_iter().map(|Self { address, subject, fields }| ((address, subject), fields));
-        grouped::<_, _, Vec<_>>(readings).into_iter().map(|((address, subject), mut fields)| {
-            fields.sort_by(|left, right| left.name.cmp(&right.name));
-            fields.dedup();
-            Self { address, subject, fields }
-        })
     }
 }
 

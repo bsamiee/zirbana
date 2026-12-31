@@ -134,11 +134,11 @@ pub(super) async fn answers(assignment: &Assignment<'_>, rollouts: &BTreeMap<Nam
         let (reference, app) = (&run.process, run.process.app.name());
         let contents = assignment.contents.get(app).filter(|_| rollouts.get(app).is_some_and(|rollout| *rollout != Rollout::Unchanged))?;
         let process = contents.app.process(&reference.process)?;
-        let program = assignment.values().process(&contents.app, (&reference.process, process));
+        let program = assignment.values().process(&contents.app, &reference.process);
         let start = Start { contents, run: Run::of(&contents.app, reference.clone(), process), program, copies: run.on.copies() };
         Some((run.address(), run.on.clusters().next()?, Object::Program(Box::new(start))))
     });
-    let unclaimed = placement.resources.volumes.iter().filter(|volume| !state.volumes.named.contains_key(&volume.id));
+    let unclaimed = placement.resources.volumes.iter().filter(|volume| state.volumes.declared(&volume.id).is_none());
     let claims = unclaimed.filter_map(|volume| Some((Address::from(&volume.id), volume.on.clusters().next()?, Object::Claim(claims::declared(&state.volumes, volume).ok()?))));
     let calling = placement.dependencies.calls().filter_map(|(called, caller)| Some((placement.run(caller)?.on.clusters().next()?, placement.run(called)?)));
     let public = placement.routes.iter().filter(|routed| routed.route.visibility == Visibility::Public && routed.route.edge.is_none());

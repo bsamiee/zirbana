@@ -72,12 +72,9 @@ impl Grant {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) const fn offered(kind: Kind) -> Option<Offer> {
+pub(crate) fn offered(kind: Kind) -> Option<Offer> {
     Some(match kind {
-        Kind::Database => Offer { fields: Interface::RelationalDatabase.properties(), known: KnownSince::Login },
-        Kind::Bucket => Offer { fields: Interface::ObjectStorage.properties(), known: KnownSince::Login },
-        Kind::Cache => Offer { fields: Interface::Cache.properties(), known: KnownSince::Login },
-        Kind::Kv => Offer { fields: Interface::KeyValue.properties(), known: KnownSince::Login },
+        Kind::Database | Kind::Bucket | Kind::Cache | Kind::Kv => Offer { fields: Interface::of(kind)?.properties(), known: KnownSince::Login },
         Kind::Process | Kind::Container => Offer { fields: &[Property::PublicUrl], known: KnownSince::Definition },
         Kind::Machine => Offer { fields: &[Property::Host], known: KnownSince::Order },
         _ => return None,
@@ -85,11 +82,11 @@ pub(crate) const fn offered(kind: Kind) -> Option<Offer> {
 }
 
 pub(crate) fn recorded() -> Annotation<'static> {
-    let granted = Kind::VARIANTS.iter().filter_map(|&kind| Some((kind, offered(kind)?.fields)));
+    let granted = Kind::VARIANTS.iter().filter_map(|&kind| Some((kind, offered(kind)?)));
     let outputs = |kind: Kind, fields: &[Property]| Outputs { segment: kind.to_string(), fields: fields.iter().filter_map(|&field| Some((field.member(), Encoding::of(kind, field)?))).collect() };
     Annotation::Recorded {
         module: "granted",
-        bound: granted.clone().filter(|(kind, _)| Interface::VARIANTS.iter().any(|interface| interface.segment() == Some(*kind))).map(|(kind, _)| kind.to_string()).collect(),
-        kinds: granted.map(|(kind, fields)| (kind.to_string(), outputs(kind, fields))).collect(),
+        bound: granted.clone().filter(|(_, offer)| offer.known == KnownSince::Login).map(|(kind, _)| kind.to_string()).collect(),
+        kinds: granted.map(|(kind, offer)| (kind.to_string(), outputs(kind, offer.fields))).collect(),
     }
 }

@@ -1,7 +1,6 @@
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
-use std::path::Path;
 
 use futures::future::join_all;
 use itertools::Itertools;
@@ -9,7 +8,7 @@ use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 use zirbana_machine::facts::Distribution;
 use zirbana_machine::{Machine, MachineError, files::Content};
-use zirbana_service_manager::units::{TransientService, UnitName, UnitType, Units};
+use zirbana_service_manager::units::{Exec, Limit, ServiceType, ServiceUnit, Unit, UnitName, UnitOptions, UnitType, Units};
 use zirbana_service_manager::{ActiveState, Execution, ServiceError};
 
 use crate::system::{PENDING, RUNS_REPLACED_CODE};
@@ -59,14 +58,14 @@ impl Source {
                 const APT: &str = "apt-get -y -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confold";
                 const PREFERENCES: &str = "/run/security-updates.preferences";
                 let (root, held) = (machine.root(), machine.text(["apt-mark", "showhold"]).await?);
-                let own = root.read(Path::new("/etc/apt/preferences")).await?.unwrap_or_default();
+                let own = root.read("/etc/apt/preferences").await?.unwrap_or_default();
                 let pins = releases.iter().map(|release| (release.as_str(), 990)).chain([("*", -1)]);
                 let pins = pins.map(|(release, priority)| format!("Package: *\nPin: release {release}\nPin-Priority: {priority}\n\n").into_bytes());
                 root.place([(PREFERENCES, Content::file(pins.chain([own]).collect::<Vec<_>>().concat(), 0o644))]).await?;
                 let kernels = r"apt-get --simulate autoremove | sed -n 's/^Remv \(linux-\(headers\|image\|modules\)-[^ ]*\).*/\1/p' | xargs -r";
                 let upgrades = [
-                    script(&format!("dpkg --force-confold --configure -a || exec {APT} --no-remove --fix-broken install")),
-                    script(&format!("{kernels} {APT} remove --")),
+                    script(&format!("dpkg --force-confold --configure -a || exec {APT} --no-remove --fix-broken install"), []),
+                    script(&format!("{kernels} {APT} remove --"), []),
                     command(&format!("{APT} -o Dir::Etc::Preferences={PREFERENCES} -o APT::Default-Release= --no-remove --with-new-pkgs upgrade")),
                 ];
                 let named = upgrading(&held, &format!("{APT} --no-remove --only-upgrade install --"));
@@ -74,9 +73,9 @@ impl Source {
                 Ok((commands, ["apt-daily", "apt-daily-upgrade"].map(|name| UnitName::new(name, UnitType::Service)).into()))
             }
             Self::Repositories { plugin, selection } => {
-                let repair = script("dnf -q repoquery --installed --duplicates --latest-limit=-1 | xargs -r dnf -y remove");
+                let repair = script("dnf -q repoquery --installed --duplicates --latest-limit=-1 | xargs -r dnf -y remove", []);
                 let upgrade = command(&format!("dnf -y upgrade {selection}"));
-                let pending = script(&format!(r"dnf needs-restarting -r | sed -n 's/^  \* //p' >{PENDING}"));
+                let pending = script(&format!(r"dnf needs-restarting -r | sed -n 's/^  \* //p' >{PENDING}"), []);
                 let upgrades = [repair, upgrade].into_iter().chain(upgrading("", "dnf -y upgrade")).chain([pending]);
                 Ok((NEVec::from((command(&format!("dnf -y --refresh install {plugin}")), upgrades.collect())), BTreeSet::new()))
             }
@@ -93,12 +92,11 @@ fn command(line: &str) -> NEVec<String> {
     NEVec::from((words.next().unwrap_or_default(), words.collect()))
 }
 
-fn script(text: &str) -> NEVec<String> { NEVec::from(("sh".to_owned(), ["-c", text, "sh"].map(str::to_owned).into())) }
+fn script(text: &str, subjects: impl IntoIterator<Item = String>) -> NEVec<String> { NEVec::from(("sh".to_owned(), ["-c", text, "sh"].map(str::to_owned).into_iter().chain(subjects).collect())) }
 
 impl Updates {
     pub(crate) async fn start(&self, machine: &Machine, units: &Units, within: Duration) -> Result<(), ServiceError> {
         const LOCK: &str = "/run/security-updates.lock";
-        const RESUMPTION: &str = "/run/security-updates.resume";
         const RESUME: &str = r#"
             test "$EXIT_CODE$EXIT_STATUS" != exited0 || exit 0
             failed=0
@@ -108,10 +106,8 @@ impl Updates {
             exit "$failed""#;
         let unit = UnitName::new(UNIT, UnitType::Service);
         let starting = async {
-            match units.execution(&unit).await? {
-                Some(Execution { is_running: true, .. }) => return Ok(()),
-                Some(_) => units.unload(&unit).await?,
-                None => (),
+            if let Some(Execution { is_running: true, .. }) = units.execution(&unit).await? {
+                return Ok(());
             }
             let distribution = Distribution::observe(machine).await?;
             let unsupported = || machine.failed(format!("find the security updates of {}", distribution.name), Some(io::Error::from(ErrorKind::Unsupported).into()));
@@ -122,19 +118,21 @@ impl Updates {
                 Ok::<_, ServiceError>((status.is_active() || status.active == Some(ActiveState::Failed)).then(|| unit.to_string()))
             });
             let services = join_all(states).await.into_iter().filter_map(Result::transpose).collect::<Result<Vec<_>, _>>()?;
-            let resume = services.first().map(|_| command(&format!("sh {RESUMPTION} {}", services.iter().format(" "))));
-            machine.root().place(resume.iter().map(|_| (RESUMPTION, Content::file([RUNS_REPLACED_CODE, RESUME].join("\n"), 0o644)))).await?;
-            let service = TransientService {
+            let resume = NEVec::try_from_vec(services).map(|services| Exec::from(script(&[RUNS_REPLACED_CODE, RESUME].join("\n"), services)));
+            let program = ServiceUnit {
                 name: UNIT.to_owned(),
-                exec_start,
+                r#type: ServiceType::Oneshot,
+                exec_start: exec_start.into_iter().map(Exec::from).collect(),
                 exec_start_post: resume.iter().cloned().collect(),
                 exec_stop_post: resume.into_iter().collect(),
-                timeout_start: Some(within),
+                remain_after_exit: Some(true),
+                timeout_start: Some(Limit::At(within)),
                 environment: BTreeMap::from([("DEBIAN_FRONTEND", "noninteractive"), ("LC_ALL", "C")].map(|(variable, value)| (variable.to_owned(), value.to_owned()))),
-                after,
+                ..
             };
-            units.run(&service).await
+            units.install(&[Unit { definition: program.into(), options: UnitOptions { after, .. }, .. }]).await?;
+            units.begin_restart(&unit).await
         };
-        machine.root().while_locked(Path::new(LOCK), starting, ServiceError::from).await
+        machine.root().while_locked(LOCK, starting).await?
     }
 }

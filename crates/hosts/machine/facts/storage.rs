@@ -152,13 +152,21 @@ pub async fn mount_table(machine: &Machine) -> Result<BTreeMap<PathBuf, MountInf
     Ok(by_path(mounts))
 }
 
-pub async fn mounts_of_all_namespaces(machine: &Machine) -> Result<Vec<MountInfo>, MachineError> {
+pub async fn mounts_of_all_namespaces(machine: &Machine) -> Result<Vec<(String, MountInfo)>, MachineError> {
     const TABLES: &str = r#"
         find /proc/[0-9]*/ns/mnt -maxdepth 0 -printf '%l %p\n' 2>/dev/null | sort -u -k 1,1 | while read -r _ namespace; do
-            cat -- "${namespace%/ns/mnt}/mountinfo" 2>/dev/null || :
+            for table in cgroup mountinfo; do
+                printf '\0'
+                cat -- "${namespace%/ns/mnt}/$table" 2>/dev/null || :
+            done
         done"#;
     let tables = machine.root().exec(shell(TABLES)).await?;
-    parse_mounts(&tables).map_err(|source| machine.malformed("mount tables", Some(source.into())))
+    let namespaces = tables.split(|byte| *byte == 0).skip(1).tuples::<(_, _)>().map(|(program, mounts)| {
+        let program = String::from_utf8_lossy(program).trim().trim_start_matches("0::").to_owned();
+        parse_mounts(mounts).map(|mounts| mounts.into_iter().map(move |mount| (program.clone(), mount)))
+    });
+    let mounts = namespaces.flatten_ok().collect::<ProcResult<Vec<_>>>();
+    mounts.map_err(|source| machine.malformed("mount tables", Some(source.into())))
 }
 
 fn parse_mounts(table: &[u8]) -> ProcResult<Vec<MountInfo>> {

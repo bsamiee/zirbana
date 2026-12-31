@@ -30,7 +30,6 @@ mod orders;
 mod polling;
 mod provider;
 pub mod quotas;
-pub mod reconciliation;
 mod resource;
 mod supplier;
 mod survey;
@@ -38,13 +37,13 @@ mod survey;
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use comparison::{Comparison, Difference, SyncStatus};
-pub use errors::{Answer, Call, ProviderError, Refusal, present};
+pub use errors::{Answer, Call, ProviderError, Refusal, Status, present};
 pub use http::{Cache, fail_fast};
-pub use natives::{Kind, Natives};
+pub use natives::{Endpoint, Kind, Natives};
 pub use operations::{Mutations, Operation, Progress, gone};
-pub use orders::{Act, Guarantees, Idempotency, Intent, Submission};
+pub use orders::{Act, Awaiting, Conclusion, Evidence, Guarantees, Idempotency, Intent, Journal, Order, Submission};
 pub use polling::{Deadline, Limits, Pending, PollingBackoff, uncontended};
 pub use provider::{Login, Provider};
 pub use resource::{Condition, Discovery, Holder, Identity, Location, Lookup, NativeScope, ObjectReference, Observation, Owner, Ownership, Resource, SecretVersion};
 pub use supplier::{Scope, Supplier};
-pub use survey::{Declaration, Records, Survey, Surveyed};
+pub use survey::{Records, Survey, Surveyed};

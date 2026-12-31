@@ -1,9 +1,7 @@
 use core::time::Duration;
-use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use futures::future::OptionFuture;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -12,12 +10,11 @@ use zirbana_filesystem::existing;
 use zirbana_machine::Machine;
 use zirbana_machine::files::{Content, Node};
 use zirbana_service_manager::supervision::{Restart, Scope, Stop};
-use zirbana_service_manager::{Control, Readiness, Service, ServiceId, ServiceManager, Trigger};
-use zirbana_state::StateFailure;
+use zirbana_service_manager::{Readiness, Service, ServiceId, Trigger};
 use zirbana_state::records::Fingerprint;
 
 use crate::DeploymentError;
-use crate::host::engine::{CHECKSUMS, Release};
+use crate::host::engine::CHECKSUMS;
 use crate::host::paths::{EngineHome, Location};
 use crate::machines::daemons::service_name;
 use crate::operator::Operator;
@@ -56,7 +53,7 @@ impl Installation {
 
     pub(super) fn document(&self) -> PathBuf { self.current().join(CONFIGURATION) }
 
-    fn service(&self, asset: &str, Settings { credentials, limits, .. }: &Settings, lease: Duration) -> Service {
+    pub(super) fn service(&self, asset: &str, Settings { credentials, limits, .. }: &Settings, lease: Duration) -> Service {
         Service {
             id: ServiceId::new(self.name.clone(), Scope::System),
             program: self.current().join(asset).display().to_string(),
@@ -70,46 +67,11 @@ impl Installation {
         }
     }
 
-    pub(super) async fn start(
-        &self,
-        services: &ServiceManager,
-        asset: &str,
-        lease: Duration,
-        configuration: &Configuration,
-        engines: &BTreeMap<String, Release>,
-        enroll: impl AsyncFnOnce() -> Result<(), DeploymentError>,
-    ) -> Result<(), DeploymentError> {
-        let node = &services.machine;
-        let place = async |file: &str, path: &Path| {
-            let release = engines.get(file).ok_or_else(|| StateFailure::conflict(&self.root.display(), format_args!("has no engine asset `{file}`")))?;
-            release.place(&node.root(), path).await.map_err(DeploymentError::from)
-        };
-        let starting = async {
-            let revision = self.stage(node, configuration, place).await?;
-            let former = self.revision(node).await?.filter(|former| *former != revision);
-            enroll().await?;
-            self.activate(node, &revision).await?;
-            let service = self.service(asset, &configuration.settings, lease);
-            let restart = async || Ok::<_, DeploymentError>(services.control(&service.id, Control::Restart).await?);
-            let changing = async {
-                services.install(&service).await?;
-                OptionFuture::from(former.as_ref().map(|_| restart())).await.transpose().map(drop)
-            };
-            let started = changing.await;
-            let returning = former.as_ref().filter(|_| started.is_err()).map(async |former| {
-                self.activate(node, former).await?;
-                restart().await.map_err(|error| error.during("start the former controller"))
-            });
-            DeploymentError::cleaned(started, OptionFuture::from(returning).await.transpose().map(drop))
-        };
-        node.root().while_locked(&self.lock, starting, DeploymentError::from).await
-    }
-
     // --- [REVISIONS]
 
-    async fn revision(&self, machine: &Machine) -> Result<Option<PathBuf>, DeploymentError> {
+    pub(super) async fn revision(&self, machine: &Machine) -> Result<Option<PathBuf>, DeploymentError> {
         let current = self.current();
-        let nodes = machine.root().observe::<()>([current.as_path()]).await?;
+        let nodes = machine.root().observe::<()>([&current]).await?;
         Ok(nodes.get(&current).and_then(|node| if let Node::Link { target, .. } = node { Some(target.clone()) } else { None }))
     }
 
@@ -122,7 +84,7 @@ impl Installation {
             (asset, engine, [folder.join(asset), self.current().join(asset), installed])
         });
         let engines = engines.collect::<Vec<_>>();
-        let digests = machine.root().contents::<[u8; 32]>(engines.iter().flat_map(|(.., files)| files).map(PathBuf::as_path)).await?;
+        let digests = machine.root().contents::<[u8; 32]>(engines.iter().flat_map(|(.., files)| files)).await?;
         for (asset, engine, files @ [staged, ..]) in &engines {
             match files.iter().find(|file| digests.get(*file) == Some(&engine.sha256)) {
                 Some(present) if present == staged => (),

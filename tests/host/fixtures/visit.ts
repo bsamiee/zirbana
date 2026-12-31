@@ -20,16 +20,23 @@ const load = async <Fixtures>(app: string): Promise<Fixtures> => (await import(`
 
 const visit = async (url: string): Promise<string> => (await (await fetch(url)).text()).trim();
 
-const deliver = async ({ db, signed }: Leases): Promise<readonly string[]> => {
+const deliver = async ({ db, signed }: Leases): Promise<{ readonly payloads: readonly string[]; readonly posted: number }> => {
     await using leased = await fixture({ main: db, signed }, { engine });
     await using sql = postgres(leased.main.poolUrl);
+    await sql`CREATE TABLE ledger (amount integer)`;
     await sql.begin((transaction) => send(transaction, leased.signed, 'indigo'));
     const [payloads, stop] = [new Array<string>(), new AbortController()];
-    await work(leased.signed, (job) => {
+    await work(leased.signed, async (job) => {
         payloads.push(job.payload);
+        const quote = await job.stepInTransaction('quote', sql.begin, async (transaction) => {
+            const [{ amount }] = await transaction<[{ readonly amount: number }]>`INSERT INTO ledger VALUES (7) RETURNING amount`;
+            return amount;
+        });
+        await job.completeInTransaction(sql.begin, (transaction) => transaction`INSERT INTO ledger VALUES (${-quote})`);
         stop.abort();
     }, { engine, signal: stop.signal });
-    return payloads;
+    const [{ posted }] = await sql<[{ readonly posted: number }]>`SELECT count(*)::int AS posted FROM ledger WHERE abs(amount) = 7`;
+    return { payloads, posted };
 };
 
 const [shop, archive] = await Promise.all([load<Shop>('shop'), load<Leases>('archive')]);

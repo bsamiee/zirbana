@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use serde_json::Value;
-use zirbana_machine::{Machine, files::Entry};
+use zirbana_machine::{Machine, files::Content};
 use zirbana_service_manager::supervision::{Period, Restart, Scope};
 use zirbana_service_manager::{Folders, Manager, Schedule, Service, ServiceError, ServiceId, ServiceManager, Timing, Trigger};
 
@@ -33,12 +33,11 @@ pub(super) fn sync() -> Service { service("sync", Scope::User, &["/opt/sync/sync
 
 pub(super) fn first(failures: NEVec<ServiceError>) -> ServiceError { failures.into_nonempty_iter().next().0 }
 
-pub(super) fn unit(files: &BTreeMap<PathBuf, Entry>, path: &Path) -> Result<String, Box<dyn Error>> {
-    let Some(Entry::File(bytes)) = files.get(path) else { return Err("the unit was not written".into()) };
-    Ok(String::from_utf8(bytes.clone())?)
+pub(super) fn unit(files: &BTreeMap<PathBuf, Content>, path: &Path) -> Result<String, Box<dyn Error>> {
+    Ok(str::from_utf8(files.get(path).and_then(Content::bytes).ok_or("the unit was not written")?)?.to_owned())
 }
 
-pub(super) fn property_list(files: &BTreeMap<PathBuf, Entry>, path: &str) -> Result<Value, Box<dyn Error>> {
+pub(super) fn property_list(files: &BTreeMap<PathBuf, Content>, path: &str) -> Result<Value, Box<dyn Error>> {
     assert_eq!(files.keys().map(PathBuf::as_path).collect::<Vec<_>>(), [Path::new(path)], "launchd reads one file for a service");
     Ok(serde_json::to_value(plist::from_bytes::<plist::Dictionary>(unit(files, Path::new(path))?.as_bytes())?)?)
 }

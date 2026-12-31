@@ -1,5 +1,5 @@
 use core::fmt::{self, Display};
-use core::{slice, time::Duration};
+use core::time::Duration;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -7,7 +7,7 @@ use itertools::Itertools;
 use nonempty_collections::nev;
 use zirbana_machine::{Machine, files::Content};
 use zirbana_service_manager::supervision::Scope;
-use zirbana_service_manager::units::{DropIn, Exec, ServiceType, ServiceUnit, Unit, UnitName, UnitOptions, UnitType, Units};
+use zirbana_service_manager::units::{Declaration, DropIn, Exec, ServiceType, ServiceUnit, Unit, UnitName, UnitOptions, UnitType, Units};
 
 use crate::errors::FirewallError;
 use crate::listing::{Difference, listed};
@@ -66,14 +66,13 @@ pub struct Ruleset {
 
 impl Ruleset {
     pub async fn install(&self, machine: &Machine, within: Duration) -> Result<(), FirewallError> {
-        let (root, path, text, unit, ids) = (machine.root(), path(&self.name), self.text(), self.unit(), self.ids());
+        let (root, path, text, unit, reload, ids) = (machine.root(), path(&self.name), self.text(), self.unit(), self.reload(), self.ids());
         root.ensure_program("nft", "nftables", within).await?;
         let declared = listed(&root, &ids, Some(&text)).await?;
         let former = saved_tables(&root.read(&path).await?.unwrap_or_default());
         let units = Units::connect(machine, Scope::System).await?;
         root.place([(path, Content::file(text, 0o644))]).await?;
-        units.install(slice::from_ref(&unit)).await?;
-        units.override_units(&self.name, &[self.reload()]).await?;
+        units.install([Declaration::from(&unit), Declaration::from(&reload)]).await?;
         units.restart([&unit]).await?;
         delete_tables(&root, &former - &ids).await?;
         let difference = Difference::between(&declared, &listed(&root, &ids, None).await?);
@@ -83,17 +82,17 @@ impl Ruleset {
     pub async fn observe(&self, machine: &Machine) -> Result<Observation, FirewallError> {
         let (root, path, text, unit, reload, ids) = (machine.root(), path(&self.name), self.text(), self.unit(), self.reload(), self.ids());
         let units = Units::connect(machine, Scope::System).await?;
-        let (is_installed, reloads) = (units.are_installed(slice::from_ref(&unit)), units.are_overridden(&self.name, slice::from_ref(&reload)));
-        let (saved, is_installed, reloads, declared, live) = tokio::join!(root.read(&path), is_installed, reloads, listed(&root, &ids, Some(&text)), listed(&root, &ids, None));
+        let is_installed = units.are_installed([Declaration::from(&unit), Declaration::from(&reload)]);
+        let (saved, is_installed, declared, live) = tokio::join!(root.read(&path), is_installed, listed(&root, &ids, Some(&text)), listed(&root, &ids, None));
         let difference = Difference::between(&declared?, &live?);
-        Ok(Observation { is_saved: saved?.is_some_and(|saved| saved == text.as_bytes()), is_enabled: is_installed? && reloads?, difference })
+        Ok(Observation { is_saved: saved?.is_some_and(|saved| saved == text.as_bytes()), is_enabled: is_installed?, difference })
     }
 
     pub async fn remove(machine: &Machine, name: &str) -> Result<(), FirewallError> {
         let (root, path) = (machine.root(), path(name));
         delete_tables(&root, saved_tables(&root.read(&path).await?.unwrap_or_default())).await?;
         let units = Units::connect(machine, Scope::System).await?;
-        units.override_units(name, &[DropIn { unit: UnitName::new("nftables", UnitType::Service), .. }]).await?;
+        units.install([&DropIn { name: name.to_owned(), unit: UnitName::new("nftables", UnitType::Service), .. }]).await?;
         units.remove([UnitName::new(name, UnitType::Service)]).await?;
         root.place([(path, Content::Absent)]).await?;
         Ok(())
@@ -126,7 +125,7 @@ impl Ruleset {
 
     fn reload(&self) -> DropIn {
         let load = vec![Exec { ignores_failure: true, ..self.load() }];
-        DropIn { unit: UnitName::new("nftables", UnitType::Service), exec_start_post: load.clone(), exec_reload: load.clone(), exec_stop_post: load, .. }
+        DropIn { name: self.name.clone(), unit: UnitName::new("nftables", UnitType::Service), exec_start_post: load.clone(), exec_reload: load.clone(), exec_stop_post: load, .. }
     }
 }
 

@@ -1,51 +1,29 @@
 use core::result;
 
 use reqwest::multipart::{Form, Part};
-use serde::Serialize;
 
 use super::Cause;
-use super::http::{Request, texts};
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Default)]
-pub struct Upload(Form);
-
-impl Upload {
-    pub fn field(
-        self,
-        name: &str,
-        media_type: Option<&str>,
-        values: impl IntoIterator<Item: Serialize>,
-    ) -> result::Result<Self, Cause> {
-        self.file(name, media_type, texts(values)?.into_iter().map(Part::text))
-    }
-
-    pub fn file(
-        self,
-        name: &str,
-        media_type: Option<&str>,
-        parts: impl IntoIterator<Item = Part>,
-    ) -> result::Result<Self, Cause> {
-        let name = name.replace('"', "%22").replace('\r', "%0D").replace('\n', "%0A");
-        parts.into_iter().try_fold(self, |Self(form), part| -> result::Result<_, Cause> {
-            let part = match media_type {
-                Some(media_type) => part.mime_str(media_type)?,
-                None => part,
-            };
-            Ok(Self(form.part(name.clone(), part)))
-        })
-    }
-}
+use super::http::Request;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Request<'_> {
-    pub fn multipart(
+    pub fn multipart<const FIELDS: usize>(
         self,
-        write: impl FnOnce(Upload) -> result::Result<Upload, Cause>,
+        fields: [(&str, Option<&str>, Vec<Part>); FIELDS],
     ) -> result::Result<Self, Cause> {
-        let Upload(form) = write(Upload::default())?;
-        Ok(self.with(|message| message.multipart(form.percent_encode_noop())))
+        let mut parts = fields.into_iter().flat_map(|(name, media_type, parts)| {
+            let name = name.replace('"', "%22").replace('\r', "%0D").replace('\n', "%0A");
+            parts.into_iter().map(move |part| (name.clone(), media_type, part))
+        });
+        let form = Form::new().percent_encode_noop();
+        let form = parts.try_fold(form, |form, (name, media_type, part)| {
+            let part = match media_type {
+                Some(media_type) => part.mime_str(media_type)?,
+                None => part,
+            };
+            Ok::<_, Cause>(form.part(name, part))
+        })?;
+        Ok(self.with(|message| message.multipart(form)))
     }
 }

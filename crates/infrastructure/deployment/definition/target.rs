@@ -5,8 +5,7 @@ use nonempty_collections::NEVec;
 use schemars::JsonSchema;
 use serde_with::DeserializeFromStr;
 use zirbana::declaration::Declaration;
-use zirbana::environment::Environment;
-use zirbana::errors::{InvalidValue, Refusal, Subject};
+use zirbana::errors::{InvalidValue, Refusal};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, LOCAL, Origin};
@@ -42,17 +41,9 @@ impl FromStr for Target {
 }
 
 impl Target {
-    pub const fn name(&self) -> Option<&Name> {
-        match self {
-            Self::Local => None,
-            Self::Named(name) => Some(name),
-        }
-    }
-
     pub(crate) fn selecting(&self, apps: &Apps) -> Result<Option<&Name>, DeploymentError> {
         match self {
-            Self::Local if !apps.is_empty() =>
-                Err(DeploymentError::Destination { name: LOCAL.to_owned(), reason: "local plans cover the services of every app. Name an environment to select apps".to_owned() }),
+            Self::Local if !apps.is_empty() => Err(DeploymentError::refused(LOCAL, "local plans cover the services of every app. Name an environment to select apps")),
             Self::Local => Ok(None),
             Self::Named(name) => Ok(Some(name)),
         }
@@ -61,17 +52,14 @@ impl Target {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn placement(document: &Document, named: &Environment, native: &NativeNames) -> Result<Intent, DeploymentError> {
-    Intent::named(View { document, environment: Some(named) }, native).map_err(|refusals| DeploymentError::Refused { refusals, environment: Some(named.id.name().clone()) })
-}
-
 pub(crate) fn local_resources(document: &Document, native: &NativeNames) -> Result<Resources, DeploymentError> { local_intent(document, native).map(|intent| intent.resources) }
 
 pub(crate) fn local_intent(document: &Document, native: &NativeNames) -> Result<Intent<()>, DeploymentError> {
-    let own = View { document, environment: None }.declarations().into_iter().filter(|declaration| declaration.at.subject == Subject::Local);
+    let view = View::local(document);
+    let own = view.declarations().into_iter().filter(|declaration| declaration.at.subject == view.site().subject);
     let refusals = own.filter_map(|declaration| unavailable(&declaration, &BTreeSet::new())).collect();
     let intent = NEVec::try_from_vec(refusals).map_or_else(|| Intent::local(document, Manager::LOCAL, native), Err);
-    intent.map_err(|refusals| DeploymentError::Refused { refusals, environment: None })
+    intent.map_err(DeploymentError::from)
 }
 
 pub(crate) fn unavailable(declaration: &Declaration<'_>, hosted: &BTreeSet<Address>) -> Option<Refusal> {

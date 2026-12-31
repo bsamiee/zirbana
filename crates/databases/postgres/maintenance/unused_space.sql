@@ -1,4 +1,6 @@
-select jsonb_build_object('table', jsonb_build_object('schema', n.nspname, 'name', c.relname), 'unused_bytes', unused, 'needed_bytes', 2 * greatest(pg_total_relation_size(c.oid) - unused, 0),
+select jsonb_build_object(
+    'action', jsonb_build_object('repack', jsonb_build_object('unusedBytes', unused)), 'relation', jsonb_build_object('schema', n.nspname, 'name', c.relname),
+    'statements', array[format('REPACK (CONCURRENTLY, ANALYZE) %s', c.oid::regclass)], 'needs', '[]'::jsonb, 'needed_bytes', 2 * greatest(pg_total_relation_size(c.oid) - unused, 0),
     'obstacle', case
         when not exists (select from pg_index where indrelid = c.oid and indisvalid and indimmediate and case c.relreplident when 'd' then indisprimary when 'i' then indisreplident end) then to_jsonb('missing_index'::text)
         when exists (select from schema_versions.backfill where relation = c.oid) then to_jsonb('open_backfill'::text)
@@ -13,5 +15,5 @@ cross join lateral (
     from (values (c.oid, fillfactor::numeric), (nullif(c.reltoastrelid, 0), 100)) files(oid, fill) cross join lateral pgstattuple_approx(files.oid)
     cross join lateral cast(current_setting('block_size') as bigint) block where files.oid is not null
 ) space(length, unused)
-where c.relkind = 'r' and c.relpersistence = 'p' and m.amname = 'heap' and n.nspname <> 'information_schema' and not starts_with(n.nspname, 'pg_') and n.nspname <> all($2)
+where c.relkind = 'r' and c.relpersistence = 'p' and m.amname = 'heap' and n.nspname <> 'information_schema' and not starts_with(n.nspname, 'pg_')
   and pg_table_size(c.oid) >= segment.bytes and unused >= segment.bytes and unused > length * $1 order by unused desc, c.oid

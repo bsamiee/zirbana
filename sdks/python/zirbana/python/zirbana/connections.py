@@ -361,7 +361,11 @@ class Endpoint:
 
 
 type Sender[Payload = object] = Queue[Payload] | QueueSender[Payload] | Stream[Payload]
+
+
 type Receiver[Payload = object] = Queue[Payload] | QueueReceiver[Payload]
+
+
 type Subscriber[Payload = object] = Stream[Payload]
 
 

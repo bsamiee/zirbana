@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use zirbana::reference::{Address, Kind, Segment};
 
 use super::Snapshot;
+use super::volumes::VolumeEntry;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -10,7 +11,8 @@ impl Snapshot {
     pub(crate) fn consumers(&self, removed: &Address, leaving: &BTreeSet<Address>) -> impl Iterator<Item = Address> {
         let is_left = move |address: &Address| leaving.contains(address) || !is_tracked(address) && leaving.iter().any(|held| held.contains(address));
         let is_served = move |needed: &BTreeSet<Address>| matches!(removed.segments(), [Segment::Instance(_), Segment::Runtime]) && removed.parent().is_some_and(|server| needed.contains(&server));
-        let volume = self.volumes.filesystems().filter_map(move |(owner, filesystem)| (removed.contains(&filesystem) && !is_left(&owner)).then_some(owner));
+        let volume =
+            self.volumes.places().filter(move |volume| volume.filesystem().is_some_and(|filesystem| removed.contains(&filesystem))).map(VolumeEntry::owner).filter(move |owner| !is_left(owner));
         let staying = self.records.iter().filter_map(move |(address, record)| {
             let needs = |required: &BTreeSet<Address>| required.contains(removed) || is_served(required);
             let failed = record.abandoned.iter().any(|request| needs(&request.dependencies) || needs(&request.references));

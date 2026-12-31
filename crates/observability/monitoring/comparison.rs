@@ -1,4 +1,5 @@
 use core::cmp::Ordering;
+use core::convert::identity;
 use core::f64::consts::PI;
 use core::{fmt, ops::Range, time::Duration};
 
@@ -95,7 +96,7 @@ impl Sample {
         trials.collect()
     }
 
-    fn slower<const SAMPLES: usize>(samples: [&Self; SAMPLES]) -> Option<Vec<(Duration, [Periods; SAMPLES])>> {
+    fn slower(samples: [&Self; 2]) -> Option<Vec<(Duration, [Periods; 2])>> {
         let bounds = samples.into_iter().flat_map(Self::latencies).flat_map(Histogram::buckets).map(|(bound, _)| bound).filter(|bound| *bound > 0.0 && bound.is_finite());
         let known = chain!([None], bounds.sorted_by(f64::total_cmp).dedup().map(Some)).filter_map(|bound| Some((bound, samples.try_map(|sample| sample.slower_than(bound))?)));
         let latency = |seconds: Option<f64>| seconds.map_or(Duration::ZERO, |seconds| Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX));
@@ -156,16 +157,20 @@ impl Periods {
         let correlation = match all.failures.total_cmp(&0.0) {
             _ if number < 2.0 => 1.0,
             Ordering::Greater if all.failures < all.count => ((deviation - all.count) / (all.squares - all.count).max(1.0)).clamp(0.0, 1.0),
-            _ => 0.0,
+            Ordering::Less | Ordering::Equal | Ordering::Greater => 0.0,
         };
         (!periods.is_empty()).then_some(Self { all, worst, correlation, number: periods.len() as f64 })
     }
 
-    fn repeated(self, times: f64, share: f64) -> Self {
-        let Trials { count, failures, squares } = self.all;
-        let worst = Trials { count: count * share, failures: failures * share, squares: squares * share.powi(2) };
-        let worst = Trials::default().with(self.number.recip(), worst);
-        Self { all: worst.with(times - 1.0, worst), worst, ..self }
+    #[expect(clippy::cast_precision_loss, reason = "Periods are counted in millions at most")]
+    fn continued(self, times: u64, share: f64) -> [Self; 2] {
+        let repeated = |share: f64| {
+            let Trials { count, failures, squares } = self.all;
+            let worst = Trials { count: count * share, failures: failures * share, squares: squares * share.powi(2) };
+            let worst = Trials::default().with(self.number.recip(), worst);
+            Self { all: worst.with(times as f64 - 1.0, worst), worst, ..self }
+        };
+        [Self { all: self.all.with(1.0, repeated(1.0 - share).all), ..self }, repeated(share)]
     }
 
     fn interval(self, correlation: f64, evidence: f64) -> Interval<f64> {
@@ -265,7 +270,7 @@ impl Limits {
         let (unread, programs) = (Sample::default(), programs.into_iter().collect_vec());
         let programs = if programs.is_empty() { vec![(Some(&unread), &unread)] } else { programs };
         let limits = self.among(programs.iter().filter(|(_, candidate)| candidate.requests.is_some()).count());
-        let (measures, gaps): (Vec<_>, Vec<_>) = programs.iter().flat_map(|&(stable, candidate)| limits.judge(stable, candidate)).flatten().partition_result();
+        let (measures, gaps): (Vec<_>, Vec<_>) = programs.iter().flat_map(|&(stable, candidate)| limits.judge(stable, candidate, identity)).flatten().partition_result();
         let (exceeded, within): (Vec<_>, Vec<_>) = measures.into_iter().partition_map(|(is_exceeded, measure)| if is_exceeded { Either::Left(measure) } else { Either::Right(measure) });
         let undecided = NEVec::try_from_vec(gaps).map(Verdict::Inconclusive);
         NEVec::try_from_vec(exceeded).map(Verdict::Exceeded).or(undecided).unwrap_or(Verdict::Within(within))
@@ -274,25 +279,13 @@ impl Limits {
     pub fn needed<'sample>(&self, stable: impl IntoIterator<Item = &'sample Sample>, share: Share) -> Option<u32> {
         const MOST: u64 = 1 << 20;
         let served = stable.into_iter().filter(|sample| sample.requests.is_some()).collect_vec();
-        let limits = self.among(served.len());
-        let is_enough = |sample: &Sample, count: u64| {
-            #[expect(clippy::cast_precision_loss, reason = "Periods are counted in millions at most")]
-            let beside = |before: Periods| {
-                let kept = before.repeated(count as f64, 1.0 - share.0);
-                (Periods { all: before.all.with(1.0, kept.all), ..before }, before.repeated(count as f64, share.0))
-            };
-            let errors = limits.errors.map(|limit| {
-                let (stable, candidate) = beside(sample.failures().ok_or(Gap::Unread(Signal::Errors))?);
-                limits.failures(limit, Some(stable), candidate)
-            });
-            let latency = limits.latency_beside(sample).map(|limit| {
-                let slower = Sample::slower([sample]).ok_or(Gap::Unread(Signal::Latency))?;
-                limits.slowness(limit, slower.into_iter().map(|(bound, [stable])| (bound, beside(stable))))
-            });
-            [errors, latency].into_iter().flatten().all(|judged| matches!(judged, Ok((false, _))))
+        let limits = Self { restarts: None, ..self.among(served.len()) };
+        let is_short = |periods: u64| {
+            let mut judged = served.iter().flat_map(|&sample| limits.judge(Some(sample), sample, |[before, _]| before.continued(periods, share.0))).flatten();
+            judged.any(|judged| !matches!(judged, Ok((false, _))))
         };
         let is_awaited = !served.is_empty() && (self.errors.is_some() || self.latency.is_some());
-        let needed = is_awaited.then(|| partition_point(1..MOST, |count| !served.iter().all(|sample| is_enough(sample, count))))?;
+        let needed = is_awaited.then(|| partition_point(1..MOST, is_short))?;
         u32::try_from(needed).ok().filter(|_| needed < MOST)
     }
 
@@ -301,26 +294,24 @@ impl Limits {
         Self { confidence: Probability(1.0 - (1.0 - self.confidence.0) / f64::from(programs)), ..*self }
     }
 
-    fn judge(&self, stable: Option<&Sample>, candidate: &Sample) -> [Option<Result<(bool, Measure), Gap>>; 3] {
+    fn judge(&self, stable: Option<&Sample>, candidate: &Sample, project: impl Fn([Periods; 2]) -> [Periods; 2]) -> [Option<Result<(bool, Measure), Gap>>; 3] {
         let [before, after] = [stable, Some(candidate)].map(|sample| sample.filter(|sample| sample.requests.is_some()));
         let errors = self.errors.zip(after).map(|(limit, after)| {
             let read = |sample: &Sample| sample.failures().ok_or(Gap::Unread(Signal::Errors));
-            self.failures(limit, before.map(read).transpose()?, read(after)?)
+            let (before, after) = (before.map(read).transpose()?, read(after)?);
+            let projected = before.map(|before| project([before, after]));
+            self.failures(limit, projected.map(|[before, _]| before), projected.map_or(after, |[_, after]| after))
         });
-        let latency = before.zip(after).and_then(|(before, after)| Some((self.latency_beside(before)?, [before, after]))).map(|(limit, samples)| {
-            let slower = Sample::slower(samples).ok_or(Gap::Unread(Signal::Latency))?;
-            self.slowness(limit, slower.into_iter().map(|(bound, periods)| (bound, periods.into())))
+        let has_answered = |before: &&Sample| before.failures().is_none_or(|Periods { all, .. }| all.count <= 0.0 || all.failures < all.count);
+        let latency = self.latency.zip(before.filter(has_answered).zip(after)).map(|(limit, samples)| {
+            let slower = Sample::slower(samples.into()).ok_or(Gap::Unread(Signal::Latency))?;
+            self.slowness(limit, slower.into_iter().map(|(bound, periods)| (bound, project(periods))))
         });
         let restarts = self.restarts.map(|limit| {
             let candidate = candidate.restarts.ok_or(Gap::Unread(Signal::Restarts))?;
             Ok((candidate > u64::from(limit), Measure::Restarts { candidate, limit }))
         });
         [errors, latency, restarts]
-    }
-
-    fn latency_beside(&self, stable: &Sample) -> Option<Share> {
-        let always_fails = stable.failures().is_some_and(|Periods { all, .. }| all.count > 0.0 && all.failures >= all.count);
-        self.latency.filter(|_| !always_fails)
     }
 
     fn intervals(&self, stable: Option<Periods>, candidate: Periods) -> [Interval<f64>; 2] {
@@ -336,10 +327,10 @@ impl Limits {
         Measure::Errors { candidate: after, stable: before, limit }.judged(is_exceeded, Gap::Undecided)
     }
 
-    fn slowness(&self, limit: Share, slower: impl Iterator<Item = (Duration, (Periods, Periods))>) -> Result<(bool, Measure), Gap> {
+    fn slowness(&self, limit: Share, slower: impl Iterator<Item = (Duration, [Periods; 2])>) -> Result<(bool, Measure), Gap> {
         let (left, raised) = (1.0 - self.percentile.0, |latency: Duration| Duration::try_from_secs_f64(latency.as_secs_f64() * (1.0 + limit.0)).unwrap_or(Duration::MAX));
         let hides = |Interval { low, high }: Interval<Duration>| raised(low) < high && high.saturating_sub(low) > Duration::from_millis(1);
-        let shares = slower.map(|(bound, (stable, candidate))| {
+        let shares = slower.map(|(bound, [stable, candidate])| {
             let [before, after] = self.intervals(Some(stable), candidate);
             ((bound, before), (bound, after))
         });

@@ -9,26 +9,22 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::digitalocean::{Client, DROPLETS, Endpoint, Team, marked, network_tag, owner_tag};
-use zirbana_accounts::{Condition, Guarantees, Idempotency, Kind, Location, Lookup, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Scope, Submission, present};
+use zirbana_accounts::digitalocean::{DROPLETS, Endpoint, PROVIDER, Team, marked, network_tag, owner_tag};
+use zirbana_accounts::{Condition, Kind, Location, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Scope, Submission, http::Client, present};
 
-use super::{AddressScope, BootDisk, Change, DiskRetention, Machine, MachineDisk, Power, PowerState, Request};
+use super::{AddressScope, BootDisk, Change, DiskRetention, Machine, MachineDisk, MachineOrder, Power, PowerState, Request};
 use crate::accounts::{Compute, Suppliers};
 use crate::hardware::Hardware;
 use crate::health::{Event, EventKind, Report};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub(crate) const PROVIDER: Provider = Provider::Digitalocean;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
     pub image: String,
-    pub vpc: Option<String>,
-    pub subnet: Option<String>,
-    pub ipv6: bool,
+    pub vpc: Option<String> = None,
+    pub subnet: Option<String> = None,
+    pub ipv6: bool = false,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -90,12 +86,10 @@ struct Reclaim {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait]
 impl Kind<Team> for Machine {
     type Native = Droplet;
 
     const ENDPOINT: Endpoint = DROPLETS;
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::None };
 
     fn observe(_: &Team, droplet: Droplet, (): &()) -> Result<Observation<Self>, ProviderError> {
         let power = match droplet.status.as_str() {
@@ -123,17 +117,17 @@ impl Kind<Team> for Machine {
         Ok(Observation { name: Some(droplet.name), location, ..Observation::new(id.clone(), id, owner, condition, observed) })
     }
 
-    async fn find_order(team: &Team, request: &Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
-        let listings = <Self as Kind<Team>>::ENDPOINT.listings.iter().map(|(collection, kind)| team.client.rows([*collection], kind.iter().copied().chain([("name", request.name)])));
+    async fn find_order(team: &Team, request: &Self::Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
+        let listings = DROPLETS.queries.iter().map(|query| team.client.rows(["droplets"], query.iter().copied().chain([("name", request.name)])));
         let named = stream::select_all(listings).and_then(|droplet: Droplet| ready(Self::observe(team, droplet, &())));
         Lookup::Owner(owner).select(PROVIDER, named.boxed()).await
     }
 
     fn check(team: &Team, request: &Request<'_>) -> Result<(), ProviderError> { order(team, request, Owner::NOBODY).map(drop) }
 
-    async fn create(team: &Team, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> { team.post(&["droplets"], order(team, &request, owner)?).await }
+    async fn create(team: &Team, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> { team.post(&["droplets"], order(team, &request, owner)?).await }
 
-    async fn apply(team: &Team, machine: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
+    async fn apply(team: &Team, machine: &Observation<Self>, change: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
         let id = &machine.identity.id;
         let body = match change {
             Change::Power(Power::On) => json!({ "type": "power_on" }),
@@ -148,18 +142,17 @@ impl Kind<Team> for Machine {
 }
 
 fn order(team: &Team, request: &Request<'_>, owner: Uuid) -> Result<Value, ProviderError> {
-    let launch = request.launch::<Launch>(PROVIDER)?;
-    (request.boot == BootDisk::default()).ok_or_else(|| PROVIDER.refuse(request.name, Refusal::Unsupported("the Droplet size fixes its boot disk")))?;
-    let (vpc, subnet) = request.networks(PROVIDER, launch.vpc.as_deref(), launch.subnet.as_deref())?;
+    let (Launch { image, vpc, subnet, ipv6 }, MachineOrder { size, boot, .. }) = (request.launch::<Launch>(PROVIDER)?, request.order);
+    (*boot == BootDisk::default()).ok_or_else(|| PROVIDER.refuse(request.name, Refusal::Unsupported("the Droplet size fixes its boot disk")))?;
     (subnet.is_none() || vpc.is_some()).ok_or_else(|| PROVIDER.refuse(request.name, "a subnet needs its VPC"))?;
     Ok(json!({
         "name": request.name,
         "region": team.region()?,
-        "size": request.size.name(PROVIDER)?,
-        "image": launch.image.parse::<u64>().map_or_else(|_| json!(launch.image), |id| json!(id)),
-        "tags": iter::once(owner_tag(owner)).chain(vpc.map(network_tag)).collect::<Vec<_>>(),
-        "ipv6": launch.ipv6,
-        "user_data": request.user_data(),
+        "size": size.name(PROVIDER)?,
+        "image": image.parse::<u64>().map_or_else(|_| json!(image), |id| json!(id)),
+        "tags": iter::once(owner_tag(owner)).chain(vpc.as_deref().map(network_tag)).collect::<Vec<_>>(),
+        "ipv6": ipv6,
+        "user_data": request.login.user_data(request.port),
         "vpc_uuid": vpc,
         "subnet_uuid": subnet,
     }))

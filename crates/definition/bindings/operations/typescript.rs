@@ -1,35 +1,19 @@
-use std::collections::BTreeMap;
-
 use itertools::Itertools;
 
-use crate::types::{Type, Types};
-use crate::typescript::{Spelling, literal_key, text};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub(super) const RESERVED: &[&str] = &["JsonValue", "Operations", "ReadonlyArray", "Record"];
-
-const JSON: &str = "export type JsonValue = null | boolean | number | bigint | string | readonly JsonValue[] | { readonly [key: string]: JsonValue };";
-
-const SPELLING: Spelling = Spelling { json: "JsonValue" };
+use crate::operations::Module;
+use crate::typescript::{Spelling, member, object, text};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn operations(types: &Types, operations: &BTreeMap<&str, (Type, Type)>, progress_prefix: &str) -> String {
-    let rows = operations
-        .iter()
-        .map(|(name, (input, output))| format!("    readonly {}: {{ readonly input: {}; readonly output: {} }};\n", literal_key(name), SPELLING.annotation(input), SPELLING.annotation(output)));
-    let prefix = progress_prefix.encode_utf16().map(|unit| format!(r"\u{unit:04X}")).join("");
-    format!(
-        "// Inputs, results and progress of engine operations, written by `cargo xtask generate` from their Rust types.\
-            \n\n// --- [OPERATIONS] ----------------------------------------------------------------------\n\nexport const PROGRESS_PREFIX = \"{prefix}\";\
-            \n\n{JSON}\n\n{}\nexport interface Operations {{\n{}}}\n",
-        SPELLING.declarations(types),
-        rows.format("")
-    )
-}
-
-pub(super) fn protocol(types: &Types, header: &str, identity: &str) -> String {
-    let divider = "// --- [PROTOCOL] ------------------------------------------------------------------------";
-    format!("// {header}\n\n{divider}\n\nexport const protocol = {};\n\n{JSON}\n\n{}", text(identity), SPELLING.declarations(types))
+pub(super) fn file(Module { header, constant: [constant, value], types, operations }: &Module<'_>) -> String {
+    let spelling = Spelling { json: "JsonValue" };
+    let rows = operations.iter().map(|(name, input, output)| {
+        let exchange = [("input", input), ("output", output)].map(|(side, annotation)| member(side, None, true, &spelling.annotation(annotation)));
+        member(name, None, true, &object(&exchange))
+    });
+    let rows = rows.collect_vec();
+    let operations = rows.first().map_or_default(|_| format!("\nexport interface Operations {}\n", object(&rows)));
+    let json = "export type JsonValue = null | boolean | number | bigint | string | readonly JsonValue[] | { readonly [key: string]: JsonValue };";
+    let divider = format!("{:-<90}", "// --- [TYPES] ");
+    format!("// {header}\n\nexport const {constant} = {};\n\n{divider}\n\n{json}\n\n{}{operations}", text(value), spelling.declarations(types))
 }

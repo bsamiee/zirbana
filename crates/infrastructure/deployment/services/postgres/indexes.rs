@@ -47,14 +47,11 @@ impl fmt::Display for OutdatedIndexes {
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Rebuilt {
     databases: BTreeMap<String, OutdatedIndexes>,
-    #[serde(skip)]
-    pub failures: Vec<DeploymentError>,
 }
 
 impl fmt::Display for Rebuilt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let is_current = self.databases.is_empty() && self.failures.is_empty();
-        is_current.then(|| writeln!(f, "Every index is newer than the last update of its extension")).transpose()?;
+        self.databases.is_empty().then(|| writeln!(f, "Every index is newer than the last update of its extension")).transpose()?;
         self.databases.iter().try_for_each(|(database, indexes)| writeln!(f, "{database} rebuilt {indexes}"))
     }
 }
@@ -62,18 +59,18 @@ impl fmt::Display for Rebuilt {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Context<'_> {
-    pub async fn rebuild_indexes(&self, selected: Option<&Database>) -> Result<Rebuilt, DeploymentError> {
+    pub async fn rebuild_indexes(&self, selected: Option<&Database>) -> Result<(Rebuilt, Vec<DeploymentError>), DeploymentError> {
         let (state, name) = (self.state().await?, self.name());
         let databases = state.owned_databases().filter(|(database, _)| selected.is_none_or(|selected| selected == database));
         let databases = databases.map(|(database, owner)| (database, owner.clone())).collect::<BTreeMap<_, _>>();
         if let Some(database) = selected.filter(|_| databases.is_empty()) {
-            return Err(DeploymentError::Destination { name: database.to_string(), reason: "no machine of the environment runs a managed PostgreSQL database of this name".to_owned() });
+            return Err(DeploymentError::refused(database, "no machine of the environment runs a managed PostgreSQL database of this name"));
         }
         let servers = databases.keys().map(|database| claimed(&state.services.address(&database.instance)));
         let basis = Basis::of(&state, zirbana_state::Scope::write(databases.values()).reading(servers))?;
         let rebuilding = self.reviewed(basis.scope.clone(), format!("reindex {name}"), async |review| {
             let held = review.state();
-            basis.require(&held, &name)?;
+            basis.require(&held, name)?;
             let claimed = review.accept().await?;
             let rebuild_one = async |database: &Database| {
                 let stored = held.writer(&database.instance)?;
@@ -90,8 +87,9 @@ impl Context<'_> {
             let mut rebuilding = Box::pin(work.filter_map(ready)).take_until(Box::pin(self.run.interrupted()));
             let outcomes = rebuilding.by_ref().collect::<Vec<_>>().await;
             let interrupted = rebuilding.take_result().map(|cancel| Err(self.run.ended(cancel)));
-            let (rebuilt, failures) = outcomes.into_iter().chain(interrupted).partition_result();
-            Ok(Rebuilt { databases: rebuilt, failures })
+            let (databases, failures): (BTreeMap<_, _>, Vec<_>) = outcomes.into_iter().chain(interrupted).partition_result();
+            let failures = if databases.is_empty() { DeploymentError::all(failures).map(|()| Vec::new())? } else { failures };
+            Ok((Rebuilt { databases }, failures))
         });
         rebuilding.await
     }

@@ -1,24 +1,28 @@
+use core::future::ready;
+use core::pin::pin;
 use core::slice;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 
 use bollard_buildkit_proto::moby::buildkit::v1::frontend::{self, ResolveSourceMetaResponse, result};
 use bollard_buildkit_proto::moby::buildkit::v1::sourcepolicy::{MatchType, Policy, PolicyAction, Rule, Selector, Update};
-use bollard_buildkit_proto::pb::{Definition, SourceOp};
-use futures::future;
+use bollard_buildkit_proto::pb::{self, SourceOp};
+use futures::{StreamExt, future, stream};
 use itertools::{Either, Itertools};
+use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
 use serde::{Deserialize, Serialize};
 use serde_json::{Deserializer, json};
 use tonic::Status;
+use zirbana_docker::Docker;
 use zirbana_registry::{Client, PinnedImage, RegistryError};
 
 use super::frontend::{option, syntax};
-use super::{gateway::Gateway, llb};
-use crate::definition::BuildDefinition;
-use crate::dockerfile::BUILD_CONTEXT;
+use super::{Build, Builder, Request, distinct, gateway::Gateway, llb};
+use crate::definition::{BUILD_CONTEXT, Capture, Definition};
 use crate::errors::BuildError;
+use crate::secrets::Secrets;
 use crate::stages;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -65,12 +69,12 @@ impl Sources {
 
     pub(super) fn record(&self) -> Option<(String, String)> { (!self.is_empty()).then(|| (Self::KEY.to_owned(), json!(self).to_string())) }
 
-    pub(crate) async fn named(registry: &Client, definition: &BuildDefinition) -> Result<Self, BuildError> {
+    async fn named(registry: &Client, definition: &Definition) -> Result<Self, BuildError> {
         let is_foreign = |syntax: &&str| syntax.parse::<Reference>().is_ok_and(|reference| !reference.repository().starts_with("docker/dockerfile"));
-        let declared = definition.with_apps().into_iter().filter_map(|app| Some((app, app.declared()?)));
-        let images = declared.map(|(app, declared)| match syntax(app).filter(is_foreign) {
+        let declared = definition.apps().into_iter().filter(|app| !app.is_generated());
+        let images = declared.map(|app| match syntax(app).filter(is_foreign) {
             Some(syntax) => Err(BuildError::Unresolved { input: syntax.to_owned() }),
-            None => Ok(stages::images(app, declared)?.into_iter().chain(syntax(app).map(str::to_owned)).collect::<Vec<_>>()),
+            None => Ok(stages::images(app)?.into_iter().chain(syntax(app).map(str::to_owned)).collect::<Vec<_>>()),
         });
         let images = images.collect::<Result<Vec<_>, _>>()?.into_iter().flatten().unique().map(async |image| {
             let reference = image.parse::<Reference>().map_err(|source| RegistryError::Reference { image, source })?;
@@ -105,9 +109,30 @@ impl Sources {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+impl Capture {
+    pub async fn sources(&self, platforms: &NEVec<Platform>, build: &Build<'_>) -> Result<Sources, BuildError> {
+        if self.definition.apps().into_iter().all(Definition::is_generated) {
+            return Ok(Sources::default());
+        }
+        let (platforms, request) = (distinct(platforms), Request::new(self, build, Secrets::default()).await?);
+        let asking = stream::iter(build.builders).then(async |builder| builder.ask(&request, async |gateway: Gateway| gateway.sources(&self.definition, &platforms).await).await);
+        let mut answers = pin!(asking.filter(|answer| ready(!matches!(answer, Err(BuildError::Connection { .. })))));
+        match answers.next().await {
+            Some(answer) => answer,
+            None => Sources::named(build.registry, &self.definition).await,
+        }
+    }
+
+    pub(crate) async fn paths(&self, docker: &Docker, platform: &Platform, registry: &Client) -> Result<BTreeSet<String>, BuildError> {
+        let build = Build { builders: &[], registry, .. };
+        let request = Request::new(self, &build, Secrets::default()).await?;
+        Builder::docker(docker).await?.ask(&request, async |gateway: Gateway| gateway.paths(&self.definition, platform).await).await
+    }
+}
+
 impl Gateway {
-    pub(super) async fn sources(self, definition: &BuildDefinition, targets: &[Platform]) -> Result<Sources, Status> {
-        let frontends = definition.with_apps().into_iter().filter_map(syntax).unique().map(async |syntax| {
+    async fn sources(self, definition: &Definition, targets: &[Platform]) -> Result<Sources, Status> {
+        let frontends = definition.apps().into_iter().filter_map(syntax).unique().map(async |syntax| {
             let reference = syntax.parse::<Reference>().map_err(|error| Status::invalid_argument(format!("`{syntax}` names no frontend: {error}")))?;
             Ok::<_, Status>((syntax.to_owned(), pinned(self.resolve(image(&reference), None).await?)?))
         });
@@ -115,7 +140,7 @@ impl Gateway {
         let syntaxes = frontends.iter().map(|(syntax, (identifier, pin))| (syntax.clone(), pin.update(identifier).identifier.trim_start_matches(IMAGE).to_owned())).collect();
         let gateway = Self { syntaxes, ..self };
 
-        let graphs = graphs(gateway.solve(gateway.frontend(definition, BUILD_CONTEXT, targets).await?.request(None)).await?);
+        let graphs = graphs(gateway.solve(gateway.frontend(definition, BUILD_CONTEXT, targets).await?).await?);
         let steps = graphs.iter().map(llb::sources).collect::<Result<Vec<_>, _>>().map_err(|source| Status::internal(source.to_string()))?;
         let read = steps.into_iter().flatten().unique_by(|(source, _)| source.identifier.clone()).filter_map(|(source, platform)| match source.identifier.split_once("://")? {
             ("docker-image", name) => tagged(name).map(|(reference, digest)| Either::Left((reference, (digest, platform)))),
@@ -132,14 +157,14 @@ impl Gateway {
         Ok(Sources(frontends.into_values().chain(settled).chain(resolved).collect()))
     }
 
-    pub(super) async fn paths(self, definition: &BuildDefinition, platform: &Platform) -> Result<BTreeSet<String>, Status> {
-        let graphs = graphs(self.solve(self.frontend(definition, BUILD_CONTEXT, slice::from_ref(platform)).await?.request(None)).await?);
+    async fn paths(self, definition: &Definition, platform: &Platform) -> Result<BTreeSet<String>, Status> {
+        let graphs = graphs(self.solve(self.frontend(definition, BUILD_CONTEXT, slice::from_ref(platform)).await?).await?);
         let read = graphs.iter().map(|graph| llb::paths(graph, BUILD_CONTEXT)).collect::<Result<Vec<_>, _>>();
         Ok(read.map_err(|source| Status::internal(source.to_string()))?.into_iter().flatten().collect())
     }
 }
 
-fn graphs(answer: frontend::Result) -> Vec<Definition> {
+fn graphs(answer: frontend::Result) -> Vec<pb::Definition> {
     match answer.result {
         Some(result::Result::Ref(reference)) => reference.def.into_iter().collect(),
         Some(result::Result::Refs(references)) => references.refs.into_values().filter_map(|reference| reference.def).collect(),

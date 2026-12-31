@@ -40,20 +40,23 @@ async fn install(machine: Machine) -> Result<(), NEVec<ServiceError>> {
         ..
     };
 
-    let services = [relay];
-    for change in manager.plan("example.", &services).await?.changes() {
+    let (group, services) = (manager.group("example."), [relay]);
+    for change in group.plan(&services).await?.changes() {
         println!("changes {}", change.service);
     }
-    manager.reconcile("example.", &services, |_| true, const { NonZero::new(4).unwrap() }).await
+    group.reconcile(&services).await
 }
 ```
 
+- `ServiceManager::group` names all services under one prefix
 - `plan` reads the host and reports what differs. It changes nothing, and no operation takes a plan
 - `reconcile` takes the lock of the prefix, finishes what an interrupted run left, plans again and applies that plan
-- `install` does the same for one service under its own name, and `uninstall` removes it by that name
 - `recover` finishes what an interrupted run left and changes nothing else
-- `observe` reads the host, and `Plan::new` compares services with that reading, as often as you need
-- `statuses` reads a group of services through one supervisor connection and accepts a login for Linux user services
+- `Plan::is_empty` says that nothing differs and no change is unfinished
+- `ServiceManager::install` does what `reconcile` does for one service under its own name, and `uninstall` removes it by that name
+- `ServiceManager::observe` reads the host, and `Plan::new` compares a group with that reading, as often as you need
+- `services` reads every service under a prefix, in both scopes, and passes over a scope whose manager does not run
+- `statuses` reads one scope through one supervisor connection and accepts a login for Linux user services
 
 Pass `Machine::LOCAL` for this computer, or `Machine::from` with an SSH client that `Client::open` returned. Create the `working` folder yourself. Services run in it unless they state another.
 
@@ -124,7 +127,7 @@ Implement `Programs` for other kinds of programs. `Check::ask` asks a single che
 
 `Service::serialize` writes the whole service, with its variables and the bytes of its files, and `Service::deserialize` reads it back. Name both for a store that keeps secrets, with `#[serde(with = "Service")]` on the field. `Service` has neither trait of serde, so a report that holds one does not compile.
 
-`Change::action` says what a run does with a service. `Update` and `Remove` hold an `Exchange`: the units, the uploaded `Program` and the files that change, and the `Transition` of the process. `ending` says whether the process ends before the files change, `process` what follows once they are in place, and `readiness` what the run then waits for. `Transition::is_interruption` tells whether a running service is away meanwhile. `Overridden` and `Unchanged` touch nothing. Under systemd, a command that a schedule started runs to its end with the files it read, unless its service leaves or turns `Continuous`.
+`Change::action` says what a run does with a service. `Update` and `Remove` hold an `Exchange`: in `units` what every path of the service is to hold, a program that is sent among them, in `files` its program files, and the `Transition` of the process. A path the service gives up is `Content::Absent`. `ending` says whether the process ends before the files change, `process` what follows once they are in place, and `readiness` what the run then waits for. `interrupts` says whether a process that runs now ends for it. `Overridden` and `Unchanged` touch nothing. Under systemd, a command that a schedule started runs to its end with the files it read, unless its service leaves or turns `Continuous`.
 
 `Change::comparison` holds what the action follows from. Its `status` is `None` when no manager can be asked, and a `ProcessState::NotLoaded` for a service its manager does not know. `declared` and `installed` hold the settings and variables of either side. `ServiceManager::settings` returns the declared side alone, for a caller that keeps what it applied. Variables appear as digests. Keep those private. You can report changed variables by name with `Difference::Variable` and changed program files by path with `Difference::File`.
 
@@ -155,7 +158,11 @@ Before it touches a service, a run puts copies of its former files into the fold
 
 Recovery can be interrupted and repeated. Until it ran, `Plan::interrupted` names the services it concerns, and their comparison has `Difference::Interrupted`. A change that cannot be undone, as when nobody can read its journal, holds back its own service and what names it in `after`. The error says which file to look at.
 
-`reconcile` and `recover` take the services they may change as a closure. A plan still needs the whole list, as it removes what the list lacks. Selecting either side of a move between user and system scopes includes both sides. Services you leave out keep their interrupted changes.
+`ServiceGroup` changes every service of its prefix, four at a time. State its fields for something else, as in `ServiceGroup { is_selected: &|id| id.name == "example.relay", ..manager.group("example.") }`:
+- `is_selected` picks the services that `plan`, `reconcile` and `recover` consider. Give them the whole list anyway, as they remove what it lacks
+- Selecting either side of a move between user and system scopes includes both sides
+- Services you leave out keep their interrupted changes
+- `bound` is how many services change at once
 
 Runs on one prefix wait for each other without a limit, and each plans from what the one before it left.
 
@@ -200,21 +207,13 @@ Services of a scope record their files in the folder `state`. Each file leaves w
 
 Paths belong to one scope and lie outside the folders for units, state, programs and logs. System scope is refused a path that a service of user scope has. User scope does not read the records of system scope, which are private to `root`. A file of system scope is foreign to it, and only while that file is missing can it take the path. The next plan of system scope then refuses it.
 
-`Exchange::files` lists each path with its new content, what the program needs for it (`None` when nothing changes), and the other services that read it. Without a content, the service gives the file up. These errors stop a plan:
+Services that move to the other scope take their files along, also when nobody can read what they recorded before. System scope saves these files for a change that fails, as a login cannot read what `root` keeps private, and it goes first. So a file is missing for a moment while its service moves to user scope. Where the service already stands in user scope as declared, its files stay in place. To hand a path to another service of the other scope, remove it from the first one, run `reconcile`, and then declare it for the second.
+
+`Exchange::files` lists each path with its new content, what the program needs for it (`None` when nothing changes), and the other services that read it. With `Content::Absent`, the service gives the file up. These errors stop a plan:
 - `ForeignFile` names a file that no service of the scope recorded, even with the same content. Remove it or choose another path
-- `ContestedFile` names a path that another service changed after yours agreed with it, or that a service of the other scope has
+- `ContestedFile` names a path that another service changed after yours agreed with it, or that a service of the other scope has or declares
 
 State the content of a contested file, or remove the other service. Services left out of a selection count as others.
-
-`replace_file` gives one recorded file another content and leaves everything else to you, for a login that changes between runs of `reconcile`. Your closure gets the present bytes and returns the next ones, or `None` to leave them. It is refused with `ServiceError::Unfinished` while a change of the service is under way or waits for `recover`, as undoing that change would put the former content back. A `reconcile` beside it that has planned and not begun its change writes the declared content over yours. Run them in turn for one service. The answer is the same when nothing changed, so you can ask again after an interruption:
-
-| [INDEX] | [STATE]    | [MEANING]                                                                  |
-| :-----: | :--------- | :------------------------------------------------------------------------- |
-|  [01]   | `Absent`   | No such file is recorded, or it is gone                                    |
-|  [02]   | `Current`  | No process runs that read another content                                  |
-|  [03]   | `Outdated` | Running process started before the file changed, so it may use the old one |
-
-`control` with `Control::Restart` makes an outdated process current. `ServiceManager::reload` does the same for files with `OnChange::Reload`, and does nothing to a service that is not running. A plan of the service sees an outdated process too and restarts or reloads it.
 
 Files on a filesystem that a boot empties, such as `/run`, are missing at the next boot.
 
@@ -343,21 +342,48 @@ async fn install(machine: &Machine) -> Result<(), ServiceError> {
 - Mounts and automounts take their name from their path, as `systemd-escape` does
 - `wanted_by` places the links that start a unit at boot. Without it, something else has to start the unit, as an automount does for its mount
 - `install` changes what differs, and tells systemd to read its units again only then. `ServiceError::NotLoaded` names the files that override a unit
-- `are_installed` compares the files and links, and asks systemd whether it uses them without a drop-in for the unit
+- `are_installed` compares the files and links, and asks systemd whether it uses them without a drop-in of others for the unit
+- `DropIn` adds settings to a unit of others, as `<unit>.d/<name>.conf`. Without any setting, it takes its file away
+- `install` and `are_installed` take units and drop-ins together, as a `Declaration` of either kind
+- `exec_start` of a `DropIn` replaces the command of the unit. `exec_start_post`, `exec_reload` and `exec_stop_post` run after its own
 - `start`, `restart` and `stop` wait for the job of each unit, and report how it failed
 - `enable` links a unit that a package brought, by the `[Install]` section of its own file, and fails for a unit without that section
-- `override_units` adds settings to units of others, as `<unit>.d/<name>.conf`. A `DropIn` without any setting takes the file away
-- `exec_start` of a `DropIn` replaces the command of the unit. `exec_start_post`, `exec_reload` and `exec_stop_post` run after its own
-- `are_overridden` says whether these files are in place and systemd has read them
 - `restart_alone` restarts one unit and leaves those that require it running, which an ordinary restart would restart too
 - `disable` removes the links alone
 - `remove` stops the units, removes their links and files and lets systemd forget that they failed, also when only some are left
 
-`run` starts a transient service, which has no file and is gone after a boot. Its commands run in order until one fails, or takes longer than `timeout_start`. The call returns once the service is queued, and a second call with the same name starts nothing. `execution` tells how each command ended, until `unload` makes systemd forget the service. Systemd replaces `${name}` in a command by the value of that variable, and RHEL 9 garbles `$` and `;` in the commands left when units are reloaded meanwhile. Place such a script as a file and name it in the command.
+`Units::runtime` keeps units in `/run`, so the next boot takes them away, and fails with `ServiceError::Offline` where systemd reads no folder there. Use it for work that runs once and has to survive your connection, as a `ServiceUnit` of type `Oneshot` with `remain_after_exit`:
+- Its commands run in order until one fails or takes longer than `timeout_start`
+- `begin_restart` returns once systemd has queued the unit, and stops a run that still goes on. Ask `execution` first
+- `execution` tells how each command ended. It answers `None` before the unit began and after `remove` took it away
 
 `shut_down` powers the host off or restarts it, and returns once systemd has queued that. A repeated call while the same shutdown is under way changes nothing, and `system_state` answers `Stopping` meanwhile.
 
-## [08]-[REQUIREMENTS_AND_LIMITS]
+## [08]-[RUNS]
+
+`runs` has the terms for a program that runs once. [`zirbana-docker`](../../containers/docker/README.md#051-commands) and [`zirbana-kubernetes`](../../containers/kubernetes/README.md#07-tasks) take and return them for a container and a pod:
+
+```rust
+use std::io;
+
+use zirbana_service_manager::runs::Outcome;
+
+fn succeeded(outcome: Outcome) -> Result<(), io::Error> {
+    match outcome {
+        Outcome::Exited { exit, .. } if exit.is_success() => Ok(()),
+        failed => Err(io::Error::other(failed.to_string())),
+    }
+}
+```
+
+- `Dispatch` decides about a prepared program: `Start` it, or `Retire` it while it has not begun
+- Programs that were `Refused` or `Retired` never ran, so you can start them again
+- Nobody knows what an `Unknown` run did. Start it again only when its effects may happen twice
+- `Exit::is_success` holds for status 0 without a cause. Programs stopped at a time limit can answer with 0 as well
+- `status` is the number Docker or the cluster reports. 137 can be signal 9 or an exit with 137, so `signal` is one way to read it
+- Words in `ExitCause::Runtime` are for a person to read
+
+## [09]-[REQUIREMENTS_AND_LIMITS]
 
 - Linux hosts require systemd 249 or later, with `systemd-stdio-bridge` and `flock` for SSH
 - Restarts wait one second before systemd 254 and use increasing delays from 254 onward
@@ -368,6 +394,7 @@ async fn install(machine: &Machine) -> Result<(), ServiceError> {
 - Without `root`, the system scope of a Mac is asked only where files of the prefix are installed, so nobody enters a password for nothing
 - Under launchd, `plan` refuses memory and CPU limits, a time zone and stop signals other than `TERM`
 - Under launchd, `plan` also refuses `after`, `attempts`, `environment_file`, `watchdog` and both forms of `Notify`
-- `default-features = false` leaves the module `supervision`, whose types state a service. Feature `schema` adds their JSON Schema
+- `default-features = false` leaves the modules `runs` and `supervision`, whose types state a run and a service
+- Feature `schema` adds the JSON Schema of these types
 
 [Processes](../../../docs/design/processes.md#05-host_supervisors) describes the daemons of a Zirbana deployment.

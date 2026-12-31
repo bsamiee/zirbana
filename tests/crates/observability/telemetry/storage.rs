@@ -17,7 +17,7 @@ use zirbana_faults::{block_on, cancel_after, wire::served};
 use zirbana_telemetry::{
     Batch, OtlpExporter, Protocol, ServiceIdentity, Signal, TelemetryStore,
     export::Destination,
-    storage::{BatchFilter, ErrorFilter, JournalEntry, Query, QueueFilter, Retention},
+    storage::{BatchFilter, ErrorFilter, JournalEntry, Query, QueueFilter, Retention, StoreError},
 };
 
 use crate::fixtures::{Failure, RECEIVERS, at, attributes, empty_store, everything, line, logs, temporary_store};
@@ -31,7 +31,7 @@ fn note(text: &str) -> Batch { logs(&[], vec![line(NOW, text), line(NOW, "beside
 
 fn texts(batch: &Batch) -> Vec<String> { batch.log_records().filter_map(|(_, record)| record.body.as_ref()).map(|body| format!("{body:?}")).collect() }
 
-fn entry(position: &str, text: &str) -> JournalEntry { JournalEntry { position: Some(position.to_owned()), records: vec![(ServiceIdentity::default(), line(NOW, text))] } }
+fn entry(position: &str, text: &str) -> JournalEntry { JournalEntry { position: Some(position.to_owned()), record: Some((ServiceIdentity::default(), line(NOW, text))) } }
 
 fn incompressible(seed: u64, words: usize) -> String {
     let states = iter::successors(Some(seed), |state| Some(state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)));
@@ -76,7 +76,7 @@ fn expire(held: &mut Vec<BatchState>, now: u64) { held.retain(|batch| batch.rece
 #[tokio::test]
 async fn journal_progress_and_export_debt_follow_the_retained_batches() -> Result<(), Failure> {
     let (_folder, store) = temporary_store()?;
-    let write = async |position: &str, second| store.record_journal("journal", &[entry(position, "record")], at(second), &["collector"], |_| (ServiceIdentity::default(), line(NOW, "refused"))).await;
+    let write = async |position: &str, second| store.record_journal("journal", &[entry(position, "record")], at(second), &["collector"]).await;
     write("first", NOW).await?;
     let queue = async || store.read(&Query::from(QueueFilter::default()), at(NOW + 1)).await.map(|page| page.records);
     let bytes = queue().await?.first().ok_or("missing initial export queue")?.bytes;
@@ -93,24 +93,23 @@ async fn journal_progress_and_export_debt_follow_the_retained_batches() -> Resul
     assert_eq!(stored(&store).await?, [record.clone(), record]);
     store.apply_retention(policy(NonZero::new(1), None), at(NOW + 1)).await?;
     write("third", NOW + 2).await?;
-    assert_eq!(store.position("journal").await?.as_deref(), Some("third"), "the journal moves on where not even the replacement fits");
+    assert_eq!(store.position("journal").await?.as_deref(), Some("third"), "the journal moves on where not even the notice fits");
     assert_eq!(queue().await?.first().ok_or("missing final export queue")?.dropped, 2);
     core::assert_matches!(stored(&store).await?.as_slice(), []);
     Ok(())
 }
 
 #[tokio::test]
-async fn entries_that_exceed_the_limit_together_are_stored_apart_and_one_alone_is_replaced() -> Result<(), Failure> {
+async fn entries_that_exceed_the_limit_together_are_stored_apart_and_one_alone_leaves_a_notice() -> Result<(), Failure> {
     let (_folder, store) = temporary_store()?;
     store.apply_retention([(Signal::Logs, Retention { age: Duration::from_secs(AGE), bytes: NonZero::new(2_500), .. })], at(NOW)).await?;
     let [first, second, fourth, fifth] = [1, 2, 4, 5].map(|seed| incompressible(seed, 50));
     let entries = [entry("1", &first), entry("2", &second), entry("3", &incompressible(3, 400)), entry("4", &fourth), entry("5", &fifth)];
-    let refused = |_: &_| (ServiceIdentity::default(), line(NOW, "refused"));
     for read in [&entries[..4], &entries[1..]] {
-        store.record_journal("journal", read, at(NOW), &[], refused).await?;
+        store.record_journal("journal", read, at(NOW), &[]).await?;
     }
     assert_eq!(store.position("journal").await?.as_deref(), Some("5"));
-    let want = [vec![first, second], vec!["refused".to_owned()], vec![fourth], vec![fifth]];
+    let want = [vec![first, second], vec![StoreError::Oversized { signal: Signal::Logs, limit: 2_500 }.to_string()], vec![fourth], vec![fifth]];
     let want = want.map(|lines| texts(&logs(&[], lines.iter().map(|text| line(NOW, text)).collect())));
     assert_eq!(stored(&store).await?, want, "entries read again after a restart are stored once");
     Ok(())
@@ -119,12 +118,11 @@ async fn entries_that_exceed_the_limit_together_are_stored_apart_and_one_alone_i
 #[tokio::test]
 async fn entries_read_before_a_failure_are_stored_and_reading_goes_on_behind_them() -> Result<(), Failure> {
     let (_folder, store) = temporary_store()?;
-    let refused = |_, _: &_| (ServiceIdentity::default(), line(NOW, "refused"));
     let (first, second) = (entry("1", "first"), entry("2", "second"));
-    let failed = store.follow_journal::<Failure>("journal", stream::iter([Ok(first.clone()), Err("the reader ended".into())]), &[], refused).await;
+    let failed = store.follow_journal::<Failure>("journal", stream::iter([Ok(first.clone()), Err("the reader ended".into())]), &[]).await;
     assert_eq!(failed.map_err(|failure| failure.to_string()), Err("the reader ended".to_owned()));
     assert_eq!(store.position("journal").await?.as_deref(), Some("1"));
-    store.follow_journal::<Failure>("journal", stream::iter([Ok(first), Ok(second)]), &[], refused).await?;
+    store.follow_journal::<Failure>("journal", stream::iter([Ok(first), Ok(second)]), &[]).await?;
     let want = ["first", "second"].map(|text| texts(&logs(&[], vec![line(NOW, text)])));
     assert_eq!(stored(&store).await?, want);
     Ok(())
@@ -150,7 +148,7 @@ fn a_batch_is_stored_once_and_expires_even_while_owed(#[strategy = steps()] step
                 }
                 Step::Record { identity, text, receivers } => {
                     let sequence = store.record(&note(text), at(now), identity.map(Uuid::from_u128), receivers).await?;
-                    let repeated = held.iter_mut().find(|batch| identity.is_some() && (batch.identity, batch.text) == (*identity, *text));
+                    let repeated = held.iter_mut().find(|batch| (batch.identity, batch.text) == (*identity, *text));
                     assert_eq!(sequence.is_none(), repeated.is_some(), "{step:?}");
                     if let Some(batch) = repeated {
                         batch.owed.extend(receivers.iter().filter(|receiver| !batch.asked.contains(*receiver)).map(|receiver| (*receiver, turn)));
@@ -170,7 +168,11 @@ fn a_batch_is_stored_once_and_expires_even_while_owed(#[strategy = steps()] step
                 }
                 Step::Abandon(receiver) => {
                     store.abandon(receiver, at(now)).await?;
-                    held.iter_mut().for_each(|batch| _ = batch.owed.remove(receiver));
+                    for batch in &mut held {
+                        if batch.owed.remove(receiver).is_some() {
+                            batch.asked.remove(receiver);
+                        }
+                    }
                 }
             }
             expire(&mut held, now);
@@ -178,6 +180,19 @@ fn a_batch_is_stored_once_and_expires_even_while_owed(#[strategy = steps()] step
         }
         Ok(())
     })?;
+}
+
+#[rstest]
+#[case::with_a_time(1, 1)]
+#[case::without_a_time(0, 2)]
+#[tokio::test]
+async fn a_batch_that_arrives_again_is_a_repeat_where_its_records_state_a_time(#[case] second: u64, #[case] copies: usize) -> Result<(), Failure> {
+    let (_folder, store) = temporary_store()?;
+    for arrival in [NOW, NOW + 1] {
+        store.record(&logs(&[], vec![line(second, "started")]), at(arrival), None, &[]).await?;
+    }
+    assert_eq!(stored(&store).await?.len(), copies);
+    Ok(())
 }
 
 #[tokio::test]
@@ -260,7 +275,7 @@ async fn reading_a_history_that_is_absent_creates_none() -> Result<(), Failure> 
 #[rstest]
 #[case::without_a_table_of_the_index("DROP TABLE telemetry_record", None)]
 #[case::without_a_view("DROP VIEW telemetry_latest", None)]
-#[case::without_a_column_that_may_be_absent("ALTER TABLE telemetry_batch DROP COLUMN origin", None)]
+#[case::without_a_column_that_may_be_absent("ALTER TABLE telemetry_exception DROP COLUMN deployment", None)]
 #[case::without_a_column_every_row_has("ALTER TABLE telemetry_exception DROP COLUMN first", Some("telemetry_exception.first"))]
 #[case::with_an_empty_column("ALTER TABLE telemetry_batch ADD COLUMN note TEXT", None)]
 #[case::with_a_column_that_holds_a_value("ALTER TABLE telemetry_batch ADD COLUMN note TEXT; UPDATE telemetry_batch SET note = 'kept'", Some("note"))]

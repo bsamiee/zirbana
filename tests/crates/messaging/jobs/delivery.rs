@@ -2,16 +2,19 @@ use core::{cell::RefCell, mem::replace, num::NonZero, time::Duration};
 use std::collections::{BTreeMap, btree_map::Entry};
 
 use proptest::collection::vec;
-use proptest::prelude::{Just, Strategy, any, prop_assert, prop_assert_eq, prop_oneof};
+use proptest::prelude::{Just, ProptestConfig, Strategy, any, prop_assert, prop_assert_eq, prop_oneof};
+use proptest::property_test;
 use proptest::sample::{Index, select};
 use proptest::test_runner::{TestCaseError, TestCaseResult};
 use tokio::time::timeout;
 use uuid::Uuid;
+use zirbana_faults::block_on_paused;
 use zirbana_jobs::{
-    DeadLetterCause, Delivery, EffectOutcome, ErrorCode, JobStatus, JobsError, NewJob, Outcome, Pause, PendingEffect, PositiveDuration, Replay, RetryPolicy, SignalResult, Worker, WorkerConfig,
+    CancellationReason, DeadLetterCause, Delivery, EffectOutcome, ErrorCode, JobStatus, JobsError, MemoryQueue, NewJob, Outcome, PendingEffect, PositiveDuration, Replay, RetryPolicy, SignalResult,
+    Worker, WorkerConfig,
 };
 
-use crate::store::{LEASE, Store};
+use crate::store::{LEASE, RETENTION, Store};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -27,7 +30,7 @@ const CHARGE: &str = "charge";
 // --- [COMMANDS]
 
 #[derive(Debug, Clone)]
-pub struct History(Vec<Command>);
+pub(crate) struct History(Vec<Command>);
 
 #[derive(Debug, Clone)]
 enum Command {
@@ -57,9 +60,9 @@ enum Operation {
 }
 
 impl History {
-    pub fn drawn() -> impl Strategy<Value = Self> { select(vec![1_u32, 12, 24]).prop_flat_map(|workflow| vec(command(workflow), 1..100)).prop_map(Self) }
+    pub(crate) fn drawn() -> impl Strategy<Value = Self> { select(vec![1_u32, 12, 24]).prop_flat_map(|workflow| vec(command(workflow), 1..100)).prop_map(Self) }
 
-    pub async fn ends_each_job_once(&self, store: &impl Store) -> TestCaseResult {
+    pub(crate) async fn ends_each_job_once(&self, store: &impl Store) -> TestCaseResult {
         let workers = [(); 2].map(|()| store.worker(worker_config()));
         let mut run = Run { store, workers, now: Duration::ZERO, turn: 0, jobs: Vec::new(), held: Vec::new(), signals: BTreeMap::new(), charges: RefCell::default() };
         for command in &self.0 {
@@ -83,7 +86,7 @@ struct Job {
     holder: Option<Uuid> = None,
     steps: BTreeMap<(usize, Operation), Step> = BTreeMap::new(),
     end: Option<Result<(), DeadLetterCause>> = None,
-    key_until: Duration = Duration::ZERO,
+    ended_at: Duration = Duration::ZERO,
 }
 
 #[derive(Debug)]
@@ -108,13 +111,13 @@ impl Job {
 
     fn is_spent(&self, now: Duration) -> bool { self.attempt == ATTEMPTS.get() && !self.is_leased(now) }
 
-    fn claims(&self, key: Option<&str>, now: Duration) -> bool { key.is_some() && self.key == key && (self.end.is_none() || self.key_until > now) }
+    fn claims(&self, key: Option<&str>, now: Duration) -> bool { key.is_some() && self.key == key && (self.end.is_none() || self.ended_at + self.key_retention > now) }
 
     fn open_charges(&self) -> impl Iterator<Item = u32> { self.steps.iter().filter(|((_, operation), step)| *operation == Operation::Charge && step.answer.is_none()).map(|(_, step)| step.turn) }
 
     fn is_letter(&self) -> bool { self.open_charges().next().is_some() || self.end.is_some_and(|end| end.is_err_and(|cause| cause != DeadLetterCause::Cancelled)) }
 
-    fn finish(&mut self, end: Result<(), DeadLetterCause>, now: Duration) { (self.end, self.key_until) = (Some(end), now + self.key_retention); }
+    fn finish(&mut self, end: Result<(), DeadLetterCause>, now: Duration) { (self.end, self.ended_at) = (Some(end), now); }
 
     fn enqueue(&mut self, now: Duration, delay: Duration) {
         (self.attempt, self.end, self.deadline) = (0, None, self.lifetime.map(|length| now + length.get()));
@@ -122,6 +125,11 @@ impl Job {
     }
 
     fn requeue(&mut self, due: Duration) { (self.holder, self.due) = (None, self.deadline.map_or(due, |deadline| deadline.min(due))); }
+
+    fn retry(&mut self, due: Duration, now: Duration) {
+        let exhausted = if self.is_late(now) { DeadLetterCause::Expired } else { DeadLetterCause::Attempts };
+        if self.attempt < ATTEMPTS.get() { self.requeue(due) } else { self.finish(Err(exhausted), now) }
+    }
 
     fn release(&mut self, due: Duration) {
         self.attempt -= 1;
@@ -141,7 +149,7 @@ impl Job {
         let answer = step.answer;
         match (answer, place.1) {
             (Some(_), _) => {}
-            (None, Operation::Charge) => self.requeue(now + BACKOFF),
+            (None, Operation::Charge) => self.retry(now + BACKOFF, now),
             (None, Operation::Step(_) | Operation::Sleep | Operation::Wait(_)) => self.release(until),
         }
         answer
@@ -229,7 +237,7 @@ impl<S: Store> Run<'_, S> {
         let is_reached = due.iter().any(|&number| limit.is_none_or(|limit| number < limit));
         let Some(client) = self.workers.get(worker).filter(|_| is_reached) else { return Ok(()) };
         let polled = timeout(Duration::from_secs(20), client.poll(1)).await.map_err(|_late| TestCaseError::fail(format!("no worker gets any of {due:?}")))?;
-        let delivery = polled?.ok_or(JobsError::WorkerStopped { source: None })?;
+        let delivery = polled?.ok_or(JobsError::UnsupportedOperation { operation: "hand a job over once its worker ended" })?;
         let envelope = delivery.envelope();
         let (number, lease, position) = (envelope.decode::<usize>()?, envelope.lease, envelope.position);
         prop_assert!(due.contains(&number), "job {} is handed over where {:?} come first", number, due);
@@ -284,7 +292,7 @@ impl<S: Store> Run<'_, S> {
         let has_skipped = *outcome == Outcome::Completed && job.steps.keys().any(|place| !read.contains(place));
         prop_assert_eq!(answer, if has_skipped { Err(Some(ErrorCode::NonDeterministic)) } else { Ok(()) }, "{:?} of {:?}", outcome, job);
         match outcome {
-            Outcome::Retry { delay, .. } => job.requeue(now + delay.unwrap_or(BACKOFF)),
+            Outcome::Retry { delay, .. } => job.retry(now + delay.unwrap_or(BACKOFF), now),
             Outcome::Failed { .. } => job.finish(Err(DeadLetterCause::Failed), now),
             Outcome::Completed if !has_skipped => job.finish(Ok(()), now),
             Outcome::Completed | Outcome::Diverged => job.finish(Err(DeadLetterCause::Diverged), now),
@@ -304,7 +312,7 @@ impl<S: Store> Run<'_, S> {
             Operation::Charge => {
                 let lookup = async |key: Uuid, receipt: Option<&str>| {
                     let charge = charges.borrow().get(&key).copied().filter(|charge| receipt == Some(charge.to_string().as_str()));
-                    Ok::<_, JobsError>(charge.map_or(EffectOutcome::Absent, |result| EffectOutcome::Applied { result, receipt: None }))
+                    Ok::<_, JobsError>(charge.map(|result| EffectOutcome::Applied { result, receipt: None }))
                 };
                 let dispatch = async |key: Uuid| {
                     charges.borrow_mut().insert(key, turn);
@@ -312,25 +320,28 @@ impl<S: Store> Run<'_, S> {
                 };
                 let charged = delivery.step_external(CHARGE, lookup, dispatch).await;
                 match charged.map_err(JobsError::from) {
-                    Ok(value) => Ok((delivery, Answer::Value(value))),
-                    Err(unknown @ JobsError::ExternalUnknown { .. }) => delivery.complete(unknown.into()).await.map_err(Pause::Failed).and(Err(Pause::Suspended)),
-                    Err(refused) => Err(Pause::Failed(refused)),
+                    Ok(value) => Ok(Some((delivery, Answer::Value(value)))),
+                    Err(unknown @ JobsError::ExternalUnknown { .. }) => delivery.complete(unknown.into()).await.map(|()| None),
+                    Err(refused) => Err(refused),
                 }
             }
             Operation::Step(name) => {
                 let recorded = delivery.step(name, async |_| Ok::<_, JobsError>(turn)).await;
-                recorded.map(|value| (delivery, Answer::Value(value))).map_err(|error| Pause::Failed(error.into()))
+                recorded.map(|value| Some((delivery, Answer::Value(value)))).map_err(JobsError::from)
             }
-            Operation::Sleep => delivery.sleep(length).await.map(|resumed| (resumed, Answer::Elapsed)),
+            Operation::Sleep => delivery.sleep(length).await.map(|resumed| Some((resumed, Answer::Elapsed))),
             Operation::Wait(name) => delivery.wait(name, positive(length)).await.map(|(resumed, received)| match received {
-                SignalResult::Signal(payload) => (resumed, payload.get().parse().map_or(Answer::Elapsed, Answer::Value)),
-                SignalResult::Timeout => (resumed, Answer::Elapsed),
+                SignalResult::Signal(payload) => Some((resumed, payload.get().parse().map_or(Answer::Elapsed, Answer::Value))),
+                SignalResult::Timeout => Some((resumed, Answer::Elapsed)),
             }),
         };
         let (answer, resumed) = match answer {
-            Ok((delivery, answer)) => (Ok(Some(answer)), Some(delivery)),
-            Err(Pause::Suspended) => (Ok(None), None),
-            Err(Pause::Failed(error)) => (Err(error.code()), None),
+            Ok(resumed) => {
+                let (delivery, answer) = resumed.unzip();
+                (Ok(answer), delivery)
+            }
+            Err(JobsError::Revoked { reason: CancellationReason::Suspended, .. }) => (Ok(None), None),
+            Err(error) => (Err(error.code()), None),
         };
         let expected = job.map(|job| job.read(place, now + length, now, turn, &self.signals)).ok_or(Some(ErrorCode::LeaseExpired));
         prop_assert_eq!(answer, expected, "{:?} of {:?}", place, lease);
@@ -394,13 +405,14 @@ impl<S: Store> Run<'_, S> {
             self.settle(self.held.len().checked_sub(1), &Outcome::Completed).await?;
             self.observe().await?;
         }
-        for job in &self.jobs {
-            prop_assert!(job.end.is_some(), "{:?} is open and nothing is due", job);
-            prop_assert_eq!(ended(self.store.status(job.id).await?.as_ref()), job.end, "how {:?} ended", job);
-        }
-        self.store.outlast_retention().await?;
-        for job in &self.jobs {
-            prop_assert_eq!(self.store.status(job.id).await?.is_some(), job.is_letter(), "whether {:?} is kept past its retention", job);
+        let kept = self.store.window().map_or(RETENTION.get(), |_| Duration::from_mins(1));
+        for time in [Duration::ZERO, RETENTION.get()] {
+            self.pass(time).await?;
+            for job in &self.jobs {
+                prop_assert!(job.end.is_some(), "{:?} is open and nothing is due", job);
+                let end = job.end.filter(|_| job.is_letter() || job.ended_at + kept > self.now);
+                prop_assert_eq!(ended(self.store.status(job.id).await?.as_ref()), end, "how {:?} ended, unless its store forgot it", job);
+            }
         }
         let letters = self.store.dead_letters().await?.into_iter().map(|letter| (letter.id, (Some(letter.cause), letter.attempt, letter.pending_effects)));
         let charges = self.charges.borrow();
@@ -416,7 +428,7 @@ impl<S: Store> Run<'_, S> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const fn ended(status: Option<&JobStatus>) -> Option<Result<(), DeadLetterCause>> {
+pub(crate) const fn ended(status: Option<&JobStatus>) -> Option<Result<(), DeadLetterCause>> {
     match status {
         Some(JobStatus::Completed { .. }) => Some(Ok(())),
         Some(JobStatus::Cancelled { .. }) => Some(Err(DeadLetterCause::Cancelled)),
@@ -467,3 +479,8 @@ fn command(workflow: u32) -> impl Strategy<Value = Command> {
         1 => (0_usize..2).prop_map(|worker| Command::Stop { worker }),
     ]
 }
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+#[property_test(config = ProptestConfig { max_shrink_iters: 1_024, ..ProptestConfig::with_cases(1_024) })]
+fn a_queue_in_memory_ends_each_job_once(#[strategy = History::drawn()] history: History) { block_on_paused(history.ends_each_job_once(&MemoryQueue::new(RETENTION)))??; }

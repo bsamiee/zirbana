@@ -1,18 +1,19 @@
 use core::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use jiff::{SignedDuration, Span};
+use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use serde_json::value::RawValue;
-use serde_with::As;
+use serde_with::{As, DeserializeAs};
 use uuid::Uuid;
 
-use crate::schedule::{NonnegativeDuration, truncate_interval};
+use crate::errors::ErrorCode;
+use crate::schedule::{PositiveDuration, duration_with_fixed_days};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [OPERATIONS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, derive_more::Display)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Operation {
     #[display("step {name}")]
@@ -22,14 +23,14 @@ pub enum Operation {
     #[display("sleep")]
     Sleep {
         #[serde(deserialize_with = "As::<NonnegativeDuration>::deserialize")]
-        #[cfg_attr(feature = "bindings", schemars(with = "crate::schedule::Microseconds"))]
+        #[schemars(with = "PositiveDuration")]
         duration: Duration,
     },
     #[display("wait {name}")]
     Wait {
         name: String,
         #[serde(deserialize_with = "As::<NonnegativeDuration>::deserialize")]
-        #[cfg_attr(feature = "bindings", schemars(with = "crate::schedule::Microseconds"))]
+        #[schemars(with = "PositiveDuration")]
         timeout: Duration,
     },
     #[display("completion")]
@@ -62,10 +63,19 @@ pub enum SignalResult {
     Timeout,
 }
 
+// --- [DURATIONS]
+
+pub(crate) struct NonnegativeDuration;
+
+impl<'de> DeserializeAs<'de, Duration> for NonnegativeDuration {
+    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+        duration_with_fixed_days(Span::deserialize(deserializer)?).map(|length| length.max(SignedDuration::ZERO).unsigned_abs()).map_err(D::Error::custom)
+    }
+}
+
 // --- [CALLS]
 
-#[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Action {
     Open {
@@ -83,23 +93,37 @@ pub enum Action {
     Read,
 }
 
-#[derive(Debug, Serialize)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Answer {
     Opened(Reservation),
     Recorded(Box<RawValue>),
 }
 
-#[derive(Debug, Serialize)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
-pub struct Reservation {
-    pub key: Uuid,
-    pub unknown: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub receipt: Option<String>,
+impl Answer {
+    pub(crate) fn null() -> Self { Self::Recorded(RawValue::NULL.to_owned()) }
 }
 
-impl Reservation {
-    pub(crate) const fn new(key: Uuid) -> Self { Self { key, unknown: false, receipt: None } }
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct Reservation {
+    pub key: Uuid,
+    pub unknown: bool = false,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<String> = None,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Failure {
+    pub reason: Option<String>,
+    #[serde(deserialize_with = "ErrorCode::deserialize_state")]
+    #[schemars(with = "Option<String>")]
+    pub code: Option<ErrorCode>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn truncate_interval(length: Duration) -> Duration {
+    let length = length.min(PositiveDuration::MAX.get());
+    Duration::new(length.as_secs(), length.subsec_micros() * 1_000)
 }

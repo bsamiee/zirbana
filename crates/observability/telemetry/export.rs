@@ -44,6 +44,10 @@ impl From<Destination> for Destinations {
     fn from(base: Destination) -> Self { Self { base: Some(base), ..Self::default() } }
 }
 
+impl Destinations {
+    pub fn of_store(endpoint: Url) -> Self { Self { identify_batches: true, ..Destination { endpoint, protocol: None }.into() } }
+}
+
 // --- [EXPORTERS]
 
 #[derive(Clone)]
@@ -156,16 +160,7 @@ impl OtlpExporter {
 
     pub async fn send(&self, payload: &Payload) -> Result<Acceptance, DeliveryError> { self.route(payload.signal).deliver(payload).await }
 
-    #[cfg(feature = "serve")]
-    pub(crate) fn endpoints(&self) -> impl Iterator<Item = &Url> { self.0.iter().map(|route| &route.endpoint) }
-
-    #[cfg(feature = "storage")]
-    pub(crate) fn identifies_batches(&self) -> bool { self.0.iter().all(|route| route.identify_batches) }
-
-    #[cfg(feature = "storage")]
-    pub(crate) fn timeout(&self, signal: Signal) -> Duration { self.route(signal).timeout }
-
-    fn route(&self, signal: Signal) -> &Route {
+    pub(crate) fn route(&self, signal: Signal) -> &Route {
         let [metrics, logs, traces] = &*self.0;
         match signal {
             Signal::Metrics => metrics,

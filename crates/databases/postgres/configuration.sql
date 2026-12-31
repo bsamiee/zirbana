@@ -19,7 +19,6 @@ with desired as (
     select max(setting) filter (where applied) as stated, current_setting($2, true) as running from files where name = $2
 )
 select json_build_object(
-    'system', (pg_control_system()).system_identifier,
     'overridden', array(select name from (select name from desired union select $2) stated
                         where name in (select name from files where sourcefile = current_setting('data_directory') || '/postgresql.auto.conf')
                            or name in (select name from parameters where source = 'command line') order by name),
@@ -29,6 +28,9 @@ select json_build_object(
                       and not exists (select from parameters where parameters.name = files.name and pending_restart)),
     'stale', (select case when stated is null then format('its files state no usable %s', $2)
                           when stated is distinct from running then format('it runs %s %L where its file states %L', $2, running, stated) end from revision),
+    'configured', (select coalesce(jsonb_object_agg(name, coalesce(value, setting)), '{}')
+                   from files left join (select name, current_setting(name) as value from parameters where pending_restart) pending using (name)
+                   where (applied or value is not null) and name <> $2 and name in (select name from files where sourcefile = current_setting('config_file'))),
     'reload', array(select name from changed where not restarts),
     'restart', array((select name from changed where restarts union select name from parameters where pending_restart) except select name from lowered),
     'afterReplay', array(select name from lowered),

@@ -1,24 +1,21 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::{assert_matches, iter, mem::discriminant, ops::Range, time::Duration};
 use std::collections::VecDeque;
-use std::io::ErrorKind;
 use std::sync::nonpoison::Mutex;
-use std::thread;
 
 use async_trait::async_trait;
-use futures::{StreamExt, stream, stream::BoxStream};
-use itertools::Itertools;
+use futures::{StreamExt, stream};
+use itertools::{Itertools, iproduct};
 use jiff::Timestamp;
-use reqwest::StatusCode;
 use rstest::rstest;
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
+use strum::VariantArray;
 use tokio::time::{Instant, sleep, timeout};
 use uuid::Uuid;
-use zirbana_accounts::reconciliation::{Conclusion, Journal, Order, Reconciliation};
 use zirbana_accounts::{
-    Answer, Comparison, Condition, Difference, Discovery, Guarantees, Idempotency, Identity, Intent, Kind, Location, Lookup, NativeScope, Natives, ObjectReference, Observation, Operation, Owner,
-    Ownership, Provider, ProviderError, Refusal, Resource, Scope, Submission, Supplier,
+    Answer, Comparison, Conclusion, Condition, Difference, Discovery, Evidence, Guarantees, Idempotency, Identity, Intent, Journal, Location, Lookup, NativeScope, ObjectReference, Observation,
+    Operation, Order, Owner, Ownership, Provider, ProviderError, Refusal, Resource, Scope, Status, Submission, Supplier,
 };
 use zirbana_accounts_tests::Outcome;
 
@@ -37,15 +34,17 @@ impl Resource for Disk {
     const KIND: &'static str = "disk";
 
     fn compare(found: &Observation<Self>, change: &Self, (): ()) -> Comparison {
-        let Self { gigabytes, iops } = found.observed;
-        let differences =
-            [(change.gigabytes != gigabytes).then(|| Difference::new("gigabytes", change.gigabytes, gigabytes)), (change.iops != iops).then(|| Difference::new("iops", change.iops, iops))];
-        Comparison { refusal: (change.gigabytes < gigabytes).then_some(Refusal::Unsupported("disks do not shrink")), differences: differences.into_iter().flatten().collect(), ..Comparison::default() }
+        let fields = [("gigabytes", change.gigabytes, found.observed.gigabytes), ("iops", change.iops, found.observed.iops)];
+        let differences = fields.into_iter().filter(|(_, desired, observed)| desired != observed).map(|(field, desired, observed)| Difference::new(field, desired, observed));
+        Comparison { differences: differences.collect(), ..Comparison::default() }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// --- [SUPPLIER]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, VariantArray)]
 enum Loss {
+    Nothing,
     Request,
     Reply,
     Refusal,
@@ -56,16 +55,16 @@ enum Loss {
 #[derive(Debug)]
 struct Harbor {
     guarantees: Guarantees,
-    losses: Mutex<VecDeque<Option<Loss>>>,
+    losses: Mutex<VecDeque<Loss>>,
     refused_reads: Mutex<VecDeque<Option<Answer>>>,
     objects: Mutex<Vec<Observation<Disk>>>,
-    writes: AtomicUsize,
+    written: AtomicUsize,
+    shown: Instant,
 }
 
 impl Harbor {
-    fn new(ownership: Ownership, idempotency: Idempotency, losses: &[Option<Loss>]) -> Self {
-        let losses = Mutex::new(losses.iter().copied().collect());
-        Self { guarantees: Guarantees { ownership, idempotency }, losses, refused_reads: Mutex::default(), objects: Mutex::default(), writes: AtomicUsize::new(0) }
+    fn new(guarantees: Guarantees, losses: impl IntoIterator<Item = Loss>) -> Self {
+        Self { guarantees, losses: Mutex::new(losses.into_iter().collect()), refused_reads: Mutex::default(), objects: Mutex::default(), written: AtomicUsize::new(0), shown: Instant::now() }
     }
 
     fn refusing_reads(self, answers: impl IntoIterator<Item = Option<Answer>>) -> Self {
@@ -73,34 +72,40 @@ impl Harbor {
         self
     }
 
+    fn showing_after(self, lag: Duration) -> Self { Self { shown: self.shown + lag, ..self } }
+
     fn hold(&self, owner: Option<Uuid>) -> ObjectReference {
-        let found = Observation::new("data", "7", owner.map(Owner::Request), Condition::Ready, ORDERED);
+        let found = Observation::new("data", "7", owner.and_then(|owner| self.label(owner)), Condition::Ready, ORDERED);
         let reference = ObjectReference::new::<Disk>(found.identity.clone(), owner);
         self.objects.lock().push(found);
         reference
     }
 
-    fn written(&self) -> usize { self.writes.load(Ordering::Relaxed) }
+    fn label(&self, owner: Uuid) -> Option<Owner> { (self.guarantees.ownership != Ownership::Unrecorded).then_some(Owner::Request(owner)) }
 
-    fn write<T>(&self, effect: impl FnOnce(&mut Vec<Observation<Disk>>) -> Result<T, ProviderError>) -> Result<T, ProviderError> {
-        self.writes.fetch_add(1, Ordering::Relaxed);
-        let loss = self.losses.lock().pop_front().flatten();
-        let (lost, refused) = (|| ProviderError::TimedOut.unconfirmed(), || HARBOR.refuse("the disk", Refusal::State("no capacity")));
+    fn written(&self) -> usize { self.written.load(Ordering::Relaxed) }
+
+    fn disks(&self) -> &dyn Supplier<Disk> { self }
+
+    async fn follow(&self, intent: Intent<'_, '_, Disk>, mut order: Order, evidence: Option<Evidence<'_>>, notes: &mut Notes) -> Result<Conclusion<Disk>, ()> {
+        self.disks().reconcile(intent, &mut order, evidence, notes).await
+    }
+
+    fn write(&self, effect: impl FnOnce(&mut Vec<Observation<Disk>>)) -> Result<(), ProviderError> {
+        self.written.fetch_add(1, Ordering::Relaxed);
+        let loss = self.losses.lock().pop_front().unwrap_or(Loss::Nothing);
+        if matches!(loss, Loss::Nothing | Loss::Reply | Loss::Repeated) {
+            effect(&mut self.objects.lock());
+        }
         match loss {
-            Some(Loss::Request) => Err(lost()),
-            Some(Loss::Refusal) => Err(refused()),
-            None => effect(&mut self.objects.lock()),
-            Some(Loss::Reply) => effect(&mut self.objects.lock()).and(Err(lost())),
-            Some(Loss::Repeated) => effect(&mut self.objects.lock()).and(Err(refused())),
-            Some(Loss::Effect) => effect(&mut self.objects.lock().clone()),
+            Loss::Nothing | Loss::Effect => Ok(()),
+            Loss::Request | Loss::Reply => Err(ProviderError::TimedOut.unconfirmed()),
+            Loss::Refusal | Loss::Repeated => Err(HARBOR.refuse("the disk", Refusal::State("no capacity"))),
         }
     }
 
     fn edit(&self, found: &Observation<Disk>, change: impl FnMut(&mut Observation<Disk>)) -> Result<Operation, ProviderError> {
-        self.write(|objects| {
-            objects.iter_mut().filter(|object| object.identity == found.identity).take(1).for_each(change);
-            Ok(Operation::default())
-        })
+        self.write(|objects| objects.iter_mut().filter(|object| object.identity == found.identity).for_each(change)).map(Operation::from)
     }
 }
 
@@ -119,6 +124,7 @@ impl Supplier<Disk> for Harbor {
         let refused = self.refused_reads.lock().pop_front().flatten();
         match refused {
             Some(answer) => stream::iter([Err(answer.error(HARBOR, "list the disks", "the list was refused"))]).boxed(),
+            None if Instant::now() < self.shown => stream::empty().boxed(),
             None => stream::iter(self.objects.lock().clone()).map(Ok).boxed(),
         }
     }
@@ -126,21 +132,11 @@ impl Supplier<Disk> for Harbor {
     fn check(&self, name: &&str) -> Result<(), ProviderError> { (!name.is_empty()).ok_or_else(|| HARBOR.refuse("the disk", UNNAMED)) }
 
     async fn find_order(&self, name: &&str, owner: Uuid) -> Result<Option<Observation<Disk>>, ProviderError> {
-        let lookup = if self.guarantees.ownership == Ownership::Unrecorded { Lookup::Id(name) } else { Lookup::Owner(owner) };
-        self.find(lookup).await
+        self.find(if self.label(owner).is_some() { Lookup::Owner(owner) } else { Lookup::Id(name) }).await
     }
 
     async fn create(&self, name: &str, owner: Uuid) -> Result<Submission, ProviderError> {
-        let Guarantees { ownership, idempotency } = self.guarantees;
-        self.write(|objects| match (objects.iter().find(|object| object.identity.id == name), idempotency) {
-            (Some(_), Idempotency::Name) => Err(HARBOR.refuse(name, Refusal::State("the name is taken"))),
-            (Some(held), Idempotency::Token { .. }) => Ok(Submission::new(&held.identity.id, ())),
-            _ => {
-                let mark = (ownership != Ownership::Unrecorded).then_some(Owner::Request(owner));
-                objects.push(Observation::new(name, objects.len().to_string(), mark, Condition::Ready, ORDERED));
-                Ok(Submission::new(name, ()))
-            }
-        })
+        self.write(|objects| objects.push(Observation::new(name, objects.len().to_string(), self.label(owner), Condition::Ready, ORDERED))).map(|()| Submission::new(name, ()))
     }
 
     async fn mark(&self, found: &Observation<Disk>, owner: Uuid) -> Result<Operation, ProviderError> { self.edit(found, |object| object.owner = Some(Owner::Request(owner))) }
@@ -153,97 +149,37 @@ impl Supplier<Disk> for Harbor {
     }
 
     async fn delete(&self, found: &Observation<Disk>, _: Uuid) -> Result<Operation, ProviderError> {
-        self.write(|objects| {
-            objects.retain(|object| object.identity != found.identity);
-            Ok(Operation::default())
-        })
+        self.write(|objects| objects.retain(|object| object.identity != found.identity)).map(Operation::from)
     }
 }
 
-#[derive(Debug)]
-struct Pier {
-    rows: usize,
-    collapsed: Option<usize>,
-    depth: Option<u32>,
-}
-
-#[async_trait]
-impl Scope for Pier {
-    fn provider(&self) -> Provider { HARBOR }
-
-    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(None) }
-}
-
-#[async_trait]
-impl Natives<usize> for Pier {
-    type Endpoint = ();
-
-    fn rows(&self, (): (), _: Option<Lookup<'_>>) -> BoxStream<'_, Result<usize, ProviderError>> { stream::iter(0..self.rows).map(Ok).boxed() }
-
-    async fn fetch(&self, (): (), id: &str) -> Result<Option<usize>, ProviderError> { Ok(id.parse().ok()) }
-
-    async fn erase<T: Sync>(&self, (): (), found: &Observation<T>, _: Uuid) -> Result<Operation, ProviderError> { Err(HARBOR.refuse(&found.identity.id, UNNAMED)) }
-}
-
-#[derive(Debug, Serialize)]
-struct Berth(Option<u32>);
-
-impl Resource for Berth {
-    type Request<'input> = ();
-
-    const KIND: &'static str = "berth";
-}
-
-#[async_trait]
-impl Kind<Pier> for Berth {
-    type Native = usize;
-    type Related = Option<u32>;
-
-    const ENDPOINT: () = ();
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Unrecorded, idempotency: Idempotency::None };
-
-    async fn complete(pier: &Pier, native: usize) -> Result<usize, ProviderError> { (pier.collapsed != Some(native)).then_some(native).ok_or_else(|| HARBOR.refuse(native, Refusal::Absent)) }
-
-    async fn related(pier: &Pier, _: &[usize]) -> Result<Option<u32>, ProviderError> { pier.depth.map(Some).ok_or(ProviderError::TimedOut) }
-
-    fn observe(_: &Pier, native: usize, depth: &Option<u32>) -> Result<Observation<Self>, ProviderError> {
-        Ok(Observation::new(native.to_string(), native.to_string(), None, Condition::Ready, Self(*depth)))
-    }
-}
-
-#[derive(Debug)]
-struct Closed;
+// --- [JOURNAL]
 
 #[derive(Default)]
 struct Notes {
-    order: Option<Order>,
+    saved: Value,
+    reasons: Vec<String>,
     is_closed: bool,
     saving: Duration,
-    reasons: Vec<String>,
 }
 
 impl Journal<Disk> for Notes {
-    type Error = Closed;
+    type Error = ();
 
-    async fn read<O>(&self, work: impl Future<Output = O>) -> Result<O, Closed> { Ok(work.await) }
-
-    async fn sleep(&mut self, pause: Duration, reason: &str) -> Result<(), Closed> {
-        self.reasons.push(reason.to_owned());
-        sleep(pause).await;
+    async fn save(&mut self, order: &Order) -> Result<(), ()> {
+        self.saved = serde_json::to_value(order).map_err(drop)?;
         Ok(())
     }
 
-    fn may_send(&self) -> Result<(), Closed> { (!self.is_closed).ok_or(Closed) }
-
-    async fn intend(&mut self, order: &Order, _: Option<&Observation<Disk>>) -> Result<(), Closed> {
-        thread::sleep(self.saving);
-        self.acknowledge(order).await
+    async fn intend(&mut self, order: &Order, _: Option<&Observation<Disk>>) -> Result<(), ()> {
+        sleep(self.saving).await;
+        self.save(order).await
     }
 
-    async fn send<O>(&self, work: impl Future<Output = O>) -> Result<O, Closed> { Ok(work.await) }
-
-    async fn acknowledge(&mut self, order: &Order) -> Result<(), Closed> {
-        self.order = Some(order.clone());
+    async fn sleep(&mut self, pause: Duration, reason: &str) -> Result<(), ()> {
+        (!self.is_closed).ok_or(())?;
+        self.reasons.push(reason.to_owned());
+        sleep(pause).await;
         Ok(())
     }
 }
@@ -260,87 +196,95 @@ const MINUTE: Duration = Duration::from_mins(1);
 const ORDERED: Disk = Disk { gigabytes: 10, iops: 3_000 };
 const LARGER: Disk = Disk { gigabytes: 20, iops: 6_000 };
 
+fn outcome(Guarantees { ownership, idempotency }: Guarantees, is_held: bool, sent: Option<Duration>, losses: [Loss; 2]) -> Result<usize, (bool, usize)> {
+    let is_repeatable = match idempotency {
+        Idempotency::Token { valid } => sent.unwrap_or_default() < valid,
+        Idempotency::Name => true,
+        Idempotency::None => false,
+    };
+    (is_repeatable || sent.is_none()).ok_or((false, 0))?;
+    let mut writes = iter::zip(losses.into_iter().chain(iter::repeat(Loss::Nothing)), 1..);
+    (u32::from(is_held)..3).try_fold(0, |_, part| {
+        let is_last = |loss: &Loss| match loss {
+            Loss::Request => part == 0 && !is_repeatable,
+            Loss::Effect => part == 0,
+            Loss::Nothing | Loss::Reply | Loss::Refusal | Loss::Repeated => true,
+        };
+        let (loss, written) = writes.find(|(loss, _)| is_last(loss)).unwrap_or((Loss::Nothing, 0));
+        let is_shown = match loss {
+            Loss::Nothing => true,
+            Loss::Reply | Loss::Repeated => part > 0 || ownership != Ownership::Unrecorded,
+            Loss::Request | Loss::Refusal | Loss::Effect => false,
+        };
+        is_shown.then_some(written).ok_or((loss == Loss::Refusal && written == 1 && sent.is_none(), written))
+    })
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 // --- [ORDERS]
 
 #[rstest]
-#[case::answered(Ownership::Writable, Idempotency::None, &[], Ok(()), 1, 1)]
-#[case::refused(Ownership::Writable, Idempotency::None, &[Some(Loss::Refusal)], Err(true), 0, 1)]
-#[case::name_refuses_a_duplicate(Ownership::ReadOnly, Idempotency::Name, &[Some(Loss::Request)], Ok(()), 1, 2)]
-#[case::token_repeats_the_answer(Ownership::Writable, Idempotency::Token { valid: HOUR }, &[Some(Loss::Request); 2], Ok(()), 1, 3)]
-#[case::lost_reply_found_by_its_mark(Ownership::Writable, Idempotency::None, &[Some(Loss::Reply)], Ok(()), 1, 1)]
-#[case::lost_request_that_could_buy_twice(Ownership::Writable, Idempotency::None, &[Some(Loss::Request)], Err(false), 0, 1)]
-#[case::lost_reply_without_an_owner(Ownership::Unrecorded, Idempotency::Name, &[Some(Loss::Reply)], Err(false), 1, 1)]
-#[case::refused_after_a_client_below_sent_it_twice(Ownership::Writable, Idempotency::None, &[Some(Loss::Repeated)], Ok(()), 1, 1)]
-#[case::repeat_refused_while_the_first_may_stand(Ownership::Writable, Idempotency::Token { valid: HOUR }, &[Some(Loss::Request), Some(Loss::Refusal)], Err(false), 0, 2)]
-#[case::sent_by_an_earlier_run_under_its_name(Ownership::Writable, Idempotency::Name, &[], Ok(()), 1, 1, Some(HOUR))]
-#[case::sent_by_an_earlier_run_within_its_token(Ownership::Writable, Idempotency::Token { valid: HOUR }, &[], Ok(()), 1, 1, Some(HOUR / 2))]
-#[case::sent_by_an_earlier_run_before_its_token_ended(Ownership::Writable, Idempotency::Token { valid: HOUR }, &[], Err(false), 0, 0, Some(HOUR))]
-#[case::sent_by_an_earlier_run_that_nothing_recognizes(Ownership::Writable, Idempotency::None, &[], Err(false), 0, 0, Some(Duration::ZERO))]
 #[tokio::test(start_paused = true)]
-async fn an_order_buys_one_object_whatever_is_lost(
-    #[case] ownership: Ownership,
-    #[case] idempotency: Idempotency,
-    #[case] losses: &[Option<Loss>],
-    #[case] want: Result<(), bool>,
-    #[case] bought: usize,
-    #[case] written: usize,
-    #[case(default(None))] earlier: Option<Duration>,
+async fn whatever_is_lost_an_object_is_bought_once_and_the_next_run_finishes_its_changes(
+    #[values(Ownership::Writable, Ownership::ReadOnly, Ownership::Unrecorded)] ownership: Ownership,
+    #[values(Idempotency::Token { valid: HOUR }, Idempotency::Name, Idempotency::None)] idempotency: Idempotency,
 ) {
-    let harbor = Harbor::new(ownership, idempotency, losses);
-    let ordered = (&harbor as &dyn Supplier<Disk>).order(&"data", OWNER, earlier, &[], WITHIN).await;
-    let answer = ordered.as_ref().map(drop).map_err(ProviderError::is_rejected);
-    assert_eq!((answer, harbor.objects.lock().len(), harbor.written()), (want, bought, written), "{ordered:?}");
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_order_that_runs_again_goes_on_with_its_object_and_the_changes_left() -> Outcome {
-    let harbor = Harbor::new(Ownership::Writable, Idempotency::None, &[None, Some(Loss::Refusal)]);
-    let order = async || (&harbor as &dyn Supplier<Disk>).order(&"data", OWNER, None, &[LARGER], WITHIN).await;
-    assert_eq!(order().await.map(drop).map_err(|error| error.is_rejected()), Err(false), "the disk exists, and its change was refused");
-    let (reference, found) = order().await?;
-    assert_eq!((reference.owner, reference.account.as_deref(), found.observed, harbor.objects.lock().len()), (Some(OWNER), Some("dock"), LARGER, 1));
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_order_its_supplier_cannot_take_is_refused_before_it_goes_out() {
-    let harbor = Harbor::new(Ownership::Writable, Idempotency::None, &[]);
-    let refused = (&harbor as &dyn Supplier<Disk>).order(&"", OWNER, None, &[], WITHIN).await;
-    assert_eq!((refused.err().and_then(|error| error.refusal()), harbor.written()), (Some(UNNAMED), 0));
+    let guarantees = Guarantees { ownership, idempotency };
+    let histories = iproduct!([(true, None), (false, None), (false, Some(HOUR / 2)), (false, Some(HOUR))], Loss::VARIANTS, Loss::VARIANTS);
+    for ((is_held, sent), &first, &second) in histories {
+        let (harbor, history) = (Harbor::new(guarantees, [first, second]), format!("held: {is_held}, sent before: {sent:?}, {first:?}, {second:?}"));
+        let (disks, held) = (harbor.disks(), is_held.then(|| harbor.hold(Some(OWNER))));
+        let run = async |earlier: Option<Duration>| match &held {
+            Some(held) => disks.settle(held, &LARGER, NEXT, WITHIN).await,
+            None => disks.order(&"data", OWNER, earlier, &[LARGER], WITHIN).await.map(|(held, found)| {
+                assert_eq!((held.owner, held.account.as_deref()), (Some(OWNER), Some("dock")), "what the next run finds the object by");
+                found
+            }),
+        };
+        let ended = run(sent).await;
+        let answer = ended.as_ref().map(|_| harbor.written()).map_err(|error| (error.is_rejected(), harbor.written()));
+        assert_eq!(answer, outcome(guarantees, is_held, sent, [first, second]), "{history}: {ended:?}");
+        let is_known = is_held || ownership != Ownership::Unrecorded || harbor.objects.lock().is_empty();
+        harbor.losses.lock().clear();
+        let finished = run(None).await;
+        assert_eq!((finished.as_ref().ok().map(|found| found.observed), harbor.objects.lock().len()), (is_known.then_some(LARGER), 1), "{history}, then {finished:?}");
+    }
 }
 
 #[rstest]
-#[case::within_the_limit(&[MINUTE, MINUTE], Ok(()), 1, MINUTE..WITHIN)]
-#[case::beyond_it(&[MINUTE, HOUR], Err(true), 0, MINUTE..WITHIN)]
-#[case::at_once(&[Duration::ZERO, Duration::ZERO], Ok(()), 1, Duration::from_secs(1)..MINUTE)]
+#[case::which_asks_for_a_minute("data", &[MINUTE, MINUTE], Ok(()), MINUTE..WITHIN)]
+#[case::which_asks_for_longer_than_the_order_may_take("data", &[MINUTE, HOUR], Err((None, true)), MINUTE..WITHIN)]
+#[case::which_asks_for_no_time("data", &[Duration::ZERO; 2], Ok(()), Duration::from_secs(1)..MINUTE)]
+#[case::which_cannot_take_it("", &[], Err((Some(UNNAMED), true)), Duration::ZERO..MINUTE)]
 #[tokio::test(start_paused = true)]
-async fn a_refused_read_is_repeated_when_its_supplier_asks(#[case] pauses: &[Duration], #[case] want: Result<(), bool>, #[case] written: usize, #[case] waited: Range<Duration>) {
-    let throttled = pauses.iter().map(|after| Some(Answer { status: Some(StatusCode::TOO_MANY_REQUESTS), after: Some(*after), ..Answer::default() }));
-    let (harbor, began) = (Harbor::new(Ownership::Writable, Idempotency::None, &[]).refusing_reads(throttled), Instant::now());
-    let ordered = (&harbor as &dyn Supplier<Disk>).order(&"data", OWNER, None, &[], WITHIN).await;
-    assert_eq!((ordered.as_ref().map(drop).map_err(ProviderError::is_rejected), harbor.written()), (want, written), "{ordered:?}");
+async fn an_order_goes_out_once_its_supplier_can_be_read(#[case] name: &str, #[case] pauses: &[Duration], #[case] want: Result<(), (Option<Refusal>, bool)>, #[case] waited: Range<Duration>) {
+    let throttled = pauses.iter().map(|after| Some(Answer { status: Status::Throttled, after: Some(*after), .. }));
+    let (harbor, began) = (Harbor::new(Guarantees { .. }, []).refusing_reads(throttled), Instant::now());
+    let ordered = harbor.disks().order(&name, OWNER, None, &[], WITHIN).await;
+    assert_eq!((ordered.as_ref().map(drop).map_err(|error| (error.refusal(), error.is_rejected())), harbor.written()), (want, usize::from(want.is_ok())), "{ordered:?}");
     assert!(waited.contains(&began.elapsed()), "after {:?}", began.elapsed());
 }
 
+// --- [JOURNALS]
+
 #[rstest]
-#[case::which_bought_nothing(Loss::Refusal, 2)]
-#[case::which_a_client_below_sent_twice(Loss::Repeated, 1)]
+#[case::which_bought_nothing(Loss::Refusal, Duration::ZERO, 2)]
+#[case::which_a_client_below_sent_twice(Loss::Repeated, Duration::ZERO, 1)]
+#[case::whose_disk_shows_late(Loss::Repeated, MINUTE, 1)]
 #[tokio::test(start_paused = true)]
-async fn an_order_refused_out_of_sight_is_looked_for_before_it_goes_out_again(#[case] loss: Loss, #[case] written: usize) -> Outcome {
-    let unread = Answer { status: Some(StatusCode::BAD_GATEWAY), ..Answer::default() };
-    let harbor = Harbor::new(Ownership::Writable, Idempotency::None, &[Some(loss)]).refusing_reads([None, Some(unread), Some(unread)]);
+async fn an_order_refused_out_of_sight_is_looked_for_before_it_goes_out_again(#[case] loss: Loss, #[case] lag: Duration, #[case] written: usize) -> Outcome {
+    let unread = Answer { .. };
+    let harbor = Harbor::new(Guarantees { .. }, [loss]).showing_after(lag).refusing_reads([None, Some(unread), Some(unread)]);
     let (create, mut notes) = (Intent::<Disk>::Create(&"data"), Notes::default());
-    let follow = async |order: Order, notes: &mut Notes| Reconciliation::new(&harbor as &dyn Supplier<Disk>, create, order, Duration::MAX).run(notes).await;
-    let refused = follow(create.order(OWNER)?, &mut notes).await;
+    let refused = harbor.follow(create, create.order(OWNER)?, None, &mut notes).await;
     assert_matches!(&refused, Ok(Conclusion::Unread(error)) if error.refusal() == Some(Refusal::State("no capacity")) && !error.is_rejected(), "{refused:?}");
-    let saved = HARBOR.decode::<Order>(&serde_json::to_value(notes.order.as_ref().ok_or("the order that went out was not saved")?)?)?;
-    let unseen = follow(saved.clone(), &mut notes).await;
+    let saved = HARBOR.decode::<Order>(&notes.saved)?;
+    let unseen = harbor.follow(create, saved.clone(), None, &mut notes).await;
     assert_matches!(&unseen, Ok(Conclusion::Unread(error)) if !error.is_rejected(), "{unseen:?}");
-    let settled = follow(saved.clone(), &mut Notes { is_closed: true, ..Notes::default() }).await;
+    let settled = harbor.follow(create, saved.clone(), Some(Evidence::Unknown), &mut notes).await;
     assert_eq!((matches!(&settled, Ok(Conclusion::Refused(_))), harbor.written()), (written == 2, 1), "{settled:?}");
-    let ended = follow(saved, &mut notes).await;
+    let ended = harbor.follow(create, saved, None, &mut notes).await;
     assert_matches!(&ended, Ok(Conclusion::Settled(Some(_))), "{ended:?}");
     assert_eq!((harbor.objects.lock().len(), harbor.written()), (1, written));
     Ok(())
@@ -349,49 +293,26 @@ async fn an_order_refused_out_of_sight_is_looked_for_before_it_goes_out_again(#[
 #[tokio::test(start_paused = true)]
 async fn an_order_whose_token_ends_while_it_is_saved_waits_for_no_answer() -> Outcome {
     const LEFT: Duration = Duration::from_millis(100);
-    let harbor = Harbor::new(Ownership::Writable, Idempotency::Token { valid: HOUR }, &[Some(Loss::Request)]);
+    let harbor = Harbor::new(Guarantees { idempotency: Idempotency::Token { valid: HOUR }, .. }, [Loss::Request]);
     let (create, mut notes) = (Intent::<Disk>::Create(&"data"), Notes { is_closed: true, ..Notes::default() });
-    let follow = async |order: Order, notes: &mut Notes| Reconciliation::new(&harbor as &dyn Supplier<Disk>, create, order, Duration::MAX).run(notes).await;
-    assert_matches!(follow(create.order(OWNER)?, &mut notes).await, Err(Closed));
-    let mut saved = serde_json::to_value(notes.order.as_ref().ok_or("the order that went out was not saved")?)?;
-    saved["stage"]["unanswered"]["at"] = json!(Timestamp::now() - HOUR.saturating_sub(LEFT));
+    assert_matches!(harbor.follow(create, create.order(OWNER)?, None, &mut notes).await, Err(()));
+    notes.saved["stage"]["sent"]["at"] = json!(Timestamp::now() - HOUR.saturating_sub(LEFT));
     let began = Instant::now();
-    let ended = follow(HARBOR.decode::<Order>(&saved)?, &mut Notes { saving: LEFT, ..Notes::default() }).await;
+    let ended = harbor.follow(create, HARBOR.decode::<Order>(&notes.saved)?, None, &mut Notes { saving: LEFT, ..Notes::default() }).await;
     assert_matches!(&ended, Ok(Conclusion::Unresolved(_)), "{ended:?}");
     assert!(began.elapsed() < MINUTE && harbor.written() == 1, "{} requests, and an end after {:?}", harbor.written(), began.elapsed());
     Ok(())
 }
 
-// --- [CHANGES]
-
-#[rstest]
-#[case::two_parts(&[], LARGER, Ok(LARGER), 2)]
-#[case::lost_reply(&[Some(Loss::Reply)], LARGER, Ok(LARGER), 2)]
-#[case::lost_request(&[None, Some(Loss::Request)], LARGER, Ok(LARGER), 3)]
-#[case::repeat_refused(&[Some(Loss::Request), Some(Loss::Refusal)], LARGER, Err(false), 2)]
-#[case::accepted_without_effect(&[Some(Loss::Effect)], LARGER, Err(false), 1)]
-#[case::refused_first_part(&[Some(Loss::Refusal)], LARGER, Err(true), 1)]
-#[case::refused_second_part(&[None, Some(Loss::Refusal)], LARGER, Err(false), 2)]
-#[case::nothing_to_change(&[], ORDERED, Ok(ORDERED), 0)]
-#[case::unsupported(&[], Disk { gigabytes: 5, ..ORDERED }, Err(true), 0)]
-#[tokio::test(start_paused = true)]
-async fn a_change_goes_out_part_by_part_until_the_object_shows_it(#[case] losses: &[Option<Loss>], #[case] change: Disk, #[case] want: Result<Disk, bool>, #[case] written: usize) {
-    let harbor = Harbor::new(Ownership::Writable, Idempotency::None, losses);
-    let reference = harbor.hold(Some(OWNER));
-    let settled = (&harbor as &dyn Supplier<Disk>).settle(&reference, &change, NEXT, WITHIN).await;
-    let answer = settled.as_ref().map(|found| found.observed).map_err(ProviderError::is_rejected);
-    assert_eq!((answer, harbor.written()), (want, written), "{settled:?}");
-}
-
 #[rstest]
 #[case::accepted_without_effect(None, "the supplier has not confirmed the change of gigabytes and of iops")]
-#[case::refused_read(Some(Answer { status: Some(StatusCode::SERVICE_UNAVAILABLE), after: Some(MINUTE), ..Answer::default() }), "Harbor failed to list the disks: the list was refused")]
+#[case::refused_read(Some(Answer { after: Some(MINUTE), .. }), "Harbor failed to list the disks: the list was refused")]
 #[tokio::test(start_paused = true)]
 async fn a_wait_names_what_its_supplier_has_left_open(#[case] refused: Option<Answer>, #[case] want: &str) -> Outcome {
-    let harbor = Harbor::new(Ownership::Writable, Idempotency::None, &[Some(Loss::Effect)]).refusing_reads(iter::repeat_n(refused, 60));
+    let harbor = Harbor::new(Guarantees { .. }, [Loss::Effect; 60]).refusing_reads(iter::repeat_n(refused, 60));
     let (reference, mut notes) = (harbor.hold(Some(OWNER)), Notes::default());
     let enlarge = Intent::<Disk>::Change { object: &reference, change: &LARGER, forced: None };
-    let ended = timeout(WITHIN, Reconciliation::new(&harbor as &dyn Supplier<Disk>, enlarge, enlarge.order(NEXT)?, WITHIN).run(&mut notes)).await;
+    let ended = timeout(WITHIN, harbor.follow(enlarge, enlarge.order(NEXT)?, None, &mut notes)).await;
     assert!(ended.is_err(), "an order without an answer ended with {ended:?}");
     assert_eq!(notes.reasons.into_iter().dedup().collect_vec(), [want]);
     Ok(())
@@ -400,26 +321,16 @@ async fn a_wait_names_what_its_supplier_has_left_open(#[case] refused: Option<An
 // --- [REFERENCES]
 
 #[rstest]
-#[case::with_a_wording_of_its_own(Provider::Google, "google")]
-#[case::described_in_messages(Provider::S3Compatible, "s3-compatible")]
-#[case::outside_this_library(HARBOR, "Harbor")]
-fn a_reference_records_its_supplier_apart_from_the_wording_of_messages(#[case] provider: Provider, #[case] name: &str) {
-    let scope = NativeScope { provider: provider.name(), location: Location::default() };
-    assert_eq!((scope.provider.as_str(), scope.contains(provider, &Location::default()), scope.contains(Provider::Aws, &Location::default())), (name, true, false));
-    assert_eq!(scope.supplier(), provider.to_string(), "messages keep their own wording");
-}
-
-#[rstest]
 #[case::another_kind(|reference| ObjectReference { kind: "snapshot".into(), ..reference }, Refusal::Invalid(""))]
 #[case::another_account(|reference| ObjectReference { account: Some("pier".to_owned()), ..reference }, Refusal::Invalid(""))]
-#[case::another_provider(|reference| ObjectReference { scope: Some(NativeScope { provider: Provider::Aws.name(), location: Location::default() }), ..reference }, Refusal::Invalid(""))]
+#[case::another_provider(|reference| ObjectReference { scope: Some(NativeScope { provider: Provider::Aws.name(), location: Location { .. } }), ..reference }, Refusal::Invalid(""))]
 #[case::replaced_object(|reference: ObjectReference| ObjectReference { identity: Identity { immutable: "6".to_owned(), ..reference.identity }, ..reference }, Refusal::Replaced)]
 #[case::another_owner(|reference| ObjectReference { owner: Some(NEXT), ..reference }, Refusal::Foreign)]
+#[case::an_owner_nobody_recorded(|reference| ObjectReference { owner: None, ..reference }, Refusal::Invalid(""))]
 #[tokio::test]
 async fn a_reference_to_something_else_changes_and_removes_nothing(#[case] edit: fn(ObjectReference) -> ObjectReference, #[case] want: Refusal) {
-    let harbor = Harbor::new(Ownership::Writable, Idempotency::None, &[]);
-    let reference = harbor.hold(Some(OWNER));
-    let (disks, other) = (&harbor as &dyn Supplier<Disk>, edit(reference));
+    let harbor = Harbor::new(Guarantees { .. }, []);
+    let (disks, other) = (harbor.disks(), edit(harbor.hold(Some(OWNER))));
     let refused = [disks.change(&other, &LARGER, NEXT).await, disks.remove(&other, NEXT).await].map(|answer| answer.err().and_then(|error| error.refusal()).as_ref().map(discriminant));
     assert_eq!((refused, harbor.written()), ([Some(discriminant(&want)); 2], 0), "{other:?}");
 }
@@ -440,24 +351,8 @@ async fn an_object_changes_hands_only_when_it_is_free_or_its_former_owner_is_pro
     #[case] want: Result<(), Option<Refusal>>,
     #[case] written: usize,
 ) {
-    let harbor = Harbor::new(ownership, Idempotency::None, &[]);
+    let harbor = Harbor::new(Guarantees { ownership, .. }, []);
     let reference = harbor.hold(owner);
-    let adopted = (&harbor as &dyn Supplier<Disk>).adopt(&ObjectReference { owner: Some(NEXT), ..reference }, lost).await;
+    let adopted = harbor.disks().adopt(&ObjectReference { owner: Some(NEXT), ..reference }, lost).await;
     assert_eq!((adopted.map(drop).map_err(|error| error.refusal()), harbor.written()), (want, written));
-}
-
-// --- [LISTINGS]
-
-#[rstest]
-#[case::whole(Pier { rows: 3, collapsed: None, depth: Some(5) }, &[Ok(Some(5)); 3], Ok(Some(5)))]
-#[case::shared_part_unread(Pier { rows: 3, collapsed: None, depth: None }, &[Ok(None), Ok(None), Ok(None), Err(ErrorKind::TimedOut)], Err(ErrorKind::TimedOut))]
-#[case::one_row_incomplete(Pier { rows: 3, collapsed: Some(1), depth: Some(5) }, &[Ok(Some(5)), Ok(Some(5)), Err(ErrorKind::NotFound)], Err(ErrorKind::NotFound))]
-#[case::nothing_listed(Pier { rows: 0, collapsed: None, depth: None }, &[], Err(ErrorKind::TimedOut))]
-#[tokio::test]
-async fn a_listing_keeps_every_row_that_can_be_read_where_a_lookup_fails(#[case] pier: Pier, #[case] listed: &[Result<Option<u32>, ErrorKind>], #[case] found: Result<Option<u32>, ErrorKind>) {
-    let berths: &dyn Supplier<Berth> = &pier;
-    let depth = |berth: Result<Observation<Berth>, ProviderError>| berth.map(|berth| berth.observed.0).map_err(|error| error.kind());
-    assert_eq!(berths.discover().map(depth).collect::<Vec<_>>().await, listed);
-    let looked = berths.read(Lookup::Id("1")).await;
-    assert_eq!(looked.map(|berth| berth.and_then(|berth| berth.observed.0)).map_err(|error| error.kind()), found);
 }

@@ -37,7 +37,7 @@ begin
 end $$;
 
 create or replace function jobs.is_open(named jobs.queue) returns boolean language sql immutable as $$
-    select named.stored and named.moving is null
+    select named.stage = 'serving'
 $$;
 
 create or replace function jobs.require_stored(named jobs.queue, stream boolean, opens boolean) returns jobs.queue language plpgsql immutable as $$
@@ -47,7 +47,7 @@ begin
     case
         when named.stream <> require_stored.stream then
             raise exception '% is a %', named.name, kind using errcode = 'JB005';
-        when named.moving is not null and (opens or not named.stored) then
+        when named.stage in ('reserved', 'frozen') or opens and named.stage in ('closing', 'arrived') then
             raise exception '% % moves to another database', kind, named.name using errcode = '55006';
         when not named.stored then
             raise exception '% % is stored in %', kind, named.name, coalesce(named.destination, 'no known database') using errcode = 'JB005';
@@ -168,11 +168,11 @@ create or replace function jobs.has_work(held jobs.queue) returns boolean langua
         select from jobs.job j where j.queue = held.name and j.finished_at is null
         union all select from jobs.job j where j.queue = held.name and jobs.is_dead_letter(j, held)
         union all select from jobs.stream_buffer b where b.stream = held.name
-        union all select from jobs.stream_partition p join jobs.stream s on s.name = p.stream where p.stream = held.name and not p.retired and p.first_position < s.next_position)
+        union all select from jobs.stream s join jobs.stream_start t on t.stream = s.name where s.name = held.name and t.position < s.next_position)
 $$;
 
 create or replace function jobs.holds_history(held jobs.queue) returns boolean language sql stable as $$
-    select held.pruned_through > held.receipts_pruned_through or exists (
+    select not held.stored and held.pruned_through > held.receipts_pruned_through or exists (
         select from jobs.job j where j.queue = held.name and jobs.is_dead(j)
         union all select from jobs.signal s where s.queue = held.name
         union all select from jobs.outbox o where o.queue = held.name
@@ -190,9 +190,7 @@ $$;
 
 create or replace function jobs.queues(wanted text default null) returns jsonb language sql stable set enable_seqscan = off as $$
     select coalesce(jsonb_object_agg(q.name, jsonb_build_object(
-               'name', q.name, 'address', q.address, 'senders', q.senders, 'former', q.former, 'is_retired', q.retired, 'route', q.route,
-               'moving', case when q.receiver = q.moving then jsonb_build_object('departing', jsonb_build_object('id', q.route, 'target', q.moving))
-                              when q.moving is not null then jsonb_build_object('arriving', jsonb_build_object('id', q.route, 'source', q.moving)) end,
+               'name', q.name, 'address', q.address, 'senders', q.senders, 'former', q.former, 'is_retired', q.retired, 'route', q.route, 'stage', jsonb_build_object(q.stage, q.peer),
                'contents', array(
                    select c.contents from (values
                        ('work', work.is_left), ('records', work.is_left or jobs.holds_history(q)),
@@ -201,11 +199,10 @@ create or replace function jobs.queues(wanted text default null) returns jsonb l
                                             union all select from jobs.key_claim c where c.queue = q.name and c.expires_at > jobs.now())),
                        ('schedules', exists (select from jobs.schedule s where s.queue = q.name)),
                        ('undelivered', exists (select from jobs.outbox o where o.queue = q.name and o.acknowledged_at is null and o.conflicted_at is null))
-                   ) c (contents, is_held) where c.is_held)) || location.fields), '{}')
-    from jobs.queue q cross join lateral (select jobs.has_work(q) as is_left) work cross join lateral (
-        select case when q.stored then jsonb_build_object('retention', jobs.duration(q.retention), 'stream', (select to_jsonb(s) from jobs.stream s where s.name = q.name))
-                    else jsonb_build_object('destination', q.destination, 'is_stream', q.stream, 'receiver', (
-                        select jsonb_build_object('origin', q.receiver, 'former', '[]'::jsonb) where q.receiver is not null and q.moving is null)) end as fields) location
+                   ) c (contents, is_held) where c.is_held))
+               || case when q.stored then jsonb_build_object('retention', jobs.duration(q.retention), 'stream', (select to_jsonb(s) from jobs.stream s where s.name = q.name))
+                       else jsonb_build_object('destination', q.destination, 'is_stream', q.stream) end), '{}')
+    from jobs.queue q cross join lateral (select jobs.has_work(q) as is_left) work
     where queues.wanted is null or q.name = queues.wanted
 $$;
 
@@ -215,18 +212,18 @@ declare
     held jobs.queue;
     changes boolean;
 begin
-    select d.name, d.address, d.senders, d.destination, (d.receiver->>'origin')::uuid as receiver, d.receiver->'former' as former, d.retention, d.stream,
-           d.is_stream is null as stored, coalesce(d.is_stream, d.stream is not null) as streams into given
+    select d.name, d.address, d.senders, d.destination, (d.receiver->>'origin')::uuid as peer, d.receiver->'former' as former, d.retention, d.stream,
+           case when d.is_stream is null then 'serving' else 'sending' end::jobs.stage as stage, coalesce(d.is_stream, d.stream is not null) as streams into given
         from jsonb_to_record(definition) d (name text, address text, senders text[], destination text, receiver jsonb, is_stream boolean, retention interval, stream jsonb);
-    insert into jobs.queue as q (name, stream, stored, destination, receiver, retention, retired) values (given.name, given.streams, given.stored, given.destination, given.receiver, given.retention, true)
+    insert into jobs.queue as q (name, stream, stage, destination, peer, retention, retired) values (given.name, given.streams, given.stage, given.destination, given.peer, given.retention, true)
         on conflict (name) do select for no key update returning q.* into held;
-    if held.moving is not null then
+    if held.stage not in ('sending', 'serving') then
         raise exception 'queue or stream % moves to another database', held.name using errcode = '55006';
     end if;
-    changes := (held.stream, held.stored, held.destination) is distinct from (given.streams, given.stored, given.destination) or coalesce(held.receiver <> given.receiver, false);
+    changes := (held.stream, held.stage, held.destination) is distinct from (given.streams, given.stage, given.destination) or held.peer <> given.peer;
     if changes then
         perform from jobs.queue q where q.name = held.name for update;
-        if (held.stream = given.streams and not held.stored and (held.receiver is null or not given.stored and (held.receiver = given.receiver or given.former ? held.receiver::text))) is not true then
+        if (held.stream = given.streams and not held.stored and (held.peer is null or given.stage = 'sending' and (held.peer = given.peer or given.former ? held.peer::text))) is not true then
             if jobs.holds_records(held) then
                 raise exception 'queue or stream % cannot change kind or destination while it holds records', held.name using errcode = 'JB005';
             end if;
@@ -234,14 +231,14 @@ begin
             perform jobs.clear_queue(held.name);
         end if;
     end if;
-    update jobs.queue q set address = given.address, senders = given.senders, stream = given.streams, stored = given.stored, destination = given.destination, retired = false,
-                            receiver = coalesce(given.receiver, case when given.destination = q.destination then q.receiver end),
+    update jobs.queue q set address = given.address, senders = given.senders, stream = given.streams, stage = given.stage, destination = given.destination, retired = false,
+                            peer = coalesce(given.peer, case when given.destination = q.destination then q.peer end),
                             recoverable_since = case when given.destination = q.destination then q.recoverable_since end,
                             retention = coalesce(given.retention, case when given.destination = q.destination then q.retention end), route = case when changes then uuidv7() else q.route end
         where q.name = held.name;
-    insert into jobs.stream (name, next_position, partition_size, max_bytes)
-        select given.name, coalesce((select max(p.end_position) from jobs.stream_partition p where p.stream = given.name), 0), (given.stream->>'partition_size')::bigint, (given.stream->>'max_bytes')::bigint
-        where given.stream is not null
+    insert into jobs.stream_start (stream) select given.name where given.stream is not null on conflict do nothing;
+    insert into jobs.stream (name, partition_size, max_bytes)
+        select given.name, (given.stream->>'partition_size')::bigint, (given.stream->>'max_bytes')::bigint where given.stream is not null
         on conflict (name) do update set partition_size = excluded.partition_size, max_bytes = excluded.max_bytes;
     perform jobs.deliver_waiting(q) from jobs.queue q where q.name = given.name and q.stored and not held.stored;
     perform jobs.notify_workers('') from jobs.queue q where q.name = given.name and q is distinct from held;
@@ -250,7 +247,7 @@ end $$;
 create or replace function jobs.declare_queues(definitions jsonb) returns jsonb language plpgsql as $$
 begin
     perform jobs.retire(q.name) from jobs.queue q
-        where not q.retired and q.moving is null and not exists (select from jsonb_array_elements(definitions) d where d->>'name' = q.name);
+        where not q.retired and q.stage in ('sending', 'serving') and not exists (select from jsonb_array_elements(definitions) d where d->>'name' = q.name);
     perform jobs.define_queue(d) from jsonb_array_elements(definitions) d;
     return jobs.queues();
 end $$;
@@ -267,7 +264,7 @@ create or replace function jobs.retire(queue text) returns boolean language plpg
 declare
     named constant jobs.queue := jobs.require_queue(retire.queue, (select q from jobs.queue q where q.name = retire.queue for update));
 begin
-    if named.moving is not null then
+    if named.stage not in ('sending', 'serving') then
         raise exception 'queue or stream % moves to another database', named.name using errcode = '55006';
     end if;
     update jobs.queue q set retired = true, paused = false where q.name = named.name and not q.retired;

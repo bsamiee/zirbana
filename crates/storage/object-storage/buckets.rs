@@ -9,24 +9,23 @@ use aws_sdk_s3::types::{
     VersioningConfiguration,
 };
 use futures::{StreamExt, TryStreamExt, future, stream};
-use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_accounts::aws_sdk::policies::Policy;
 use zirbana_accounts::aws_sdk::{self, SafeMutationRetries, read_error, write_error};
 use zirbana_accounts::{
-    Answer, Comparison, Condition, Discovery, Guarantees, Idempotency, Identity, Location, Lookup, Mutations, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Resource,
-    Scope, Submission, Supplier, present,
+    Answer, Comparison, Condition, Discovery, Guarantees, Idempotency, Identity, Limits, Location, Lookup, Mutations, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal,
+    Resource, Scope, Status, Submission, Supplier, present,
 };
 
-use self::access::{Access, merge_public_acls};
+use self::access::{PublicAccess, merge_block, merge_public_read};
 use self::changes::Setting;
-use self::retention::ObjectLock;
+use self::retention::Retention;
 use self::rules::{Lifecycle, merge_browser_rule};
 use crate::capabilities::{Capabilities, Versioning};
 use crate::endpoint::{Endpoint, REGION};
-use crate::objects::{comparable_etag, is_missing_object, unique_version, write_objects};
-use crate::s3::{ObjectStorage, is_unsupported};
+use crate::objects::{Object, unique_version, write_objects};
+use crate::s3::ObjectStorage;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -69,68 +68,28 @@ pub struct BucketSpec {
 impl BucketSpec {
     pub const UNFINISHED_UPLOAD_DAYS: NonZero<u16> = NonZero::new(7).unwrap();
 
-    fn admitted(&self, capabilities: Capabilities) -> Result<(), Refusal> {
+    fn retention_days(&self, capabilities: Capabilities) -> Result<Option<u16>, Refusal> {
         match (self.versions, capabilities.versioning) {
-            (Versions::Unchanged, _) => Ok(()),
-            (Versions::Locked, _) => capabilities.require_retention().map(drop),
+            (Versions::Unchanged, _) => Ok(None),
+            (Versions::Locked, _) => capabilities.require_retention().map(|longest| Some(self.expiration_days.map_or(longest, |days| days.get().min(longest)))),
             (Versions::Suspended, Versioning::Always) => Err(Refusal::Unsupported("the store keeps the versions of every bucket")),
-            (Versions::Enabled | Versions::Suspended, _) => capabilities.require_versions(),
+            (Versions::Enabled | Versions::Suspended, _) => capabilities.require_versions().map(|()| None),
         }
     }
 }
 
 // --- [OBSERVATION]
 
-#[derive(Clone, Copy)]
-enum Need {
-    Optional,
-    Read,
-    Support,
-}
-
-#[derive(Debug)]
-pub(crate) enum Reading<T> {
-    Known(T),
-    Unsupported,
-    Unread(ProviderError),
-}
-
-impl<T> From<Result<T, ProviderError>> for Reading<T> {
-    fn from(answer: Result<T, ProviderError>) -> Self {
-        match answer {
-            Ok(setting) => Self::Known(setting),
-            Err(error) if is_unsupported(&error) => Self::Unsupported,
-            Err(error) => Self::Unread(error),
-        }
-    }
-}
-
-impl<T> Reading<T> {
-    pub(crate) const fn known(&self) -> Option<&T> { if let Self::Known(setting) = self { Some(setting) } else { None } }
-
-    const fn failure(&self) -> Option<&ProviderError> { if let Self::Unread(error) = self { Some(error) } else { None } }
-
-    const fn read(&self, need: Need) -> Result<Option<&T>, Refusal> {
-        match (self, need) {
-            (Self::Known(setting), _) => Ok(Some(setting)),
-            (Self::Unread(_), Need::Read | Need::Support) => Err(Refusal::State("a setting of the bucket was not read")),
-            (Self::Unsupported, Need::Support) => Err(Refusal::Unsupported("the store has no such setting")),
-            (Self::Unread(_), Need::Optional) | (Self::Unsupported, Need::Optional | Need::Read) => Ok(None),
-        }
-    }
-}
-
 #[derive(Debug, schemars::JsonSchema)]
 #[schemars(with = "BucketSettings<'static>")]
 pub struct Bucket {
-    pub(crate) access: Reading<Access> = Reading::Known(Access::Policy(None)),
-    pub(crate) public_access_block: Reading<Option<PublicAccessBlockConfiguration>> = Reading::Known(None),
-    pub(crate) versioning: Reading<Option<BucketVersioningStatus>> = Reading::Known(None),
-    pub(crate) lifecycle: Reading<Lifecycle> = Reading::Known(Lifecycle { rules: Vec::new(), smallest_transition: None }),
-    pub(crate) cors: Reading<Vec<CorsRule>> = Reading::Known(Vec::new()),
-    pub(crate) object_lock: Reading<Option<ObjectLock>> = Reading::Known(None),
-    pub(crate) retention: Reading<RetentionState> = Reading::Known(RetentionState::active(None)),
-    pub(crate) encryption: Reading<BTreeSet<String>> = Reading::Known(BTreeSet::new()),
+    pub(crate) access: Result<PublicAccess, ProviderError> = Ok(PublicAccess::Policy(None)),
+    pub(crate) public_access_block: Result<Option<PublicAccessBlockConfiguration>, ProviderError> = Ok(None),
+    pub(crate) versioning: Result<Option<BucketVersioningStatus>, ProviderError> = Ok(None),
+    pub(crate) lifecycle: Result<Lifecycle, ProviderError> = Ok(Lifecycle { rules: Vec::new(), smallest_transition: None }),
+    pub(crate) cors: Result<Vec<CorsRule>, ProviderError> = Ok(Vec::new()),
+    pub(crate) retention: Result<Retention, ProviderError> = Ok(Retention::NONE),
+    pub(crate) encryption: Result<BTreeSet<String>, ProviderError> = Ok(BTreeSet::new()),
 }
 
 impl Resource for Bucket {
@@ -139,6 +98,14 @@ impl Resource for Bucket {
     type Capabilities = Capabilities;
 
     const KIND: &'static str = "bucket";
+
+    fn name<'input>((name, _): &Self::Request<'input>) -> Option<&'input str> { Some(name) }
+
+    fn review((name, spec): &Self::Request<'_>, provider: Provider, capabilities: Capabilities) -> Result<(), ProviderError> {
+        spec.retention_days(capabilities).map(drop).map_err(|refusal| provider.refuse(name, refusal))
+    }
+
+    fn completion<'input>((_, spec): &Self::Request<'input>) -> Option<Self::Change<'input>> { Some((*spec).clone()) }
 
     fn compare(bucket: &Observation<Self>, change: &BucketSpec, capabilities: Capabilities) -> Comparison {
         match bucket.observed.changes(&bucket.identity.id, Some(change), capabilities) {
@@ -156,34 +123,27 @@ trait Document<Store>: PartialEq + Sized {
     fn write(self, store: &Store, bucket: &str) -> impl Future<Output = Result<(), ProviderError>> + Send;
 }
 
-struct Deletion {
-    key: String,
-    version: Option<String>,
-    etag: Option<String>,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [REVISIONS]
 
-async fn revise<Store: Scope, T: Document<Store>>(store: &Store, bucket: &str, merged: impl Fn(&T) -> Result<Option<T>, Refusal>) -> Result<bool, ProviderError> {
+async fn revise<Store: Scope, T: Document<Store>>(store: &Store, bucket: &str, merged: impl Fn(&T) -> Result<Option<T>, Refusal>) -> Result<(), ProviderError> {
     let merged = |current: &T| merged(current).map_err(|refusal| store.provider().refuse(bucket, refusal));
     let first = T::read(store, bucket).await?;
-    let Some(desired) = merged(&first)? else { return Ok(false) };
+    let Some(desired) = merged(&first)? else { return Ok(()) };
     let written = desired.write(store, bucket).await;
-    let settled = match T::read(store, bucket).await.and_then(|current| Ok((merged(&current)?, current))) {
+    match T::read(store, bucket).await.and_then(|current| Ok((merged(&current)?, current))) {
         Ok((None, _)) => Ok(()),
         Ok((Some(_), current)) if current == first => written,
         Ok((Some(again), _)) => again.write(store, bucket).await,
         Err(unread) => written.and(Err(unread.unconfirmed())),
-    };
-    settled.map(|()| true)
+    }
 }
 
 fn planned(supplier: &dyn Supplier<Bucket>, Observation { identity: Identity { id, .. }, observed, .. }: &Observation<Bucket>, spec: &BucketSpec) -> Result<Vec<Change>, ProviderError> {
-    observed.changes(id, Some(spec), supplier.capabilities()).map_err(|refusal| match observed.access.known() {
-        Some(Access::Served(domain)) => supplier.provider().refuse(format_args!("{id} at {domain}"), refusal),
-        Some(Access::Policy(_) | Access::Switch(_)) | None => supplier.provider().refuse(id, refusal),
+    observed.changes(id, Some(spec), supplier.capabilities()).map_err(|refusal| match &observed.access {
+        Ok(PublicAccess::Served(domain)) => supplier.provider().refuse(format_args!("{id} at {domain}"), refusal),
+        Ok(PublicAccess::Policy(_) | PublicAccess::Switch(_)) | Err(_) => supplier.provider().refuse(id, refusal),
     })
 }
 
@@ -204,19 +164,14 @@ impl Document<ObjectStorage> for BTreeMap<String, String> {
     }
 }
 
-fn marked(current: BTreeMap<String, String>, changes: impl IntoIterator<Item = (String, Option<String>)>) -> BTreeMap<String, String> {
-    let marks = current.into_iter().map(|(key, mark)| (key, Some(mark))).chain(changes).collect::<BTreeMap<_, _>>();
+fn marked(current: BTreeMap<String, String>, changes: &[(String, Option<String>)]) -> BTreeMap<String, String> {
+    let marks = current.into_iter().map(|(key, mark)| (key, Some(mark))).chain(changes.iter().cloned()).collect::<BTreeMap<_, _>>();
     marks.into_iter().filter_map(|(key, mark)| Some((key, mark?))).collect()
 }
 
 impl ObjectStorage {
-    async fn tag<Changes>(&self, bucket: &str, changes: impl Fn(&BTreeMap<String, String>) -> Result<Changes, Refusal>) -> Result<(), ProviderError>
-    where Changes: IntoIterator<Item = (String, Option<String>)> {
-        let merged = |current: &BTreeMap<String, String>| {
-            let next = marked(current.clone(), changes(current)?);
-            Ok((next != *current).then_some(next))
-        };
-        revise(self, bucket, merged).await.map(drop)
+    async fn tag(&self, bucket: &str, changes: &[(String, Option<String>)]) -> Result<(), ProviderError> {
+        revise(self, bucket, |current: &BTreeMap<String, String>| Ok(Some(marked(current.clone(), changes)).filter(|next| next != current))).await
     }
 }
 
@@ -228,7 +183,7 @@ impl ObjectStorage {
     }
 
     pub async fn bucket(&self, name: &str) -> Result<Option<Observation<Bucket>>, ProviderError> {
-        let settings = async {
+        let reading = async {
             futures::join!(
                 self.locate_bucket(name),
                 Option::<Policy>::read(self, name),
@@ -236,32 +191,24 @@ impl ObjectStorage {
                 self.versioning(name),
                 Lifecycle::read(self, name),
                 Vec::<CorsRule>::read(self, name),
-                Option::<ObjectLock>::read(self, name),
+                ObjectLock::read(self, name),
                 BTreeMap::<String, String>::read(self, name),
                 self.encryption(name),
             )
         };
-        let (located, policy, public_access_block, versioning, lifecycle, cors, object_lock, marks, encryption) = Box::pin(settings).await;
+        let (located, policy, public_access_block, versioning, lifecycle, cors, lock, marks, encryption) = Box::pin(reading).await;
         let Some(storage) = located? else { return Ok(None) };
         if storage.s3.config().region() != self.s3.config().region() {
             return Box::pin(storage.bucket(name)).await;
         }
         let owner = marks.as_ref().ok().and_then(Owner::among);
-        let observed = Bucket {
-            access: policy.map(Access::Policy).into(),
-            public_access_block: public_access_block.into(),
-            versioning: versioning.into(),
-            lifecycle: lifecycle.into(),
-            cors: cors.into(),
-            object_lock: object_lock.into(),
-            retention: marks.and_then(|marks| RetentionState::read(self.provider, &marks)).into(),
-            encryption: encryption.into(),
-        };
+        let retention = lock.and_then(|lock| Retention::read(self.provider, lock, &marks?));
+        let observed = Bucket { access: policy.map(PublicAccess::Policy), public_access_block, versioning, lifecycle, cors, retention, encryption };
         Ok(Some(Observation { name: Some(name.to_owned()), location: storage.location, ..Observation::new(name, name, owner, Condition::Ready, observed) }))
     }
 
     pub async fn is_held_by(&self, name: &str, account: &str) -> Result<Option<bool>, ProviderError> {
-        let is_denied = |error: &ProviderError| error.status() == Some(StatusCode::FORBIDDEN);
+        let is_denied = |error: &ProviderError| error.status() == Status::Forbidden;
         let located = match (&self.account, self.provider) {
             (Some(owner), _) => return Ok(Some(owner == account)),
             (None, Provider::Aws) => self.locate_bucket(name).await,
@@ -278,19 +225,17 @@ impl ObjectStorage {
     }
 
     pub(crate) async fn change_bucket(&self, name: &str, change: &Change) -> Result<(), ProviderError> {
-        let changed = match &change.setting {
-            Setting::Public(public) => self.set_public(name, *public).await,
-            Setting::IgnoredAcls => revise(self, name, |block: &Option<PublicAccessBlockConfiguration>| Ok(merge_public_acls(block.as_ref()).map(Some))).await,
+        match &change.setting {
+            Setting::PublicAccessBlock(public) => revise(self, name, |block: &Option<PublicAccessBlockConfiguration>| Ok(merge_block(block.as_ref(), *public).map(Some))).await,
+            Setting::Public(public) => revise(self, name, |policy: &Option<Policy>| Ok(merge_public_read(policy.as_ref(), name, *public)?.map(Some))).await,
             Setting::Expiration(expiration) => revise(self, name, |lifecycle: &Lifecycle| expiration.merge(lifecycle)).await,
             Setting::Origins(origins) => revise(self, name, |rules: &Vec<CorsRule>| merge_browser_rule(rules, origins)).await,
-            Setting::Retention(days) => return self.set_default_retention(name, *days).await,
-            Setting::RetainedVersions(days) => return self.extend_retention(name, *days).await,
+            Setting::Retention(days) => self.set_retention(name, *days).await,
             Setting::Versioning(status) => {
                 let versioning = VersioningConfiguration::builder().status(status.clone()).build();
-                return self.write(self.s3.put_bucket_versioning().bucket(name).versioning_configuration(versioning).send()).await;
+                self.write(self.s3.put_bucket_versioning().bucket(name).versioning_configuration(versioning).send()).await
             }
-        };
-        changed.map(drop)
+        }
     }
 
     async fn locate_bucket(&self, name: &str) -> Result<Option<Self>, ProviderError> {
@@ -341,18 +286,27 @@ impl ObjectStorage {
         const CONCURRENT_REQUESTS: NonZero<usize> = NonZero::new(64).unwrap();
         const LARGEST_BATCH: usize = 1_000;
         const LARGEST_LISTING: usize = CONCURRENT_REQUESTS.get() * LARGEST_BATCH;
+        if self.locate_bucket(bucket).await?.is_none() {
+            return Ok(());
+        }
+        let unaborted = self.abort_uploads(bucket, "", |_, _| true, CONCURRENT_REQUESTS).await?;
+        unaborted.into_iter().next().map_or(Ok(()), |(_, error)| Err(error))?;
+        let Capabilities { batched_deletes, conditional_deletes, longest_retention_days, .. } = self.capabilities;
+        let is_versioned = self.capabilities.keeps_versions() && !matches!(self.versioning(bucket).await, Ok(None));
+        let guarded = |(mut object, _): (ObjectIdentifier, bool)| {
+            let is_guarded = conditional_deletes.is_requested() && unique_version(object.version_id()).is_none();
+            object.e_tag = object.e_tag.filter(|_| is_guarded);
+            object
+        };
         loop {
-            let deletions = match Box::pin(self.deletions(bucket, LARGEST_LISTING)).await {
-                Err(error) if error.status() == Some(StatusCode::NOT_FOUND) && self.locate_bucket(bucket).await?.is_none() => break Ok(()),
-                deletions => deletions?,
-            };
-            let is_last = deletions.len() < LARGEST_LISTING;
-            let unaborted = self.abort_uploads(bucket, "", |_, _| true, CONCURRENT_REQUESTS).await?;
-            unaborted.into_iter().next().map_or(Ok(()), |(_, error)| Err(error))?;
-            let is_batched = |deletion: &Deletion| self.capabilities.batched_deletes && (deletion.version.is_none() || deletion.etag.is_none());
-            let (batched, conditional): (Vec<_>, Vec<_>) = deletions.into_iter().partition(is_batched);
+            let listed = self.list_entries(bucket, is_versioned).map_ok(guarded).take(LARGEST_LISTING).try_collect::<Vec<_>>().await?;
+            let is_last = listed.len() < LARGEST_LISTING;
+            let (batched, single): (Vec<_>, Vec<_>) = listed.into_iter().partition(|object| batched_deletes && (object.version_id.is_none() || object.e_tag.is_none()));
             write_objects(batched.chunks(LARGEST_BATCH).map(|batch| self.delete_batch(bucket, batch)), CONCURRENT_REQUESTS).await?;
-            let deleting = conditional.into_iter().map(async |Deletion { key, version, etag }| self.remove_object(bucket, &key, version.as_deref(), etag, true).await);
+            let deleting = single.into_iter().map(async |ObjectIdentifier { key, version_id, e_tag, .. }| {
+                let object = Object { version: version_id.as_deref(), ..self.object(bucket, &key) };
+                object.delete_with(|request| request.set_if_match(e_tag).set_bypass_governance_retention(longest_retention_days.map(|_| true))).await
+            });
             write_objects(deleting, CONCURRENT_REQUESTS).await?;
             if is_last {
                 break Ok(());
@@ -360,35 +314,14 @@ impl ObjectStorage {
         }
     }
 
-    async fn deletions(&self, bucket: &str, limit: usize) -> Result<Vec<Deletion>, ProviderError> {
-        let incomplete = || ProviderError::incomplete(self.provider, format_args!("an object version of {bucket}"));
-        let has_conditions = self.capabilities.conditional_deletes.is_requested();
-        let deletion = |key: Option<String>, version: Option<String>, compared: Option<_>| {
-            let etag = compared.filter(|_| has_conditions).map(|etag| comparable_etag(etag).ok_or_else(incomplete)).transpose()?;
-            Ok(Deletion { key: key.filter(|key| !key.is_empty()).ok_or_else(incomplete)?, version, etag })
-        };
-        if !self.capabilities.keeps_versions() || matches!(self.versioning(bucket).await, Ok(None)) {
-            return self.list_objects(bucket, "").and_then(async |object| deletion(object.key, None, Some(object.e_tag))).take(limit).try_collect().await;
-        }
-        let versions = self.list_object_versions(bucket, "").and_then(async |entry| {
-            let (key, version, etag) = entry.either(|object| (object.key, object.version_id, Some(object.e_tag)), |marker| (marker.key, marker.version_id, None));
-            let version = version.filter(|id| !id.is_empty()).ok_or_else(incomplete)?;
-            let compared = etag.filter(|_| unique_version(Some(&version)).is_none());
-            deletion(key, Some(version), compared)
-        });
-        versions.take(limit).try_collect().await
-    }
-
-    async fn delete_batch(&self, bucket: &str, batch: &[Deletion]) -> Result<(), ProviderError> {
-        let objects = batch.iter().map(|Deletion { key, version, etag }| ObjectIdentifier::builder().key(key).set_version_id(version.clone()).set_e_tag(etag.clone()).build());
-        let delete = objects.collect::<Result<Vec<_>, _>>().and_then(|objects| Delete::builder().set_objects(Some(objects)).quiet(true).build());
-        let delete = delete.map_err(|_| self.provider.refuse(bucket, UNREPRESENTABLE))?;
+    async fn delete_batch(&self, bucket: &str, batch: &[ObjectIdentifier]) -> Result<(), ProviderError> {
+        let delete = Delete::builder().set_objects(Some(batch.to_vec())).quiet(true).build().map_err(|_| self.provider.refuse(bucket, UNREPRESENTABLE))?;
         let request = self.s3.delete_objects().bucket(bucket).delete(delete).set_bypass_governance_retention(self.capabilities.longest_retention_days.map(|_| true));
         let answer = request.send().await.map_err(write_error(self.provider))?;
-        let failed = answer.errors.unwrap_or_default().into_iter().find(|error| !is_missing_object(error.code()));
-        failed.map_or(Ok(()), |error| {
+        let mut failures = answer.errors.unwrap_or_default().into_iter().map(|error| (error.code().and_then(aws_sdk::status).unwrap_or_default(), error));
+        failures.find(|(status, _)| *status != Status::Absent).map_or(Ok(()), |(status, error)| {
             let reason = format!("{}: {}", error.key().unwrap_or_default(), error.message().or(error.code()).unwrap_or("the store gave no reason"));
-            Err(Answer { status: error.code().and_then(aws_sdk::status), ..Answer::default() }.error(self.provider, format!("empty {bucket}"), reason))
+            Err(Answer::from(status).error(self.provider, format!("empty {bucket}"), reason))
         })
     }
 }
@@ -400,6 +333,8 @@ impl Scope for ObjectStorage {
     fn provider(&self) -> Provider { self.provider }
 
     fn location(&self) -> &Location { &self.location }
+
+    fn limits(&self) -> Limits { self.limits }
 
     async fn account(&self) -> Result<Option<String>, ProviderError> {
         let answer = self.s3.list_buckets().max_buckets(1).send().await.map_err(read_error(self.provider))?;
@@ -418,11 +353,10 @@ impl Supplier<Bucket> for ObjectStorage {
         buckets.try_flatten().try_filter_map(async |bucket| Ok(bucket)).boxed()
     }
 
-    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Bucket>>, ProviderError> {
-        match (lookup, self.provider) {
-            (Lookup::Owner(_), _) => lookup.select(self.provider, self.list()).await,
-            (Lookup::Id(name), Provider::Aws) => self.bucket(name).await,
-            (Lookup::Id(name), _) => {
+    async fn find_by_id(&self, name: &str) -> Result<Option<Observation<Bucket>>, ProviderError> {
+        match self.provider {
+            Provider::Aws => self.bucket(name).await,
+            _ => {
                 let (listed, bucket) = future::join(self.list_buckets(Some(name)), self.bucket(name)).await;
                 match listed?.iter().find(|native| native.name() == Some(name)) {
                     Some(native) => Ok(bucket?.map(|bucket| self.with_listed_identity(native, bucket))),
@@ -432,12 +366,8 @@ impl Supplier<Bucket> for ObjectStorage {
         }
     }
 
-    fn check(&self, (name, spec): &<Bucket as Resource>::Request<'_>) -> Result<(), ProviderError> { self.require(name, spec.admitted(self.capabilities)) }
-
-    async fn find_order(&self, (name, _): &<Bucket as Resource>::Request<'_>, _: Uuid) -> Result<Option<Observation<Bucket>>, ProviderError> { self.find(Lookup::Id(name)).await }
-
     async fn create(&self, (name, spec): <Bucket as Resource>::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        if self.locate_bucket(name).await?.is_some() && has_owned_bucket(self, name, owner).await? {
+        if has_owned_bucket(self, name, owner).await? {
             return Ok(Submission::new(name, ()));
         }
         let is_marked = self.guarantees().ownership == Ownership::Writable;
@@ -454,8 +384,7 @@ impl Supplier<Bucket> for ObjectStorage {
     }
 
     async fn mark(&self, bucket: &Observation<Bucket>, owner: Uuid) -> Result<Operation, ProviderError> {
-        let mark = |_: &BTreeMap<String, String>| Ok([(Owner::KEY.to_owned(), Some(owner.to_string()))]);
-        self.at(bucket.location.region.as_deref()).tag(&bucket.identity.id, mark).await.map(Operation::from)
+        self.at(bucket.location.region.as_deref()).tag(&bucket.identity.id, &[(Owner::KEY.to_owned(), Some(owner.to_string()))]).await.map(Operation::from)
     }
 
     async fn apply(&self, bucket: &Observation<Bucket>, spec: &<Bucket as Resource>::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
@@ -477,6 +406,7 @@ async fn has_owned_bucket(supplier: &dyn Supplier<Bucket>, name: &str, owner: Uu
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
+pub use self::access::PublicAccessBlock;
 pub use self::changes::Change;
-pub(crate) use self::retention::RetentionState;
-pub use self::settings::{BucketSettings, ObjectLockSettings, PublicAccessBlock};
+pub use self::retention::ObjectLock;
+pub use self::settings::BucketSettings;

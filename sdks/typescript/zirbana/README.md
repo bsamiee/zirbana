@@ -466,7 +466,7 @@ import type { RunFollowInput } from 'zirbana/operations';
 
 const engine = new Engine({ directory: '/srv/studio' });
 const follow = (input: RunFollowInput) => engine.invoke('run-follow', input, { onProgress: console.log });
-const started = await engine.invoke('apply', { environment: 'production', detach: true }, { onProgress: console.log });
+const started = await engine.invoke('apply', { environment: 'production', submission: 'detach' }, { onProgress: console.log });
 if (started.status === 'failed') console.error(started.failure);
 else if (started.result.kind === 'receipt') {
     const followed = await follow(started.result.value).catch((error: unknown) => {

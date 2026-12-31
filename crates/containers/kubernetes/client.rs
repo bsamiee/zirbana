@@ -21,7 +21,7 @@ use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tower::retry::{Policy, RetryLayer};
 use tower::{BoxError, Layer, ServiceBuilder, ServiceExt, service_fn};
 
-use crate::errors::KubernetesError;
+use crate::errors::{KubernetesError, ObjectName};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -117,15 +117,17 @@ impl Cluster {
     }
 
     fn sending(server: Uri, connection: kube::Client, fence: Option<Fence>) -> Self {
+        const ANSWERS_WITHIN: Duration = Duration::from_secs(90);
         let (sender, clock) = (connection.clone(), Clock::default());
         let answered = clock.clone();
         let send = service_fn(move |request: Request<Body>| {
             let is_change = !request.method().is_safe() || matches!(operation(&request), Some("attach" | "exec"));
+            let limit = if operation(&request) == Some("log_stream") { Duration::MAX } else { ANSWERS_WITHIN };
             let passing = fence.as_ref().filter(|_| is_change).map(|fence| fence());
             let (sender, answered) = (sender.clone(), answered.clone());
             async move {
                 OptionFuture::from(passing).await.transpose().map_err(KubernetesError::Fenced)?;
-                let answer = sender.send(request).await?;
+                let answer = timeout(limit, sender.send(request)).await??;
                 answered.read(answer.headers());
                 Ok::<_, BoxError>(answer)
             }
@@ -177,18 +179,12 @@ impl Owner {
 
 #[derive(Debug, Clone)]
 pub struct Namespace {
-    pub(crate) cluster: Cluster,
-    pub(crate) name: String,
-    pub(crate) owner: Owner,
+    pub mut(self) cluster: Cluster,
+    pub mut(self) name: String,
+    pub mut(self) owner: Owner,
 }
 
 impl Namespace {
-    pub const fn cluster(&self) -> &Cluster { &self.cluster }
-
-    pub fn name(&self) -> &str { &self.name }
-
-    pub const fn owner(&self) -> &Owner { &self.owner }
-
     pub fn objects<K: Resource<Scope: Scope, DynamicType = ()>>(&self) -> Api<K> { K::Scope::objects(self) }
 }
 
@@ -212,5 +208,6 @@ fn label(value: String) -> Result<String, KubernetesError> {
     let is_edge = |byte: Option<&u8>| byte.is_some_and(u8::is_ascii_alphanumeric);
     let bytes = value.as_bytes();
     let is_label = bytes.len() <= 63 && is_edge(bytes.first()) && is_edge(bytes.last()) && bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
-    if is_label { Ok(value) } else { Err(KubernetesError::Label { value }) }
+    let reason = "its value takes at most 63 letters, digits, `-`, `_` and `.` between letters or digits".to_owned();
+    if is_label { Ok(value) } else { Err(KubernetesError::Refused { object: ObjectName { kind: "Label".to_owned(), name: value }, reason }) }
 }

@@ -6,7 +6,6 @@ use sqlx::types::Json;
 use sqlx::{FromRow, PgConnection};
 
 use crate::errors::PostgresError;
-use crate::maintenance::record_builds;
 use crate::ownership::database_owner;
 use crate::roles::assume;
 use crate::schema::execution::change;
@@ -86,11 +85,11 @@ impl Server<'_> {
     ) -> Result<(), PostgresError> {
         let owner = database_owner(&mut *connection).await?;
         assume(&mut *connection, &[&owner]).await?;
-        record_builds(&mut *connection, (database, self.owner)).await?;
+        self.record_builds(&mut *connection).await?;
         select_paths(connection, library_paths).await?;
         for update in pending(connection, database, requested).await? {
             change(connection, database, &update.statement()).await?;
         }
-        Ok(record_builds(connection, (database, self.owner)).await?)
+        Ok(self.record_builds(connection).await?)
     }
 }

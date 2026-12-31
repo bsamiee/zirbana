@@ -16,7 +16,7 @@ use zirbana_terminal::process::CommandError;
 use super::capture::{Dump, Exported};
 use super::containers::{Storage, upload};
 use super::loading::JOBS;
-use super::manifest::{ArchivedDatabase, DIRECTORY, Scope};
+use super::manifest::{ArchivedDatabase, Capabilities, DIRECTORY, Scope};
 use super::programs::{Rights, Session, TemporaryServer, WORKING_DIRECTORY, limits};
 use crate::backup::{Snapshot, VerifiedRestore};
 use crate::connection::Connection;
@@ -87,33 +87,23 @@ impl Preparation {
     }
 
     async fn run(&self, database: Session<'_>) -> Result<Prepared, PostgresError> {
+        let Self { sanitize, omit, statements } = self;
         database.psql(include_bytes!("preparation/memberships.sql"), &[]).await?;
-        let emptied = self.rewrite(database).await?;
-        let Prepared { cleared, replies } = self.clear(database).await?;
-        Ok(Prepared { cleared: [emptied, cleared].concat(), replies })
-    }
-
-    async fn rewrite(&self, database: Session<'_>) -> Result<Vec<Cleared>, PostgresError> {
-        let Self { sanitize, omit, .. } = self;
         let names = sanitize.keys().map(|name| name.display().to_string()).collect_vec();
         let scripts = iter::zip(&names, sanitize.values()).map(|(name, sql)| upload(&format!("{WORKING_DIRECTORY}/{name}"), sql.clone())).collect_vec();
-        database.docker.upload(database.container, &scripts).await?;
+        database.commands.client.docker.upload(database.commands.container, &scripts).await?;
         let (limits, restricted) = (limits(), format!("\\restrict {}", random_password().expose_secret()));
         let unfiltered: &[_] = match database.rights {
             Rights::Superuser => &[("anon.nosuperuser", "off"), ("event_triggers", "off"), ("lc_messages", "C"), ("role", ADMINISTRATOR)],
             Rights::Administrator => &[("row_security", "off")],
         };
-        let session = Session { settings: &[&limits, unfiltered], ..database };
         let arguments = VERBOSE.into_iter().chain(["-c", restricted.as_str()]).chain(names.iter().flat_map(|name| ["-f", name.as_str()])).collect_vec();
-        session.psql(b"", &arguments).await?;
-        database.read_lines(include_bytes!("preparation/omit.sql"), &[VERBOSE, ["-v", &format!("omit={}", json!(omit))]].concat()).await
-    }
-
-    async fn clear(&self, database: Session<'_>) -> Result<Prepared, PostgresError> {
+        Session { settings: &[&limits, unfiltered], ..database }.psql(b"", &arguments).await?;
         let atomic = [VERBOSE.as_slice(), &["--single-transaction"]].concat();
-        let cleared = database.read_lines(include_bytes!("preparation/detach.sql"), &atomic).await?;
-        let replies = stream::iter(&self.statements).then(|statement| database.read_lines(statement.as_bytes(), &atomic)).try_concat().await?;
-        Ok(Prepared { cleared, replies })
+        let emptied = database.read_lines::<Cleared>(include_bytes!("preparation/omit.sql"), &[VERBOSE, ["-v", &format!("omit={}", json!(omit))]].concat()).await?;
+        let detached = database.read_lines(include_bytes!("preparation/detach.sql"), &atomic).await?;
+        let replies = stream::iter(statements).then(|statement| database.read_lines(statement.as_bytes(), &atomic)).try_concat().await?;
+        Ok(Prepared { cleared: [emptied, detached].concat(), replies })
     }
 }
 
@@ -127,11 +117,12 @@ pub async fn sanitize(
     output: &mut (impl AsyncWrite + Unpin),
 ) -> Result<(Snapshot, Prepared), PostgresError> {
     let manifest = ArchivedDatabase::read(&mut archive).await?;
+    let snapshot = manifest.snapshot.clone();
     let sanitizing = async |administrator: Session<'_>| {
-        let (copy, VerifiedRestore { excluded, .. }) = administrator.restore(&manifest, archive).await?;
-        copy.sanitize(Snapshot { excluded, ..manifest.snapshot.clone() }, None, preparation, output).await
+        let (copy, VerifiedRestore { excluded, .. }) = administrator.restore(manifest, &snapshot.database, archive).await?;
+        copy.sanitize(Snapshot { excluded, ..snapshot.clone() }, None, preparation, output).await
     };
-    let sanitized = TemporaryServer { image, settings: &manifest.snapshot.settings, storage: Storage::Unsynced }.with_server(docker, sanitizing).await;
+    let sanitized = TemporaryServer { image, settings: &snapshot.settings, storage: Storage::Unsynced }.with_server(docker, sanitizing).await;
     sanitized.map_err(PostgresError::without_rows)
 }
 
@@ -141,7 +132,7 @@ impl ServerCopy<'_> {
         let id = docker.acquire(image, None).await?.id.to_string();
         let available = available_extensions(docker, &id).await?;
         let sanitizing = async |session: Session<'_>| {
-            session.describe(None, HOSTED).await?.replica.excluded(&available)?;
+            drop(session.describe(None, HOSTED).await?.replica.narrowed(&available)?);
             let system = session.read(b"SELECT system_identifier FROM pg_control_system()").await?;
             let snapshot = Snapshot { database: connection.database.to_owned(), captured, system, image: image.to_string(), settings: BTreeMap::new(), excluded: BTreeSet::new() };
             session.sanitize(snapshot, Some(&available), preparation, output).await
@@ -173,7 +164,7 @@ impl Connection<'_> {
 
 async fn available_extensions(docker: &ProjectClient, image: &str) -> Result<BTreeSet<String>, PostgresError> {
     let server = TemporaryServer { image, settings: &BTreeMap::new(), storage: Storage::Memory };
-    server.with_server(docker, async |session| session.capabilities().await).await.map(|(_, available)| available)
+    server.with_server(docker, async |session| session.read::<Capabilities>(Capabilities::QUERY.as_bytes()).await).await.map(|capabilities| capabilities.extensions)
 }
 
 impl Session<'_> {
@@ -200,7 +191,7 @@ impl PostgresError {
         match self {
             Self::Docker(failure) => match *failure {
                 DockerError::Exited { container, source: CommandError { command, status, diagnostic } } =>
-                    DockerError::exited(&container)(CommandError { command, status, diagnostic: without_rows(&diagnostic) }).into(),
+                    DockerError::Exited { container, source: CommandError { command, status, diagnostic: without_rows(&diagnostic) } }.into(),
                 failure => failure.into(),
             },
             Self::Cleanup { failure, cleanup } => Self::Cleanup { failure: Box::new(failure.without_rows()), cleanup },

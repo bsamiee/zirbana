@@ -6,17 +6,16 @@ use nonempty_collections::NEVec;
 use strum::VariantArray;
 use zirbana::resource::connection::Encoding;
 use zirbana::resource::message::Subschema;
-use zirbana::schema::Outputs;
+use zirbana::schema::{Annotation, Outputs};
 
-use crate::builders::annotations::{Annotations, Child, Definitions};
+use crate::builders::annotations::{Annotations, Builder, Child, Parameter};
 use crate::builders::csharp::CSharp;
 use crate::builders::declarations::{Catalog, Target, split_qualified};
 use crate::builders::python::Python;
-use crate::builders::resolution::{Builder, Parameter, Resolution};
 use crate::builders::rust::Rust;
 use crate::builders::typescript::TypeScript;
 use crate::errors::{DeclarationError, decode};
-use crate::types::{Body, Declaration, Shape, Type, Word};
+use crate::types::{Body, Declaration, Type, Word};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -25,7 +24,6 @@ mod csharp;
 mod declarations;
 mod lowering;
 mod python;
-mod resolution;
 mod rust;
 mod typescript;
 
@@ -41,8 +39,6 @@ pub enum Language {
 }
 
 impl Language {
-    pub fn header(self) -> &'static str { self.syntax().header() }
-
     fn syntax(self) -> &'static dyn Syntax {
         match self {
             Self::TypeScript => &TypeScript,
@@ -61,113 +57,128 @@ trait Syntax {
     fn files(&self, module: Module<'_>) -> Vec<(PathBuf, String)>;
 }
 
+#[derive(Debug)]
+enum Content<'builders> {
+    Expression,
+    Tree,
+    Selection(&'builders [Word]),
+}
+
 #[derive(Clone, Copy)]
 struct Module<'builders> {
-    schema: &'builders Builders,
+    annotations: &'builders Annotations,
+    catalog: &'builders Catalog,
     name: Option<&'builders str>,
     package: &'builders str,
     version: &'builders str,
 }
 
 impl<'builders> Module<'builders> {
-    const fn catalog(self) -> &'builders Catalog { &self.schema.catalog }
-
-    fn builders(self) -> impl Iterator<Item = &'builders Builder> { self.schema.functions.iter().filter(move |built| built.module.as_deref() == self.name) }
-
-    fn children(self) -> impl Iterator<Item = (&'builders Child, Option<&'builders Outputs>)> {
-        self.schema.functions.iter().filter_map(Builder::child).filter(move |(child, _)| split_qualified(&child.definition).0 == self.name)
-    }
-
     fn types(self) -> impl Iterator<Item = (&'builders str, &'builders Declaration)> {
-        self.schema.catalog.types.declarations.iter().map(|(name, own)| (name.as_str(), own)).filter(move |(name, _)| split_qualified(name).0 == self.name)
+        self.catalog.types.declarations.iter().map(|(name, own)| (name.as_str(), own)).filter(move |(name, _)| split_qualified(name).0 == self.name)
     }
 
-    fn nominal_types(self) -> impl Iterator<Item = (&'builders str, &'builders Declaration)> { self.types().filter(move |(name, _)| self.catalog().is_nominal(name)) }
+    fn nominal_types(self) -> impl Iterator<Item = (&'builders str, &'builders Declaration)> { self.types().filter(move |(name, _)| self.catalog.is_nominal(name)) }
 
-    fn values(self) -> impl Iterator<Item = &'builders Type> { self.schema.values().flat_map(|(_, value)| value.parts()) }
+    fn others(self) -> impl Iterator<Item = Option<&'builders str>> { self.annotations.modules().into_iter().filter(move |name| *name != self.name) }
 
     fn referenced(self) -> BTreeSet<Option<&'builders str>> {
-        let values = self.types().flat_map(|(_, own)| own.body.annotations()).chain(self.builders().flat_map(Builder::parameters).map(|parameter| &parameter.accepted));
-        let names = values.flat_map(Type::names).map(String::as_str).filter(|name| !matches!(self.catalog().targets.get(*name), Some(Target::Word(_))));
-        let related = self.builders().flat_map(|built| {
-            let parts = built.parts.iter().map(|part| part.handle.as_str()).chain(built.rows().filter_map(|(_, rows)| rows.definition.as_deref()));
-            parts.chain(built.child().map(|(child, _)| child.definition.as_str())).collect_vec()
-        });
-        names.chain(related).map(|name| split_qualified(name).0).collect()
+        let accepted = self.builders().flat_map(Builder::fields).map(move |parameter| self.catalog.accepted(parameter));
+        self.types().flat_map(|(_, own)| own.body.annotations()).chain(accepted).flat_map(Type::names).map(|name| split_qualified(name).0).collect()
     }
 
-    fn is_recorded(self, name: Option<&str>) -> bool { self.schema.functions.iter().any(|built| built.module.as_deref() == name && built.is_recorded()) }
+    // --- [BUILDERS]
+
+    fn builders(self) -> impl Iterator<Item = &'builders Builder> { self.annotations.builders.iter().filter(move |built| built.module() == self.name) }
+
+    fn children(self) -> impl Iterator<Item = Child<'builders>> { self.annotations.children().filter(move |child| split_qualified(child.definition).0 == self.name) }
+
+    fn spelled(self, name: &str, root: &str) -> String {
+        match split_qualified(name) {
+            (own, local) if own == self.name => local.to_owned(),
+            (own, local) => format!("{}.{local}", own.unwrap_or(root)),
+        }
+    }
+
+    fn origin(self, value: &Type) -> Option<&'builders Builder> { self.annotations.built(self.catalog.handle(value)?) }
+
+    fn part(self, parameter: &Parameter) -> &'builders Type {
+        let accepted = self.catalog.accepted(parameter);
+        accepted.item().unwrap_or(accepted)
+    }
+
+    fn takes_named(self, parameter: &Parameter) -> bool {
+        matches!(parameter.role(), Some(Annotation::Copied(_))) && self.origin(self.catalog.accepted(parameter)).is_some_and(|origin| origin.naming().is_some())
+    }
+
+    fn is_told_by_name(self, built: &Builder) -> bool {
+        let named = self.annotations.builders.iter().flat_map(Builder::fields).filter(|parameter| self.takes_named(parameter));
+        named.filter_map(|parameter| self.origin(self.catalog.accepted(parameter))).any(|origin| origin.handle == built.handle)
+    }
+
+    fn content(self, built: &Builder, parameter: &Parameter) -> Option<Content<'builders>> {
+        let accepted = self.catalog.accepted(parameter);
+        match (self.catalog.target(accepted), self.catalog.body(accepted.declared()?)) {
+            _ if !built.is_expression => None,
+            (Some(Target::Expression { .. }), _) => Some(Content::Expression),
+            (Some(Target::Tree), _) => Some(Content::Tree),
+            (None, Some(Body::Words { words, .. })) if words.iter().any(|word| self.encodings().any(|(_, field, _)| field == word.text)) => Some(Content::Selection(words)),
+            (Some(Target::Handle | Target::Key(_)) | None, _) => None,
+        }
+    }
+
+    fn contents(self, built: &'builders Builder) -> impl Iterator<Item = (&'builders Parameter, Content<'builders>)> {
+        built.arguments.iter().filter_map(move |argument| Some((argument, self.content(built, argument)?)))
+    }
+
+    // --- [ENCODINGS]
 
     fn encodings(self) -> impl Iterator<Item = (&'builders str, &'builders str, Encoding)> {
-        self.schema.outputs.values().flat_map(|Outputs { segment, fields }| fields.iter().map(move |(field, &encoding)| (segment.as_str(), field.as_str(), encoding)))
+        self.annotations.outputs.values().flat_map(|Outputs { segment, fields }| fields.iter().map(move |(field, &encoding)| (segment.as_str(), field.as_str(), encoding)))
     }
 
-    fn is_public(self, field: &str) -> bool {
-        let stated = self.encodings().filter(|(_, own, _)| *own == field).map(|(.., encoding)| encoding).collect_vec();
-        !stated.is_empty() && stated.into_iter().all(Encoding::is_public)
-    }
-
-    fn selection<'own>(self, built: &'own Builder) -> Option<(&'own Parameter, &'builders [Word])> {
-        built.arguments.iter().filter(|_| built.is_expression).find_map(|argument| {
-            let Some(Body::Words { words, .. }) = self.catalog().body(argument.accepted.declared()?) else { return None };
-            words.iter().any(|word| self.encodings().any(|(_, field, _)| field == word.text)).then_some((argument, words.as_slice()))
-        })
-    }
-
-    fn others(self) -> impl Iterator<Item = Option<&'builders str>> { self.schema.modules.iter().map(Option::as_deref).filter(move |name| *name != self.name) }
+    fn is_public(self, field: &str) -> bool { self.encodings().filter(|(_, own, _)| *own == field).map(|(.., encoding)| encoding.is_public()).reduce(|one, other| one && other).unwrap_or_default() }
 }
 
 #[derive(Debug)]
 pub struct Builders {
     catalog: Catalog,
-    functions: Vec<Builder>,
-    outputs: BTreeMap<String, Outputs>,
-    modules: BTreeSet<Option<String>>,
+    annotations: Annotations,
 }
 
 impl Builders {
     pub fn compile(schema: &schemars::Schema) -> Result<Self, NEVec<DeclarationError>> {
         let whole = decode::<Subschema>(schema.as_value()).map_err(NEVec::new)?;
         let title = whole.title.clone().ok_or_else(|| NEVec::new(DeclarationError::new("title", "is missing, which names the record of the whole schema")))?;
-        let definitions = schema.get("$defs").map(decode::<Definitions>).transpose().map_err(NEVec::new)?;
-        let definitions = Definitions(definitions.into_iter().flat_map(|definitions| definitions.0).chain([(title, whole)]).collect());
-        let (annotations, shapeless) = Annotations::new(&definitions);
-        let resolution = Resolution::new(&definitions, &annotations);
-        let (built, misplaced): (Vec<_>, Vec<_>) = annotations.candidates.iter().map(|(place, candidate)| resolution.builder(*place, candidate)).partition_result();
-        let functions = built.into_iter().chain(annotations.recorded.iter().flat_map(Builder::recorded)).collect_vec();
-        let modules = definitions.0.keys().map(|name| split_qualified(name).0.map(str::to_owned)).chain(functions.iter().map(|built| built.module.clone())).collect();
-        let faults = annotations.faults(&definitions);
-        let builders = Self { catalog: resolution.catalog, functions, outputs: annotations.outputs, modules };
-        let errors = shapeless.into_iter().chain(misplaced).chain(builders.faults()).chain(faults).collect();
+        let definitions = schema.get("$defs").map(decode::<BTreeMap<String, Subschema>>).transpose().map_err(NEVec::new)?;
+        let (annotations, misplaced) = Annotations::new(definitions.into_iter().flatten().chain([(title, whole)]).collect());
+        let builders = Self { catalog: Catalog::new(&annotations), annotations };
+        let errors = misplaced.into_iter().chain(builders.faults()).chain(builders.annotations.faults()).collect();
         NEVec::try_from_vec(errors).map_or(Ok(builders), Err)
     }
 
     pub fn render(&self, language: Language, package: &str, version: &str) -> BTreeMap<PathBuf, String> {
+        let Self { catalog, annotations } = self;
         let syntax = language.syntax();
-        let files = self.modules.iter().flat_map(|name| syntax.files(Module { schema: self, name: name.as_deref(), package, version }));
+        let files = annotations.modules().into_iter().flat_map(|name| syntax.files(Module { annotations, catalog, name, package, version }));
         files.map(|(path, source)| (path, [syntax.header(), &source].concat())).collect()
     }
 
-    fn built(&self, handle: Option<&str>) -> Option<&Builder> { self.functions.iter().find(|built| Some(built.handle.as_str()) == handle) }
-
-    fn values(&self) -> impl Iterator<Item = (&str, &Type)> {
-        let accepted = self.functions.iter().flat_map(|built| built.parameters().map(|parameter| (built.source.as_str(), &parameter.accepted)));
-        accepted.chain(self.catalog.types.declarations.iter().flat_map(|(name, own)| own.body.annotations().into_iter().map(move |value| (name.as_str(), value))))
-    }
-
     fn faults(&self) -> Vec<DeclarationError> {
-        let repeated = self.functions.iter().duplicates_by(|built| (&built.module, &built.name)).map(|built| DeclarationError::new(&built.source, format!("makes a second builder `{}`", built.name)));
-        let ambiguous = self.functions.iter().cartesian_product(Language::VARIANTS).flat_map(|(built, language)| {
+        let (builders, declarations) = (&self.annotations.builders, &self.catalog.types.declarations);
+        let repeated = builders.iter().duplicates_by(|built| (built.module(), built.name())).map(|built| DeclarationError::new(&built.source, format!("makes a second builder `{}`", built.name())));
+        let ambiguous = builders.iter().cartesian_product(Language::VARIANTS).flat_map(|(built, language)| {
             let names = language.syntax().parameters(built).into_iter().duplicates();
             names.map(move |name| DeclarationError::new(&built.source, format!("gives two parameters the name `{name}` in {language}")))
         });
-        let is_list = |value: &Type| self.catalog.resolved(value).item().or_else(|| self.catalog.one_of_many(value)).is_some();
+        let is_list = |value: &Type| self.catalog.resolved(value).item().is_some();
         let is_map = |value: &Type| self.catalog.resolved(value).row().is_some();
-        let unions = self.catalog.types.declarations.iter().filter(|(name, _)| self.catalog.one_of_many(&Type(Shape::Named((*name).clone()))).is_none());
-        let mixed = unions.filter(|(_, own)| own.body.cases().iter().any(|case| is_list(&case.annotation) || is_map(&case.annotation)));
+        let mixed = declarations.iter().filter(|(_, own)| own.body.cases().iter().any(|case| is_list(&case.annotation) || is_map(&case.annotation)));
         let mixed = mixed.map(|(name, _)| DeclarationError::new(name, "holds a list or a map beside other values. Give it a field of its own, or a list of what the other cases are"));
-        let is_nested = |value: &Type| value.item().or_else(|| self.catalog.one_of_many(value)).is_some_and(|item| is_list(item) || is_map(item)) || value.row().is_some_and(is_map);
-        let nested = self.values().filter(|(_, value)| value.parts().into_iter().any(is_nested)).map(|(name, _)| name).unique();
+        let is_nested = |value: &Type| value.item().is_some_and(|item| is_list(item) || is_map(item)) || value.row().is_some_and(is_map);
+        let accepted = builders.iter().flat_map(|built| built.fields().map(|parameter| (&built.source, self.catalog.accepted(parameter))));
+        let values = accepted.chain(declarations.iter().flat_map(|(name, own)| own.body.annotations().into_iter().map(move |value| (name, value))));
+        let nested = values.filter(|(_, value)| value.parts().into_iter().any(is_nested)).map(|(name, _)| name).unique();
         let nested = nested.map(|name| DeclarationError::new(name, "holds a list of lists or a map of maps. Declare a record for the inner one"));
         repeated.chain(ambiguous).chain(mixed).chain(nested).collect()
     }

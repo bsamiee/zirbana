@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use zirbana_machine::Machine;
-use zirbana_machine::docker::{GROUP, Installation, RELEASE};
 
 use crate::client::Docker;
 use crate::errors::DockerError;
+use crate::installation::{Installation, RELEASE};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -44,13 +44,13 @@ impl Host {
 
     pub async fn prepare(machine: Machine, receipt: &Path, within: Duration) -> Result<Machine, DockerError> {
         let answering = async |release: Option<&_>| {
-            let installation = Installation::observe(&machine, GROUP).await?;
+            let installation = Installation::observe(&machine).await?;
             let release = release.or(installation.release.as_ref()).unwrap_or(&RELEASE).clone();
             let prepared = installation.prepare(machine.clone(), &release, receipt, within).await?;
             Docker::connect(prepared.clone().into())?.daemon().await.map(|_| prepared)
         };
         match answering(None).await {
-            Err(DockerError::Outdated { .. }) => answering(Some(&RELEASE)).await,
+            Err(outdated) if outdated.is_outdated() => answering(Some(&RELEASE)).await,
             settled => settled,
         }
     }
@@ -60,15 +60,11 @@ impl Host {
 
 pub fn configured() -> Result<Option<PathBuf>, DockerError> {
     let host = bollard::context::resolve_host("")?;
-    match host.split_once("://").unwrap_or(("unix", &host)) {
-        ("unix", "") => Ok(None),
-        ("unix", socket) if Path::new(socket).is_absolute() => Ok(Some(socket.into())),
-        ("tcp" | "http" | "https" | "ssh", _) => {
-            tracing::info!(%host, "Docker's configured endpoint is no local socket, so this computer's own engine is used");
-            Ok(None)
-        }
-        _ => Err(DockerError::UnsupportedHost { host }),
+    let socket = Some(Path::new(host.strip_prefix("unix://").unwrap_or(&host))).filter(|socket| socket.is_absolute());
+    if socket.is_none() && !host.is_empty() {
+        tracing::info!(%host, "Docker's configured endpoint is no local socket, so this computer's own engine is used");
     }
+    Ok(socket.map(Path::to_path_buf))
 }
 
 pub fn desktop(home: &Path) -> PathBuf {

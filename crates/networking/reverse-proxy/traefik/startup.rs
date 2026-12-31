@@ -1,14 +1,15 @@
 use core::f64::consts::SQRT_2;
 use core::{iter, time::Duration};
+use std::collections::BTreeMap;
 
 use ipnet::IpNet;
 use itertools::{Either, Itertools, chain};
 use nonempty_collections::NEVec;
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretSlice};
 use serde::{Deserialize, Serialize};
 use zirbana_certificates::ExternalAccountKey;
 
-use super::{Administration, Certificate, CertificateName};
+use super::{Administration, Certificate, CertificateName, Routes};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -193,6 +194,7 @@ pub struct Startup<'names> {
     pub directory: &'names str,
     pub entry_points: &'names [EntryPoint<'names>],
     pub ping: Option<u16> = None,
+    pub routes: &'names [(&'names str, &'names Routes)] = &[],
     pub certificates: &'names [(CertificateName<'names>, &'names Certificate)] = &[],
     pub resolver: Option<&'names Resolver<'names>> = None,
     pub metrics: Option<Metrics<'names>> = None,
@@ -213,6 +215,12 @@ impl Startup<'_> {
             self.resolver.into_iter().flat_map(move |resolver| resolver.arguments(self.directory)),
             self.metrics.into_iter().flat_map(Metrics::arguments),
         )
+    }
+
+    pub fn files(&self) -> BTreeMap<String, SecretSlice<u8>> {
+        let routes = self.routes.iter().map(|&(name, routes)| (name.to_owned(), routes.document(name)));
+        let certificates = self.certificates.iter().map(|&(name, certificate)| (name.file(), name.document(certificate)));
+        routes.chain(certificates).map(|(name, file)| (format!("{}/{name}.yml", self.directory), file.contents)).collect()
     }
 
     pub fn stop_timeout(&self) -> Duration {

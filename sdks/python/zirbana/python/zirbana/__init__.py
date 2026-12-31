@@ -1,8 +1,4 @@
-"""Builders of a definition, and the types they accept.
-
-`zirbana-bindings` writes this file from the schema of the definition. Change a type or a description
-where the schema declares it, and the form of this file in the generator's `python.rs`.
-"""
+"""Builders of a definition and the types they take, written by `cargo xtask generate` from the schema of the definition."""
 
 from zirbana import _values
 lazy from zirbana import aws, azure, backblaze, cloudflare, digitalocean, doppler, github, google, granted, hostinger, incus, neon, netbird, tailscale, wireguard, connections
@@ -111,6 +107,7 @@ __all__ = [
     "Failover",
     "FailoverMaxLag",
     "Field",
+    "FileContent",
     "FileMode",
     "Files",
     "FilesystemSource",
@@ -161,6 +158,7 @@ __all__ = [
     "MachineConnection",
     "MachineImage",
     "MachinePool",
+    "MachineReference",
     "Maintenance",
     "Mesh",
     "Message",
@@ -198,6 +196,7 @@ __all__ = [
     "ProcessRunSeed",
     "Producer",
     "ProgramFile",
+    "ProgramReference",
     "Property",
     "PublicExpression",
     "PublicTree",
@@ -235,7 +234,6 @@ __all__ = [
     "RetireMachine",
     "Rollout",
     "Route",
-    "Run",
     "Rust",
     "S3Compatible",
     "ScalingTarget",
@@ -485,23 +483,23 @@ type Days = str
 
 
 type DefaultAlert = Literal[
-                        "route-unreachable",
-                        "backup-late",
-                        "recovery-point-late",
-                        "certificate-expiring",
-                        "machine-silent",
-                        "collection-late",
-                        "disk-full",
-                        "dead-job",
-                        "relay-stuck",
-                        "restart-loop",
-                        "database-unreachable",
-                        "rehearsal-late",
-                        "drift",
-                        "duty-failing",
-                        "controller-silent",
-                        "demand-unmet",
-                    ]
+    "route-unreachable",
+    "backup-late",
+    "recovery-point-late",
+    "certificate-expiring",
+    "machine-silent",
+    "collection-late",
+    "disk-full",
+    "dead-job",
+    "relay-stuck",
+    "restart-loop",
+    "database-unreachable",
+    "rehearsal-late",
+    "drift",
+    "duty-failing",
+    "controller-silent",
+    "demand-unmet",
+]
 
 
 type DiskFilesystem = Literal["ext4", "xfs"]
@@ -551,6 +549,10 @@ type Failover = Literal["manual", "lossless"] | FailoverMaxLag
 """How a standby takes the place of a lost writer. None does before the former writer is certain to write no more."""
 
 
+type FileContent = ProgramFile | Expression
+"""Contents of a file a program reads, alone or beside its owner, its mode and what the program needs when they change."""
+
+
 type FileMode = str
 """POSIX permission bits in octal, such as `0640`."""
 
@@ -564,7 +566,7 @@ type Fraction = float
 
 
 type GrpcProbe = str
-"""Service to ask about after a slash, such as `/orders.v1.Orders`, with an optional port in front, as in `:9090/orders.v1.Orders`. A slash alone asks about the whole server. Without a slash, a server that has no health service passes too, once it answers."""
+"""Service to ask about after a slash, with an optional port in front, such as `/orders.v1.Orders` or `:9090/orders.v1.Orders`. A slash alone asks about the whole server. Without a slash, a server that has no health service passes too, once it answers."""
 
 
 type HostIdentity = HostIdentityHostKey | HostIdentityHostAuthority
@@ -576,7 +578,7 @@ type HostedService = aws.Rds | azure.FlexibleServer | google.CloudSql | digitalo
 
 
 type HttpProbe = str
-"""HTTP probe path with an optional port prefix, such as `/health` or `:9100/metrics`."""
+"""HTTP probe path with an optional port prefix, such as `/health` or `:9100/metrics?full=1`."""
 
 
 type ImageRepository = str
@@ -622,6 +624,10 @@ type Live = LiveHttp | LiveGrpc | LiveTcp | LiveExec
 type Liveness = LivenessNotify | Live
 
 
+type MachineReference = Machine | MachinePool
+"""Machine or machine pool, such as `machine:web` or `machine-pool:burst`."""
+
+
 type Mesh = tailscale.Tailnet | netbird.Network | wireguard.Network
 """Encrypted network that connects the machines of an environment across suppliers."""
 
@@ -662,39 +668,43 @@ type Producer = str
 """Object that supplies values: an address of this backend, or one another environment grants, written `<backend>/<environment>/<address>@<revision>`."""
 
 
+type ProgramReference = App | ProcessHandle | Container | Daemon
+"""Address of a process, container or daemon, such as `app:shop/process:web`. An app stands for its only process."""
+
+
 type Property = Literal[
-                    "host",
-                    "port",
-                    "user",
-                    "password",
-                    "database",
-                    "url",
-                    "poolUrl",
-                    "endpoint",
-                    "region",
-                    "bucket",
-                    "accessKeyId",
-                    "secretAccessKey",
-                    "forcePathStyle",
-                    "requestChecksumCalculation",
-                    "prefix",
-                    "store",
-                    "name",
-                    "app",
-                    "readUrl",
-                    "tls",
-                    "authority",
-                    "issuer",
-                    "discoveryUrl",
-                    "jwksUrl",
-                    "audience",
-                    "clientId",
-                    "clientSecret",
-                    "callback",
-                    "scopes",
-                    "publicUrl",
-                    "value",
-                ]
+    "host",
+    "port",
+    "user",
+    "password",
+    "database",
+    "url",
+    "poolUrl",
+    "endpoint",
+    "region",
+    "bucket",
+    "accessKeyId",
+    "secretAccessKey",
+    "forcePathStyle",
+    "requestChecksumCalculation",
+    "prefix",
+    "store",
+    "name",
+    "app",
+    "readUrl",
+    "tls",
+    "authority",
+    "issuer",
+    "discoveryUrl",
+    "jwksUrl",
+    "audience",
+    "clientId",
+    "clientSecret",
+    "callback",
+    "scopes",
+    "publicUrl",
+    "value",
+]
 
 
 type RatePeriod = Literal["second", "hour", "day", "week", "month", "year"]
@@ -748,9 +758,6 @@ type ResourceKind = Literal["postgres", "bucket", "cache", "kv", "stream", "iden
 
 type Restart = Literal["never", "on-failure", "always"]
 """Restart policy after a daemon exits."""
-
-
-type Run = Literal["continuous", "manual"]
 
 
 type ScalingTarget = ScalingTargetCpu | ScalingTargetMemory | ScalingTargetRequests | ScalingTargetQueueAge
@@ -811,7 +818,7 @@ type SshIdentity = SshAgent | SshCertificate
 """Alternative SSH credentials for signing in to the machine."""
 
 
-type Start = Literal["boot", "login", "manual"]
+type Start = Literal["automatic", "manual"]
 """When a daemon starts."""
 
 
@@ -878,6 +885,7 @@ class Acme(_values.Declaration):
     __slots__ = ()
 
 
+
 def acme(
     email: str,
     /,
@@ -903,6 +911,7 @@ class Alert(_values.Declaration):
     __slots__ = ()
 
 
+
 def alert(
     rule: str,
     metric: str,
@@ -921,16 +930,14 @@ def alert(
         service: Service whose series the rule judges. Defaults to every service of the environment.
         severity: Severity for receiver routing. Defaults to warning.
     """
-    return _values.build(
-        Alert,
-        {"rule": rule, "metric": metric, "rate": rate, "service": service, "severity": severity},
-    )
+    return _values.build(Alert, {"rule": rule, "metric": metric, "rate": rate, "service": service, "severity": severity})
 
 
 class AlertReceiver(_values.Declaration):
     """Named destination for firing alerts and their recoveries."""
 
     __slots__ = ()
+
 
 
 def alert_receiver(
@@ -956,6 +963,7 @@ class AlertWebhook(_values.Declaration):
     __slots__ = ()
 
 
+
 def alert_webhook(endpoint: str, /, *, headers: Mapping[str, str] | None = None) -> AlertWebhook:
     """POST a JSON notification to an HTTP or HTTPS receiver.
 
@@ -971,6 +979,7 @@ class AlertSlack(_values.Declaration):
     __slots__ = ()
 
 
+
 def alert_slack(url: str, /) -> AlertSlack:
     """Post firing and recovery messages through a Slack incoming webhook.
 
@@ -984,6 +993,7 @@ class AlertPagerDuty(_values.Declaration):
     """Trigger and resolve through the PagerDuty Events API v2 integration."""
 
     __slots__ = ()
+
 
 
 def alert_pager_duty(routing_key: str, /, *, endpoint: str | None = None) -> AlertPagerDuty:
@@ -1002,6 +1012,7 @@ class AlertMail(_values.Declaration):
     __slots__ = ()
 
 
+
 def alert_mail(relay: str, from_: str, to: str, /) -> AlertMail:
     """Send a message through an SMTP relay for each firing alert and its recovery.
 
@@ -1015,6 +1026,7 @@ class Openapi(_values.Declaration):
     """HTTP operations of an OpenAPI document, version 3.0 to 3.2."""
 
     __slots__ = ()
+
 
 
 def openapi(document: str, /, *, print: ListOf[str] | None = None) -> Openapi:
@@ -1031,6 +1043,7 @@ class Grpc(_values.Declaration):
     """gRPC services of `.proto` files. The proxy and the readiness probe speak HTTP/2 without TLS to the process then."""
 
     __slots__ = ()
+
 
 
 def grpc(protos: str, /) -> Grpc:
@@ -1062,6 +1075,7 @@ class App(_values.Declaration):
         return _values.select(self, setting)
 
 
+
 def app(
     name: str,
     source: Source,
@@ -1069,7 +1083,7 @@ def app(
     *,
     aliases: ListOf[Address] | None = None,
     env: Mapping[str, Expression] | None = None,
-    files: Mapping[str, ProgramFile | Expression] | None = None,
+    files: Mapping[str, FileContent] | None = None,
     processes: Mapping[str, Process] | None = None,
     protect: bool | None = None,
     resources: Mapping[str, Request | App | ProcessHandle] | None = None,
@@ -1098,7 +1112,7 @@ def app(
             "files": files,
             "processes": processes,
             "protect": protect,
-            "resources": _values.linked(resources, "process", ProcessHandle),
+            "resources": _values.linked(resources, "process"),
             "settings": _values.owned(settings),
         },
         children=_values.Children(field="processes", kind="process", implied="web", made=ProcessHandle),
@@ -1109,6 +1123,7 @@ class Backend(_values.Declaration):
     """Backend definition containing apps, environments, and defaults shared across deployments."""
 
     __slots__ = ()
+
 
 
 def backend(
@@ -1169,6 +1184,7 @@ class Backups(_values.Declaration):
     __slots__ = ()
 
 
+
 def backups(
     store: Store,
     /,
@@ -1209,6 +1225,7 @@ class Node(_values.Declaration):
     """A package folder of a Node project locked by pnpm, npm, Yarn or Bun. A process without an `entry` runs `npm start`."""
 
     __slots__ = ()
+
 
 
 def node(
@@ -1260,6 +1277,7 @@ class Python(_values.Declaration):
     __slots__ = ()
 
 
+
 def python(
     path: str,
     /,
@@ -1306,6 +1324,7 @@ class Dotnet(_values.Declaration):
     __slots__ = ()
 
 
+
 def dotnet(
     path: str,
     /,
@@ -1350,6 +1369,7 @@ class Rust(_values.Declaration):
     """A crate folder of a Cargo workspace. A process without an `entry` runs `bin`, unless `build` replaces the build."""
 
     __slots__ = ()
+
 
 
 def rust(
@@ -1401,6 +1421,7 @@ class BinaryFile(_values.Declaration):
     __slots__ = ()
 
 
+
 def binary(file: str, /) -> BinaryFile:
     """Upload an executable from a path relative to the project. It gets the name the daemon's command starts with."""
     return _values.build(BinaryFile, {"file": file})
@@ -1410,6 +1431,7 @@ class Ssh(_values.Declaration):
     """Existing machine reached over SSH."""
 
     __slots__ = ()
+
 
 
 def ssh(*, host: str, port: int | None = None, user: str | None = None) -> Ssh:
@@ -1427,6 +1449,7 @@ class Cluster(_values.Declaration):
     """Kubernetes cluster that can run apps of this environment, with their tasks and volumes. Select it with a placement rule."""
 
     __slots__ = ()
+
 
 
 def cluster(
@@ -1449,13 +1472,7 @@ def cluster(
     """
     return _values.build(
         Cluster,
-        {
-            "id": f"cluster:{name}",
-            "distribution": distribution,
-            "aliases": aliases,
-            "namespace": namespace,
-            "protect": protect,
-        },
+        {"id": f"cluster:{name}", "distribution": distribution, "aliases": aliases, "namespace": namespace, "protect": protect},
     )
 
 
@@ -1463,6 +1480,7 @@ class Kubernetes(_values.Declaration):
     """Cluster your team runs. The engine changes its own objects there and leaves nodes, add-ons and other workloads alone. Supply its kubeconfig as `ZIRBANA_CLUSTER_<NAME>_KUBECONFIG`."""
 
     __slots__ = ()
+
 
 
 def kubernetes(*, context: str | None = None, egress: ListOf[IpNet] | None = None) -> Kubernetes:
@@ -1479,6 +1497,7 @@ class K3s(_values.Declaration):
     """K3s on machines of this environment. The engine installs its members, upgrades and replaces them one at a time and keeps the quorum of its control plane."""
 
     __slots__ = ()
+
 
 
 def k3s(
@@ -1503,14 +1522,7 @@ def k3s(
     """
     return _values.build(
         K3s,
-        {
-            "version": version,
-            "servers": servers,
-            "agents": agents,
-            "pods": pods,
-            "services": services,
-            "settings": settings,
-        },
+        {"version": version, "servers": servers, "agents": agents, "pods": pods, "services": services, "settings": settings},
         tag="k3s",
     )
 
@@ -1519,6 +1531,7 @@ class Collection(_values.Declaration):
     """Continuous collection on the machines of an environment."""
 
     __slots__ = ()
+
 
 
 def collection(
@@ -1558,19 +1571,20 @@ class Container(_values.Declaration):
         return Field(self, "url")
 
 
+
 def container(
     name: str,
     /,
     *,
     image: str,
     adopt: str | None = None,
-    after: ListOf[App | ProcessHandle | Container | Daemon] | None = None,
+    after: ListOf[ProgramReference] | None = None,
     aliases: ListOf[Address] | None = None,
     command: ListOf[str] | None = None,
     cpus: Cpus | None = None,
     env: Mapping[str, Expression] | None = None,
     existing: str | None = None,
-    files: Mapping[str, ProgramFile | Expression] | None = None,
+    files: Mapping[str, FileContent] | None = None,
     keep: Lifecycle | None = None,
     keep_running: bool | None = None,
     lifetime: Lifetime | None = None,
@@ -1580,7 +1594,7 @@ def container(
     mounts: Mapping[str, Volume] | None = None,
     port: int | None = None,
     protect: bool | None = None,
-    run: Run | None = None,
+    run: Literal["continuous", "manual"] | None = None,
     timeout: Duration | None = None,
 ) -> Container:
     """Standalone Docker container. Docker restarts continuous containers after exit and at boot. Manual containers run once per request.
@@ -1642,19 +1656,20 @@ class Daemon(_values.Declaration):
     __slots__ = ()
 
 
+
 def daemon(
     name: str,
     /,
     *,
     command: ListOf[str],
     adopt: str | None = None,
-    after: ListOf[App | ProcessHandle | Container | Daemon] | None = None,
+    after: ListOf[ProgramReference] | None = None,
     aliases: ListOf[Address] | None = None,
     binary: Binary | None = None,
     cwd: str | None = None,
     env: Mapping[str, Expression] | None = None,
     existing: str | None = None,
-    files: Mapping[str, ProgramFile | Expression] | None = None,
+    files: Mapping[str, FileContent] | None = None,
     keep: Supervision | None = None,
     limits: Limits | None = None,
     logs: Logs | None = None,
@@ -1720,6 +1735,7 @@ class Disk(_values.Declaration):
     __slots__ = ()
 
 
+
 def disk(
     name: str,
     /,
@@ -1783,6 +1799,7 @@ class DiskKind(_values.Declaration):
     __slots__ = ()
 
 
+
 def disk_kind(name: str, /, *, iops: int | None = None, throughput: int | None = None) -> DiskKind:
     """Type and speed of a disk at AWS, Azure or Google Cloud.
 
@@ -1798,6 +1815,7 @@ class DiskSnapshot(_values.Declaration):
     """Point-in-time copy of a disk."""
 
     __slots__ = ()
+
 
 
 def disk_snapshot(
@@ -1844,6 +1862,7 @@ class Entrance(_values.Declaration):
     __slots__ = ()
 
 
+
 def entrance(machine: Machine, addresses: ListOf[str], /) -> Entrance:
     """Machine that receives requests at addresses other than its own, as behind address translation or a load balancer.
 
@@ -1857,6 +1876,7 @@ class Environment(_values.Declaration):
     """Deployment environment with its own machines, services, application settings, and routes."""
 
     __slots__ = ()
+
 
 
 def environment(
@@ -1917,13 +1937,7 @@ def environment(
             "zone": zone,
         },
         declarations,
-        one={
-            Backups: "backup",
-            Collection: "collection",
-            Ingress: "ingress",
-            Monitoring: "monitoring",
-            Telemetry: "telemetry",
-        },
+        one={Backups: "backup", Collection: "collection", Ingress: "ingress", Monitoring: "monitoring", Telemetry: "telemetry"},
         many={
             ReservedAddress: "addresses",
             Alert: "alerts",
@@ -1955,6 +1969,7 @@ class Output[Contents](_values.Unresolved[Contents], _values.Declaration):
     """Field of a declared object, resolved for the program that reads it."""
 
     __slots__ = ()
+
 
 
 def output[Field: Property](from_: Producer, field: Field, /) -> Output[Field]:
@@ -1992,6 +2007,7 @@ class LocalValue[Contents](_values.Unresolved[Contents], _values.Declaration):
     __slots__ = ()
 
 
+
 def local_value[Value: Entry, Local: Entry](value: Value, local: Local, /) -> LocalValue[Value | Local]:
     """Value with another one of the same type on the development computer.
 
@@ -2006,6 +2022,7 @@ class Json[Contents](_values.Unresolved[Contents], _values.Declaration):
     """Structured data as JSON text, each value with its type. Readers of YAML take it too."""
 
     __slots__ = ()
+
 
 
 def json[Value: Tree](value: Value, /) -> Json[Value]:
@@ -2023,6 +2040,7 @@ class Toml[Contents](_values.Unresolved[Contents], _values.Declaration):
     __slots__ = ()
 
 
+
 def toml[Value: Tree](value: Value, /) -> Toml[Value]:
     """Structured data as a TOML document, each value with its type.
 
@@ -2036,6 +2054,7 @@ class Base64[Contents](_values.Unresolved[Contents], _values.Declaration):
     """Bytes that Base64 text stands for, such as a keystore from a secret store."""
 
     __slots__ = ()
+
 
 
 def base64[Value: Entry](value: Value, /) -> Base64[Value]:
@@ -2053,6 +2072,7 @@ class Nfs(_values.Declaration):
     __slots__ = ()
 
 
+
 def nfs(disk: Disk, /) -> Nfs:
     """Disk whose files the engine serves over NFS from the machine it is attached to.
 
@@ -2068,6 +2088,7 @@ class NfsExport(_values.Declaration):
     __slots__ = ()
 
 
+
 def nfs_export(location: ExportLocation, /) -> NfsExport:
     """Directory that an NFS server outside this environment exports."""
     return _values.build(NfsExport, {"location": location}, tag="nfsExport")
@@ -2077,6 +2098,7 @@ class Gateway(_values.Declaration):
     """Gateway of a Kubernetes cluster that answers public routes, as the Gateway API declares it. Your team runs it with its addresses, certificates and trusted proxies. DNS records lead to the addresses it reports."""
 
     __slots__ = ()
+
 
 
 def gateway(cluster: Cluster, name: str, listener: str, /, *, namespace: str | None = None) -> Gateway:
@@ -2094,6 +2116,7 @@ class Grant(_values.Declaration):
     """Object of this environment that environments of other backends can use. Each gets a login of its own."""
 
     __slots__ = ()
+
 
 
 def grant(
@@ -2121,11 +2144,12 @@ class Probe(_values.Declaration):
     __slots__ = ()
 
 
+
 def probe(endpoint: str, every: Duration, /, *, on: Machine | None = None, timeout: Duration | None = None) -> Probe:
     """Checks of an endpoint, one in each interval. Any failure in an interval counts once.
 
     Args:
-        endpoint: An HTTP, HTTPS, TCP, or TLS endpoint. TCP endpoints include the port.
+        endpoint: An HTTP, HTTPS, TCP, or TLS endpoint, or one of the gRPC health protocol such as `grpcs://api.example.com/shop.Orders`. TCP endpoints include the port.
         on: Machine that runs this probe. Defaults to the machine that probes routes.
         timeout: Maximum time to wait for an answer. Defaults to the check interval.
     """
@@ -2136,6 +2160,7 @@ class Requests(_values.Declaration):
     """Requests that visitors send to a process or container over its routes, counted by the proxy. An answer with status 500 or above is bad."""
 
     __slots__ = ()
+
 
 
 def requests(to: App | ProcessHandle | Container, /, *, within: Duration | None = None) -> Requests:
@@ -2151,6 +2176,7 @@ class Ingress(_values.Declaration):
     """Entrances that receive the requests for every route, and what holds for all of them."""
 
     __slots__ = ()
+
 
 
 def ingress(
@@ -2179,6 +2205,7 @@ class Instance(_values.Declaration):
     """Named service instance. Assign resources to it with `serves` and select its machine with a placement rule."""
 
     __slots__ = ()
+
 
 
 def instance(
@@ -2247,6 +2274,7 @@ class Expiring(_values.Declaration):
     __slots__ = ()
 
 
+
 def expiring(time: Duration, /, *, renew: bool | None = None) -> Expiring:
     """Remove once the time has passed.
 
@@ -2261,6 +2289,7 @@ class Local(_values.Declaration):
     """Development configuration for the computer running the engine."""
 
     __slots__ = ()
+
 
 
 def local(
@@ -2282,13 +2311,7 @@ def local(
         Local,
         {"docker": docker, "postgres": postgres, "secrets": secrets, "selfHosted": self_hosted},
         declarations,
-        many={
-            Container: "containers",
-            Daemon: "daemons",
-            Instance: "instances",
-            Override: "overrides",
-            Volume: "volumes",
-        },
+        many={Container: "containers", Daemon: "daemons", Instance: "instances", Override: "overrides", Volume: "volumes"},
     )
 
 
@@ -2301,6 +2324,7 @@ class Machine(_values.Declaration):
     @property
     def host(self) -> Field[Literal["text"]]:
         return Field(self, "host")
+
 
 
 def machine(
@@ -2356,6 +2380,7 @@ class MachineImage(_values.Declaration):
     __slots__ = ()
 
 
+
 def machine_image(
     name: str,
     machine: Machine,
@@ -2396,6 +2421,7 @@ class MachinePool(_values.Declaration):
     """Machines that the engine orders while the others lack room, and retires once the work fits without them. Members are named after the pool, such as `machine:burst-1`."""
 
     __slots__ = ()
+
 
 
 def machine_pool(
@@ -2454,6 +2480,7 @@ class Monitoring(_values.Declaration):
     __slots__ = ()
 
 
+
 def monitoring(
     *,
     disabled: ListOf[DefaultAlert] | None = None,
@@ -2481,6 +2508,7 @@ class Nat(_values.Declaration):
     """Gateway through which machines without a public address reach the internet."""
 
     __slots__ = ()
+
 
 
 def nat(
@@ -2527,6 +2555,7 @@ class Objective(_values.Declaration):
     __slots__ = ()
 
 
+
 def objective(
     name: str,
     of: Indicator,
@@ -2551,6 +2580,7 @@ class ObservationStore(_values.Declaration):
     __slots__ = ()
 
 
+
 def observation_store(on: Machine, listen: str, endpoint: str, /) -> ObservationStore:
     """An OTLP receiver and observation history that the team can query.
 
@@ -2568,6 +2598,7 @@ class Otlp(_values.Declaration):
     __slots__ = ()
 
 
+
 def otlp(endpoint: str, /, *, protocol: OtlpProtocol | None = None) -> Otlp:
     """OTLP endpoint that receives one signal in place of the collector.
 
@@ -2582,6 +2613,7 @@ class Override(_values.Declaration):
     """What differs for one app where it runs."""
 
     __slots__ = ()
+
 
 
 def override(
@@ -2602,7 +2634,7 @@ def override(
     """
     return _values.build(
         Override,
-        {"app": app, "resources": _values.recorded(resources, "granted"), "rollout": rollout, "settings": settings},
+        {"app": app, "resources": _values.linked(resources, "granted"), "rollout": rollout, "settings": settings},
     )
 
 
@@ -2612,6 +2644,7 @@ class Place(_values.Declaration):
     __slots__ = ()
 
 
+
 def place(
     workload: ResourceKind | App | ProcessHandle | Container | Daemon | Instance | Volume,
     /,
@@ -2619,7 +2652,7 @@ def place(
     cpus: Cpus | None = None,
     gpus: int | None = None,
     memory: Size | None = None,
-    on: Machine | MachinePool | Cluster | ListOf[Machine | MachinePool | Cluster] | None = None,
+    on: MachineReference | Cluster | ListOf[MachineReference | Cluster] | None = None,
     replicas: Replicas | None = None,
     service: str | None = None,
 ) -> Place:
@@ -2652,6 +2685,7 @@ class Autoscale(_values.Declaration):
     """Range of copies whose count follows the use of a program."""
 
     __slots__ = ()
+
 
 
 def autoscale(
@@ -2722,6 +2756,7 @@ class Postgres(_values.ServiceRequest["connections.RelationalDatabase"]):
     @property
     def user(self) -> Field[Literal["text"]]:
         return Field(self, "user")
+
 
 
 def postgres(
@@ -2913,6 +2948,7 @@ class Cache(_values.ServiceRequest["connections.Cache"]):
         return Field(self, "user")
 
 
+
 def cache(*, aliases: ListOf[Address] | None = None, protect: bool | None = None) -> Cache:
     """Cache with isolated keys and pub/sub channels. The server can evict cached keys.
 
@@ -2962,6 +2998,7 @@ class Kv(_values.ServiceRequest["connections.KeyValue"]):
         return Field(self, "user")
 
 
+
 def kv(*, aliases: ListOf[Address] | None = None, copies: Copies | None = None, protect: bool | None = None) -> Kv:
     """Durable key-value storage for data such as sessions and locks. Keys remain until deleted or expired.
 
@@ -3002,6 +3039,7 @@ class Stream(_values.ServiceRequest["connections.Stream"]):
     @property
     def url(self) -> Field[Literal["secret"]]:
         return Field(self, "url")
+
 
 
 def stream(
@@ -3142,6 +3180,7 @@ class Receive(_values.ServiceRequest["connections.Queue"]):
         return Field(self, "url")
 
 
+
 def receive(queue: Queue[Literal[True]], /, *, database: str | Postgres | None = None) -> Receive:
     """Receive and process jobs from a named queue. Exactly one app can receive from each named queue.
 
@@ -3195,6 +3234,7 @@ class Identity(_values.Declaration):
         return Field(self, "tls")
 
 
+
 def identity(*, callback: str | None = None) -> Identity:
     """Request sign-in for an app. Identity provider deployment is unavailable.
 
@@ -3208,6 +3248,7 @@ class ReservedAddress(_values.Declaration):
     """Public address that outlives its machine."""
 
     __slots__ = ()
+
 
 
 def reserved_address(
@@ -3267,6 +3308,7 @@ class RetireMachine(_values.Declaration):
     __slots__ = ()
 
 
+
 def retire_machine(
     machine: Machine,
     capacity: Capacity,
@@ -3292,6 +3334,7 @@ class Route(_values.Declaration):
     """Map a hostname and path to an app process, container, or identity endpoint."""
 
     __slots__ = ()
+
 
 
 def route(
@@ -3342,6 +3385,7 @@ class Scrape(_values.Declaration):
     __slots__ = ()
 
 
+
 def scrape(
     endpoint: str,
     service: str,
@@ -3372,6 +3416,7 @@ class EnvironmentSecrets(_values.Declaration):
     __slots__ = ()
 
 
+
 def environment_secrets() -> EnvironmentSecrets:
     """Read from the engine's process environment. Supplier and state clients can also use the machine's cloud identity."""
     return _values.build(EnvironmentSecrets, {}, tag="environmentSecrets")
@@ -3383,6 +3428,7 @@ class SealedFile(_values.Declaration):
     __slots__ = ()
 
 
+
 def sealed_file(file: str, identity: SealedFileIdentity, /) -> SealedFile:
     """An age file relative to the project folder, holding a JSON object of string values."""
     return _values.build(SealedFile, {"file": file, "identity": identity}, tag="sealedFile")
@@ -3392,6 +3438,7 @@ class OpenBao(_values.Declaration):
     """An OpenBao KV v2 entry holding string values."""
 
     __slots__ = ()
+
 
 
 def open_bao(
@@ -3413,14 +3460,7 @@ def open_bao(
     """
     return _values.build(
         OpenBao,
-        {
-            "endpoint": endpoint,
-            "mount": mount,
-            "path": path,
-            "namespace": namespace,
-            "token": token,
-            "version": version,
-        },
+        {"endpoint": endpoint, "mount": mount, "path": path, "namespace": namespace, "token": token, "version": version},
         tag="openBao",
     )
 
@@ -3429,6 +3469,7 @@ class SharedFilesystem(_values.Declaration):
     """Filesystem that several machines mount over NFS. State it as `storage` of a volume."""
 
     __slots__ = ()
+
 
 
 def shared_filesystem(
@@ -3459,6 +3500,7 @@ class Files(_values.Declaration):
     __slots__ = ()
 
 
+
 def files(folder: str, from_: Base | None = None, /) -> Files:
     """Static files served directly or produced by an app build.
 
@@ -3473,6 +3515,7 @@ class Dockerfile(_values.Declaration):
     """Build an existing Dockerfile. A process without an `entry` runs the image command."""
 
     __slots__ = ()
+
 
 
 def dockerfile(
@@ -3518,6 +3561,7 @@ class Image(_values.Declaration):
     __slots__ = ()
 
 
+
 def image(reference: str, /) -> Image:
     """Existing container image pinned by digest.
 
@@ -3531,6 +3575,7 @@ class SshAgent(_values.Declaration):
     """Authenticate through a local SSH agent."""
 
     __slots__ = ()
+
 
 
 def ssh_agent(*, key: str | None = None, socket: str | None = None) -> SshAgent:
@@ -3549,6 +3594,7 @@ class SshCertificate(_values.Declaration):
     __slots__ = ()
 
 
+
 def ssh_certificate(certificate: str, /) -> SshCertificate:
     """OpenSSH user certificate for the private key stored under the machine name.
 
@@ -3564,6 +3610,7 @@ class StaticRoute(_values.Declaration):
     __slots__ = ()
 
 
+
 def static_route(to: IpNet, via: Machine, /) -> StaticRoute:
     """Range of addresses that a subnet reaches through a machine of its network.
 
@@ -3577,6 +3624,7 @@ class S3Compatible(_values.Declaration):
     """Existing S3-compatible bucket. Remote state requires conditional `PutObject` with `If-Match` and `If-None-Match`."""
 
     __slots__ = ()
+
 
 
 def s3_compatible(bucket: str, /, *, endpoint: str, region: str, credential: str | None = None) -> S3Compatible:
@@ -3600,6 +3648,7 @@ class PostgresStore(_values.Declaration):
     __slots__ = ()
 
 
+
 def postgres_store(url: DatabaseUrl, /, *, credential: str | None = None) -> PostgresStore:
     """Existing PostgreSQL database for remote state. The engine keeps it in the table `state_records`.
 
@@ -3615,6 +3664,7 @@ class Subnet(_values.Declaration):
     __slots__ = ()
 
 
+
 def subnet(
     cidr: IpNet,
     /,
@@ -3624,14 +3674,14 @@ def subnet(
     existing: str | None = None,
     ipv6: Ipv6Access | None = None,
     location: str | None = None,
-    machines: ListOf[Machine | MachinePool] | None = None,
+    machines: ListOf[MachineReference] | None = None,
     mark: str | None = None,
     protect: bool | None = None,
 ) -> Subnet:
     """Address range of a network, with the machines and routes in it.
 
     Args:
-        cidr: Range of the subnet inside a block of its network. New subnets take `/16` to `/28` at AWS and DigitalOcean, and up to `/29` at Azure and Google Cloud.
+        cidr: Range of the subnet in a block of its network. New ones take `/16` to `/28` at AWS, to `/24` beside the first at DigitalOcean, and to `/29` at Azure and Google Cloud.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
@@ -3664,6 +3714,7 @@ class Telemetry(_values.Declaration):
     """OpenTelemetry collector that receives the metrics, logs and traces of every app."""
 
     __slots__ = ()
+
 
 
 def telemetry(
@@ -3711,6 +3762,7 @@ class Volume(_values.Declaration):
     __slots__ = ()
 
 
+
 def volume(
     name: str,
     /,
@@ -3754,6 +3806,7 @@ class Vpc(_values.Declaration):
     """Private address space with its subnets and routes."""
 
     __slots__ = ()
+
 
 
 def vpc(
@@ -3810,6 +3863,7 @@ class ExternalZone(_values.Declaration):
     """Domain managed outside the engine. DNS records are observed through DNS queries."""
 
     __slots__ = ()
+
 
 
 def external_zone(domain: str, /) -> ExternalZone:

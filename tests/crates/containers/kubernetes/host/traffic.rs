@@ -22,7 +22,7 @@ use zirbana_kubernetes::sessions::Selection;
 use zirbana_kubernetes::traffic::Traffic;
 use zirbana_kubernetes::versions::Version;
 use zirbana_kubernetes::{KubernetesError, Namespace, ObjectName};
-use zirbana_kubernetes_tests::{PORT, SharedCluster, cut_after, deadline, eventually, pod, project, run_pod};
+use zirbana_kubernetes_tests::{PORT, SharedCluster, cut_after, deadline, eventually, pod, project, run_pod, start};
 
 use crate::host::{TASK, begin, finish};
 
@@ -38,7 +38,7 @@ const OUTSIDE: &str = "outside";
 
 async fn serve(shared: &SharedCluster, namespace: &Namespace, id: &str, copies: u16) -> Result<Version, KubernetesError> {
     let version = namespace.version("web", id);
-    version.start(version.workload(&shared.web(id)), copies, deadline()).await?;
+    start(&version, version.workload(&shared.web(id)), copies).await?;
     Ok(version)
 }
 
@@ -48,7 +48,7 @@ async fn serve_outside(shared: &SharedCluster, namespace: &Namespace) -> Result<
     Ok(Backend::External { sockets: [SocketAddr::new(address.parse::<IpAddr>()?, PORT.get())].into(), protocol: Protocol::Http1 })
 }
 
-fn backend(version: &Version) -> Backend { Backend::Service { name: version.name().to_owned(), port: PORT } }
+fn backend(version: &Version) -> Backend { Backend::Service { name: version.name.clone(), port: PORT } }
 
 fn traffic(services: &[&str], origin: &Origin, backend: &Backend) -> Traffic {
     let service = StableService { origin: origin.clone(), backend: backend.clone() };
@@ -66,7 +66,7 @@ async fn wait_leading(namespace: &Namespace, backend: &Backend, services: &[&str
 
 async fn wait_answered(namespace: &Namespace, page: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
     let selection = Selection { since: Some(Timestamp::now()), follow: true, .. };
-    let mut pages = pin!(namespace.pod_logs(TASK, selection).try_filter(|line| ready(line.bytes.trim_ascii_end() == page.as_bytes())));
+    let mut pages = pin!(namespace.pod_logs(TASK, selection).try_filter(|printed| ready(printed.line.text() == page)));
     timeout_at(deadline(), pages.try_next()).await??.ok_or_else(|| format!("no visitor ever got {page}"))?;
     Ok(())
 }
@@ -131,7 +131,7 @@ async fn traffic_goes_back_from_a_publication_that_was_cut_at_any_request() -> R
 #[tokio::test]
 async fn a_service_somebody_else_made_follows_one_project_and_goes_back() -> Result<(), Box<dyn Error + Send + Sync>> {
     let (shared, ours) = SharedCluster::with_namespace("adoption").await?;
-    let theirs = ours.cluster().namespace(ours.name(), project("billing")?);
+    let theirs = ours.cluster.namespace(&ours.name, project("billing")?);
     let services = ours.objects::<Service>();
     let team = PatchParams::apply("team");
     let selecting = |app: &str| {
@@ -145,18 +145,18 @@ async fn a_service_somebody_else_made_follows_one_project_and_goes_back() -> Res
     let former = selector().await?;
     let version = serve(&shared, &ours, "first", 1).await?;
 
-    let adopted = traffic(&[SERVICE], &Origin::Adopted(ours.adoption(SERVICE).await?), &backend(&version));
-    let rival = traffic(&[SERVICE], &Origin::Adopted(theirs.adoption(SERVICE).await?), &Backend::NOBODY);
+    let adopted = traffic(&[SERVICE], &ours.adoption(SERVICE).await?, &backend(&version));
+    let rival = traffic(&[SERVICE], &theirs.adoption(SERVICE).await?, &Backend::NOBODY);
     ours.publish(&Traffic::default(), &adopted, deadline()).await?;
     assert_eq!(selector().await?, Some(version.labels()));
-    assert_matches!(theirs.adoption(SERVICE).await, Err(KubernetesError::Adopted { .. }));
-    assert_matches!(theirs.publish(&Traffic::default(), &rival, deadline()).await, Err(KubernetesError::Conflict { object, .. }) if object.name == SERVICE);
+    assert_matches!(theirs.adoption(SERVICE).await, Err(KubernetesError::Exists { .. }));
+    assert_matches!(theirs.publish(&Traffic::default(), &rival, deadline()).await, Err(KubernetesError::Exists { object, .. }) if object.name == SERVICE);
     theirs.publish(&rival, &Traffic::default(), deadline()).await?;
     assert_eq!(selector().await?, Some(version.labels()), "a project that never led the service gives nothing back");
 
     ours.publish(&adopted, &Traffic::default(), deadline()).await?;
     let service = services.get(SERVICE).await?;
-    let managers = service.managed_fields().iter().filter_map(|entry| entry.manager.as_deref()).filter(|manager| manager.starts_with(ours.owner().manager())).collect::<Vec<_>>();
+    let managers = service.managed_fields().iter().filter_map(|entry| entry.manager.as_deref()).filter(|manager| manager.starts_with(ours.owner.manager())).collect::<Vec<_>>();
     assert_eq!((selector().await?, managers), (former, Vec::new()));
     services.patch(SERVICE, &team, &selecting("another")).await?;
     Ok(())

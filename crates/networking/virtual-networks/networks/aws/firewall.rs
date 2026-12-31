@@ -4,17 +4,17 @@ use std::collections::BTreeSet;
 use async_trait::async_trait;
 use aws_sdk_ec2::Client;
 use aws_sdk_ec2::types::{
-    AttributeBooleanValue, Filter, InternetGateway, IpPermission, IpRange, Ipv6Range, NetworkAcl, NetworkAclEntry, ResourceType, RuleAction, SecurityGroup, SecurityGroupRule, Subnet,
+    AttributeBooleanValue, InternetGateway, IpPermission, IpRange, Ipv6Range, NetworkAcl, NetworkAclEntry, ResourceType, RuleAction, SecurityGroup, SecurityGroupRule, Subnet, Vpc,
 };
-use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt, future::join4, stream};
+use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt, future::join4};
 use ipnet::IpNet;
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::aws::ec2::{self, Native, filter, owner_tags};
-use zirbana_accounts::aws::{Account, write_error};
-use zirbana_accounts::{Condition, Discovery, Guarantees, Idempotency, Mutations, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Supplier, gone};
+use zirbana_accounts::aws::{Account, PROVIDER, write_error};
+use zirbana_accounts::{Condition, Discovery, Guarantees, Idempotency, Mutations, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Scope, Supplier, gone};
 
-use super::{PROVIDER, held_ranges, missing};
+use super::{held_ranges, missing};
 use crate::resources::{Firewall, FirewallRequest, IngressRule, NativeRule, Ports, Protocol, Verdict};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -62,21 +62,26 @@ impl Supplier<Firewall> for Account {
     fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name } }
 
     fn list(&self) -> Discovery<'_, Firewall> {
-        self.discover(|config| {
-            let read = stream::once(async move { vpc_firewalls(&Client::new(&config), None).await });
-            read.map_ok(|held| stream::iter(held).map(|boundary| Ok::<_, ProviderError>(boundary.observe(None)))).try_flatten().boxed()
+        self.discover(move |config| {
+            let client = Client::new(&config);
+            let networks = Vpc::list(&client, &[]).map_ok(move |vpc| {
+                let client = client.clone();
+                async move { vpc_firewall(&client, vpc.vpc_id().ok_or_else(|| missing("a VPC"))?).await }
+            });
+            networks.try_buffered(self.limits().concurrency.get()).try_filter_map(|held| ready(Ok(held.map(|boundary| boundary.observe(None))))).boxed()
         })
     }
 
     async fn find_order(&self, wanted: &FirewallRequest<'_>, owner: Uuid) -> Result<Option<Observation<Firewall>>, ProviderError> {
-        Ok(vpc_firewalls(&Client::new(self.config()), Some(wanted.network)).await?.first().map(|boundary| boundary.observe(Some((owner, wanted)))))
+        Ok(vpc_firewall(&Client::new(self.config()), wanted.network).await?.map(|boundary| boundary.observe(Some((owner, wanted)))))
     }
 
     async fn apply(&self, found: &Observation<Firewall>, wanted: &FirewallRequest<'_>, _: Uuid) -> Result<Operation, ProviderError> {
         let (owner, client) = (wanted.owner, &self.writer(&found.location));
-        let boundary = vpc_firewalls(&Client::new(&self.at(&found.location)), Some(wanted.network)).await?.pop().ok_or_else(|| missing(wanted.network))?;
+        let boundary = vpc_firewall(&Client::new(&self.at(&found.location)), wanted.network).await?.ok_or_else(|| missing(wanted.network))?;
         let held = boundary.observe(Some((owner, wanted))).observed;
-        let (opens, closes) = (held.opens(wanted), held.closes(wanted));
+        let managed = held.managed(wanted);
+        let (opens, closes) = (&managed - &held.ingress, &held.ingress - &managed);
         let opened = (!opens.is_empty()).then(|| {
             let request = client.authorize_security_group_ingress().group_id(&boundary.id).set_ip_permissions(Some(opens.iter().map(permission).collect()));
             let request = request.tag_specifications(owner_tags(ResourceType::SecurityGroupRule, owner));
@@ -95,42 +100,28 @@ impl Supplier<Firewall> for Account {
 
     async fn delete(&self, found: &Observation<Firewall>, _: Uuid) -> Result<Operation, ProviderError> {
         let client = &self.writer(&found.location);
-        let firewalls = vpc_firewalls(&Client::new(&self.at(&found.location)), Some(&found.identity.id)).await?;
-        let Some(boundary) = firewalls.first() else { return Ok(Operation::default()) };
+        let Some(boundary) = vpc_firewall(&Client::new(&self.at(&found.location)), &found.identity.id).await? else { return Ok(Operation::default()) };
         (boundary.id == found.identity.immutable).ok_or_else(|| PROVIDER.refuse(&found.identity.id, Refusal::Replaced))?;
         let owner = PROVIDER.owner(found)?;
         let gateways = boundary.gateways.iter().filter(|gateway| marked(gateway) == Some(owner));
-        Mutations::new().then(gateways.map(|gateway| detach(client, boundary, gateway))).then(revoke(client, boundary, owner, &|_| true)).await
+        Mutations::new().then(gateways.map(|gateway| detach(client, &boundary, gateway))).then(revoke(client, &boundary, owner, &|_| true)).await
     }
 }
 
-async fn vpc_firewalls(client: &Client, network: Option<&str>) -> Result<Vec<VpcFirewall>, ProviderError> {
-    let within = || network.map(|network| vec![filter("vpc-id", network)]);
-    let named = within().into_iter().flatten().chain([filter("group-name", "default")]).collect();
-    let groups = SecurityGroup::list(client, Some(named)).try_collect::<Vec<_>>();
-    let (subnets, gateways) = (Subnet::list(client, within()).try_collect::<Vec<_>>(), InternetGateway::list(client, None).try_collect::<Vec<_>>());
-    let acls = NetworkAcl::list(client, within()).try_collect::<Vec<_>>();
-    let (groups, subnets, gateways, acls) = join4(groups, subnets, gateways, acls).await;
-    let (groups, subnets, gateways, acls) = (groups?, subnets?, gateways?, acls?);
-    let ids = groups.iter().filter_map(|group| group.group_id.clone()).collect_vec();
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let selected = network.map(|_| vec![Filter::builder().name("group-id").set_values(Some(ids)).build()]);
-    let ingress = SecurityGroupRule::list(client, selected).try_filter(|rule| ready(rule.is_egress() == Some(false))).try_collect::<Vec<_>>().await?;
-    let boundary = |group: SecurityGroup| {
-        let network = group.vpc_id()?;
-        let is_inside = |vpc: Option<&str>| vpc == Some(network);
-        Some(VpcFirewall {
-            network: network.to_owned(),
-            id: group.group_id()?.to_owned(),
-            subnets: subnets.iter().filter(|subnet| is_inside(subnet.vpc_id())).cloned().collect(),
-            gateways: gateways.iter().filter(|gateway| gateway.attachments().iter().all(|attachment| is_inside(attachment.vpc_id()))).cloned().collect(),
-            acls: acls.iter().filter(|acl| is_inside(acl.vpc_id())).cloned().collect(),
-            rules: ingress.iter().filter(|rule| rule.group_id() == group.group_id()).cloned().collect(),
-        })
-    };
-    Ok(groups.into_iter().filter_map(boundary).collect())
+async fn vpc_firewall(client: &Client, network: &str) -> Result<Option<VpcFirewall>, ProviderError> {
+    let within = [filter("vpc-id", network)];
+    let named = [filter("vpc-id", network), filter("group-name", "default")];
+    let is_inside = |gateway: &InternetGateway| ready(gateway.attachments().iter().all(|attachment| attachment.vpc_id() == Some(network)));
+    let (groups, subnets, gateways, acls) = join4(
+        SecurityGroup::list(client, &named).try_collect::<Vec<_>>(),
+        Subnet::list(client, &within).try_collect(),
+        InternetGateway::list(client, &[]).try_filter(is_inside).try_collect(),
+        NetworkAcl::list(client, &within).try_collect(),
+    )
+    .await;
+    let Some(id) = groups?.pop().and_then(|group| group.group_id) else { return Ok(None) };
+    let rules = SecurityGroupRule::list(client, &[filter("group-id", &id)]).try_filter(|rule| ready(rule.is_egress() == Some(false))).try_collect().await?;
+    Ok(Some(VpcFirewall { network: network.to_owned(), id, subnets: subnets?, gateways: gateways?, acls: acls?, rules }))
 }
 
 // --- [INTERNET_GATEWAYS]
@@ -171,8 +162,8 @@ fn revoke(client: &Client, boundary: &VpcFirewall, owner: Uuid, is_closed: &dyn 
 fn rule(native: &SecurityGroupRule) -> NativeRule {
     let name = native.ip_protocol().unwrap_or_default();
     let (first, last) = (native.from_port().unwrap_or(-1), native.to_port().unwrap_or(-1));
-    let ports = if (first, last) == (-1, -1) { Some(Ports::ALL) } else { first.try_into().ok().zip(last.try_into().ok()).and_then(|(first, last)| Ports::new(first, last).ok()) };
-    let protocol = ports.and_then(|ports| Protocol::read(name, ports)?.pop());
+    let ports = if (first, last) == (-1, -1) { Some(Ports::ALL) } else { first.try_into().ok().zip(last.try_into().ok()).and_then(|(first, last)| Ports::new(first, last)) };
+    let protocol = ports.and_then(|ports| Protocol::named(name, ports)?.pop());
     let group = native.referenced_group_info().and_then(|group| group.group_id());
     let source = native.cidr_ipv4().or(native.cidr_ipv6()).or(native.prefix_list_id()).or(group).unwrap_or_default();
     let range = source.parse::<IpNet>().ok().filter(|range| protocol != Some(Protocol::Icmp) || name == icmp(*range));
@@ -207,7 +198,7 @@ fn denials(acl: &NetworkAcl, is_ipv4: bool) -> impl Iterator<Item = NativeRule> 
     let unanswered = withheld.iter().filter_map(|refusal| {
         let parts = refusal.traffic.iter().flatten().cartesian_product(answers).map(|(part, (opened, protocol))| (part, opened, IngressRule { protocol, ..*part }));
         let met = parts.filter(|(part, _, answer)| answer.meets(part)).collect_vec();
-        let closed = met.iter().filter(|(_, _, answer)| answer.denial(&withheld).is_some()).map(|(part, opened, _)| IngressRule { protocol: *opened, ..**part });
+        let closed = met.iter().filter(|(_, _, answer)| NativeRule::denial(&withheld, answer).is_some()).map(|(part, opened, _)| IngressRule { protocol: *opened, ..**part });
         (!met.is_empty()).then(|| NativeRule { traffic: Some(closed.collect()), ..refusal.clone() })
     });
     decided(false).into_iter().chain(unanswered.collect_vec())
@@ -215,9 +206,9 @@ fn denials(acl: &NetworkAcl, is_ipv4: bool) -> impl Iterator<Item = NativeRule> 
 
 fn entry_rule(acl: &NetworkAcl, entry: &NetworkAclEntry) -> NativeRule {
     let id = acl.network_acl_id().unwrap_or_default();
-    let ports = entry.port_range().map_or(Some(Ports::ALL), |range| Ports::new(range.from()?.try_into().ok()?, range.to()?.try_into().ok()?).ok());
+    let ports = entry.port_range().map_or(Some(Ports::ALL), |range| Ports::new(range.from()?.try_into().ok()?, range.to()?.try_into().ok()?));
     let range = entry.cidr_block().or(entry.ipv6_cidr_block()).unwrap_or_default();
-    let protocol = ports.zip(entry.protocol()).and_then(|(ports, name)| Protocol::read(name, ports)?.pop());
+    let protocol = ports.zip(entry.protocol()).and_then(|(ports, name)| Protocol::named(name, ports)?.pop());
     let is_whole = entry.icmp_type_code().is_none_or(|kind| (kind.r#type(), kind.code()) == (Some(-1), Some(-1)));
     let traffic = protocol.zip(range.parse().ok()).filter(|_| is_whole).map(|(protocol, source)| IngressRule { protocol, source });
     let subject = protocol.map_or_else(|| format!("protocol {}", entry.protocol().unwrap_or_default()), |protocol| protocol.to_string());

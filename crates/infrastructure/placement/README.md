@@ -10,7 +10,7 @@ use nonempty_collections::nebts;
 use zirbana::declaration::Lookup;
 use zirbana::names::Name;
 use zirbana::Project;
-use zirbana::reference::Address;
+use zirbana::reference::{Address, Id};
 use zirbana::values::View;
 use zirbana_placement::PlanError;
 use zirbana_placement::inventory::{Availability, Evidence, Limits};
@@ -25,12 +25,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     let production = document.environments.find(&Name::try_new("production")?).ok_or("no environment has this name")?;
 
     let limits = |mebibytes: u64| Limits { availability: Availability::Active, cpus: Some(4), memory_bytes: Some(mebibytes << 20), disk_bytes: Some(40 << 30), ..Limits::default() };
-    let machines = [(Name::try_new("web")?, limits(8192)), (Name::try_new("edge")?, limits(460))].into();
+    let machines = [(Id::parse_name("web")?, limits(8192)), (Id::parse_name("edge")?, limits(460))].into();
     let evidence = Evidence { machines, ..Evidence::default() };
 
-    let intent = Intent::named(View { document, environment: Some(production) }, &NativeNames::default()).map_err(PlanError::Refused)?;
+    let view = View::new(document, production);
+    let intent = Intent::named(&view, &NativeNames::default()).map_err(PlanError::Refused)?;
     let change = Change { chosen: Some(nebts!["app:shop".parse::<Address>()?]), removed: false };
-    let placement = intent.schedule(production, change, evidence).solve(SearchLimits::default())?;
+    let placement = intent.schedule(&view, change, evidence).solve(SearchLimits::default())?;
 
     print!("{}", placement.selection);
     placement.choices.iter().for_each(|(workload, choice)| print!("{workload} {choice}"));
@@ -58,31 +59,47 @@ instance:main on machine:web (1)
 - `on` returns the copies of a process, container, daemon, server, volume or whole app by machine and cluster
 - `places` goes through all of them
 - `run`, `container`, `daemon` and `instance` find a declaration by its address
-- `programs` returns the programs that use a server
+- `programs` returns the programs that use a server, and `deferred` those that run on a schedule or on request
 
 ## [01]-[EVIDENCE]
 
-`Evidence` states what runs already. What you leave out counts as absent, so its memory and ports count as free, and the result can create a second, empty server beside one that holds data.
+`Evidence` states what you know before a change. What you leave out counts as absent, so its memory and ports count as free, and the result can create a second, empty server beside one that holds data.
 
-| [INDEX] | [FIELD]       | [STATES]                                  | [LEFT_OUT]                                     |
-| :-----: | :------------ | :---------------------------------------- | :--------------------------------------------- |
-|  [01]   | `machines`    | Hardware, price, failure domain           | Machine gets no workload                       |
-|  [02]   | `running`     | Copies on each machine or cluster         | Workload is new                                |
-|  [03]   | `present`     | Databases, buckets and hosted servers     | They are new, unless a process of the app runs |
-|  [04]   | `retained`    | Machines that store the data of a server  | Server can go to any machine                   |
-|  [05]   | `compute`     | Limits per workload and machine           | Declared limits and service defaults count     |
-|  [06]   | `servers`     | Category and engine of a running server   | Server outside the definition holds no memory  |
-|  [07]   | `messages`    | Queues and streams each database holds    | They are as the definition states them         |
-|  [08]   | `installed`   | PostgreSQL extensions of a running server | No restart is predicted                        |
-|  [09]   | `hosts`       | Addresses and networks of each host       | Workloads reach their own machine alone        |
-|  [10]   | `quotas`      | Limits of an account and what orders take | Orders have no limit                           |
-|  [11]   | `desired`     | Wanted copies of a process with a range   | Range starts at its fewest copies              |
-|  [12]   | `connections` | Copies a database can take at once        | Databases limit no app                         |
-|  [13]   | `assigned`    | Places of a workload that are decided     | Every allowed machine is considered            |
+| [INDEX] | [FIELD]     | [STATES]                                  | [LEFT_OUT]                                     |
+| :-----: | :---------- | :---------------------------------------- | :--------------------------------------------- |
+|  [01]   | `machines`  | Hardware, price, failure domain           | Machine gets no workload                       |
+|  [02]   | `hosts`     | Addresses and networks of each host       | Workloads reach their own machine alone        |
+|  [03]   | `workloads` | One `Workload` by address                 | They are new, unless a process of the app runs |
+|  [04]   | `quotas`    | Limits of an account and what orders take | Orders have no limit                           |
+
+Each `Workload` is a process, container, daemon, server, volume, database, queue or bucket. State what you know of it:
+
+| [INDEX] | [FIELD]       | [STATES]                                     | [LEFT_OUT]                                    |
+| :-----: | :------------ | :------------------------------------------- | :-------------------------------------------- |
+|  [01]   | `running`     | Copies on each machine or cluster            | It does not run                               |
+|  [02]   | `compute`     | Limits of its copies on each machine         | Declared limits and service defaults count    |
+|  [03]   | `stored`      | Machines with the data of a server or volume | It can go to any machine                      |
+|  [04]   | `desired`     | Wanted copies of a process with a range      | Range starts at its fewest copies             |
+|  [05]   | `assigned`    | Places that are decided                      | Every allowed machine is considered           |
+|  [06]   | `server`      | Category, engine and PostgreSQL installation | Server outside the definition holds no memory |
+|  [07]   | `messages`    | Queues and streams a database holds          | They are as the definition states them        |
+|  [08]   | `connections` | Copies a database can take at once           | It limits no app                              |
+
+Give databases, buckets and hosted servers that exist a `running` without a place. They have none of their own.
+
+Collect facts by address into `Evidence`, as many of a workload as you find. Copies add up, and each machine keeps the largest limits:
+
+```rust
+let running = containers.iter().map(|container| (container.owner.clone(), Workload::copy(container.machine.clone(), container.limits)));
+let stored = volumes.iter().map(|volume| (volume.owner.clone(), Workload { stored: [volume.machine.clone()].into(), ..Workload::default() }));
+let evidence = Evidence { machines, hosts, ..running.chain(stored).collect() };
+```
+
+`earlier.refreshed(later, lists)` joins an earlier reading with a later one, such as your records with what the machines answer. The later one decides about the machines and wherever it saw a workload. What it did not see stands, except for processes, containers and servers it found elsewhere on a machine for which `lists` holds. Pass the machines whose containers it listed in full.
 
 `Intent::places` lists the machines and clusters that the definition allows for each workload, so you know which ones to observe. Leave an amount of `Limits` at `None` when you could not read it. Workloads that need a stated amount are then refused there.
 
-Use `assigned` for a plan somebody reviewed, or for a release under repair. `Evidence::assignments` returns where everything is now, on machines and in clusters. An assignment that no longer fits is refused for its app or service alone.
+Use `assigned` for a plan somebody reviewed, or for a release under repair. An assignment that no longer fits is refused for its app or service alone.
 
 Mount targets of a hosted shared filesystem are hosts as well, under the address of the filesystem. Every program that mounts it needs a path there.
 
@@ -105,9 +122,9 @@ Use `Limits::incompatible` for restrictions specific to a machine. An app addres
 
 Assignments must still meet current replica counts, machine restrictions and disk attachments. When copies have moved since a placement was solved, give `assigned` with their new places to `admit` and `surge`. Without it, both use the solved ones.
 
-Index `compute` by workload address and then machine name. When copies on one machine have different limits, combine them with `Compute::reserve` to take the largest value of each resource. Placement charges that amount per copy on that machine, subject to the declared limits and service defaults.
+Placement charges `compute` per copy on that machine, subject to the declared limits and service defaults.
 
-`Assignment` adds up the copies you collect for one target. Use `Assignment::or` where one reading replaces another. Count each active task in `running` under its process or container address on the machine where it started. One active invocation on the assigned machine uses the task's reservation. Overlapping invocations and those still running on other machines keep their own reservations.
+Count each active task in `running` under its process or container address on the machine where it started. One active invocation on the assigned machine uses the task's reservation. Overlapping invocations and those still running on other machines keep their own reservations.
 
 In `Limits`, put other projects' full memory commitments in `reserved_bytes` and outside use beyond those commitments in `unreserved_bytes`. Admission subtracts both from `memory_bytes`. Give `listeners` the TCP sockets those programs use. Exclude the memory and sockets of your own workloads so each counts once.
 
@@ -169,9 +186,10 @@ Chosen workloads get a machine by the [rules of placement](../../../docs/design/
 - Copies move to gain another failure domain or machine, never for balance
 - Members above the `min` of their pool are no such gain, so they empty once the others have room
 - New copies that need more than one of those still stand apart
-- Standbys on a lost machine are left out, and nothing takes their place. Servers that never had data still get a machine
+- Servers with data on a lost machine stay in their instance, reserve nothing and get no other place. Those that never had data still get a machine
 - Processes with `each` leave out a lost machine, and a cordoned one on which they have no copy. At least one copy has to run
-- Releases count one set of copies. `Placement::surge` says how many of the next one fit beside it. With `None`, one copy has to stop first
+- Releases count one set of copies. `Placement::surge` says how many of the next one fit beside it, by the placement's evidence or by newer evidence
+- When `Placement::surge` answers `None`, one copy has to stop first
 - Prices decide only among machines on which nothing else runs, and only when all of them have one in the same currency
 - Each machine in service where a caller of another process may run gets a proxy, and has to hold its 64 MiB also without a copy
 - Bucket servers and callers share one proxy per machine, which `Placement::allocations` lists like any other workload
@@ -182,19 +200,23 @@ Chosen workloads get a machine by the [rules of placement](../../../docs/design/
 - Shared volumes stand on every machine in service where a program of theirs may run and reaches the files, whatever its copies
 - Workloads outside the change stay on their machines or in their cluster, also when their rule has changed
 - `connections` counts the copies of all apps that use the database at once, in clusters too, and those of a release beside the former ones
-- `Placement::memory` has the budget of each server on each of its machines
+- `Placement::desired` is the wanted count of a process, also where fewer copies got a place
+- `Placement::memory` has the budget of each server, by machine and address
 - `Placement::reserved` has the CPU and memory of all that runs on a machine beside the pods of its cluster, for the scheduler there to hold back
 - Ranges count there at their most copies, spread evenly over their machines, so copies that move change nothing. A member of a cluster takes no more
 - `Reserved::unstated` names the workloads whose CPU or memory nobody states and no machine shows, as they count as nothing
 - `Unmet` and `PlacementConflict` are records you can store and read elsewhere, and `Display` gives their sentence
+- `PlacementConflict::Unsuitable` has an `UnsuitableReason`, such as `Cordoned`, or `Stored` with the machines that have the data
 
 ## [04]-[BEFORE_YOU_ACT]
 
-Machines change between observing and acting. Read them again and call `Placement::admit` with the new `Evidence`. If `Admission::result` is an error, a workload no longer fits or cannot reach what it uses, so solve again. Otherwise `Admission::memory` has the budget of each server by instance and machine. `Topology::joined` of [`zirbana-reachability`](../../networking/reachability/README.md) tells from `Evidence::hosts` which machines reach each other now.
+Machines change between observing and acting. Read them again and call `Placement::admit` with the new `Evidence`. If `Admission::result` is an error, a workload no longer fits or cannot reach what it uses, so solve again. Otherwise `Admission::memory` has the budget of each server by machine and address. `Topology::joined` of [`zirbana-reachability`](../../networking/reachability/README.md) tells from `Evidence::hosts` which machines reach each other now.
 
+- Name a machine to admit it alone, as when you prepare one after another
+- Admission of a single machine leaves out conflicts elsewhere and paths to machines that the evidence does not have yet
 - Include running copies, retained volumes and container limits for workloads outside the change
-- Include restarted servers in `running` even when `retained` holds their volumes
-- For a server removed from the definition, give `servers` its category and engine so admission can reserve its default memory
+- Include restarted servers in `running` even when `stored` names the machines of their volumes
+- For a server removed from the definition, state `server` so admission can reserve its default memory
 - On available machines, `admit` uses current limits
 - Omitting an unchanged process or standalone container from `running` releases its reservation
 - Give each required volume, daemon or continuous standalone container a single location, and an instance one for each of its servers
@@ -222,6 +244,8 @@ Tell it in `Servers` what the program reaches:
 - `Bindings::home` returns the server and database that hold the messages of a queue or stream
 - `Serving::values` returns the fields you name for one login, without a definition
 - `PlanError::Unissued` names the server and what it has yet to issue, its endpoint or a login. What a name decides resolves before that
+- `Placement::runs_on` returns the processes on a machine with their copies, and `servers_on` its servers
+- `Placement::machines` returns the machines on which a process, container or daemon may run
 - `Placement::connections` lists the private links that carry these requests and the messages of queues between machines
 - `Placement::relays` has the machines with the relay of each database that sends or stores messages
 - Relays run on the machines of the sending server, or of the app's processes when a supplier runs that server

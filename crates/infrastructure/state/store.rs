@@ -61,14 +61,40 @@ pub trait Store: Debug + Display + Send + Sync {
 
     async fn watch(&self, _prefix: &Path) -> Result<BoxStream<'static, ()>> { Ok(stream::empty().boxed()) }
 
-    async fn time(&self, trial: &Path) -> Result<Timestamp> {
-        self.write(trial, None, Bytes::new()).await?;
-        let (written, removed) = (self.read(trial).await, self.remove(trial).await);
-        let time = written?.map(|stored| stored.modified).ok_or_else(|| failed("object", "the record that dates it was removed"))?;
-        removed.map(|()| time)
-    }
+    async fn time(&self) -> Result<Option<Timestamp>> { Ok(None) }
 
     fn locks(&self) -> Option<&dyn Locks> { None }
+}
+
+impl dyn Store + '_ {
+    pub async fn write_confirmed(&self, key: &Path, at: Option<&UpdateVersion>, bytes: &Bytes) -> Result<Option<UpdateVersion>> {
+        let mut is_repeated = false;
+        loop {
+            let refused = match self.write(key, at, bytes.clone()).await {
+                Ok(Some(version)) => break Ok(Some(version)),
+                Ok(None) => None,
+                Err(source) => Some(source),
+            };
+            match self.read(key).await {
+                Ok(Some(stored)) if Some(&stored.version) != at => break Ok((stored.bytes == *bytes).then_some(stored.version)),
+                Ok(None) if at.is_some() && refused.is_none() => break Ok(None),
+                Ok(None) if !is_repeated && refused.is_none() => is_repeated = true,
+                unchanged =>
+                    break Err(refused.or(unchanged.err()).unwrap_or_else(|| {
+                        let source = "the store refused this write, and nobody else changed the record. Look for a lock, a lease or a retention rule on it".into();
+                        Error::Precondition { path: key.to_string(), source }
+                    })),
+            }
+        }
+    }
+
+    pub(crate) fn decode<T: DeserializeOwned>(&self, key: &Path, bytes: &[u8]) -> Result<T, StateFailure> {
+        let mut input = serde_json::Deserializer::from_slice(bytes);
+        let unread = |source: Box<dyn core::error::Error + Send + Sync>| StateFailure::unread(format_args!("`{key}` of {self}"), source);
+        let value = serde_path_to_error::deserialize(&mut input).map_err(|source| unread(source.into()))?;
+        input.end().map_err(|source| unread(source.into()))?;
+        Ok(value)
+    }
 }
 
 #[async_trait]
@@ -124,30 +150,6 @@ async fn fetch(store: &impl ObjectStore, key: &Path, options: GetOptions) -> Res
         Err(Error::NotFound { source, .. }) if !source.downcast_ref().is_some_and(missing_container) => Ok(None),
         Err(source) => Err(source),
     }
-}
-
-pub async fn write_confirmed(store: &dyn Store, key: &Path, at: Option<&UpdateVersion>, bytes: &Bytes) -> Result<Option<UpdateVersion>> {
-    let refused = match store.write(key, at, bytes.clone()).await {
-        Ok(Some(version)) => return Ok(Some(version)),
-        Ok(None) => None,
-        Err(source) => Some(source),
-    };
-    match store.read(key).await {
-        Ok(Some(stored)) if Some(&stored.version) != at => Ok((stored.bytes == *bytes).then_some(stored.version)),
-        Ok(None) if at.is_some() && refused.is_none() => Ok(None),
-        unchanged => Err(refused.or(unchanged.err()).unwrap_or_else(|| {
-            let source = "the store refused this write, and nobody else changed the record. Look for a lock, a lease or a retention rule on it".into();
-            Error::Precondition { path: key.to_string(), source }
-        })),
-    }
-}
-
-pub(crate) fn decode<T: DeserializeOwned>(store: &dyn Store, key: &Path, bytes: &[u8]) -> Result<T, StateFailure> {
-    let mut input = serde_json::Deserializer::from_slice(bytes);
-    let unread = |source: Box<dyn core::error::Error + Send + Sync>| StateFailure::unread(format_args!("`{key}` of {store}"), source);
-    let value = serde_path_to_error::deserialize(&mut input).map_err(|source| unread(source.into()))?;
-    input.end().map_err(|source| unread(source.into()))?;
-    Ok(value)
 }
 
 fn failed(store: &'static str, source: impl Into<Box<dyn core::error::Error + Send + Sync>>) -> Error { Error::Generic { store, source: source.into() } }

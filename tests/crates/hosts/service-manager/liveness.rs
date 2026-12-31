@@ -2,18 +2,21 @@ use core::error::Error;
 use core::iter;
 use core::num::NonZero;
 use core::time::Duration;
-use std::collections::HashMap;
-use std::io::{self, ErrorKind};
+use std::collections::BTreeMap;
+use std::io;
+use std::path::Path;
 
-use futures::{Stream, StreamExt, stream};
-use nonempty_collections::NEVec;
 use rstest::rstest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpSocket;
-use tokio::time::{Instant, timeout};
-use zirbana_service_manager::liveness::{Change, Kind, Liveness, Probes, Process, Programs, Question, Records, Stage, Start, State, Watchdog};
-use zirbana_service_manager::supervision::Check;
+use tokio::time::Instant;
+use zirbana_service_manager::liveness::{Kind, Liveness, Probes, Question, Records, Services, Stage, State, Supervised, Watchdog};
+use zirbana_service_manager::supervision::{Check, Scope};
+use zirbana_service_manager::{Manager, ProcessState, ServiceId, ServiceManager, ServiceStatus};
+use zirbana_ssh_tests::with_host;
+use zirbana_terminal::process::ExitStatus;
 
+use crate::fixtures::{PREFIX, first, services};
 use crate::readiness::loopback;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -27,25 +30,14 @@ const fn probes() -> Probes {
     Probes { liveness: Liveness { question, every: Duration::from_secs(10), within: Duration::from_secs(2), failures: const { NonZero::new(3).unwrap() } }, starts_within: Duration::from_mins(1), .. }
 }
 
-struct Web(NonZero<u16>);
-
-impl Programs for Web {
-    const KIND: Kind = Kind::Service;
-
-    type Error = io::Error;
-
-    fn changes(&self) -> impl Stream<Item = Change> { stream::iter([Change::Listed(["web".to_owned()].into())]).chain(stream::pending()) }
-
-    async fn probes(&self, _: &str) -> io::Result<Option<Probes>> {
-        let question = Question::Check(Check::Http { port: self.0, path: "/".to_owned() });
-        Ok(Some(Probes { liveness: Liveness { question, every: Duration::from_millis(50), ..probes().liveness }, .. }))
+fn launchd(command: &str) -> (u32, Vec<u8>) {
+    match command {
+        "launchctl list" => (0, "PID\tStatus\tLabel\n17473\t1\tcom.apple.Finder\n71692\t2\texample.web\n-\t3\texample.api\n-\t-6\texample.db\n-\t0\texamples.web\n".into()),
+        "launchctl print-disabled gui/501" => (0, "disabled services = {\n\t\"example.api\" => enabled\n\t\"example.db\" => disabled\n}\n".into()),
+        "id -u" => (0, "501\n".into()),
+        read if read.starts_with("sh -c ") => (0, Vec::new()),
+        other => (127, other.into()),
     }
-
-    async fn observe(&self, name: &str) -> io::Result<Option<Process>> { Ok(Some(Process { name: name.to_owned(), start: Start::Process(NonZero::<u32>::MIN), labels: HashMap::new(), .. })) }
-
-    async fn execute(&self, _: &str, _: &NEVec<String>) -> io::Result<()> { Ok(()) }
-
-    async fn restart(&self, _: &str) -> io::Result<()> { Ok(()) }
 }
 
 async fn served(socket: TcpSocket, status: &str) -> io::Result<()> {
@@ -59,6 +51,8 @@ async fn served(socket: TcpSocket, status: &str) -> io::Result<()> {
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [STATES]
 
 #[rstest]
 #[case::failures_in_a_row(PROVEN, &[(0, '+'), (10, '-'), (20, '-'), (30, '-')], Some(30))]
@@ -94,17 +88,43 @@ fn each_restart_that_does_not_help_waits_longer_and_others_wait_for_the_first_al
     assert_eq!(back.last().map(|last| patience(&probes.restarted(last.judged(true, now), now))), Some(60), "once it passes, the next restart is a first one");
 }
 
+// --- [LAUNCHD]
+
 #[tokio::test]
-async fn a_service_passes_by_its_own_answer_beside_another_program_on_ipv6() -> Result<(), Box<dyn Error>> {
-    let drawn = iter::repeat_with(loopback).find(|drawn| !matches!(drawn, Err(taken) if taken.kind() == ErrorKind::AddrInUse));
-    let (other, own) = drawn.ok_or("a port is free")??;
-    let (web, watchdog) = (Web(own.local_addr()?.port().try_into()?), Watchdog::from(Records::default()));
-    let mut records = watchdog.records();
-    tokio::select! {
-        passed = timeout(Duration::from_secs(10), records.wait_for(|records| records.of(Kind::Service).contains_key("web"))) => drop(passed??),
-        () = watchdog.supervise(&web) => return Err("the watchdog ended".into()),
-        Err(broken) = served(other, "503 Service Unavailable") => return Err(broken.into()),
-        Err(broken) = served(own, "200 OK") => return Err(broken.into()),
-    }
+async fn launchd_tells_how_each_job_of_an_owner_runs_or_ended() -> Result<(), Box<dyn Error>> {
+    let read = with_host(launchd, async |host| {
+        let services = ServiceManager { machine: host.into(), ..services(Manager::Launchd, Path::new("/Users/dev")) };
+        Ok((services.observe(PREFIX, &[]).await.map_err(first)?.services, services.status(&ServiceId::new("example.we".to_owned(), Scope::User)).await?))
+    });
+    let want = [
+        ("api", ProcessState::Ended(ExitStatus::Exited(3)), None),
+        ("db", ProcessState::Ended(ExitStatus::Signalled(6)), Some(false)),
+        ("web", ProcessState::Running { pid: const { NonZero::new(71_692).unwrap() } }, None),
+    ];
+    let want = want.map(|(name, process, enabled)| (ServiceId::new(format!("{PREFIX}{name}"), Scope::User), ServiceStatus { process, enabled, ..ServiceStatus::default() }));
+    assert_eq!(read.await?, (BTreeMap::from(want), Some(ServiceStatus::default())));
     Ok(())
+}
+
+#[tokio::test]
+async fn a_job_passes_by_its_own_answer_beside_another_program_on_ipv6() -> Result<(), Box<dyn Error>> {
+    let (other, own) = loopback()?;
+    let question = Question::Check(Check::Http { port: own.local_addr()?.port().try_into()?, path: "/".to_owned() });
+    let probes = Probes { liveness: Liveness { question, every: Duration::from_millis(50), ..probes().liveness }, .. };
+    let watching = with_host(launchd, async |host| {
+        let manager = ServiceManager { machine: host.into(), ..services(Manager::Launchd, Path::new("/Users/dev")) };
+        let jobs = Services { manager, scope: Scope::User, programs: [("example.web".to_owned(), Supervised { user: None, probes })].into() };
+        let watchdog = Watchdog::from(Records::default());
+        let mut records = watchdog.records();
+        tokio::select! {
+            passed = records.wait_for(|records| records.of(Kind::Service).contains_key("example.web")) => drop(passed?),
+            () = watchdog.supervise(&jobs) => return Err("the watchdog ended".into()),
+        }
+        Ok(())
+    });
+    tokio::select! {
+        passed = watching => passed,
+        Err(broken) = served(other, "503 Service Unavailable") => Err(broken.into()),
+        Err(broken) = served(own, "200 OK") => Err(broken.into()),
+    }
 }

@@ -23,10 +23,10 @@ use crate::{DeploymentError, FailureClass};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Default, Serialize, Deserialize)]
-pub(crate) struct Daemons {
-    pub(crate) home: PathBuf,
-    pub(crate) login: Option<String>,
-    pub(crate) services: BTreeSet<ServiceId>,
+pub struct Daemons {
+    pub home: PathBuf,
+    pub login: Option<String>,
+    pub services: BTreeSet<ServiceId>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -34,8 +34,8 @@ pub(crate) struct Daemons {
 impl Sampler<'_> {
     pub(super) async fn installed(&self, context: &Context<'_>) -> (Daemons, Vec<Reading>) {
         let home = match context.environment {
-            None => Ok(context.host.home.clone()),
-            Some(_) => self.within(Source::Daemon, self.machine.home()).await,
+            local if local.is_local() => Ok(context.host.home.clone()),
+            _ => self.within(Source::Daemon, self.machine.home()).await,
         };
         let home = match home {
             Ok(home) => home,
@@ -77,7 +77,7 @@ impl Sampler<'_> {
         });
         let sampled = sampled.await;
         let restarted = records.iter().flat_map(Records::iter).map(|program| self.restarted(program));
-        let unread = records.as_ref().err().map(|error| self.subject([]).failed(Source::Liveness, error));
+        let unread = records.as_ref().err().map(|error| self.subject([]).failed(Source::Liveness, error.clone()));
         chain!(sampled.into_iter().flatten(), restarted, unread).collect()
     }
 

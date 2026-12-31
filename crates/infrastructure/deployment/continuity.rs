@@ -1,10 +1,10 @@
-use core::{fmt, iter, pin::pin};
+use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
+use std::sync::Arc;
 
 use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, stream};
-use itertools::{Either, Itertools, chain};
+use itertools::Itertools;
 use jiff::Timestamp;
 use oci_spec::distribution::Reference;
 use schemars::JsonSchema;
@@ -18,29 +18,29 @@ use zirbana::errors::Site;
 use zirbana::names::{Name, VariableName};
 use zirbana::provider::Store;
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
-use zirbana_backup::{Archive, ArchiveId, Expiry, Extent, Hold, Listing, Problem, Repository, RepositoryError, Selection, Subject, Unread, Versions};
+use zirbana_backup::{Archive, Expiry, Extent, Hold, Listing, Problem, Repository, RepositoryError, Selection, Subject, Unread, Versions};
 use zirbana_placement::services::{Instance, ServicePlacement, ShareKind};
 use zirbana_postgres::backup;
 use zirbana_postgres::docker::Cleared;
-use zirbana_provisioning::record::Request;
+use zirbana_registry::PinnedImage;
 use zirbana_state::Scope;
 
-use self::data::{Contents, Declared, declared};
+use self::data::{Contents, declared};
 use self::server_copies::RemovedCopy;
 use self::sources::{ArchiveSource, Archiver, Sources};
 use crate::accounts::credentials::Secret;
 use crate::accounts::{Accounts, Secrets};
 use crate::definition::disclosure::Withheld;
-use crate::definition::target::placement;
-use crate::errors::failure::Suggestion;
-use crate::errors::{Recovery, both};
+use crate::errors::both;
+use crate::errors::class::classed;
 use crate::operator::{Claimed, Context, Operator, Review};
+use crate::state::archives::is_declared;
 use crate::state::volumes::VolumeEntry;
 use crate::state::work::continuity::{Data, Database, Selector};
 use crate::state::work::duties::{ArchiveFolder, ArchiveStore, RetentionPolicy};
-use crate::state::work::{self, Infrastructure, Work};
+use crate::state::work::{self, Work};
 use crate::state::{Snapshot, claimed, environment_address, sealed};
-use crate::{DeploymentError, FailureClass, SuggestedCall};
+use crate::{Classified, DeploymentError, FailureClass, SuggestedCall};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -70,6 +70,33 @@ pub(crate) mod writers;
 impl Selector {
     pub(crate) fn selects(&self, data: &Data) -> bool { *self == Self::from(data) }
 
+    fn stored(self, state: &Snapshot) -> Result<Self, DeploymentError> {
+        match &self {
+            Self::Resource(address) if matches!(address.kind(), Kind::Database | Kind::Kv) => {
+                let (instance, object) = state.services.home(address).ok_or_else(|| DeploymentError::refused(address, "has no data on a server of the environment yet"))?;
+                let instance = instance.clone().into();
+                Ok(Self::Database(if address.kind() == Kind::Kv { Database::key_value(instance) } else { Database { instance, name: object.to_owned() } }))
+            }
+            Self::Resource(owner) if !data::owns_archive(state, owner) => Err(DeploymentError::refused(owner, "another resource owns its archive history")),
+            Self::Resource(_) | Self::Database(_) => Ok(self),
+        }
+    }
+
+    fn within(self, folder: ArchiveFolder, state: &Snapshot) -> Result<ArchivedData, DeploymentError> {
+        if folder != ArchiveFolder::Sanitized {
+            let data = self.stored(state)?;
+            return Ok(ArchivedData { folder, subject: data.subject(state), data });
+        }
+        let owner = match self {
+            Self::Resource(owner) => owner,
+            Self::Database(database) => {
+                let owner = state.services.stored(&database.instance)?.ownership()?.shares.get(&database.name).cloned();
+                owner.ok_or_else(|| DeploymentError::refused(&database, "is the database of no resource on record. Name the resource, such as app:shop/database:db"))?
+            }
+        };
+        Ok(ArchivedData { folder, subject: sanitized::subject(&owner), data: Self::Resource(owner) })
+    }
+
     fn subject(&self, state: &Snapshot) -> Subject {
         match self {
             Self::Database(database) => database.subject(),
@@ -84,7 +111,24 @@ impl From<&Data> for Selector {
             Data::Database(database) => Self::Database(database.clone()),
             Data::KeyValue(instance) | Data::Keys { instance, .. } => Self::Database(Database::key_value(instance.clone())),
             Data::Bucket { owner, .. } | Data::Volume(owner) => Self::Resource(owner.clone()),
+            Data::Server(instance) => Self::Resource(Segment::Instance(instance.0.clone()).into()),
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ArchivedData {
+    #[schemars(with = "String")]
+    pub folder: ArchiveFolder,
+    pub subject: Subject,
+    pub data: Selector,
+}
+
+impl fmt::Display for ArchivedData {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let copy = if self.folder == ArchiveFolder::Sanitized { "the sanitized copy of " } else { "" };
+        write!(out, "{copy}{}", self.data)
     }
 }
 
@@ -133,34 +177,30 @@ pub enum ExclusionReason {
 }
 
 impl Coverage {
+    pub(crate) fn lacks_data(&self) -> bool { self.archived.is_empty() && !self.excluded.iter().any(|exclusion| matches!(exclusion.reason, ExclusionReason::Unpublished | ExclusionReason::Awaited)) }
+
     pub(crate) fn of(instances: &[Instance<impl ServicePlacement>], named: &Environment, state: &Snapshot) -> Self {
+        let (lost, here) = (lost_machine::Awaited::of(state), named.id.name());
+        let outside = |resource: Address, instance: &Name, reason| (resource.clone(), Err(Exclusion { resource, instance: instance.clone(), reason }));
         let hosted = instances.iter().flat_map(|instance| instance.shares.iter().map(move |share| (instance, share))).filter_map(|(instance, share)| {
             let reason = match &share.kind {
                 ShareKind::Database { .. } if instance.hosting.provider().is_some() => ExclusionReason::HostedPostgres,
                 ShareKind::Bucket(_) if instance.hosting.engine().is_none() => ExclusionReason::ObjectStorage,
                 _ => return None,
             };
-            Some(Exclusion { resource: share.owner.clone(), instance: instance.name().clone(), reason })
+            Some(outside(share.owner.clone(), instance.name(), reason))
         });
-        let (covered, unavailable): (BTreeMap<_, _>, BTreeSet<_>) = declared(instances, volumes(named)).partition_map(|Declared { data, owner, .. }| {
-            let reason = match &data {
-                data if data.covered(state) => return Either::Left((owner, Selector::from(data))),
-                Data::Volume(_) if state.volumes.named_at(&owner).is_some_and(|(_, volume)| volume.awaits_version()) => ExclusionReason::Unpublished,
-                Data::Volume(_) if data::owns_archive(state, &owner) => ExclusionReason::RetainedService,
-                _ => ExclusionReason::Occupied,
-            };
-            Either::Right(Exclusion { resource: owner, instance: data.machine(state).unwrap_or_else(|_| named.id.name()).clone(), reason })
-        });
+        let declared = declared(instances, volumes(named));
+        let declared = declared.map(|declared| (declared.owner.clone(), declared.exclusion(state, &lost, here).map_or_else(|| Ok(Selector::from(&declared.data)), Err)));
         let retained = state.services.instances.iter().filter(|(_, held)| held.keeps_data());
         let mounted = retained.clone().flat_map(|(name, held)| iter::once(held.address(name)).chain(held.volumes().filter_map(|volume| state.volumes.find(volume)).map(VolumeEntry::owner)));
-        let managed = instances.iter().filter_map(|instance| instance.volume.as_ref().map(Address::from)).chain(mounted).chain(unavailable.iter().map(|entry| entry.resource.clone()));
-        let managed = managed.collect::<BTreeSet<_>>();
-        let services = retained.flat_map(|(name, held)| held.data(name).into_iter().map(|resource| (resource, name.0.clone(), ExclusionReason::RetainedService)));
+        let managed = instances.iter().filter_map(|instance| instance.volume.as_ref().map(Address::from)).chain(mounted).collect::<BTreeSet<_>>();
+        let services = retained.flat_map(|(name, held)| held.data(name).into_iter().map(move |resource| outside(resource, name, ExclusionReason::RetainedService)));
         let volumes = state.volumes.iter().filter(|volume| !managed.contains(&volume.owner()));
-        let volumes = volumes.map(|volume| (volume.owner(), volume.machine().unwrap_or_else(|| named.id.name()).clone(), ExclusionReason::RetainedVolume));
-        let left = services.chain(volumes).filter(|(resource, ..)| !covered.contains_key(resource)).map(|(resource, instance, reason)| Exclusion { resource, instance, reason });
-        let excluded = hosted.chain(left).chain(unavailable.iter().cloned()).collect();
-        Self { archived: covered.into_values().collect(), excluded }
+        let volumes = volumes.map(|volume| outside(volume.owner(), volume.machine().unwrap_or(here), ExclusionReason::RetainedVolume));
+        let verdicts = services.chain(volumes).chain(hosted).chain(declared).collect::<BTreeMap<_, _>>();
+        let (archived, excluded) = verdicts.into_values().partition_result();
+        Self { archived, excluded }
     }
 }
 
@@ -181,35 +221,31 @@ pub struct CreatedArchives {
     pub branches: BTreeMap<Name, String>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Backups {
-    #[serde(flatten)]
-    pub listing: Listing,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub continuous: Vec<ServerArchive>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub failures: Vec<DeploymentError>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub former: Vec<FormerArchives>,
+    pub stores: Vec<StoredArchives>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct FormerArchives {
+pub struct StoredArchives {
     pub store: Withheld<Store>,
     pub prefix: String,
+    pub is_former: bool,
+    pub is_continuous: bool,
     #[serde(flatten)]
     pub listing: Listing,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failure: Option<DeploymentError>,
-    pub is_continuous: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub servers: Vec<ServerArchive>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<DeploymentError>,
 }
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ArchiveError {
-    #[error("no retained archive for {0}")]
-    Missing(Box<Data>),
+    #[error("no retained archive `{selection}` for {data}")]
+    Missing { data: Box<Data>, selection: Selection },
     #[error("{0}. `backup remove` plans its removal")]
     Unread(Box<Unread>),
 }
@@ -218,28 +254,36 @@ impl From<Unread> for ArchiveError {
     fn from(unread: Unread) -> Self { Self::Unread(Box::new(unread)) }
 }
 
-impl From<ArchiveError> for DeploymentError {
-    fn from(error: ArchiveError) -> Self {
-        let class = match error {
-            ArchiveError::Missing(_) => FailureClass::Refused,
-            ArchiveError::Unread(_) => FailureClass::Unavailable,
-        };
-        Self::raised(Recovery { class, next: Some(Suggestion::Here(SuggestedCall::BackupList)), .. }, error)
+impl Classified for ArchiveError {
+    fn class(&self) -> FailureClass {
+        match self {
+            Self::Missing { .. } => FailureClass::Refused,
+            Self::Unread(_) => FailureClass::Unavailable,
+        }
     }
+
+    fn next(&self, environment: Option<&Name>) -> Option<SuggestedCall> { Some(SuggestedCall::BackupList(environment?.clone().into())) }
 }
 
-impl From<RepositoryError> for DeploymentError {
-    fn from(error: RepositoryError) -> Self {
-        let next = match error {
-            RepositoryError::Unread(unread) => return ArchiveError::Unread(unread).into(),
-            RepositoryError::Archive { problem: Problem::Missing | Problem::Damaged { .. }, .. } | RepositoryError::Description { .. } => Some(Suggestion::Here(SuggestedCall::BackupList)),
-            _ => None,
-        };
-        Self::raised(Recovery { class: FailureClass::from(&error), next, .. }, error)
+impl Classified for RepositoryError {
+    fn class(&self) -> FailureClass { classed(self, self.kind()) }
+
+    fn next(&self, environment: Option<&Name>) -> Option<SuggestedCall> {
+        let is_listed = matches!(self, Self::Archive { problem: Problem::Missing | Problem::Damaged { .. }, .. } | Self::Description { .. });
+        environment.filter(|_| is_listed).map(|environment| SuggestedCall::BackupList(environment.clone().into()))
+    }
+
+    fn raised(self) -> DeploymentError {
+        match self {
+            Self::Unread(unread) => ArchiveError::Unread(unread).into(),
+            error => Arc::new(error).into(),
+        }
     }
 }
 
 impl CreatedArchives {
+    pub(crate) fn into_failures(self) -> Vec<DeploymentError> { self.failures }
+
     fn beside(self, other: Self) -> Self {
         Self {
             archives: iter::chain(self.archives, other.archives).collect(),
@@ -250,17 +294,12 @@ impl CreatedArchives {
             branches: iter::chain(self.branches, other.branches).collect(),
         }
     }
-
-    fn lacking(self, unread: Vec<(Address, DeploymentError)>) -> Self {
-        let unread = unread.into_iter().map(|(owner, error)| error.during(format!("archive {owner}")));
-        Self { failures: self.failures.into_iter().chain(unread).collect(), ..self }
-    }
 }
 
 impl fmt::Display for CreatedArchives {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(out, "{}", described(&self.archives))?;
-        self.failures.iter().try_for_each(|failure| writeln!(out, "{}", Report::new(failure)))?;
+        self.failures.iter().try_for_each(|failure| writeln!(out, "{failure}"))?;
         self.cleared.iter().flat_map(|(owner, cleared)| cleared.iter().map(move |cleared| (owner, cleared))).try_for_each(|(owner, cleared)| writeln!(out, "{owner}: {cleared}"))?;
         self.copies.iter().try_for_each(|copy| writeln!(out, "{copy}"))?;
         self.branches.iter().try_for_each(|(instance, server)| writeln!(out, "New previews start from {server}, a branch with the sanitized archives of {instance}"))?;
@@ -269,19 +308,19 @@ impl fmt::Display for CreatedArchives {
 }
 
 impl Backups {
-    fn listings(&self) -> impl Iterator<Item = &Listing> { iter::once(&self.listing).chain(self.former.iter().map(|former| &former.listing)) }
+    pub fn archives(&self) -> impl Iterator<Item = &Archive> { self.stores.iter().flat_map(|store| &store.listing.archives) }
+
+    pub fn servers(&self) -> impl Iterator<Item = &ServerArchive> { self.stores.iter().flat_map(|store| &store.servers) }
 
     fn failures(self) -> impl Iterator<Item = DeploymentError> {
-        let (listings, unlisted): (Vec<_>, Vec<_>) = self.former.into_iter().map(|former| (former.listing, former.failure)).unzip();
-        let unread = iter::once(self.listing).chain(listings).flat_map(|listing| listing.unread).map(|unread| ArchiveError::from(unread).into());
-        chain!(self.failures, unlisted.into_iter().flatten(), unread)
+        self.stores.into_iter().flat_map(|store| store.failures.into_iter().chain(store.listing.unread.into_iter().map(|unread| ArchiveError::from(unread).into())))
     }
 }
 
 fn described(archives: &[Archive]) -> impl fmt::Display {
     fmt::from_fn(move |out| {
-        archives.iter().try_for_each(|archive @ Archive { subject, captured, expiry, bytes, hold, .. }| {
-            write!(out, "{}  {}  {captured}  {}  ", named(subject), ArchiveId::from(archive), bytesize::ByteSize(*bytes))?;
+        archives.iter().try_for_each(|archive @ Archive { subject, id, captured, expiry, bytes, hold, .. }| {
+            write!(out, "{}  {id}  {captured}  {}  ", named(subject), bytesize::ByteSize(*bytes))?;
             match expiry {
                 Expiry::Scheduled => out.write_str("scheduled"),
                 Expiry::Never => out.write_str("on request"),
@@ -302,28 +341,18 @@ fn described(archives: &[Archive]) -> impl fmt::Display {
 
 impl fmt::Display for Backups {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let listed = |out: &mut fmt::Formatter<'_>, Listing { archives, unread }: &Listing| {
-            write!(out, "{}", described(archives))?;
-            unread.iter().try_for_each(|unread| writeln!(out, "{}", ArchiveError::from(unread.clone())))
-        };
-        listed(out, &self.listing)?;
-        self.continuous.iter().try_for_each(|ServerArchive { instance, intervals, problems }| {
-            intervals.iter().try_for_each(|RecoverableInterval { timeline, from, until, is_current, base_backups, .. }| {
-                let end = if *is_current { ", and it goes on" } else { "" };
-                writeln!(out, "{instance}  any moment from {from} until {until}{end}  timeline {timeline}  {} base backups", base_backups.len())
-            })?;
-            problems.iter().try_for_each(|problem| writeln!(out, "{instance}: {problem}"))
-        })?;
-        self.failures.iter().try_for_each(|failure| writeln!(out, "{}", Report::new(failure)))?;
-        self.former.iter().try_for_each(|FormerArchives { store, prefix, listing, failure, is_continuous }| {
-            writeln!(out, "In {store}, which the environment left:")?;
-            listed(out, listing)?;
-            failure.iter().try_for_each(|failure| writeln!(out, "{}", Report::new(failure)))?;
-            if *is_continuous {
-                writeln!(out, "pgBackRest archives of whole servers can be there under `{prefix}{}/`. `backup prune` deletes them once they are past the `keep` they had", ArchiveFolder::Continuous)
-            } else {
-                Ok(())
+        self.stores.iter().try_for_each(|StoredArchives { store, prefix, is_former, is_continuous, listing: Listing { archives, unread }, servers, failures }| {
+            if *is_former {
+                writeln!(out, "In {store}, which the environment left:")?;
             }
+            write!(out, "{}", described(archives))?;
+            unread.iter().try_for_each(|unread| writeln!(out, "{}", ArchiveError::from(unread.clone())))?;
+            servers.iter().try_for_each(|server| write!(out, "{server}"))?;
+            failures.iter().try_for_each(|failure| writeln!(out, "{failure}"))?;
+            if *is_former && *is_continuous {
+                writeln!(out, "pgBackRest archives of whole servers can be there under `{prefix}{}/`. `backup prune` deletes them once they are past the `keep` they had", ArchiveFolder::Continuous)?;
+            }
+            Ok(())
         })
     }
 }
@@ -389,32 +418,27 @@ impl Operator<'_> {
             logins: self.accounts.clone(),
         }
     }
-
-    async fn archive_folder(&self, folder: ArchiveFolder, store: &Store) -> Result<Repository, DeploymentError> { self.archive_access(store, None).folder(folder).await }
 }
 
 struct Archives<'run> {
     operator: Operator<'run>,
     policy: zirbana::backups::Backups,
-    is_former: bool,
     repository: OnceCell<Repository>,
 }
 
 impl<'run> Archives<'run> {
     // --- [OPENING]
 
-    fn new(operator: &Operator<'run>, policy: &zirbana::backups::Backups, is_former: bool) -> Self {
-        Self { operator: operator.clone(), policy: policy.clone(), is_former, repository: OnceCell::new() }
-    }
+    fn new(operator: &Operator<'run>, policy: &zirbana::backups::Backups) -> Self { Self { operator: operator.clone(), policy: policy.clone(), repository: OnceCell::new() } }
 
     fn open(operator: &Operator<'run>) -> Result<Self, DeploymentError> {
         let policy = operator.environment.backup.as_ref().ok_or_else(|| Site::from(&operator.environment.id).refuse("declares no backup destination"))?;
-        Ok(Self::new(operator, policy, false))
+        Ok(Self::new(operator, policy))
     }
 
     fn all(operator: &Operator<'run>, state: &Snapshot) -> impl Iterator<Item = Self> {
-        let former = state.former_policies(operator.environment).into_iter().map(|policy| Self::new(operator, policy, true));
-        operator.environment.backup.iter().map(|policy| Self::new(operator, policy, false)).chain(former)
+        let opened = |policy: &zirbana::backups::Backups| Self::new(operator, policy);
+        operator.environment.backup.iter().map(opened).chain(state.former_policies(operator.environment).into_iter().map(opened))
     }
 
     fn every(operator: &Operator<'run>, state: &Snapshot) -> Result<Vec<Self>, DeploymentError> {
@@ -423,24 +447,27 @@ impl<'run> Archives<'run> {
     }
 
     fn resuming(operator: &Operator<'run>, state: &Snapshot, store: &Withheld<Store>) -> Self {
-        Self::at(operator, state, store).unwrap_or_else(|_| Self::new(operator, &zirbana::backups::Backups { store: Store::clone(store), .. }, true))
+        Self::at(operator, state, store).unwrap_or_else(|_| Self::new(operator, &zirbana::backups::Backups { store: Store::clone(store), .. }))
     }
 
     fn at(operator: &Operator<'run>, state: &Snapshot, store: &Withheld<Store>) -> Result<Self, DeploymentError> {
-        let unknown = || refused(operator.name(), format_args!("its plan names {store}, which the definition no longer names and the environment has left nothing in. Plan it again"));
+        let unknown = || DeploymentError::refused(operator.name(), format_args!("its plan names {store}, which the definition no longer names and the environment has left nothing in. Plan it again"));
         Self::all(operator, state).find(|archives| Withheld::from(archives.policy.store.clone()) == *store).ok_or_else(unknown)
     }
 
     async fn holding(operator: &Operator<'run>, selection: Option<(&Selector, &Selection)>) -> Result<Self, DeploymentError> {
         let state = &operator.state().await?;
-        let stores = Self::every(operator, state)?;
+        let mut stores = Self::every(operator, state)?;
         let finding = operator.run.bounded(async || {
-            let [_, _, ..] = stores.as_slice() else { return Ok(0) };
-            let holding = stream::iter(stores.iter().enumerate()).then(async |(index, archives)| Ok::<_, DeploymentError>(archives.holds(state, selection).await?.then_some(index)));
-            Ok::<_, DeploymentError>(pin!(holding.try_filter_map(async |index| Ok(index))).try_next().await?.unwrap_or_default())
+            for (index, archives) in stores.iter().enumerate().filter(|_| stores.len() > 1) {
+                if archives.holds(state, selection).await? {
+                    return Ok(index);
+                }
+            }
+            Ok::<_, DeploymentError>(0)
         });
         let index = finding.await?;
-        stores.into_iter().nth(index).ok_or_else(|| refused(operator.name(), "has no archive store"))
+        Ok(stores.swap_remove(index))
     }
 
     async fn holds(&self, state: &Snapshot, selection: Option<(&Selector, &Selection)>) -> Result<bool, DeploymentError> {
@@ -448,7 +475,7 @@ impl<'run> Archives<'run> {
             return Ok(self.require_awaited(state).is_ok());
         }
         match selection {
-            Some((selector, selection)) => Ok(self.repository().await?.select(&selector.subject(state), selection).await?.is_some()),
+            Some((selector, selection)) => Ok(self.repository().await?.find(&selector.subject(state), selection).await?.is_some()),
             None => Ok(!self.repository().await?.subjects(Versions::Current).await?.is_empty()),
         }
     }
@@ -457,19 +484,17 @@ impl<'run> Archives<'run> {
 
     // --- [FORMER_STORES]
 
+    fn is_former(&self) -> bool { !is_declared(self.operator.environment, &self.policy) }
+
     async fn forget_empty(&self, command: impl fmt::Display) -> Result<Option<Withheld<Store>>, DeploymentError> {
         let run = self.operator.run;
-        if !self.is_former || !run.bounded(async || self.is_empty().await).await? {
+        if !self.is_former() || !run.bounded(async || self.is_empty().await).await? {
             return Ok(None);
         }
         let forgetting = self.operator.claimed(Scope::write([environment_address()]).reading([Segment::Backup]), command, async |claimed| {
             let is_empty = run.bounded(async || self.is_empty().await).await?;
             if is_empty {
-                let forgetting = claimed.claim.update(|state| {
-                    state.former_stores.retain(|_, former| former.policy.store != self.policy.store);
-                    Ok::<_, DeploymentError>(())
-                });
-                forgetting.await?;
+                claimed.claim.update(|state| state.former_stores.retain(|_, former| former.policy.store != self.policy.store)).await?;
             }
             Ok(is_empty)
         });
@@ -482,15 +507,13 @@ impl<'run> Archives<'run> {
             return Ok(false);
         }
         let Some(schedule) = ArchiveFolder::Continuous.schedule(&self.policy) else { return Ok(true) };
-        let (docker, servers) = (self.operator.local_docker().await?, RetentionPolicy { store: self.deleting()?, folder: ArchiveFolder::Continuous, schedule, declared: None });
-        Ok(archiving::Expiry::open(self.operator.run, docker, &servers).await?.is_empty())
+        let servers = RetentionPolicy { store: self.deleting()?, folder: ArchiveFolder::Continuous, schedule, declared: None };
+        Ok(archiving::ExpiringServers::open(self.operator.local_docker().await?, &servers).await?.is_empty())
     }
 
     // --- [REPOSITORIES]
 
-    async fn repository(&self) -> Result<&Repository, DeploymentError> {
-        self.repository.get_or_try_init(async || self.operator.archive_folder(ArchiveFolder::Backups, &self.policy.store).await).await
-    }
+    async fn repository(&self) -> Result<&Repository, DeploymentError> { self.repository.get_or_try_init(async || self.folder(ArchiveFolder::Backups).await).await }
 
     async fn finished(&self) {
         if let Some(repository) = self.repository.get() {
@@ -498,13 +521,15 @@ impl<'run> Archives<'run> {
         }
     }
 
-    async fn sanitized(&self) -> Result<Repository, DeploymentError> { self.operator.archive_folder(ArchiveFolder::Sanitized, &self.policy.store).await }
+    async fn current(&self) -> Result<Listing, DeploymentError> { self.operator.run.bounded(async || Ok(self.repository().await?.list(None, Versions::Current).await?)).await }
+
+    async fn folder(&self, folder: ArchiveFolder) -> Result<Repository, DeploymentError> { self.operator.archive_access(&self.policy.store, None).folder(folder).await }
 
     fn deleting(&self) -> Result<ArchiveAccess<Accounts>, DeploymentError> {
-        let Self { operator, policy, is_former, .. } = self;
+        let Self { operator, policy, .. } = self;
         let missing = || {
-            if *is_former {
-                refused(&policy.store, "the environment left it without `deletion`. Declare it again as `backup` with `deletion`, apply, and leave it then")
+            if self.is_former() {
+                DeploymentError::refused(&policy.store, "the environment left it without `deletion`. Declare it again as `backup` with `deletion`, apply, and leave it then")
             } else {
                 Site::from(&operator.environment.id).keys(&["backup", "deletion"]).refuse("deletion needs a credential separate from the archive writer").into()
             }
@@ -525,16 +550,28 @@ impl<'run> Archives<'run> {
         (!is_shared).ok_or_else(|| site().refuse("the archive writer and deletion worker use the same login").into())
     }
 
+    async fn require_lock(&self) -> Result<(), DeploymentError> {
+        let is_supported = self.policy.lock.is_none() || self.repository().await?.has_object_lock().await?;
+        let missing = "its bucket does not lock single objects. Enable Object Lock at S3, object retention at Google or version-level immutability at Azure";
+        is_supported.ok_or_else(|| DeploymentError::refused(&self.policy.store, missing))
+    }
+
+    async fn find(&self, data: &Data, state: &Snapshot, selection: &Selection) -> Result<(Archive, Contents), DeploymentError> {
+        let archive = self.repository().await?.find(&data.subject(state), selection).await?.ok_or_else(|| ArchiveError::Missing { data: Box::new(data.clone()), selection: selection.clone() })?;
+        let contents = archive.read_description::<Contents>()?;
+        contents.require(data)?;
+        Ok((archive, contents))
+    }
+
     async fn read(&self, data: &Data, archive: &Archive) -> Result<(Contents, NamedTempFile), DeploymentError> {
         let contents = archive.read_description::<Contents>()?;
         contents.require(data)?;
-        Ok((contents, self.repository().await?.download(archive, NamedTempFile::new()?).await?))
+        Ok((contents, self.repository().await?.download(archive, NamedTempFile::new()?).await?.file))
     }
 
-    async fn archiver(&self, folder: ArchiveFolder, expiry: Expiry) -> Result<Archiver, DeploymentError> {
-        let (originals, repository) = (self.repository().await?.clone(), self.operator.archive_folder(folder, &self.policy.store).await?);
-        let lock = self.policy.lock.filter(|_| folder == ArchiveFolder::Backups);
-        Ok(Archiver { id: Uuid::now_v7(), originals, repository, expiry, lock })
+    async fn with_archiver<T>(&self, folder: ArchiveFolder, expiry: Expiry, work: impl AsyncFnOnce(&Archiver) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        let Self { operator, policy, .. } = self;
+        operator.archive_access(&policy.store, None).with_archiver(operator.run, folder, expiry, folder.lock(policy), work).await
     }
 }
 
@@ -544,7 +581,7 @@ impl Context<'_> {
     pub(crate) async fn reviewed<T>(&self, scope: Scope, command: impl fmt::Display, work: impl AsyncFnOnce(Review<'_, Self>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         OptionFuture::from(self.to_operator().map(async |operator| Box::pin(operator.finish_restores()).await)).await.transpose()?;
         let reviewing = self.overlapping(scope, command, async |review| {
-            review.state().require_idle(&self.name(), None)?;
+            review.state().require_idle(self.name(), None)?;
             work(review).await
         });
         reviewing.await
@@ -559,8 +596,6 @@ impl Operator<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn refused(subject: impl fmt::Display, reason: impl fmt::Display) -> DeploymentError { DeploymentError::Destination { name: subject.to_string(), reason: reason.to_string() } }
-
 // --- [SOURCES]
 
 fn volumes(named: &Environment) -> impl Iterator<Item = Address> { named.volumes.iter().map(|volume| Address::from(&volume.id)) }
@@ -574,69 +609,73 @@ fn borrowed(work: &Work) -> Option<&str> { if let Origin::Existing(name) = &work
 
 fn readers<'state>(state: &'state Snapshot, instance: &Name, name: &str) -> impl Iterator<Item = &'state Address> {
     let server = state.services.address(instance);
-    let reads = move |request: &Request<Infrastructure>| request.dependencies.contains(&server) && borrowed(&request.work) == Some(name);
-    state.records.iter().filter(move |(_, record)| record.live().any(&reads)).map(|(address, _)| address)
+    state.live().filter(move |(_, request)| request.dependencies.contains(&server) && borrowed(&request.work) == Some(name)).map(|(address, _)| address)
 }
 
 // --- [BACKUP]
 
 impl Operator<'_> {
-    pub async fn back_up(&self, folder: ArchiveFolder, selector: Option<&Selector>) -> Result<CreatedArchives, DeploymentError> {
-        let (archives, run, named, is_sanitized) = (Archives::open(self)?, self.run, self.environment, folder == ArchiveFolder::Sanitized);
+    pub async fn back_up(&self, folder: ArchiveFolder, data: Option<Selector>) -> Result<CreatedArchives, DeploymentError> {
+        let (archives, named, is_sanitized) = (Archives::open(self)?, self.environment, folder == ArchiveFolder::Sanitized);
         self.finish_restores().await?;
-        OptionFuture::from(is_sanitized.then(|| self.settle_server_copies())).await.transpose()?;
+        if is_sanitized {
+            self.settle_server_copies().await?;
+        }
         let state = self.state().await?;
-        let instances = placement(self.document, named, &state.native())?.resources.instances;
+        let selected = data.map(|data| data.within(folder, &state)).transpose()?;
+        let selector = selected.as_ref().map(|selected| &selected.data);
+        let instances = state.intent(self)?.resources.instances;
         let Sources { found, unread, excluded } = self.sources(folder, &instances, volumes(named), &state, selector).await;
         (!(found.is_empty() && unread.is_empty())).ok_or_else(|| uncovered(&named.id, folder, selector, excluded.first()))?;
         let outside = if is_sanitized || selector.is_some() { BTreeSet::new() } else { Coverage::of(&instances, named, &state).excluded };
-        let opening = async || {
-            let archiver = archives.archiver(folder, Expiry::Never).await?;
-            OptionFuture::from((!is_sanitized).then(|| check_lock(&archiver.repository, &archives.policy))).await.transpose()?;
-            Ok::<_, DeploymentError>(archiver)
-        };
-        let archiver = run.bounded(opening).await?;
-        let (hosted, placed): (Vec<_>, Vec<_>) = found.into_iter().partition(|source| source.image.is_some());
-        let working = async {
-            let made = Box::pin(self.make(&archiver, placed, &state)).await?;
-            let copying = stream::iter(hosted.chunk_by(|one, next| one.data.instance() == next.data.instance())).then(async |databases| self.sanitize_server_copy(&state, databases, &archiver).await);
-            Ok::<_, DeploymentError>(Box::pin(copying.fold(made, async |made, copied| made.beside(copied))).await)
-        };
-        let made = run.settling(working, archiver.repository.finished()).await?;
-        let made = CreatedArchives { excluded: &excluded | &outside, ..made.lacking(unread) };
+        let making = archives.with_archiver(folder, Expiry::Never, async |archiver| {
+            if !is_sanitized {
+                self.run.bounded(async || archives.require_lock().await).await?;
+            }
+            let making = stream::iter(found.chunk_by(ArchiveSource::is_made_with)).then(async |sources| self.make(archiver, sources, &state).await);
+            Ok(making.fold(CreatedArchives { failures: unread, excluded: &excluded | &outside, ..CreatedArchives::default() }, async |made, next| made.beside(next)).await)
+        });
+        let made = making.await?;
         if is_sanitized {
-            return Ok(Box::pin(archives.renew_branches(&instances, made)).await);
+            return Ok(made.beside(Box::pin(archives.renew_branches(&instances)).await));
         }
         self.follow_recoverability().await;
         Ok(made)
     }
 
-    async fn make(&self, archiver: &Archiver, sources: Vec<ArchiveSource>, state: &Snapshot) -> Result<CreatedArchives, DeploymentError> {
-        let (live, stored): (Vec<_>, Vec<_>) = sources.into_iter().partition(ArchiveSource::reads_server);
-        let (whole, copied): (Vec<_>, Vec<_>) = live.into_iter().partition(|source| source.omission.is_none());
-        let made = OptionFuture::from((!whole.is_empty()).then(|| self.make_live(archiver, &whole, state))).await.transpose()?.unwrap_or_default();
-        let copying = stream::iter(copied.chunks(1)).then(async |bucket| {
-            let refused = |failure: DeploymentError| failure.during(format!("archive {}", bucket.iter().flat_map(|source| &source.owners).format(" and ")));
-            self.make_live(archiver, bucket, state).await.unwrap_or_else(|failure| CreatedArchives { failures: vec![refused(failure)], ..CreatedArchives::default() })
-        });
-        let made = copying.fold(made, async |made, copied| made.beside(copied)).await;
-        Ok(made.beside(archiver.each(self.run, &stored, async |source| self.archive(archiver, source, state, None).await).await?))
+    async fn make(&self, archiver: &Archiver, sources: &[ArchiveSource], state: &Snapshot) -> CreatedArchives {
+        let making = async {
+            match sources {
+                [ArchiveSource { image: Some(_), .. }, ..] => self.sanitize_server_copy(state, sources, archiver).await,
+                [first, ..] if first.reads_server() => self.make_live(archiver, sources, state).await,
+                _ => archiver.each(self.run, sources, async |source| self.capture(archiver, source, state).await).await,
+            }
+        };
+        making.await.unwrap_or_else(|failure| {
+            let failure = failure.during(format!("archive {}", sources.iter().flat_map(|source| &source.owners).format(" and ")));
+            CreatedArchives { failures: vec![failure], ..CreatedArchives::default() }
+        })
     }
 
     async fn make_live(&self, archiver: &Archiver, sources: &[ArchiveSource], state: &Snapshot) -> Result<CreatedArchives, DeploymentError> {
-        let (whole, copied): (Vec<_>, Vec<_>) = sources.iter().partition(|source| source.omission.is_none());
-        let read = sources.iter().filter_map(|source| source.data.server(state)).chain(copied.iter().flat_map(|source| &source.owners).cloned()).collect::<BTreeSet<_>>();
-        let scope = Scope::write(whole.iter().flat_map(|source| &source.owners)).reading(read.iter().map(claimed));
-        let command = format!("backup create {}{}", self.name(), if whole.is_empty() { " --sanitized" } else { "" });
-        let claiming = self.claimed(scope, command, async |claimed| {
+        let (servers, owners) = (sources.iter().filter_map(|source| source.data.server(state)).collect::<BTreeSet<_>>(), sources.iter().flat_map(|source| &source.owners));
+        let reading = Scope::default().reading(servers.iter().map(claimed));
+        let is_whole = sources.iter().all(|source| source.omission.is_none());
+        let (scope, form) = if is_whole { (reading.writing(owners), "") } else { (reading.reading(owners.map(claimed)), " --sanitized") };
+        let claiming = self.claimed(scope, format!("backup create {}{form}", self.name()), async |claimed| {
             let current = claimed.state();
             current.require_idle(self.name(), None)?;
             let pending = lost_machine::Awaited::of(&current);
-            sources
-                .iter()
-                .all(|ArchiveSource { data, .. }| data.covered(&current) && !pending.includes(data))
-                .ok_or_else(|| Site::from(&self.environment.id).key("backup").refuse("the affected data changed while waiting for its archive. Review the replacement and retry"))?;
-            archiver.each(self.run, sources, async |source| self.archive(archiver, source, &current, Some(claimed.claim)).await).await
+            let is_same = sources.iter().all(|source| source.data.outside(&current, &pending).is_none());
+            is_same.ok_or_else(|| Site::from(&self.environment.id).key("backup").refuse("the affected data changed while waiting for its archive. Review the replacement and retry"))?;
+            archiver
+                .each(self.run, sources, async |source| {
+                    recovery::require_settled(&current, &source.data)?;
+                    let captured = self.capture(archiver, source, &current).await?;
+                    claimed.claim.require_current().await?;
+                    Ok(captured)
+                })
+                .await
         });
         claiming.await
     }
@@ -644,10 +683,10 @@ impl Operator<'_> {
 
 fn uncovered(environment: &Id<{ Kind::Environment }>, folder: ArchiveFolder, selector: Option<&Selector>, excluded: Option<&Exclusion>) -> DeploymentError {
     match (excluded, selector, folder) {
-        (Some(Exclusion { resource, reason, .. }), ..) => refused(resource, format_args!("is outside the coverage of its archives ({reason})")),
-        (None, Some(selector), ArchiveFolder::Sanitized) => refused(selector, "states no `copies`, so nothing may hold a copy of it"),
+        (Some(Exclusion { resource, reason, .. }), ..) => DeploymentError::refused(resource, format_args!("is outside the coverage of its archives ({reason})")),
+        (None, Some(selector), ArchiveFolder::Sanitized) => DeploymentError::refused(selector, "states no `copies`, so nothing may hold a copy of it"),
         (None, Some(Selector::Database(database)), _) => database.unmanaged(),
-        (None, Some(Selector::Resource(resource)), _) => refused(resource, "choose a declared volume or self-hosted bucket"),
+        (None, Some(Selector::Resource(resource)), _) => DeploymentError::refused(resource, "choose a declared volume or self-hosted bucket"),
         (None, None, ArchiveFolder::Sanitized) => Site::from(environment).refuse("runs no app with a database, key-value store or bucket that states `copies`").into(),
         (None, None, _) => Site::from(environment).key("backup").refuse("covers no data on a machine").into(),
     }
@@ -656,67 +695,54 @@ fn uncovered(environment: &Id<{ Kind::Environment }>, folder: ArchiveFolder, sel
 // --- [LISTS]
 
 impl Operator<'_> {
-    pub async fn backups(&self, selector: Option<&Selector>, versions: Versions) -> Result<Backups, DeploymentError> {
-        let stores = Archives::every(self, &self.state().await?)?;
-        let selects = |instance: &Name| match selector {
+    pub async fn backups(&self, folder: ArchiveFolder, data: Option<Selector>, versions: Versions) -> Result<Backups, DeploymentError> {
+        let state = self.state().await?;
+        let (stores, data) = (Archives::every(self, &state)?, data.map(|data| data.within(folder, &state)).transpose()?);
+        let subject = data.as_ref().map(|selected| &selected.subject);
+        let selects = |instance: &Name| match data.as_ref().map(|selected| &selected.data) {
             None => true,
             Some(Selector::Database(database)) => *database.instance == *instance,
             Some(Selector::Resource(_)) => false,
         };
-        let (copies, servers) = tokio::join!(listed_in(&stores, async |archives| listed(archives, selector, versions).await), Box::pin(self.continuous_archives(selects)));
-        let (copies, (continuous, failures)) = both(copies, servers)?;
-        Ok(Backups { continuous, failures, ..copies })
+        let listing = stream::iter(&stores).then(async |archives| {
+            let (policy, is_former) = (&archives.policy, archives.is_former());
+            let listing = self.run.bounded(async || Ok::<_, DeploymentError>(archives.folder(folder).await?.list(subject, versions).await?));
+            let reading = (folder == ArchiveFolder::Backups && !is_former).then(|| Box::pin(self.examined(selects)));
+            let (listed, read) = tokio::join!(listing, OptionFuture::from(reading));
+            let (examined, listed) = (read.transpose()?.unwrap_or_default(), if is_former { DeploymentError::contained(listed)? } else { Ok(listed?) });
+            let (servers, unread): (_, Vec<_>) = examined.into_iter().map(|server| server.report(Timestamp::now())).partition_result();
+            let (listing, failure) = listed.map_or_else(|failure| (Listing::default(), Some(failure)), |listing| (listing, None));
+            Ok::<_, DeploymentError>(StoredArchives {
+                store: policy.store.clone().into(),
+                prefix: self.archive_prefix(),
+                is_former,
+                is_continuous: policy.continuous.is_some(),
+                listing,
+                servers,
+                failures: failure.into_iter().chain(unread).collect(),
+            })
+        });
+        Ok(Backups { stores: listing.try_collect().await? })
     }
 
-    pub(crate) async fn current_backups(&self) -> Result<Listing, DeploymentError> {
-        let archives = Archives::open(self)?;
-        self.run.bounded(async || listed(&archives, None, Versions::Current).await).await
-    }
+    pub(crate) async fn current_backups(&self) -> Result<Listing, DeploymentError> { Archives::open(self)?.current().await }
 
     pub(crate) async fn archived_images(&self) -> Result<Vec<ArchivedImage>, DeploymentError> {
-        let (own, sanitized) = tokio::join!(Box::pin(self.backups(None, Versions::Current)), Box::pin(self.sanitized_archives(None, Versions::Current)));
-        let (own, sanitized) = both(own, sanitized)?;
-        let archives = own.listings().chain(sanitized.listings()).flat_map(|listing| &listing.archives).filter_map(|archive| {
+        let listed = [ArchiveFolder::Backups, ArchiveFolder::Sanitized].map(|folder| Box::pin(self.backups(folder, None, Versions::Current)));
+        let listed: Vec<_> = DeploymentError::settled(listed).await?;
+        let archives = listed.iter().flat_map(Backups::archives).filter_map(|archive| {
             let image = archive.read_description::<Contents>().map(|contents| contents.image().and_then(Result::ok)).transpose()?;
-            Some(image.map(|image| ArchivedImage { image, subject: named(&archive.subject).to_string(), until: archive.captured }).map_err(DeploymentError::from))
+            Some(image.map(|image| ArchivedImage { image: image.reference, subject: named(&archive.subject).to_string(), until: archive.captured }).map_err(DeploymentError::from))
         });
-        let continuous = own.continuous.iter().flat_map(|server| server.intervals.iter().map(move |interval| (server, interval))).flat_map(|(server, interval)| {
-            let images = interval.images.iter().filter_map(|image| image.parse::<Reference>().ok().filter(|image| image.digest().is_some()));
-            images.map(move |image| Ok(ArchivedImage { image, subject: server.instance.to_string(), until: interval.until }))
+        let continuous = listed.iter().flat_map(Backups::servers).flat_map(|server| server.intervals.iter().map(move |interval| (server, interval))).flat_map(|(server, interval)| {
+            let images = interval.images.iter().filter_map(|image| image.parse::<PinnedImage>().ok());
+            images.map(move |image| Ok(ArchivedImage { image: image.reference, subject: server.instance.to_string(), until: interval.until }))
         });
-        let newest = DeploymentError::collected(archives.chain(continuous))?.into_iter().into_grouping_map_by(|named| (named.image.digest().map(str::to_owned), named.subject.clone()));
+        let newest = DeploymentError::collected::<_, Vec<_>>(archives.chain(continuous))?.into_iter().into_grouping_map_by(|named| (named.image.digest().map(str::to_owned), named.subject.clone()));
         let newest = newest.max_by_key(|_, named| named.until).into_values().sorted_by_cached_key(|named| (named.subject.clone(), named.until)).collect();
-        DeploymentError::all(own.failures().chain(sanitized.failures()))?;
+        DeploymentError::all(listed.into_iter().flat_map(Backups::failures))?;
         Ok(newest)
     }
-}
-
-async fn listed(archives: &Archives<'_>, selector: Option<&Selector>, versions: Versions) -> Result<Listing, DeploymentError> {
-    let subject = match selector {
-        None => None,
-        Some(Selector::Database(database)) => Some(database.subject()),
-        Some(selector @ Selector::Resource(owner)) => {
-            let state = archives.operator.state().await?;
-            data::owns_archive(&state, owner).ok_or_else(|| refused(owner, "another resource owns its archive history"))?;
-            Some(selector.subject(&state))
-        }
-    };
-    Ok(archives.repository().await?.list(subject.as_ref(), versions).await?)
-}
-
-async fn listed_in<'run>(stores: &[Archives<'run>], listing: impl AsyncFn(&Archives<'run>) -> Result<Listing, DeploymentError>) -> Result<Backups, DeploymentError> {
-    let mut backups = Backups::default();
-    for archives in stores {
-        let Archives { operator, policy, is_former, .. } = archives;
-        let listed = operator.run.bounded(async || listing(archives).await).await;
-        if *is_former {
-            let (listing, failure) = DeploymentError::contained(listed)?.map_or_else(|failure| (Listing::default(), Some(failure)), |listing| (listing, None));
-            backups.former.push(FormerArchives { store: policy.store.clone().into(), prefix: operator.archive_prefix(), listing, failure, is_continuous: policy.continuous.is_some() });
-        } else {
-            backups.listing = listed?;
-        }
-    }
-    Ok(backups)
 }
 
 // --- [REQUIREMENTS]
@@ -724,27 +750,22 @@ async fn listed_in<'run>(stores: &[Archives<'run>], listing: impl AsyncFn(&Archi
 impl Operator<'_> {
     pub(crate) async fn require_archive_store(&self) -> Result<(), DeploymentError> {
         let Some(policy) = &self.environment.backup else { return Ok(()) };
+        let archives = Archives::new(self, policy);
         let opening = async || {
-            Archives::open(self)?.require_separate_deletion().await?;
+            archives.require_separate_deletion().await?;
             if policy.lock.is_none() && ArchiveFolder::schedules(policy).next().is_none() {
                 return Ok(());
             }
-            let writer = async { check_lock(&self.archive_folder(ArchiveFolder::Backups, &policy.store).await?, policy).await };
-            let deletion = policy.deletion.as_ref().filter(|deletion| deletion.on.is_some());
-            let deletion = deletion.map(async |deletion| self.archive_access(&policy.store, Some(&deletion.credential)).folder(ArchiveFolder::Backups).await);
+            let deletion = policy.deletion.as_ref().filter(|deletion| deletion.on.is_some()).map(async |_| archives.deletion(ArchiveFolder::Backups).await);
+            let writer = async {
+                archives.repository().await?;
+                archives.require_lock().await
+            };
             let (writer, deletion) = tokio::join!(Box::pin(writer), OptionFuture::from(deletion));
             both(writer, deletion.transpose()).map(drop)
         };
         self.run.bounded(opening).await
     }
-}
-
-async fn check_lock(repository: &Repository, policy: &zirbana::backups::Backups) -> Result<(), DeploymentError> {
-    let is_supported = match policy.lock {
-        Some(_) => repository.has_object_lock().await?,
-        None => true,
-    };
-    is_supported.ok_or_else(|| refused(&policy.store, "its bucket does not lock single objects. Enable Object Lock at S3, object retention at Google or version-level immutability at Azure"))
 }
 
 fn lock_end(period: zirbana::quantities::Duration) -> Timestamp { Timestamp::now().checked_add(core::time::Duration::from(period)).unwrap_or(Timestamp::MAX) }
@@ -769,11 +790,11 @@ impl Claimed<'_> {
             self.claim.admit().await?;
             change(archive).await
         });
-        DeploymentError::all(changes.buffer_unordered(self.run.parallel.get()).filter_map(async |result| result.err()).collect::<Vec<_>>().await)
+        DeploymentError::collected(changes.buffer_unordered(self.run.parallel.get()).collect::<Vec<_>>().await)
     }
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use archiving::{PrunedServer, RecoverableInterval, ServerArchive};
-pub use pruning::{Pruned, PrunedSubject};
+pub use archiving::{RecoverableInterval, ServerArchive};
+pub use pruning::{Pruned, PrunedSubject, RetainedCopy, StoredCopy};

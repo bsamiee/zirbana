@@ -1,14 +1,15 @@
 use core::{marker::PhantomData, time::Duration};
 use std::collections::BTreeMap;
 
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use jiff::Timestamp;
 
+use crate::claim::Attempt;
 use crate::encryption::{Readers, Seal};
 use crate::errors::StateFailure;
 use crate::head::Head;
 use crate::object::Revision;
-use crate::partition::Partition;
+use crate::partition::{DOCUMENTS, Partition};
 use crate::records::Value;
 use crate::scope::Scope;
 
@@ -29,46 +30,66 @@ impl<T: Value> Document<T> {
     pub async fn read(&self) -> Result<Option<T>, StateFailure> { Ok(self.read_dated().await?.map(|(_, value)| value)) }
 
     pub async fn read_dated(&self) -> Result<Option<(Timestamp, T)>, StateFailure> {
-        let Some((stored, head)) = self.place.stored_head().await? else { return Ok(None) };
-        let head = self.place.active(head)?;
-        let value = self.place.value(&head, &Seal::of(head.vault.as_ref(), self.place.key.as_deref())?)?;
-        value.map(|value| self.decode(&value).map(|value| (stored.modified, value))).transpose()
+        let Some((stored, head)) = self.place.head().read().await?.filter(|(_, head)| !head.is_removed()) else { return Ok(None) };
+        Ok(self.value(&head)?.map(|value| (stored.modified, value)))
     }
 
-    pub async fn revise<R, E: From<StateFailure>>(&self, derive: impl Fn(Option<T>) -> Result<(T, R), E>) -> Result<R, E> {
-        let (place, mut is_proven) = (&self.place, false);
-        let revising = place.change(async |head: Option<&Head>| {
-            let Some(head) = head else { return Ok(Revision::Continue(Head::new().into())) };
-            let head = place.active(head.clone())?;
-            let seal = Seal::of(head.vault.as_ref(), place.key.as_deref())?;
-            let is_unsealed = place.key.is_some() && head.vault.is_none();
-            let next_seal = if is_unsealed || head.stage.is_blank() {
-                let Some(above) = place.surveyed(&head, None, &mut is_proven).await? else { return Ok(Revision::Outdated) };
-                if is_unsealed { Seal::create(place.inherited(above).await?)? } else { seal.clone() }
-            } else {
-                seal.clone()
+    fn value(&self, head: &Head) -> Result<Option<T>, StateFailure> {
+        self.place.require_active(head)?;
+        let value = self.place.value(head, &Seal::of(head.vault.as_ref(), self.place.key.as_deref())?)?;
+        value.map(|value| self.decode(&value)).transpose()
+    }
+
+    // --- [CHANGES]
+
+    pub async fn write(&self, value: &T) -> Result<(), StateFailure> {
+        let next = serde_json::to_value(value)?;
+        self.replace(|_| Ok((next.clone(), ()))).await
+    }
+
+    pub async fn revise<R>(&self, derive: impl Fn(Option<T>) -> (T, R)) -> Result<R, StateFailure> { self.try_revise(|value| Ok(derive(value))).await }
+
+    pub async fn try_revise<R, E: From<StateFailure>>(&self, derive: impl Fn(Option<T>) -> Result<(T, R), E>) -> Result<R, E> {
+        let deriving = self.replace(|current| {
+            let (next, result) = derive(current.map(|value| self.decode(value)).transpose()?)?;
+            Ok((serde_json::to_value(next).map_err(StateFailure::from)?, result))
+        });
+        deriving.await
+    }
+
+    async fn replace<R, E: From<StateFailure>>(&self, derive: impl Fn(Option<&serde_json::Value>) -> Result<(serde_json::Value, R), E>) -> Result<R, E> {
+        let (place, attempt) = (&self.place, Attempt::new(&self.place, &[]));
+        let replacing = place.change(async |head: Option<Head>| {
+            let Some(head) = place.active(head)? else {
+                attempt.free_ancestors().await?;
+                return Ok(Revision::Continue(Head::new()));
             };
-            let current = place.value(&head, &seal)?;
-            let (next, result) = derive(current.as_ref().map(|value| self.decode(value)).transpose()?)?;
-            let next = serde_json::to_value(next).map_err(StateFailure::from)?;
-            if current.as_ref() == Some(&next) && next_seal.vault() == head.vault.as_ref() {
+            let present = Seal::of(head.vault.as_ref(), place.key.as_deref())?;
+            let is_settled = !head.is_blank() && (place.key.is_none() || head.vault.is_some());
+            let admitted = if is_settled { Some(present.clone()) } else { attempt.admitted(&head, true).await? };
+            let Some(seal) = admitted else { return Ok(Revision::Outdated) };
+            let current = place.value(&head, &present)?;
+            let (next, result) = derive(current.as_ref())?;
+            if current.as_ref() == Some(&next) && seal.vault() == head.vault.as_ref() {
                 return Ok(Revision::Keep(result));
             }
-            let contents = place.sealed(next, &next_seal)?;
-            Ok(Revision::Replace(Head { vault: next_seal.vault().cloned(), ..head.holding(contents) }.into(), result))
+            Ok(Revision::Replace(Head { vault: seal.vault().cloned(), contents: Some(place.sealed(next, &seal)?), ..head }, result))
         });
-        revising.await
+        replacing.await
     }
 
     pub async fn share(&self, readers: &Readers) -> Result<(), StateFailure> {
         self.place.require_reader(readers)?;
-        self.place.free_ancestors(None).await?;
+        Attempt::new(&self.place, &[]).free_ancestors().await?;
         self.place.reseal(readers, true, None).await
     }
 
-    pub async fn remove(&self) -> Result<(), StateFailure> { self.place.erase(async |head: &Head| self.place.active(head.clone()).map(|_| true)).await.map(drop) }
+    pub async fn remove(&self) -> Result<(), StateFailure> { self.place.erase(async |head: &Head| self.place.require_active(head).map(|()| true)).await.map(drop) }
 
-    pub fn changes(&self, interval: Duration) -> impl Stream<Item = Result<(), StateFailure>> + Send + use<T> { self.place.changes(&Scope::default(), interval) }
+    pub fn changes(&self, interval: Duration) -> impl Stream<Item = Result<Option<T>, StateFailure>> + Send + use<T> {
+        let document = self.clone();
+        self.place.heads(&Scope::default(), interval).map(move |head| head?.map_or(Ok(None), |head| document.value(&head)))
+    }
 
     fn decode(&self, value: &serde_json::Value) -> Result<T, StateFailure> { serde_path_to_error::deserialize(value).map_err(|source| StateFailure::unread(&self.place, source)) }
 }
@@ -76,10 +97,10 @@ impl<T: Value> Document<T> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Partition {
-    pub fn document<T>(&self, name: &str) -> Document<T> { Document { place: self.document_place(name), value: PhantomData } }
+    pub fn document<T>(&self, name: &str) -> Document<T> { Document { place: self.at(self.folder(DOCUMENTS)).child(name), value: PhantomData } }
 
     pub async fn documents<T>(&self) -> Result<BTreeMap<String, Document<T>>, StateFailure> {
-        let folders = self.store.folders(&self.document_folder()).await?;
+        let folders = self.store.folders(&self.folder(DOCUMENTS)).await?;
         Ok(folders.into_iter().map(|root| self.at(root)).map(|place| (place.name(), Document { place, value: PhantomData })).collect())
     }
 }

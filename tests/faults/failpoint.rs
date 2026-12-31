@@ -1,4 +1,5 @@
 use core::future::{pending, ready};
+use core::pin::pin;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -16,6 +17,8 @@ use tokio_util::sync::CancellationToken;
 pub enum Fault {
     LostRequest,
     LostReply,
+    DelayedRequest,
+    DelayedReply,
     Unreachable,
     CrashBefore,
     CrashAfter,
@@ -23,33 +26,15 @@ pub enum Fault {
 }
 
 impl Fault {
-    pub fn at(self, call: usize) -> Arc<Failpoint> { Failpoint::new(Action::Fault { fault: self, at: call }) }
+    pub fn at(self, call: usize) -> Arc<Failpoint> { Failpoint::new(Some((self, call))) }
 
     const fn is_crash(self) -> bool { matches!(self, Self::CrashBefore | Self::CrashAfter) }
 }
 
-#[derive(Debug, Clone, Copy, derive_more::Display)]
-enum Side {
-    #[display("before")]
-    Before,
-    #[display("after")]
-    After,
-}
-
-#[derive(Debug, Clone, Copy, derive_more::Display)]
-enum Action {
-    #[display("no fault")]
-    Off,
-    #[display("{fault} at call {at}")]
-    Fault { fault: Fault, at: usize },
-    #[display("a pause {side} call {at}")]
-    Pause { side: Side, at: usize },
-}
-
 #[derive(Debug, derive_more::Display)]
-#[display("{action}")]
+#[display("{}", fault.map_or_else(|| "no fault".to_owned(), |(fault, at)| format!("{fault} at call {at}")))]
 pub struct Failpoint {
-    action: Action,
+    fault: Option<(Fault, usize)>,
     calls: AtomicUsize,
     under_way: RwLock<()>,
     reached: CancellationToken,
@@ -58,11 +43,11 @@ pub struct Failpoint {
 }
 
 impl Failpoint {
-    fn new(action: Action) -> Arc<Self> {
-        Arc::new(Self { action, calls: AtomicUsize::new(0), under_way: RwLock::new(()), reached: CancellationToken::new(), released: CancellationToken::new(), silenced: Notify::new() })
+    fn new(fault: Option<(Fault, usize)>) -> Arc<Self> {
+        Arc::new(Self { fault, calls: AtomicUsize::new(0), under_way: RwLock::new(()), reached: CancellationToken::new(), released: CancellationToken::new(), silenced: Notify::new() })
     }
 
-    pub fn off() -> Arc<Self> { Self::new(Action::Off) }
+    pub fn off() -> Arc<Self> { Self::new(None) }
 
     // --- [OBSERVATIONS]
 
@@ -72,9 +57,11 @@ impl Failpoint {
 
     pub async fn reached(&self) { self.reached.cancelled().await }
 
-    pub const fn is_crash(&self) -> bool { matches!(self.action, Action::Fault { fault, .. } if fault.is_crash()) }
+    pub const fn is_crash(&self) -> bool { matches!(self.fault, Some((fault, _)) if fault.is_crash()) }
 
-    const fn is_cancellation(&self) -> bool { matches!(self.action, Action::Fault { fault: Fault::Cancellation, .. }) }
+    const fn is_cancellation(&self) -> bool { matches!(self.fault, Some((Fault::Cancellation, _))) }
+
+    fn ends_program(&self) -> bool { self.is_crash() || self.is_cancellation() && !self.is_reached() }
 
     // --- [CALLS]
 
@@ -84,8 +71,8 @@ impl Failpoint {
         yield_now().await;
         let under_way = OptionFuture::from(self.is_crash().then(|| self.under_way.read())).await;
         let call = self.calls.fetch_add(1, Ordering::Relaxed);
-        let answer = match self.action {
-            Action::Fault { fault, at } if at == call || fault == Fault::Unreachable && call > at => match fault {
+        let answer = match self.fault {
+            Some((fault, at)) if at == call || fault == Fault::Unreachable && call > at => match fault {
                 Fault::LostRequest | Fault::Unreachable => {
                     self.reached.cancel();
                     Err(lost())
@@ -94,6 +81,15 @@ impl Failpoint {
                     drop(effect.await);
                     self.reached.cancel();
                     Err(lost())
+                }
+                Fault::DelayedRequest => {
+                    self.hold().await;
+                    effect.await
+                }
+                Fault::DelayedReply => {
+                    let answer = effect.await?;
+                    self.hold().await;
+                    Ok(answer)
                 }
                 Fault::CrashBefore => self.crash(ready(()), under_way).await,
                 Fault::CrashAfter => self.crash(effect.map(drop), under_way).await,
@@ -104,21 +100,12 @@ impl Failpoint {
                     answer
                 }
             },
-            Action::Fault { fault, at } if fault.is_crash() && call > at => {
+            Some((fault, at)) if fault.is_crash() && call > at => {
                 drop(under_way);
                 self.released.cancelled().await;
                 Err(lost())
             }
-            Action::Pause { side: Side::Before, at } if at == call => {
-                self.pause().await;
-                effect.await
-            }
-            Action::Pause { side: Side::After, at } if at == call => {
-                let answer = effect.await?;
-                self.pause().await;
-                Ok(answer)
-            }
-            Action::Off | Action::Fault { .. } | Action::Pause { .. } => effect.await,
+            None | Some(_) => effect.await,
         };
         yield_now().await;
         answer
@@ -134,7 +121,7 @@ impl Failpoint {
         pending().await
     }
 
-    async fn pause(&self) {
+    async fn hold(&self) {
         self.reached.cancel();
         self.released.cancelled().await;
     }
@@ -146,12 +133,29 @@ impl Failpoint {
     // --- [PROGRAMS]
 
     pub async fn run<T>(&self, program: impl Future<Output = T>) -> Option<T> {
-        let ends_program = self.is_crash() || self.is_cancellation() && !self.is_reached();
         tokio::select! {
             biased;
-            () = self.reached(), if ends_program => None,
+            () = self.reached(), if self.ends_program() => None,
             output = program => Some(output),
         }
+    }
+
+    pub fn preempt<T, R>(&self, program: impl Future<Output = T>, rival: impl Future<Output = R>) -> impl Future<Output = (Option<T>, R)> {
+        let (program, rival) = (Box::pin(program), Box::pin(rival));
+        async move { self.around(self.run(program), rival).await }
+    }
+
+    async fn around<T, R>(&self, program: impl Future<Output = T>, rival: impl Future<Output = R>) -> (T, R) {
+        let mut program = pin!(program);
+        let early = tokio::select! {
+            biased;
+            output = program.as_mut() => Some(output),
+            () = self.reached(), if !self.ends_program() => None,
+        };
+        let answer = rival.await;
+        self.released.cancel();
+        let output = if let Some(output) = early { output } else { program.await };
+        (output, answer)
     }
 
     pub async fn interrupt<T, E>(&self, program: impl Future<Output = T>, stop: impl FnOnce() -> Result<(), E>) -> Result<Option<T>, E> {
@@ -173,9 +177,9 @@ pub struct Pause {
 }
 
 impl Pause {
-    pub fn before(call: usize) -> Self { Self { point: Failpoint::new(Action::Pause { side: Side::Before, at: call }) } }
+    pub fn before(call: usize) -> Self { Self { point: Fault::DelayedRequest.at(call) } }
 
-    pub fn after(call: usize) -> Self { Self { point: Failpoint::new(Action::Pause { side: Side::After, at: call }) } }
+    pub fn after(call: usize) -> Self { Self { point: Fault::DelayedReply.at(call) } }
 
     pub async fn during<T>(self, program: impl Future<Output = T>) -> Result<Paused, Unreached<T>> {
         tokio::select! {
@@ -183,10 +187,6 @@ impl Pause {
             () = self.point.reached() => Ok(Paused(self.point)),
             output = program => Err(Unreached { point: self.point, output }),
         }
-    }
-
-    pub async fn before_each<E>(width: usize, trial: impl AsyncFn(Self) -> Result<(), E>) -> Result<usize, SweepError<E>> {
-        each_call(width, |call| Self::before(call).point, async |point| trial(Self { point: Arc::clone(point) }).await).await
     }
 }
 
@@ -205,32 +205,80 @@ pub struct Unreached<T> {
     pub output: T,
 }
 
+// --- [INTERLEAVINGS]
+
+#[derive(Debug, derive_more::Display)]
+#[display("{first} of the first program and {second} of the second")]
+pub struct Interleaving {
+    pub first: Arc<Failpoint>,
+    pub second: Arc<Failpoint>,
+}
+
+impl Interleaving {
+    pub fn run<First, Second>(&self, first: impl Future<Output = First>, second: impl Future<Output = Second>) -> impl Future<Output = (First, Second)> {
+        let (first, second) = (Box::pin(first), Box::pin(second));
+        async move {
+            let ended = CancellationToken::new();
+            let first = async {
+                let _ended = ended.drop_guard_ref();
+                first.await
+            };
+            let beginning = async {
+                tokio::select! { () = self.first.reached() => (), () = ended.cancelled() => () }
+                second.await
+            };
+            let finishing = async {
+                self.first.released.cancel();
+                ended.cancelled().await;
+            };
+            let (first, (second, ())) = tokio::join!(first, self.second.around(beginning, finishing));
+            (first, second)
+        }
+    }
+}
+
 // --- [SWEEPS]
 
 #[derive(Debug, derive_more::Display, derive_more::Error)]
 #[display("{point}: {source}")]
-pub struct SweepError<E> {
-    pub point: Arc<Failpoint>,
+pub struct SweepError<E, At = Arc<Failpoint>> {
+    pub point: At,
     pub source: E,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn sweep<E>(fault: Fault, width: usize, trial: impl AsyncFn(&Arc<Failpoint>) -> Result<(), E>) -> Result<usize, SweepError<E>> { each_call(width, |call| fault.at(call), trial).await }
-
-async fn each_call<E>(width: usize, inject: impl Fn(usize) -> Arc<Failpoint>, trial: impl AsyncFn(&Arc<Failpoint>) -> Result<(), E>) -> Result<usize, SweepError<E>> {
+pub async fn sweep<E>(fault: Fault, width: usize, trial: impl AsyncFn(&Arc<Failpoint>) -> Result<(), E>) -> Result<(), SweepError<E>> {
     let run = async |point: Arc<Failpoint>| match trial(&point).await {
         Ok(()) => Ok(point),
         Err(source) => Err(SweepError { point, source }),
     };
     let calls = run(Failpoint::off()).await?.calls();
     let faulted = stream::iter(0..calls).map(async |call| {
-        let point = run(inject(call)).await?;
+        let point = run(fault.at(call)).await?;
         assert_eq!(point.is_reached(), point.calls() > call, "the program ended while {point} was under way");
         Ok::<_, SweepError<E>>(usize::from(point.is_reached()))
     });
     let reached = faulted.buffer_unordered(width.max(1)).try_fold(0, async |reached, trial| Ok(reached + trial)).await?;
     assert_ne!(reached, 0, "the program made no call that a fault could reach");
     assert!(2 * reached >= calls, "the whole program makes {calls} calls, and only {reached} trials came as far as their fault");
-    Ok(reached)
+    Ok(())
+}
+
+pub async fn interleave<E>(trial: impl AsyncFn(&Interleaving) -> Result<(), E>) -> Result<(), SweepError<E, Interleaving>> {
+    let (mut first, mut second) = (0, 0);
+    loop {
+        let point = Interleaving { first: Fault::DelayedRequest.at(first), second: Fault::DelayedRequest.at(second) };
+        if let Err(source) = trial(&point).await {
+            break Err(SweepError { point, source });
+        }
+        (first, second) = match (point.first.is_reached(), point.second.is_reached()) {
+            (_, true) => (first, second + 1),
+            (true, false) => (first + 1, 0),
+            (false, false) => {
+                assert_ne!(first, 0, "the first program made no call at which it could wait");
+                break Ok(());
+            }
+        };
+    }
 }

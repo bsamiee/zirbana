@@ -1,7 +1,6 @@
 use core::{convert::identity, future::ready};
 use std::collections::BTreeSet;
 
-use async_trait::async_trait;
 use aws_sdk_ec2::Client;
 use aws_sdk_ec2::types::{self, AttributeBooleanValue, NetworkInterface, ResourceType, RouteOrigin, RouteState, RouteTableAssociation, RouteTableAssociationStateCode};
 use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt, future::BoxFuture, stream::BoxStream};
@@ -9,23 +8,19 @@ use ipnet::IpNet;
 use itertools::{Either, Itertools};
 use uuid::Uuid;
 use zirbana_accounts::aws::ec2::{self, Native, Regional, filter, made, owner_tags, tag};
-use zirbana_accounts::aws::{Account, write_error};
+use zirbana_accounts::aws::{Account, PROVIDER, write_error};
 use zirbana_accounts::{Condition, Guarantees, Idempotency, Kind, Lookup, Mutations, Natives, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Scope, Submission, gone};
 
-use super::{PROVIDER, missing};
+use super::missing;
 use crate::networks::check_unused;
-use crate::resources::{IpForwarding, IpForwardingRequest, NextHop, Route, RouteChange, RouteTable, RouteTableRequest};
+use crate::resources::{IpForwarding, NextHop, Route, RouteChange, RouteTable, RouteTableRequest};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [ROUTE_TABLES]
 
-#[async_trait]
 impl Kind<Account> for RouteTable {
     type Native = Regional<types::RouteTable>;
-
-    const ENDPOINT: &'static str = "route-table-id";
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::None };
 
     fn observe(_: &Account, native: Regional<types::RouteTable>, (): &()) -> Result<Observation<Self>, ProviderError> {
         let (id, network) = native.route_table_id().zip(native.vpc_id()).ok_or_else(|| missing("a route table"))?;
@@ -46,7 +41,7 @@ impl Kind<Account> for RouteTable {
         native.observation(failure.map_or_else(|| (!is_changing).into(), Condition::Failed), table)
     }
 
-    async fn find_order(account: &Account, wanted: &RouteTableRequest<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn find_order(account: &Account, wanted: &Self::Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
         let tables = tables(account, wanted.network).await?;
         let marked = PROVIDER.unique(owner, tables.iter().filter(|table| ec2::owner(table.tags()) == Some(Owner::Request(owner))))?;
         let joined = tables.iter().find(|table| is_associated(table, wanted.subnet));
@@ -63,7 +58,7 @@ impl Kind<Account> for RouteTable {
         found.map(|native| Self::observe(account, native.clone(), &())).transpose()
     }
 
-    async fn create(account: &Account, wanted: RouteTableRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(account: &Account, wanted: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let tables = tables(account, wanted.network).await?;
         let mut added = tables.iter().filter(|table| is_main(table)).flat_map(|table| table.routes()).filter(|route| route.origin() != Some(&RouteOrigin::CreateRouteTable) && !is_internet(route));
         let is_kept = added.all(|route| destination(route).is_some_and(|at| wanted.names(&at)));
@@ -72,14 +67,14 @@ impl Kind<Account> for RouteTable {
         made(creation.send().await.map_err(write_error)?.route_table.and_then(|table| table.route_table_id), owner)
     }
 
-    async fn apply(account: &Account, found: &Observation<Self>, request: &RouteTableRequest<'_>, _: Uuid) -> Result<Operation, ProviderError> {
+    async fn apply(account: &Account, found: &Observation<Self>, request: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
         let (id, client) = (found.identity.id.as_str(), &account.writer(&found.location));
         let tables = tables(account, request.network).await?;
         let native = tables.iter().find(|table| table.route_table_id() == Some(id)).ok_or_else(|| missing(id))?;
         let current = Self::observe(account, native.clone(), &())?.observed;
         let is_private = |(at, hop): (&IpNet, &Option<NextHop>)| at.prefix_len() == 0 && !matches!(hop, None | Some(NextHop::InternetGateway(_)));
         let main = tables.iter().filter(|table| is_main(table) && !request.routes.iter().any(is_private)).flat_map(|table| table.routes());
-        let carried = main.filter(|route| is_exit(route)).filter_map(|route| Some((destination(route)?, Some(next_hop(route)?))));
+        let carried = main.filter(|route| is_internet(route) && route.state() == Some(&RouteState::Active)).filter_map(|route| Some((destination(route)?, Some(next_hop(route)?))));
         let request = RouteTableRequest { routes: carried.chain(request.routes.clone()).collect(), ..request.clone() };
         let (withdrawn, led): (Vec<_>, Vec<_>) = current.changes(&request).partition(|change| matches!(change, RouteChange::Delete(_)));
         let association = client.associate_route_table().route_table_id(id).subnet_id(request.subnet).send().map_ok(drop).map_err(write_error);
@@ -99,7 +94,8 @@ impl Kind<Account> for RouteTable {
 }
 
 async fn tables(account: &Account, network: &str) -> Result<Vec<Regional<types::RouteTable>>, ProviderError> {
-    Natives::<Regional<types::RouteTable>>::rows(account, "vpc-id", Some(Lookup::Id(network))).try_collect().await
+    let tables = types::RouteTable::list(&Client::new(account.config()), &[filter("vpc-id", network)]);
+    tables.map(|native| account.located(native?)).try_collect().await
 }
 
 fn association(held: &RouteTableAssociation) -> Option<&RouteTableAssociationStateCode> { held.association_state()?.state() }
@@ -120,8 +116,6 @@ fn is_main(table: &types::RouteTable) -> bool { table.associations().iter().any(
 fn destination(route: &types::Route) -> Option<IpNet> { route.destination_cidr_block().or(route.destination_ipv6_cidr_block())?.parse().ok() }
 
 fn is_internet(route: &types::Route) -> bool { matches!(next_hop(route), Some(NextHop::InternetGateway(_))) }
-
-fn is_exit(route: &types::Route) -> bool { is_internet(route) && route.state() == Some(&RouteState::Active) }
 
 fn next_hop(route: &types::Route) -> Option<NextHop> {
     let hops: [(Option<&str>, fn(String) -> NextHop); _] = [
@@ -154,15 +148,13 @@ fn write(client: &Client, table: &str, change: RouteChange<'_>) -> BoxFuture<'st
 
 // --- [IP_FORWARDING]
 
-#[async_trait]
 impl Kind<Account> for IpForwarding {
     type Native = Regional<NetworkInterface>;
 
-    const ENDPOINT: &'static str = "network-interface-id";
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name };
+    fn guarantees() -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name } }
 
     fn rows<'scope>(account: &'scope Account, lookup: Option<Lookup<'_>>) -> BoxStream<'scope, Result<Regional<NetworkInterface>, ProviderError>> {
-        let interfaces = Natives::<Regional<NetworkInterface>>::rows(account, <Self as Kind<Account>>::ENDPOINT, lookup);
+        let interfaces = Natives::<Regional<NetworkInterface>>::rows(account, (), lookup);
         interfaces.try_filter(|native| ready(native.source_dest_check() == Some(false) || marks(native).next().is_some())).boxed()
     }
 
@@ -174,15 +166,15 @@ impl Kind<Account> for IpForwarding {
         Ok(Observation { owner, ..native.observation(Condition::Ready, forwarding)? })
     }
 
-    async fn find_order(account: &Account, wanted: &IpForwardingRequest<'_>, _: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn find_order(account: &Account, wanted: &Self::Request<'_>, _: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
         let id = wanted.machine.identity.id.as_str();
-        let place = vec![filter("attachment.instance-id", id), filter("subnet-id", wanted.subnet)];
-        let interfaces = NetworkInterface::list(&Client::new(account.config()), Some(place)).try_collect::<Vec<_>>().await?;
+        let place = [filter("attachment.instance-id", id), filter("subnet-id", wanted.subnet)];
+        let interfaces = NetworkInterface::list(&Client::new(account.config()), &place).try_collect::<Vec<_>>().await?;
         let Some(native) = PROVIDER.unique(id, interfaces)? else { return Ok(None) };
         Self::observe(account, account.located(native)?, &()).map(Some)
     }
 
-    async fn apply(account: &Account, found: &Observation<Self>, wanted: &IpForwardingRequest<'_>, _: Uuid) -> Result<Operation, ProviderError> {
+    async fn apply(account: &Account, found: &Observation<Self>, wanted: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
         let owner = wanted.machine.owner.ok_or_else(|| PROVIDER.refuse(&found.identity.id, Refusal::Foreign))?;
         let marking = account.writer(&found.location).create_tags().resources(&found.identity.id).tags(tag(Self::MARK, owner));
         Mutations::new().then([marking.send().map_ok(drop).map_err(write_error)]).then([forward(account, found, true)]).await

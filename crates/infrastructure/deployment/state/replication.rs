@@ -1,11 +1,9 @@
-use core::borrow::Borrow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use jiff::Timestamp;
 use zirbana::reference::{Address, Id, Kind};
-use zirbana_placement::catalog::ServiceEngine;
-use zirbana_placement::services::{Hosting, Instance, ServicePlacement};
+use zirbana_placement::services::{Hosting, Instance};
 use zirbana_postgres::replication::{Loss, Position, Promotion, Quorum};
 use zirbana_state::StateFailure;
 
@@ -36,9 +34,6 @@ pub struct Failover {
     pub at: Timestamp,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ReplicationClaim<'claim>(pub(super) &'claim Claim);
-
 zirbana::Rewrite! { Infrastructure: Loss, Position, Quorum }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -59,68 +54,41 @@ impl Snapshot {
         instance.hosting.machines().nth(1).is_some() || self.services.members(instance.name()).any(|server| server.member.slot.is_some())
     }
 
-    pub(crate) fn is_routed(&self, instance: &Instance<Hosting>) -> bool { instance.hosting.engine() == Some(ServiceEngine::Postgres) && self.is_replicated(instance) }
-
     pub(crate) fn is_written_on(&self, instance: &Instance<Hosting>, machine: &Id<{ Kind::Machine }>) -> bool { self.writer_of(instance) == Some(machine) }
 }
 
 // --- [CLAIMS]
 
-impl ReplicationClaim<'_> {
-    pub(crate) async fn begin(self, instance: Address, writer: &Id<{ Kind::Machine }>, position: Position) -> Result<(), StateFailure> {
-        let beginning = self.0.update(|state| {
+impl Claim {
+    pub(crate) async fn begin_replication(&self, instance: Address, writer: &Id<{ Kind::Machine }>, position: Position) -> Result<(), StateFailure> {
+        let beginning = self.update(|state| {
             let known = state.writers.remove(&instance).filter(|known| known.system == position.system);
             state.writers.insert(instance, known.unwrap_or_else(|| Replication::new(writer.clone(), position)));
-            Ok::<_, StateFailure>(())
         });
         beginning.await
     }
 
-    pub(crate) async fn promote(self, instance: &Address, writer: &Id<{ Kind::Machine }>, (promotion, evidence): (&Promotion, &Evidence)) -> Result<(), StateFailure> {
-        let recording = self.0.update(|state| {
+    pub(crate) async fn promote_writer(&self, instance: &Address, writer: &Id<{ Kind::Machine }>, (promotion, evidence): (&Promotion, &Evidence)) -> Result<(), StateFailure> {
+        let recording = self.update(|state| {
             let replaced = state.writers.get_mut(instance).filter(|replication| replication.writer != *writer);
             replaced.into_iter().for_each(|replication| *replication = replication.clone().promoted(writer.clone(), promotion, evidence.clone(), Timestamp::now()));
-            Ok::<_, StateFailure>(())
         });
         recording.await
     }
 
-    pub(crate) async fn record_quorum(self, instance: &Address, quorum: Quorum) -> Result<(), StateFailure> {
-        let recording = self.0.update(|state| {
+    pub(crate) async fn record_quorum(&self, instance: &Address, quorum: Quorum) -> Result<(), StateFailure> {
+        let recording = self.update(|state| {
             if let Some(replication) = state.writers.get_mut(instance) {
                 replication.quorum = Some(quorum);
             }
-            Ok::<_, StateFailure>(())
         });
         recording.await
-    }
-}
-
-impl Claim {
-    pub(crate) async fn replicating<T>(
-        &self,
-        instances: impl IntoIterator<Item: Borrow<Address>>,
-        work: impl AsyncFnOnce(ReplicationClaim<'_>) -> Result<T, DeploymentError>,
-    ) -> Result<T, DeploymentError> {
-        let operations = instances.into_iter().map(|instance| instance.borrow().operation()).filter(|operation| !self.writes(operation)).collect::<BTreeSet<_>>();
-        if operations.is_empty() {
-            return work(ReplicationClaim(self)).await;
-        }
-        let claim = self.beside(operations).await?;
-        let worked = Box::pin(work(ReplicationClaim(&claim))).await;
-        claim.finish(worked).await
     }
 
     pub(crate) async fn forget_writers(&self) -> Result<(), DeploymentError> {
         let state = self.with_current_writers().await?;
         let left = state.writers.keys().filter(|instance| state.services.server(instance).is_none()).cloned().collect::<BTreeSet<_>>();
-        let forgetting = self.replicating(&left, async |replicating| {
-            let forgotten = replicating.0.update(|state| {
-                state.writers.retain(|instance, _| !left.contains(instance));
-                Ok::<_, StateFailure>(())
-            });
-            Ok(forgotten.await?)
-        });
+        let forgetting = self.beside(left.iter().map(Address::operation), async |claim| Ok(claim.update(|state| state.writers.retain(|instance, _| !left.contains(instance))).await?));
         forgetting.await
     }
 

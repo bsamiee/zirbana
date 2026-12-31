@@ -8,11 +8,10 @@ use aws_credential_types::provider::{SharedCredentialsProvider, error::Credentia
 use aws_sdk_sts::operation::{assume_role::AssumeRoleError, assume_role_with_web_identity::AssumeRoleWithWebIdentityError};
 use aws_smithy_runtime_api::client::{orchestrator::HttpResponse, result::SdkError};
 use aws_types::{SdkConfig, region::Region};
-use reqwest::StatusCode;
 
 use super::transport;
 use crate::aws_sdk::{self, AccessKey, response_status};
-use crate::errors::{Answer, causes};
+use crate::errors::{Answer, Status, causes};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -58,10 +57,11 @@ pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
     let is_missing = |failure: &CredentialsError| matches!(failure, CredentialsError::CredentialsNotLoaded(_) | CredentialsError::NonRecoverable(_) | CredentialsError::SourceExpired(_));
     let is_signed_out = refused.is_none() && causes(cause).filter_map(<dyn error::Error>::downcast_ref).any(is_missing);
     let remedy = is_signed_out.then_some("Run `aws login` or `aws sso login`, or set `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`");
-    Some(Answer { status: answer.status.or(refused), remedy, ..answer })
+    let status = refused.filter(|status| answer.status == Status::Unsent && !status.is_open()).unwrap_or(answer.status);
+    Some(Answer { status, remedy, ..answer })
 }
 
-fn role_status(cause: &(dyn error::Error + 'static)) -> Option<StatusCode> {
+fn role_status(cause: &(dyn error::Error + 'static)) -> Option<Status> {
     let assumed = cause.downcast_ref::<SdkError<AssumeRoleError, HttpResponse>>().and_then(response_status);
     assumed.or_else(|| cause.downcast_ref::<SdkError<AssumeRoleWithWebIdentityError, HttpResponse>>().and_then(response_status))
 }

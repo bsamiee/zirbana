@@ -14,6 +14,7 @@ use std::path::Path;
 use std::process::Stdio;
 
 use tokio::process::Command;
+use zirbana_build::{BuildError, Capture, Evaluation, Image, WorkingTree};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -27,3 +28,7 @@ async fn shell(folder: &Path, script: &str, arguments: &[&str]) -> io::Result<St
     output.status.success().ok_or_else(|| io::Error::other(format!("{script}\nended with {}: {}", output.status, String::from_utf8_lossy(&output.stderr))))?;
     String::from_utf8(output.stdout).map_err(io::Error::other)
 }
+
+async fn unasked(_: Evaluation<'_>) -> Result<Vec<u8>, BuildError> { Ok(Vec::new()) }
+
+async fn capture(folder: &Path, image: &Image) -> Result<Capture, BuildError> { WorkingTree::read(folder, None).await?.capture(image, unasked).await }

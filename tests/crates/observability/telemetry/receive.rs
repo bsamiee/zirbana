@@ -4,9 +4,10 @@ use core::{
     pin::pin,
     time::Duration,
 };
-use std::{collections::BTreeMap, io};
+use std::collections::{BTreeMap, BTreeSet};
+use std::{io, sync::Arc, sync::nonpoison::Mutex};
 
-use axum::body::to_bytes;
+use axum::body::{Bytes, to_bytes};
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::http::header::{ACCEPT, CONTENT_TYPE};
@@ -18,7 +19,8 @@ use opentelemetry_proto::tonic::metrics::v1::NumberDataPoint;
 use opentelemetry_proto::tonic::metrics::v1::metric::Data;
 use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
 use opentelemetry_proto::tonic::trace::v1::Span;
-use proptest::{collection::vec, property_test, sample::select};
+use proptest::strategy::{Just, Strategy};
+use proptest::{collection::vec, prop_oneof, property_test, sample::select, test_runner::Config};
 use prost::Message;
 use reqwest::{Body, Client};
 use rstest::rstest;
@@ -35,11 +37,11 @@ use uuid::Uuid;
 use zirbana_faults::{block_on, wire::served};
 use zirbana_telemetry::export::{Destinations, Disposition};
 use zirbana_telemetry::metrics::{Instrument, Observation, number};
-use zirbana_telemetry::receive::{Arrival, Limits, Refusal, Sink};
+use zirbana_telemetry::receive::{Limits, Refusal, Sink};
 use zirbana_telemetry::serve::fetch;
 use zirbana_telemetry::storage::{BatchFilter, ErrorGroup, JournalEntry, Page, Query, QueueFilter, Retention, StoreError, Subscription};
 use zirbana_telemetry::{
-    Acceptance, Batch, Identity, OtlpExporter, OtlpReceiver, Payload, Protocol, Provenance, ServiceIdentity, Signal, TelemetryStore, prometheus::Scraper, prometheus::Target, signals::text,
+    Acceptance, Batch, OtlpExporter, OtlpReceiver, Payload, Protocol, Provenance, ServiceIdentity, Signal, TelemetryStore, prometheus::Scraper, prometheus::Target, signals::text,
 };
 
 use crate::fixtures::{ACCEPTED, Failure, PROTOBUF, at, attributes, destinations, everything, exporter, gauge, line, listening, logs, metrics, replica, request, server, temporary_store, traces};
@@ -53,11 +55,21 @@ enum Content {
     Unreadable,
 }
 
-struct Channel(mpsc::UnboundedSender<Arrival>, Acceptance);
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    Record(u64),
+    First,
+    Second,
+    Onward,
+    Leave,
+    Return,
+}
+
+struct Channel(mpsc::UnboundedSender<(Batch, Payload)>, Acceptance);
 
 impl Sink for Channel {
-    fn accept(&self, arrival: Arrival) -> impl Future<Output = Result<Acceptance, Refusal>> {
-        ready(self.0.send(arrival).map(|()| self.1.clone()).map_err(|closed| Refusal::Storage(closed.to_string().into())))
+    fn accept(&self, batch: Batch, payload: Payload) -> impl Future<Output = Result<Acceptance, Refusal>> {
+        ready(self.0.send((batch, payload)).map(|()| self.1.clone()).map_err(|closed| Refusal::Storage(closed.to_string().into())))
     }
 }
 
@@ -68,6 +80,11 @@ const TORN: &str = "caf~~";
 const JSON: &str = "application/json";
 
 const fn limits() -> Limits { Limits { body_bytes: const { NonZero::new(LIMIT as u64).unwrap() }, requests: NonZero::<u16>::MIN, timeout: Duration::from_secs(8) } }
+
+fn steps() -> impl Strategy<Value = Vec<Step>> {
+    let record = select(vec![1, 2]).prop_map(Step::Record);
+    vec(prop_oneof![2 => record, 2 => Just(Step::First), 2 => Just(Step::Second), 2 => Just(Step::Onward), 1 => Just(Step::Leave), 1 => Just(Step::Return)], 1..20)
+}
 
 async fn start_receiver(limits: Limits) -> Result<(TempDir, TelemetryStore, String, JoinSet<io::Result<()>>), Failure> {
     let (folder, store) = temporary_store()?;
@@ -138,7 +155,7 @@ fn a_batch_arrives_without_the_records_nobody_can_read_and_its_sender_hears_of_t
         assert_eq!((rejected, message.is_some()), (unreadable.len() as u64, !is_sound));
         let repaired = "caf\u{FFFD}~";
         let whole = signal_batch(signal, if service == TORN { repaired } else { service }, repaired, &readable);
-        let Arrival { batch, payload } = arrivals.try_recv()?;
+        let (batch, payload) = arrivals.try_recv()?;
         let arrived = format!("{batch:?}");
         let expected = if readable.is_empty() { arrived.clone() } else { format!("{whole:?}") };
         assert_eq!((batch.record_count(), &arrived), (readable.len(), &expected));
@@ -157,11 +174,11 @@ async fn a_program_receives_batches_without_a_store_and_its_sender_hears_what_be
     let (endpoint, _serving) = served(OtlpReceiver::new(Channel(sender, acceptance.clone()), limits()).router()).await?;
     let exporter = OtlpExporter::new(&Destinations { identify_batches: true, timeout: Duration::from_secs(1), ..destinations(&endpoint, protocol)? }, [])?;
     let batch = logs(&[], vec![line(1, "paid"), line(2, "declined")]);
-    let provenance = Provenance { identity: Some(Identity { id: Uuid::now_v7(), recorded: at(9) }), history: Some(at(3)) };
+    let provenance = Some(Provenance { id: Uuid::now_v7(), recorded: at(9), received: Some(at(3)) });
     let payload = Payload { provenance, ..Payload::from(&batch) };
     assert_eq!(exporter.send(&payload).await?, acceptance);
-    let arrival = arrivals.try_recv()?;
-    assert_eq!((format!("{:?}", arrival.batch), arrival.payload.protobuf.to_vec(), arrival.payload.provenance), (format!("{batch:?}"), batch.to_protobuf(), provenance));
+    let (arrived, message) = arrivals.try_recv()?;
+    assert_eq!((format!("{arrived:?}"), message.protobuf.to_vec(), message.provenance), (format!("{batch:?}"), batch.to_protobuf(), provenance));
     drop(arrivals);
     let refused = exporter.send(&payload).await.map_err(|refused| refused.disposition());
     core::assert_matches!(refused, Err(Disposition::Retryable { .. }), "nobody takes batches any more");
@@ -175,7 +192,7 @@ async fn json_of_a_sender_that_leaves_out_empty_lists_is_read_whole() -> Result<
     let sent = r#"{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"attributes":[{"key":"tags","value":{"arrayValue":{}}},{"key":"labels","value":{"kvlistValue":{}}}]}]}]}]}"#;
     let answer = Client::new().post(format!("{endpoint}/v1/logs")).header(CONTENT_TYPE, JSON).body(sent).send().await?;
     assert_eq!((answer.status(), answer.text().await?.as_str()), (StatusCode::OK, "{}"));
-    let batch = arrivals.try_recv()?.batch;
+    let (batch, _) = arrivals.try_recv()?;
     let values = batch.log_records().flat_map(|(_, log)| &log.attributes).map(|attribute| attribute.value.as_ref().and_then(|value| value.value.clone())).collect::<Vec<_>>();
     assert_eq!(values, [Some(any_value::Value::ArrayValue(ArrayValue::default())), Some(any_value::Value::KvlistValue(KeyValueList::default()))]);
     Ok(())
@@ -184,7 +201,7 @@ async fn json_of_a_sender_that_leaves_out_empty_lists_is_read_whole() -> Result<
 #[rstest]
 #[case::bytes_of_no_message(PROTOBUF, ("content-encoding", "identity"), vec![0x0F], StatusCode::BAD_REQUEST)]
 #[case::text_after_the_message(JSON, ("content-encoding", "identity"), b"{} {}".to_vec(), StatusCode::BAD_REQUEST)]
-#[case::provenance_nobody_can_read(PROTOBUF, ("otlp-provenance", r#"{"identity":{"id":"torn"},"history":null}"#), logs(&[], vec![line(1, "paid")]).to_protobuf(), StatusCode::BAD_REQUEST)]
+#[case::provenance_nobody_can_read(PROTOBUF, ("otlp-provenance", r#"{"id":"torn"}"#), logs(&[], vec![line(1, "paid")]).to_protobuf(), StatusCode::BAD_REQUEST)]
 #[case::media_type("text/plain", ("content-encoding", "identity"), Vec::new(), StatusCode::UNSUPPORTED_MEDIA_TYPE)]
 #[case::encoding(PROTOBUF, ("content-encoding", "br"), Vec::new(), StatusCode::UNSUPPORTED_MEDIA_TYPE)]
 #[tokio::test]
@@ -251,7 +268,7 @@ async fn a_sender_is_asked_to_retry_what_is_not_stored_and_others_wait_for_their
     for answer in join_all([(); 8].map(|()| ask(&busy, body.clone().into()))).await {
         assert_eq!(answer?, StatusCode::OK, "one request is in work, and the others wait");
     }
-    assert_eq!(stored_batches(&store).await?.len(), 8);
+    assert_eq!(stored_batches(&store).await?.len(), 1, "a batch sent again is stored once");
     Ok(())
 }
 
@@ -396,14 +413,12 @@ async fn a_promoted_collector_inherits_the_unfinished_export_of_its_own_logs() -
     next.deliver(&onward, destination, now()).await?;
     next.record(&replay, now(), replay_id, &[]).await?;
     former.record(&logs(&[("deployment.id", "previous")], vec![retained.clone()]), now(), None, &[]).await?;
-    let subscription = |endpoint: Option<&str>| {
-        let subscription = endpoint.map_or(Subscription::Arrivals, |endpoint| Subscription::History { endpoint: endpoint.to_owned(), position: 0 });
-        BTreeMap::from([(destination.to_owned(), subscription)])
-    };
-    next.subscribe(&subscription(Some(&old_url)), now()).await?;
+    let outside = Subscription::Arrivals(destinations(&endpoint, Protocol::HttpProtobuf)?);
+    let declared = |subscription: Subscription| [(destination.to_owned(), subscription)];
+    next.subscribe(declared(Subscription::History(old_url.parse()?)), [], now()).await?;
     let current = || ServiceIdentity { deployment: Some("current".to_owned()), ..ServiceIdentity::default() };
-    let entry = JournalEntry { position: Some("cursor".to_owned()), records: vec![(current(), pending.clone())] };
-    next.record_journal("containers", &[entry], now(), &[destination], |_| (current(), line(2, "refused"))).await?;
+    let entry = JournalEntry { position: Some("cursor".to_owned()), record: Some((current(), pending.clone())) };
+    next.record_journal("containers", &[entry], now(), &[destination]).await?;
     next.deliver(&replica(&old_url)?, destination, now()).await?;
     next.record(&replay, now(), replay_id, &[destination]).await?;
     next.deliver(&replica(&old_url)?, destination, now()).await?;
@@ -417,17 +432,16 @@ async fn a_promoted_collector_inherits_the_unfinished_export_of_its_own_logs() -
     drop((old_service, former, next));
     let collector = TelemetryStore::new(&former_folder.path().join("history.sqlite"));
     let promoted = TelemetryStore::new(&next_folder.path().join("history.sqlite"));
-    promoted.subscribe(&subscription(None), now()).await?;
+    promoted.subscribe(declared(outside.clone()), [], now()).await?;
     let (new_url, _new_service) = receiver(&promoted).await?;
-    collector.subscribe(&subscription(Some(&new_url)), now()).await?;
-    let upstream = replica(&new_url)?;
+    let upstream = collector.subscribe(declared(Subscription::History(new_url.parse()?)), [], now()).await?.destinations.remove(destination).ok_or("the new store")?;
     collector.deliver(&upstream, destination, now()).await?;
     let origin = ServiceIdentity { deployment: Some("previous".to_owned()), ..ServiceIdentity::default() };
     let query = Query { origin, ..everything(BatchFilter { signal: Some(Signal::Logs), before: Some(i64::MAX), ..BatchFilter::default() }) };
-    let history = fetch(&Client::new(), &new_url.parse()?, &query, limits()).await?;
+    let history = fetch(&Client::new(), [&new_url.parse()?], &query, limits()).await?;
     assert_eq!(history.log_records().map(|(_, log)| log).collect::<Vec<_>>(), [&retained]);
     promoted.deliver(&onward, destination, now()).await?;
-    promoted.subscribe(&subscription(None), now()).await?;
+    promoted.subscribe(declared(outside), [], now()).await?;
     collector.record(&live, now(), identity, &[destination]).await?;
     promoted.record(&delivered, now(), confirmed, &[destination]).await?;
     collector.deliver(&upstream, destination, now()).await?;
@@ -444,20 +458,19 @@ async fn what_a_former_store_owes_outside_arrives_once_through_the_store_in_its_
     let (_archive, archive, endpoint, _serving) = start_receiver(limits()).await?;
     let ((_former_folder, former), (_next_folder, next)) = (temporary_store()?, temporary_store()?);
     let (now, onward) = (jiff::Timestamp::now, exporter(&endpoint, Protocol::HttpProtobuf, &[])?);
-    let arrivals = BTreeMap::from([(OUTSIDE.to_owned(), Subscription::Arrivals)]);
-    former.subscribe(&arrivals, now()).await?;
+    let arrivals = [(OUTSIDE.to_owned(), Subscription::Arrivals(destinations(&endpoint, Protocol::HttpProtobuf)?))];
+    former.subscribe(arrivals.clone(), [], now()).await?;
     let [sent, owed] = [line(1, "sent before the move"), line(2, "owed at the move")];
     former.record(&logs(&[], vec![sent.clone()]), now(), None, &[OUTSIDE]).await?;
     former.deliver(&onward, OUTSIDE, now()).await?;
     former.record(&logs(&[], vec![owed.clone()]), now(), None, &[OUTSIDE]).await?;
 
-    next.subscribe(&arrivals, now()).await?;
+    next.subscribe(arrivals, [], now()).await?;
     let (url, _receiving) = served(server(&next, limits(), [(OUTSIDE.to_owned(), onward.clone())]).router()).await?;
-    let successor = replica(&url)?;
-    let moved = BTreeMap::from([(STORE.to_owned(), Subscription::History { endpoint: url, position: 0 })]);
+    let moved = [(STORE.to_owned(), Subscription::History(url.parse()?))];
     for _ in 0..3 {
-        former.subscribe(&moved, now()).await?;
-        former.deliver(&successor, STORE, now()).await?;
+        let forwarding = former.subscribe(moved.clone(), [], now()).await?;
+        former.deliver(forwarding.destinations.get(STORE).ok_or("the store in its place")?, STORE, now()).await?;
         next.deliver(&onward, OUTSIDE, now()).await?;
     }
     let page = archive.read(&everything(BatchFilter::default()), now()).await?;
@@ -468,16 +481,36 @@ async fn what_a_former_store_owes_outside_arrives_once_through_the_store_in_its_
 }
 
 #[tokio::test]
+async fn what_waits_for_a_store_that_left_arrives_outside_through_the_store_in_its_place() -> Result<(), Failure> {
+    const OUTSIDE: &str = "shop";
+    let (_archive, archive, endpoint, _serving) = start_receiver(limits()).await?;
+    let ((_near_folder, near), (_next_folder, next)) = (temporary_store()?, temporary_store()?);
+    let (now, onward) = (jiff::Timestamp::now, exporter(&endpoint, Protocol::HttpProtobuf, &[])?);
+    next.subscribe([(OUTSIDE.to_owned(), Subscription::Arrivals(destinations(&endpoint, Protocol::HttpProtobuf)?))], [], now()).await?;
+    let (url, _receiving) = served(server(&next, limits(), [(OUTSIDE.to_owned(), onward.clone())]).router()).await?;
+    let waiting = line(1, "recorded while the store was away");
+    near.subscribe([("east".to_owned(), Subscription::History("http://east.internal:4318".parse()?))], [], now()).await?;
+    near.record(&logs(&[], vec![waiting.clone()]), now(), None, &["east"]).await?;
+    near.subscribe([("west".to_owned(), Subscription::History(url.parse()?))], [], now()).await?;
+    for _ in 0..3 {
+        near.deliver(&replica(&url)?, "west", now()).await?;
+        next.deliver(&onward, OUTSIDE, now()).await?;
+    }
+    let page = archive.read(&everything(BatchFilter::default()), now()).await?;
+    assert_eq!(page.log_records().map(|(_, log)| log).collect::<Vec<_>>(), [&waiting], "once, though no store it was meant for had it");
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_store_that_comes_back_empty_gets_the_history_and_one_that_leaves_gets_the_rest() -> Result<(), Failure> {
     let (_folder, store) = temporary_store()?;
     let (now, destination) = (jiff::Timestamp::now, "production");
     let write = async |second, destinations: &[&str]| store.record(&logs(&[], vec![line(second, "running")]), now(), None, destinations).await;
-    let address = "http://history.internal:4318";
-    let declared = BTreeMap::from([(destination.to_owned(), Subscription::History { endpoint: address.to_owned(), position: 0 })]);
+    let declared = [(destination.to_owned(), Subscription::History("http://history.internal:4318".parse()?))];
     for second in 1..4 {
         write(second, &[]).await?;
     }
-    store.subscribe(&declared, now()).await?;
+    store.subscribe(declared, [], now()).await?;
     let mut machines = Vec::new();
     for second in [4, 5] {
         let (folder, history, url, serving) = start_receiver(limits()).await?;
@@ -493,11 +526,11 @@ async fn a_store_that_comes_back_empty_gets_the_history_and_one_that_leaves_gets
         machines.push((folder, exporter, serving));
     }
     write(6, &[destination]).await?;
-    assert_eq!(store.subscribe(&BTreeMap::new(), now()).await?, BTreeMap::from([(destination.to_owned(), address.to_owned())]), "it is served until it has all");
+    assert!(store.subscribe([], [], now()).await?.former.contains_key(destination), "it is served until it has all");
     write(7, &[]).await?;
     let (_, exporter, _) = machines.last().ok_or("two machines held the history")?;
     assert_eq!(store.deliver(exporter, destination, now()).await?.accepted, 1);
-    assert_eq!(store.subscribe(&BTreeMap::new(), now()).await?, BTreeMap::new());
+    assert!(store.subscribe([], [], now()).await?.former.is_empty());
     Ok(())
 }
 
@@ -508,9 +541,8 @@ async fn one_store_owes_a_batch_onward_and_the_others_hold_a_copy_whichever_of_t
     let ((_first, first), (_second, second)) = (temporary_store()?, temporary_store()?);
     let [(first_url, _first_serving), (second_url, _second_serving)] =
         [served(server(&first, limits(), [onward.clone()]).router()).await?, served(server(&second, limits(), [onward]).router()).await?];
-    let stores = [("first", &first_url), ("second", &second_url)];
-    let subscriptions = (0..).zip(stores).map(|(position, (name, url))| (name.to_owned(), Subscription::History { endpoint: url.clone(), position }));
-    collector.subscribe(&subscriptions.collect(), now()).await?;
+    let stores = [("first", &first_url), ("second", &second_url)].try_map(|(name, url)| Ok::<_, Failure>((name.to_owned(), Subscription::History(url.parse()?))))?;
+    collector.subscribe(stores, [], now()).await?;
     let send = async |at: u64| collector.record(&logs(&[], vec![line(at, "running")]), now(), None, &["first", "second"]).await;
     let deliver = async |name: &str, url: &str| Ok::<_, Failure>(collector.deliver(&replica(url)?, name, now()).await?.accepted);
     let owed = async |store: &TelemetryStore| {
@@ -527,6 +559,67 @@ async fn one_store_owes_a_batch_onward_and_the_others_hold_a_copy_whichever_of_t
     assert_eq!(collector.deliver(&nobody, "first", now()).await?.accepted, 0, "the first store is away");
     assert_eq!([deliver("second", &second_url).await?, deliver("first", &first_url).await?], [1, 1], "the second store takes the batch, and the first one gets a copy");
     assert_eq!([owed(&first).await?, owed(&second).await?], [(2, 1), (2, 1)]);
+    Ok(())
+}
+
+#[property_test(config = Config { cases: Config::default().cases / 2, ..Config::default() })]
+fn a_batch_reaches_both_stores_and_once_what_lies_behind_them(#[strategy = steps()] steps: Vec<Step>) {
+    block_on(async {
+        let ((_near, collector), (_first, first), (_second, second)) = (temporary_store()?, temporary_store()?, temporary_store()?);
+        let (now, arrived) = (jiff::Timestamp::now, Arc::<Mutex<Vec<String>>>::default());
+        let answer = async |State(taken): State<Arc<Mutex<Vec<String>>>>, body: Bytes| {
+            Batch::decode(Signal::Logs, Protocol::HttpProtobuf, &body).map(|batch| taken.lock().push(format!("{batch:?}"))).map_err(|failure| failure.to_string())
+        };
+        let (behind, _behind) = served(axum::Router::new().fallback(answer).with_state(Arc::clone(&arrived))).await?;
+        let onward = exporter(&behind, Protocol::HttpProtobuf, &[])?;
+        let router = |store: &TelemetryStore| server(store, limits(), [("archive".to_owned(), onward.clone())]).router();
+        let ((first_url, _first_serving), (second_url, _second_serving)) = (served(router(&first)).await?, served(router(&second)).await?);
+        let (away, _away) = served(axum::Router::new().fallback(async || "welcome")).await?;
+        let (away, stores) = (replica(&away)?, [("first", &first_url), ("second", &second_url)]);
+        let stores = stores.try_map(|(name, url)| Ok::<_, Failure>((name.to_owned(), Subscription::History(url.parse()?))))?;
+        let forwarding = collector.subscribe(stores, [], now()).await?;
+        let [to_first, to_second] = ["first", "second"].map(|name| forwarding.destinations.get(name));
+        let (to_first, to_second) = to_first.zip(to_second).ok_or("an exporter for each store")?;
+        let (batch, mut is_away) = (|second| logs(&[], vec![line(second, "running")]), false);
+        let settling = [Step::Return, Step::First, Step::Second, Step::Onward].repeat(3);
+        for step in steps.iter().chain(&settling) {
+            match step {
+                Step::Record(second) => _ = collector.record(&batch(*second), now(), None, &["first", "second"]).await?,
+                Step::Leave => is_away = true,
+                Step::Return => is_away = false,
+                Step::First => drop(collector.deliver(if is_away { &away } else { to_first }, "first", now()).await?),
+                Step::Second => drop(collector.deliver(to_second, "second", now()).await?),
+                Step::Onward =>
+                    for store in [&first, &second] {
+                        store.deliver(&onward, "archive", now()).await?;
+                    },
+            }
+        }
+        let sent = steps.iter().filter_map(|step| if let Step::Record(second) = step { Some(format!("{:?}", batch(*second))) } else { None }).collect::<BTreeSet<_>>();
+        let sorted = |mut batches: Vec<String>| {
+            batches.sort_unstable();
+            batches
+        };
+        let read = [stored_batches(&first).await?, stored_batches(&second).await?, arrived.lock().clone()].map(sorted);
+        assert_eq!(read, [(); 3].map(|()| sent.iter().cloned().collect::<Vec<_>>()), "the first store, the second one, and what lies behind them");
+        Ok(())
+    })?;
+}
+
+#[tokio::test]
+async fn servers_that_name_each_other_pass_a_batch_once() -> Result<(), Failure> {
+    let ((_near, near), (_far, far), now) = (temporary_store()?, temporary_store()?, jiff::Timestamp::now);
+    let ((near_port, near_url), (far_port, far_url)) = (listening().await?, listening().await?);
+    let (to_far, to_near) = (exporter(&far_url, Protocol::HttpProtobuf, &[])?, exporter(&near_url, Protocol::HttpProtobuf, &[])?);
+    let routers = [(near_port, server(&near, limits(), [("far".to_owned(), to_far.clone())]).router()), (far_port, server(&far, limits(), [("near".to_owned(), to_near.clone())]).router())];
+    let _serving = JoinSet::from_iter(routers.map(|(listener, router)| axum::serve(listener, router).into_future()));
+    to_near.send(&Payload::from(&logs(&[], vec![line(1, "running")]))).await?;
+    let mut passes = Vec::new();
+    for _ in 0..2 {
+        passes.push([near.deliver(&to_far, "far", now()).await?.accepted, far.deliver(&to_near, "near", now()).await?.accepted]);
+    }
+    assert_eq!(passes, [[1, 1], [0, 0]], "each knows the batch when it comes back");
+    assert_eq!([stored_batches(&near).await?.len(), stored_batches(&far).await?.len()], [1, 1]);
     Ok(())
 }
 
@@ -590,8 +683,8 @@ async fn queries_wait_for_their_turn_and_answer_as_json_or_say_what_is_wrong(#[c
 async fn a_query_that_was_refused_differs_from_one_nobody_answered(#[case] status: StatusCode, #[case] text: &str, #[case] is_refused: bool) -> Result<(), Failure> {
     let answer = text.to_owned();
     let (endpoint, _serving) = served(axum::Router::new().fallback(async move || (status, answer))).await?;
-    let failure = fetch(&Client::new(), &endpoint.parse()?, &Query::from(QueueFilter::default()), limits()).await.err().ok_or("no answer holds a queue")?;
-    assert_eq!((matches!(failure, StoreError::Query(_)), matches!(failure, StoreError::Receiver(_))), (is_refused, !is_refused), "{failure:?}");
+    let failure = fetch(&Client::new(), [&endpoint.parse()?], &Query::from(QueueFilter::default()), limits()).await.err().ok_or("no answer holds a queue")?;
+    assert_eq!((matches!(failure, StoreError::Query(_)), matches!(failure, StoreError::Unanswered(_))), (is_refused, !is_refused), "{failure:?}");
     Ok(())
 }
 

@@ -6,13 +6,14 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sqlx::query::QueryScalar;
 use sqlx::types::Json;
-use sqlx_sqlite::{SqliteConnection, SqliteExecutor};
+use sqlx_sqlite::{Sqlite, SqliteArguments, SqliteConnection, SqliteExecutor};
 use uuid::Uuid;
 use zirbana_telemetry::storage::{StoreError, UnixNanos};
 
-use super::deliveries::{Delivery, DeliveryState, Recipient};
-use super::receivers::{Notice, Notification, Receiver};
+use super::deliveries::{Delivery, DeliveryState, Recipient, Withheld};
+use super::receivers::{Notification, Receiver};
 use super::{Alert, AlertIdentity, AlertState, Coverage, Evaluation, Severity, labels, lies_within};
 use crate::storage::{MonitoringStore, contents, expire};
 use crate::thresholds::metrics::{Series, remember};
@@ -35,6 +36,22 @@ pub struct Occurrence {
     pub acknowledged: Option<Timestamp>,
     pub evidence: Value,
     pub recipients: BTreeMap<Uuid, Recipient>,
+}
+
+impl fmt::Display for Occurrence {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { id, alert, severity, state, opened, through, acknowledged, recipients, .. } = self;
+        write!(out, "{id} · {severity} alert {alert} · opened {opened}")?;
+        match state {
+            AlertState::Clear => write!(out, " · recovered {through}"),
+            AlertState::Undetermined | AlertState::Firing => write!(out, " · {state}"),
+        }?;
+        acknowledged.iter().try_for_each(|at| write!(out, " · acknowledged {at}"))?;
+        recipients.values().try_for_each(|Recipient { receiver, firing, recovery }| {
+            write!(out, " · {receiver} firing {firing}")?;
+            recovery.iter().try_for_each(|recovery| write!(out, " · {receiver} recovery {recovery}"))
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,31 +127,44 @@ impl Evaluation<Value> {
     }
 
     fn applied(&self, definition: &str, stored: Vec<Occurrence>, receivers: &[Receiver], through: Timestamp) -> Vec<Occurrence> {
-        let (open, recovered): (Vec<_>, Vec<_>) = stored.into_iter().partition(Occurrence::is_open);
-        let alerts = self.alerts.iter().rev().map(|alert| ((&alert.rule, &alert.subject), alert)).collect::<BTreeMap<_, _>>();
-        let continued = open.iter().filter(|occurrence| occurrence.through < through).filter_map(|occurrence| {
-            let AlertIdentity { rule, subject, .. } = &occurrence.alert;
-            let alert = alerts.get(&(rule, subject));
-            let state = alert.map(|alert| alert.state).max(self.default_state(rule, subject))?;
-            let (severity, evidence) = alert.map_or((occurrence.severity, &occurrence.evidence), |alert| (alert.severity, &alert.evidence));
-            Some(Occurrence { severity, state, through, evidence: evidence.clone(), ..occurrence.clone() })
+        let (open, ended): (Vec<_>, Vec<_>) = stored.into_iter().partition(Occurrence::is_open);
+        let ended = ended.into_iter().map(|former| (former.alert, former.through)).into_grouping_map().max();
+        let open = open.into_iter().map(|occurrence| (occurrence.alert.clone(), occurrence)).into_group_map().into_iter().collect::<BTreeMap<_, _>>();
+        let alerts = self.alerts.iter().rev().map(|alert| (AlertIdentity::new(definition, alert), alert)).collect::<BTreeMap<_, _>>();
+        let applied = open.into_iter().merge_join_by(alerts, |(known, _), (judged, _)| known.cmp(judged)).flat_map(|pair| {
+            let (known, judged) = pair.left_and_right();
+            let known = known.map_or_default(|(_, occurrences)| occurrences);
+            let told = known.iter().flat_map(|occurrence| occurrence.recipients.keys().copied()).collect::<BTreeSet<_>>();
+            let opened = judged.as_ref().filter(|(_, alert)| known.is_empty() && alert.state == AlertState::Firing).map(|(identity, alert)| {
+                let opened = alert.since.map_or(through, |since| ended.get(identity).map_or(since, |ended| since.max(*ended)).min(through));
+                let evidence = alert.evidence.clone();
+                Occurrence {
+                    id: identity.occurrence(opened),
+                    alert: identity.clone(),
+                    severity: alert.severity,
+                    state: alert.state,
+                    opened,
+                    through,
+                    acknowledged: None,
+                    evidence,
+                    recipients: BTreeMap::new(),
+                }
+            });
+            let continued = known.into_iter().filter(|occurrence| occurrence.through < through).filter_map(|occurrence| {
+                let alert = judged.as_ref().map(|(_, alert)| *alert);
+                let state = alert.map(|alert| alert.state).max(self.default_state(&occurrence.alert.rule, &occurrence.alert.subject))?;
+                let (severity, evidence) = alert.map_or((occurrence.severity, &occurrence.evidence), |alert| (alert.severity, &alert.evidence));
+                Some(Occurrence { severity, state, through, evidence: evidence.clone(), ..occurrence })
+            });
+            let addressed = |occurrence: Occurrence| {
+                let is_owed = |receiver: &&Receiver| occurrence.state == AlertState::Firing && receiver.minimum <= occurrence.severity && !told.contains(&receiver.id);
+                let added = receivers.iter().filter(is_owed).map(|receiver| (receiver.id, Recipient { receiver: receiver.name.clone(), firing: occurrence.delivery(receiver.id), recovery: None }));
+                let added = added.collect::<Vec<_>>();
+                Occurrence { recipients: iter::chain(occurrence.recipients, added).collect(), ..occurrence }
+            };
+            continued.chain(opened).map(addressed).collect::<Vec<_>>()
         });
-        let known = open.iter().map(|occurrence| (&occurrence.alert.rule, &occurrence.alert.subject)).collect::<BTreeSet<_>>();
-        let opened = alerts.iter().filter(|(identity, alert)| alert.state == AlertState::Firing && !known.contains(*identity)).map(|(_, alert)| {
-            let identity = AlertIdentity::new(definition, alert);
-            let began = alert.since.filter(|since| *since < through).map(|since| (identity.occurrence(since), since)).filter(|(id, _)| recovered.iter().all(|former| former.id != *id));
-            let (id, opened) = began.unwrap_or_else(|| (identity.occurrence(through), through));
-            let evidence = alert.evidence.clone();
-            Occurrence { id, alert: identity, severity: alert.severity, state: AlertState::Firing, opened, through, acknowledged: None, evidence, recipients: BTreeMap::new() }
-        });
-        let told = open.iter().flat_map(|occurrence| occurrence.recipients.keys().map(move |receiver| (&occurrence.alert, receiver))).collect::<BTreeSet<_>>();
-        let addressed = |occurrence: Occurrence| {
-            let is_owed = |receiver: &&Receiver| occurrence.state == AlertState::Firing && receiver.minimum <= occurrence.severity && !told.contains(&(&occurrence.alert, &receiver.id));
-            let added = receivers.iter().filter(is_owed).map(|receiver| (receiver.id, Recipient { receiver: receiver.name.clone(), firing: occurrence.delivery(receiver.id), recovery: None }));
-            let added = added.collect::<Vec<_>>();
-            Occurrence { recipients: iter::chain(occurrence.recipients, added).collect(), ..occurrence }
-        };
-        continued.chain(opened).map(addressed).collect()
+        applied.collect()
     }
 }
 
@@ -143,9 +173,11 @@ impl Evaluation<Value> {
 impl Occurrence {
     pub fn is_open(&self) -> bool { self.state != AlertState::Clear }
 
+    pub fn deliveries(&self) -> impl Iterator<Item = &Delivery> { self.recipients.values().flat_map(Recipient::deliveries) }
+
     pub(super) fn transition(&self) -> Uuid {
-        let deliveries = self.recipients.values().flat_map(Recipient::deliveries).map(|delivery| (delivery.id, delivery.completed_parts, delivery.in_doubt, delivery.state));
-        identifier(&(self.id, self.severity, self.is_open(), self.acknowledged, deliveries.collect::<Vec<_>>()))
+        let deliveries = self.deliveries().map(|delivery| (delivery.id, delivery.state, delivery.in_doubt, (delivery.state == DeliveryState::Throttled).then_some(delivery.at)));
+        identifier(&(self.id, self.severity, (!self.is_open()).then_some(self.through), self.acknowledged, deliveries.collect::<Vec<_>>()))
     }
 
     pub(super) fn merged(self, other: Self) -> Self {
@@ -155,48 +187,124 @@ impl Occurrence {
         Self { acknowledged: former.acknowledged.into_iter().chain(current.acknowledged).min(), recipients: recipients.into_iter().collect(), ..current }
     }
 
-    pub(super) fn revised(mut self, receiver: &Uuid, revise: impl FnOnce(&Delivery) -> Option<Delivery>) -> Option<Self> {
-        let owed = self.recipients.get_mut(receiver)?.owed_mut()?;
-        *owed = revise(owed)?;
-        Some(self)
-    }
-
-    fn reviewed(self, silences: &[Silence], elders: &[Self], at: Timestamp) -> Self {
+    fn reviewed(&self, silences: &[Silence], elders: &[Self], younger: &[Self]) -> Self {
         let is_over = !self.is_open();
-        let is_muted = self.acknowledged.is_some() || is_over && self.silenced(silences) > Some(self.through);
+        let ends_silenced = is_over && self.silenced(silences) > Some(self.through);
         let is_accepted = self.recipients.values().any(|recipient| recipient.firing.state == DeliveryState::Accepted);
-        let is_told = |firing: &Delivery| firing.is_heard() || firing.notice.is_some();
-        let recipients = self.recipients.clone().into_iter().map(|(id, Recipient { receiver, firing, recovery })| {
-            let is_repeated = || elders.iter().filter(|elder| elder.is_open()).filter_map(|elder| elder.recipients.get(&id)).any(|elder| is_told(&elder.firing));
-            let is_silent = || is_muted || !firing.is_heard() && is_repeated();
-            let is_needless = match firing.state {
-                DeliveryState::Pending => is_silent(),
-                DeliveryState::Refused => is_silent() || is_over && (is_accepted || firing.is_heard()),
-                DeliveryState::Sending | DeliveryState::Suppressed | DeliveryState::Accepted => false,
+        let overlaps = |other: &&Self| match (is_over, other.is_open()) {
+            (true, is_open) => other.opened < self.through && (is_open || other.through > self.opened),
+            (false, is_open) => is_open || other.through >= self.through,
+        };
+        let recipients = self.recipients.iter().map(|(id, Recipient { receiver, firing, recovery })| {
+            let among = |others: &[Self], knows: fn(&Delivery) -> bool| {
+                let known = others.iter().filter(overlaps).find(|other| other.recipients.get(id).is_some_and(|recipient| knows(&recipient.firing)));
+                known.map(|other| Withheld::Repeats(other.id))
             };
-            let firing = if is_needless { firing.suppressed(at) } else { firing };
-            let recovery = recovery.or_else(|| (is_over && is_told(&firing)).then(|| self.delivery(id)));
-            let recovery = if is_told(&firing) { recovery } else { recovery.map(|recovery| recovery.suppressed(at)) };
-            (id, Recipient { receiver, firing, recovery })
+            let reasons = [
+                self.acknowledged.map(|_| Withheld::Acknowledged),
+                ends_silenced.then_some(Withheld::Silenced),
+                among(elders, Delivery::is_told).or_else(|| among(younger, Delivery::is_heard)).filter(|_| !firing.in_doubt),
+                (is_over && firing.state == DeliveryState::Refused && (is_accepted || firing.in_doubt)).then_some(Withheld::Refused),
+            ];
+            let withheld = reasons.into_iter().flatten().next().filter(|_| !matches!(firing.state, DeliveryState::Sending | DeliveryState::Accepted));
+            let firing = Delivery { withheld, ..firing.clone() };
+            let recovery = (is_over && firing.is_told()).then(|| recovery.clone().unwrap_or_else(|| self.delivery(*id)));
+            (*id, Recipient { receiver: receiver.clone(), firing, recovery })
         });
-        Self { recipients: recipients.collect(), ..self }
+        Self { recipients: recipients.collect(), ..self.clone() }
     }
 
-    // --- [NOTIFICATIONS]
-
-    fn delivery(&self, receiver: Uuid) -> Delivery {
-        let notice = Notice { severity: self.severity, evidence: self.evidence.clone() };
-        Delivery { id: identifier(&(self.id, receiver, self.is_open())), queued: self.through, at: self.through, notice: Some(notice), .. }
-    }
-
-    pub(super) fn notification(&self, recipient: &Recipient) -> Option<Notification> {
-        let Delivery { id, queued, notice, .. } = recipient.owed()?;
-        let firing = recipient.firing.notice.is_some();
-        let since = if firing { self.opened } else { *queued };
-        Some(Notification { delivery: *id, occurrence: self.id, alert: self.alert.clone(), firing, since, through: *queued, notice: notice.clone()? })
-    }
+    fn delivery(&self, receiver: Uuid) -> Delivery { Delivery { id: identifier(&(self.id, receiver, self.is_open())), queued: self.through, at: self.through, .. } }
 
     fn silenced(&self, silences: &[Silence]) -> Option<Timestamp> { silences.iter().filter(|silence| silence.covers(self)).map(|silence| silence.until).max() }
+}
+
+// --- [REVISIONS]
+
+pub(super) fn named(occurrence: Uuid) -> QueryScalar<'static, Sqlite, Json<Occurrence>, SqliteArguments> {
+    sqlx::query_scalar("SELECT record FROM monitoring_occurrence WHERE occurrence = ?").bind(occurrence.to_string())
+}
+
+pub(super) async fn revise<Revised: IntoIterator<Item = Occurrence>>(
+    connection: &mut SqliteConnection,
+    stored: QueryScalar<'_, Sqlite, Json<Occurrence>, SqliteArguments>,
+    wait: Duration,
+    change: impl FnOnce(Vec<Occurrence>) -> Revised,
+) -> Result<Vec<Occurrence>, StoreError> {
+    #[derive(Serialize)]
+    struct Queued {
+        receiver: Uuid,
+        notification: Notification,
+        permitted: UnixNanos,
+        attempt: UnixNanos,
+        hold: i64,
+    }
+
+    #[derive(Serialize)]
+    struct Row {
+        opened: UnixNanos,
+        through: UnixNanos,
+        transition: Uuid,
+        queue: Vec<Queued>,
+        record: Occurrence,
+    }
+
+    let changed = change(contents(stored.fetch_all(&mut *connection).await?)).into_iter().collect::<Vec<_>>();
+    let overlapping = sqlx::query_scalar(
+        "
+        WITH RECURSIVE near (occurrence, definition, rule, subject, opened) AS (
+            SELECT value ->> '$[0]', value ->> '$[1].definition', value ->> '$[1].rule', value -> '$[1].subject', value ->> '$[2]' FROM json_each(?1)
+            UNION SELECT other.occurrence, other.definition, other.rule, other.subject, other.opened
+            FROM near JOIN monitoring_occurrence AS other USING (definition, rule, subject) WHERE other.open OR other.through > near.opened
+        )
+        SELECT record FROM monitoring_occurrence WHERE occurrence IN (SELECT occurrence FROM near EXCEPT SELECT value ->> '$[0]' FROM json_each(?1))
+        ",
+    );
+    let known = changed.iter().map(|occurrence| (occurrence.id, &occurrence.alert, UnixNanos::from(occurrence.opened))).collect::<Vec<_>>();
+    let siblings = contents(overlapping.bind(Json(known)).fetch_all(&mut *connection).await?);
+    let silences = silences(&mut *connection).await?;
+    let alerts = iter::chain(changed, siblings).sorted_by(|one, other| (&one.alert, one.opened, one.id).cmp(&(&other.alert, other.opened, other.id))).collect::<Vec<_>>();
+    let reviewed = alerts.chunk_by(|one, other| one.alert == other.alert).flat_map(|siblings| {
+        siblings.iter().enumerate().fold(Vec::new(), |elders, (place, occurrence)| {
+            let reviewed = occurrence.reviewed(&silences, &elders, siblings.get(place + 1..).unwrap_or_default());
+            iter::chain(elders, [reviewed]).collect()
+        })
+    });
+    let rows = reviewed.map(|record| {
+        let silenced = record.silenced(&silences);
+        let queue = record.recipients.iter().filter_map(|(&receiver, recipient)| {
+            let &Delivery { id: delivery, queued, at: attempt, .. } = recipient.deliveries().find(|delivery| delivery.is_owed())?;
+            let Occurrence { id: occurrence, opened, severity, .. } = record;
+            let firing = delivery == recipient.firing.id;
+            let since = if firing { opened } else { queued };
+            Some(Queued {
+                receiver,
+                notification: Notification { delivery, occurrence, alert: record.alert.clone(), firing, since, through: queued, severity, evidence: record.evidence.clone() },
+                permitted: silenced.filter(|_| firing).map_or(queued, |until| until.max(queued)).into(),
+                attempt: attempt.into(),
+                hold: i64::try_from(wait.as_nanos()).unwrap_or(i64::MAX),
+            })
+        });
+        Row { opened: record.opened.into(), through: record.through.into(), transition: record.transition(), queue: queue.collect(), record }
+    });
+    let rows = rows.collect::<Vec<_>>();
+    let save = sqlx::query(
+        "
+        INSERT INTO monitoring_occurrence (occurrence, opened, through, transition, record)
+        SELECT value ->> '$.record.occurrence', value ->> 'opened', value ->> 'through', value ->> 'transition', value -> 'record' FROM json_each(?1) WHERE TRUE
+        ON CONFLICT (occurrence) DO UPDATE SET opened = excluded.opened, through = excluded.through, transition = excluded.transition, record = excluded.record;
+        DELETE FROM monitoring_queue
+        WHERE occurrence IN (SELECT value ->> '$.record.occurrence' FROM json_each(?1))
+            AND delivery NOT IN (SELECT next.value ->> '$.notification.delivery' FROM json_each(?1) AS saved CROSS JOIN json_each(saved.value, '$.queue') AS next);
+        INSERT INTO monitoring_queue (occurrence, delivery, receiver, notification, permitted, attempt, hold)
+        SELECT next.value ->> '$.notification.occurrence', next.value ->> '$.notification.delivery', next.value ->> 'receiver', next.value -> 'notification',
+            next.value ->> 'permitted', next.value ->> 'attempt', next.value ->> 'hold'
+        FROM json_each(?1) AS saved CROSS JOIN json_each(saved.value, '$.queue') AS next WHERE TRUE
+        ON CONFLICT (occurrence, delivery) DO UPDATE SET permitted = excluded.permitted, attempt = excluded.attempt;
+        ",
+    );
+    save.bind(Json(&rows)).execute(connection).await?;
+    Ok(rows.into_iter().map(|row| row.record).collect())
 }
 
 // --- [OBSERVATIONS]
@@ -204,73 +312,9 @@ impl Occurrence {
 impl MonitoringStore {
     pub async fn observe<Evidence: Serialize>(&self, definition: &str, evaluation: &Evaluation<Evidence>, through: Timestamp, receivers: &[Receiver]) -> Result<(), StoreError> {
         let evaluation = evaluation.encode().map_err(|source| sqlx::Error::Encode(source.into()))?;
-        let (Evaluation { alerts, coverage, .. }, until) = (&evaluation, UnixNanos::from(through));
         let mut transaction = self.begin().await?;
-        let accepted = sqlx::query_scalar::<_, Json<Vec<Series>>>(
-            "
-            INSERT INTO monitoring_evaluation (definition, through, continued) VALUES (?1, ?2, ?3)
-            ON CONFLICT (definition) DO UPDATE SET through = excluded.through, continued = excluded.continued WHERE excluded.through > through OR (excluded.through = through AND continued)
-            RETURNING series
-            ",
-        );
-        let accepted = accepted.bind(definition).bind(until).bind(!matches!(coverage, Coverage::Except(_))).fetch_optional(&mut *transaction).await?;
-        let Some(Json(known)) = accepted else { return Ok(transaction.rollback().await?) };
-        let stored = sqlx::query_scalar(
-            "
-            SELECT record FROM monitoring_occurrence
-            WHERE definition = ?1 AND open AND (?3 AND through < ?2 OR (rule, subject) IN (SELECT value ->> 'rule', value -> 'subject' FROM json_each(?4)))
-            UNION ALL SELECT record FROM monitoring_occurrence WHERE NOT open AND occurrence IN (SELECT value FROM json_each(?5))
-            ",
-        );
-        let began = alerts.iter().filter_map(|alert| Some(AlertIdentity::new(definition, alert).occurrence(alert.since?))).collect::<Vec<_>>();
-        let stored = stored.bind(definition).bind(until).bind(*coverage != Coverage::Continued).bind(Json(alerts)).bind(Json(began)).fetch_all(&mut *transaction).await?;
-        self.save(&mut transaction, evaluation.applied(definition, contents(stored), receivers, through), through).await?;
-        let kept = known.into_iter().filter(|series| evaluation.default_state(&series.rule, &series.subject) != Some(AlertState::Clear));
-        remember(&mut *transaction, definition, kept.chain(alerts.iter().map(|alert| Series::new(&alert.rule, &alert.subject, &alert.evidence)))).await?;
-        expire(&mut *transaction, through).await?;
+        apply(&mut transaction, definition, &evaluation, through, receivers, Duration::ZERO).await?;
         Ok(transaction.commit().await?)
-    }
-
-    pub(super) async fn save(&self, connection: &mut SqliteConnection, occurrences: impl IntoIterator<Item = Occurrence>, at: Timestamp) -> Result<Vec<Occurrence>, StoreError> {
-        #[derive(Serialize)]
-        struct Row {
-            opened: UnixNanos,
-            through: UnixNanos,
-            transition: Uuid,
-            queue: BTreeMap<Uuid, [UnixNanos; 3]>,
-            record: Occurrence,
-        }
-
-        let silences = silences(&mut *connection).await?;
-        let occurrences = occurrences.into_iter().sorted_by(|one, other| (&one.alert, one.opened, one.id).cmp(&(&other.alert, other.opened, other.id))).collect::<Vec<_>>();
-        let reviewed = occurrences
-            .chunk_by(|one, other| one.alert == other.alert)
-            .flat_map(|same| same.iter().enumerate().map(|(place, occurrence)| occurrence.clone().reviewed(&silences, same.get(..place).unwrap_or_default(), at)).collect::<Vec<_>>());
-        let rows = reviewed.map(|record| {
-            let silenced = record.silenced(&silences);
-            let times = |recipient: &Recipient| {
-                let Delivery { queued, at, .. } = recipient.owed()?;
-                Some([*queued, silenced.filter(|_| recipient.firing.notice.is_some()).unwrap_or(*queued), *at].map(UnixNanos::from))
-            };
-            let queue = record.recipients.iter().filter_map(|(id, recipient)| Some((*id, times(recipient)?))).collect();
-            Row { opened: record.opened.into(), through: record.through.into(), transition: record.transition(), queue, record }
-        });
-        let rows = rows.collect::<Vec<_>>();
-        let save = sqlx::query(
-            "
-            INSERT INTO monitoring_occurrence (occurrence, opened, through, transition, delay, record)
-            SELECT value ->> '$.record.occurrence', value ->> 'opened', value ->> 'through', value ->> 'transition', ?2, value -> 'record' FROM json_each(?1) WHERE TRUE
-            ON CONFLICT (occurrence) DO UPDATE SET opened = excluded.opened, through = excluded.through, transition = excluded.transition, record = excluded.record;
-            DELETE FROM monitoring_queue WHERE occurrence IN (SELECT value ->> '$.record.occurrence' FROM json_each(?1));
-            INSERT INTO monitoring_queue (occurrence, receiver, permitted, due)
-            SELECT occurrence, receiver, permitted, max(permitted, at) FROM (
-                SELECT occurrence, next.key AS receiver, max(min(next.value ->> 0, 0x7FFFFFFFFFFFFFFF - delay) + delay, next.value ->> 1) AS permitted, next.value ->> 2 AS at
-                FROM json_each(?1) AS saved JOIN monitoring_occurrence ON occurrence = saved.value ->> '$.record.occurrence' CROSS JOIN json_each(saved.value, '$.queue') AS next
-            );
-            ",
-        );
-        save.bind(Json(&rows)).bind(i64::try_from(self.peer_delay.as_nanos()).unwrap_or(i64::MAX)).execute(connection).await?;
-        Ok(rows.into_iter().map(|row| row.record).collect())
     }
 
     // --- [DEFINITIONS]
@@ -297,53 +341,59 @@ impl MonitoringStore {
         Ok(History { alerts, silences: silences(&mut *snapshot).await?.into_iter().filter(|silence| silence.until > now).collect() })
     }
 
-    pub async fn unaccepted(&self, receivers: &[Receiver], within: Duration, now: Timestamp) -> Result<Vec<Occurrence>, StoreError> {
-        let waiting = sqlx::query_scalar(
-            "
-            SELECT record FROM monitoring_occurrence WHERE occurrence IN (
-                SELECT occurrence FROM monitoring_queue WHERE receiver IN (SELECT value FROM json_each(?1)) AND permitted <= ?2
-            ) ORDER BY opened, occurrence
-            ",
-        );
-        let waiting = waiting.bind(Json(receivers.iter().map(|receiver| receiver.id).collect::<Vec<_>>())).bind(UnixNanos::from(now.saturating_sub(within).unwrap_or(Timestamp::MIN)));
-        let is_unaccepted = |occurrence: &Occurrence| {
-            let mut deliveries = occurrence.recipients.values().flat_map(Recipient::deliveries);
-            occurrence.acknowledged.is_none() && deliveries.all(|delivery| delivery.state != DeliveryState::Accepted)
-        };
-        Ok(contents(waiting.fetch_all(&self.database.reader().await?).await?).into_iter().filter(is_unaccepted).collect())
-    }
-
     // --- [OPERATORS]
 
     pub async fn acknowledge_alert(&self, occurrence: Uuid, now: Timestamp) -> Result<Option<Occurrence>, StoreError> {
         let mut transaction = self.begin().await?;
-        let named = sqlx::query_scalar::<_, Json<Occurrence>>("SELECT record FROM monitoring_occurrence WHERE occurrence = ? AND open");
-        let named = named.bind(occurrence.to_string()).fetch_optional(&mut *transaction).await?;
-        let acknowledged = named.map(|Json(open)| Occurrence { acknowledged: open.acknowledged.or(Some(now)), ..open });
-        let acknowledged = self.save(&mut transaction, acknowledged, now).await?.pop();
+        let acknowledged = revise(&mut transaction, named(occurrence), Duration::ZERO, |stored| {
+            stored.into_iter().filter(Occurrence::is_open).map(move |open| Occurrence { acknowledged: open.acknowledged.or(Some(now)), ..open })
+        });
+        let acknowledged = acknowledged.await?.into_iter().find(|alert| alert.id == occurrence);
         transaction.commit().await?;
         Ok(acknowledged)
     }
 
     pub async fn silence(&self, silence: &Silence) -> Result<(), StoreError> {
         let mut transaction = self.begin().await?;
-        self.enforce(&mut transaction, silence).await?;
+        enforce(&mut transaction, silence).await?;
         Ok(transaction.commit().await?)
     }
-
-    pub(super) async fn enforce(&self, connection: &mut SqliteConnection, silence: &Silence) -> Result<(), StoreError> {
-        let save = sqlx::query("INSERT OR IGNORE INTO monitoring_silence (record, until) VALUES (?, ?)");
-        save.bind(Json(silence)).bind(UnixNanos::from(silence.until)).execute(&mut *connection).await?;
-        let covered = queued(&mut *connection).await?.into_iter().filter(|occurrence| silence.covers(occurrence));
-        self.save(connection, covered, silence.created).await.map(drop)
-    }
 }
 
-async fn queued(connection: impl SqliteExecutor<'_>) -> Result<Vec<Occurrence>, StoreError> {
-    let queued = sqlx::query_scalar("SELECT record FROM monitoring_occurrence WHERE occurrence IN (SELECT occurrence FROM monitoring_queue) ORDER BY opened, occurrence");
-    Ok(contents(queued.fetch_all(connection).await?))
+pub(super) async fn apply(connection: &mut SqliteConnection, definition: &str, evaluation: &Evaluation<Value>, through: Timestamp, receivers: &[Receiver], wait: Duration) -> Result<(), StoreError> {
+    let (Evaluation { alerts, coverage, .. }, until) = (evaluation, UnixNanos::from(through));
+    let accepted = sqlx::query_scalar::<_, Json<Vec<Series>>>(
+        "
+        INSERT INTO monitoring_evaluation (definition, through, continued) VALUES (?1, ?2, ?3)
+        ON CONFLICT (definition) DO UPDATE SET through = excluded.through, continued = excluded.continued WHERE excluded.through > through OR (excluded.through = through AND continued)
+        RETURNING series
+        ",
+    );
+    let accepted = accepted.bind(definition).bind(until).bind(!matches!(coverage, Coverage::Except(_))).fetch_optional(&mut *connection).await?;
+    let Some(Json(known)) = accepted else { return Ok(()) };
+    let stored = sqlx::query_scalar(
+        "
+        SELECT record FROM monitoring_occurrence
+        WHERE definition = ?1 AND open AND (?3 AND through < ?2 OR (rule, subject) IN (SELECT value ->> 'rule', value -> 'subject' FROM json_each(?4)))
+        UNION ALL SELECT record FROM json_each(?5) AS began CROSS JOIN monitoring_occurrence
+        WHERE (definition, rule, subject) = (?1, began.value ->> '$[0]', began.value -> '$[1]') AND NOT open AND through > began.value ->> '$[2]'
+        ",
+    );
+    let began = alerts.iter().filter_map(|alert| Some((&alert.rule, &alert.subject, UnixNanos::from(alert.since?)))).collect::<Vec<_>>();
+    let stored = stored.bind(definition).bind(until).bind(*coverage != Coverage::Continued).bind(Json(alerts)).bind(Json(began));
+    revise(connection, stored, wait, |stored| evaluation.applied(definition, stored, receivers, through)).await?;
+    let kept = known.into_iter().filter(|series| evaluation.default_state(&series.rule, &series.subject) != Some(AlertState::Clear));
+    remember(&mut *connection, definition, kept.chain(alerts.iter().map(|alert| Series::new(&alert.rule, &alert.subject, &alert.evidence)))).await?;
+    expire(connection, through).await
 }
 
-pub(super) async fn silences(connection: impl SqliteExecutor<'_>) -> Result<Vec<Silence>, StoreError> {
+pub(super) async fn enforce(connection: &mut SqliteConnection, silence: &Silence) -> Result<(), StoreError> {
+    let save = sqlx::query("INSERT OR IGNORE INTO monitoring_silence (record, until) VALUES (?, ?)");
+    save.bind(Json(silence)).bind(UnixNanos::from(silence.until)).execute(&mut *connection).await?;
+    let queued = sqlx::query_scalar("SELECT record FROM monitoring_occurrence WHERE occurrence IN (SELECT occurrence FROM monitoring_queue)");
+    revise(connection, queued, Duration::ZERO, |queued| queued.into_iter().filter(move |occurrence| silence.covers(occurrence))).await.map(drop)
+}
+
+async fn silences(connection: impl SqliteExecutor<'_>) -> Result<Vec<Silence>, StoreError> {
     Ok(contents(sqlx::query_scalar("SELECT record FROM monitoring_silence ORDER BY until, record").fetch_all(connection).await?))
 }

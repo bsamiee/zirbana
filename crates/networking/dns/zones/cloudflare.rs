@@ -9,9 +9,8 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
-use zirbana_accounts::{
-    Condition, Discovery, Guarantees, Idempotency, Lookup, Observation, Operation, Owner, Ownership, Provider, ProviderError, Submission, Supplier, cloudflare::Account, http::omit_nulls,
-};
+use zirbana_accounts::cloudflare::PROVIDER;
+use zirbana_accounts::{Condition, Discovery, Guarantees, Idempotency, Observation, Operation, Owner, Ownership, ProviderError, Submission, Supplier, cloudflare::Account, http::omit_nulls};
 
 use super::{ApexTtls, Content, Record, Visibility, Zone, ZoneProvider, apex, bare_name, check_unused, single_name};
 use crate::capabilities::{Capabilities, Capacity, RequestLimits, TtlLimits};
@@ -21,8 +20,6 @@ use crate::records::presentation::{PresentationFormat, decode, encode};
 use crate::records::{RecordKey, RecordSet, Ttl};
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-const PROVIDER: Provider = Provider::Cloudflare;
 
 const ACTIVE: &str = "active";
 
@@ -138,8 +135,7 @@ impl Supplier<Zone> for Account {
 
     fn list(&self) -> Discovery<'_, Zone> { observed(zones(self, None, "full,partial,secondary,internal")) }
 
-    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Zone>>, ProviderError> {
-        let Lookup::Id(id) = lookup else { return Ok(None) };
+    async fn find_by_id(&self, id: &str) -> Result<Option<Observation<Zone>>, ProviderError> {
         let found = self.client.find::<NativeZone>(["zones", id]).await?;
         let is_selected = found.iter().all(|zone| self.id.as_ref().is_none_or(|selected| *selected == zone.account.id));
         is_selected.ok_or_else(|| PROVIDER.refuse(id, "it belongs to another account than the selected one"))?;
@@ -265,7 +261,7 @@ fn bodies(row: Option<&Observation<Record>>, set: &RecordSet, owner: Option<Uuid
         });
         let fields = named.collect::<Map<_, _>>();
         let is_plain = fields.contains_key("content");
-        omit_nulls(json!({
+        json!({
             "id": row.map(|row| &row.identity.id),
             "name": bare_name(name),
             "type": kind,
@@ -275,7 +271,7 @@ fn bodies(row: Option<&Observation<Record>>, set: &RecordSet, owner: Option<Uuid
             "content": fields.get("content"),
             "priority": fields.get("priority").filter(|_| is_plain),
             "data": (!is_plain).then_some(&fields),
-        }))
+        })
     });
     Ok(encoded.collect())
 }

@@ -1,47 +1,55 @@
 use std::collections::BTreeMap;
-use std::error::Report;
 use std::io::{self, ErrorKind};
 use std::path::Path;
 
 use futures::future::OptionFuture;
 use jiff::Timestamp;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 use zirbana::reference::{Id, Kind};
 use zirbana_machine::Machine;
 use zirbana_machine::files::Content;
 use zirbana_state::StateFailure;
-use zirbana_state::records::Fingerprint;
 
 use super::installation::{CONFIGURATION, Configuration};
 use super::{Controller, Exit};
-use crate::DeploymentError;
 use crate::host::Run;
-use crate::state::controllers::{Enrollment, Role, Trial, Update};
+use crate::state::controllers::{self, Enrollment, Heartbeat, RunningEngine, Trial, Update};
+use crate::{DeploymentError, during};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Standing {
-    Former,
-    Updated,
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::Display)]
+#[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum Request {
+    #[display("")]
+    Fulfilled,
+    #[display("")]
     Refused,
+    #[display(", asked to follow with engine {version}")]
+    Open { version: String },
+    #[display(", stays as it is: {reason}")]
+    Withheld { reason: String },
 }
 
-impl Standing {
-    pub(super) fn new(bundle: Fingerprint, running: Fingerprint, trial: Option<&Trial>) -> Self {
-        match trial.filter(|trial| trial.bundle == bundle && !trial.is_underway()) {
-            Some(_) => Self::Refused,
-            None if running == bundle => Self::Updated,
-            None => Self::Former,
+impl Request {
+    pub(super) fn new(update: &Update, member: &controllers::Member, engine: Option<&RunningEngine>) -> Option<Self> {
+        let is_refused = |trial: &Trial| trial.bundle == update.fingerprint && !trial.is_underway();
+        match (&member.obstacle, engine) {
+            (Some(reason), _) => Some(Self::Withheld { reason: reason.clone() }),
+            (None, Some(engine)) if engine.bundle == update.fingerprint => Some(Self::Fulfilled),
+            (None, Some(engine)) if engine.trial.as_ref().is_some_and(is_refused) => Some(Self::Refused),
+            (None, _) => update.bundle.version(&member.asset).map(|version| Self::Open { version: version.to_owned() }),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
     pub leads: bool,
     pub is_active: bool,
-    pub standing: Standing,
+    pub request: Option<Request>,
 }
 
 struct Next<'enrollment> {
@@ -55,30 +63,24 @@ struct Next<'enrollment> {
 
 // --- [ORDER]
 
-pub fn is_next(own: &Id<{ Kind::Machine }>, members: &BTreeMap<Id<{ Kind::Machine }>, Member>) -> bool {
-    let is_earlier = |machine: &Id<{ Kind::Machine }>, member: &Member| members.get(own).is_some_and(|this| (member.leads, machine) < (this.leads, own));
-    members.iter().all(|(machine, member)| match member.standing {
-        Standing::Refused => false,
-        Standing::Updated => true,
-        Standing::Former => !(member.is_active && is_earlier(machine, member)),
-    })
+pub fn next(members: &BTreeMap<Id<{ Kind::Machine }>, Member>) -> Option<&Id<{ Kind::Machine }>> {
+    let is_refused = members.values().any(|member| member.request == Some(Request::Refused));
+    let waiting = members.iter().filter(|(_, member)| !is_refused && member.is_active && matches!(member.request, Some(Request::Open { .. })));
+    waiting.min_by_key(|(machine, member)| (member.leads, *machine)).map(|(machine, _)| machine)
 }
 
 impl Controller {
     async fn next_engine<'enrollment>(&self, enrollment: &'enrollment Enrollment) -> Result<Option<Next<'enrollment>>, DeploymentError> {
         let Some(((own, member), update)) = self.member(enrollment).zip(enrollment.desired.as_ref()) else { return Ok(None) };
-        let (bundle, version) = (Fingerprint::of(&update.bundle)?, update.version(member));
-        let Some(version) = version.filter(|_| bundle != self.bundle) else { return Ok(None) };
+        let Some(Request::Open { version }) = Request::new(update, member, Some(&self.engine(member)?)) else { return Ok(None) };
         let roster = self.fleet.roster(enrollment).await?;
-        let others = roster.heartbeats().filter_map(|(machine, member, at, heartbeat)| {
-            let standing = Standing::new(bundle, heartbeat.bundle, heartbeat.trial.as_ref());
-            let is_active = roster.is_recent(at);
-            update.version(member).map(|_| (machine.clone(), Member { leads: matches!(heartbeat.role, Role::Leader { .. }), is_active, standing }))
+        let others = roster.heartbeats().map(|(machine, member, at, Heartbeat { engine, leadership, .. })| {
+            (machine.clone(), Member { leads: leadership.is_some(), is_active: roster.is_recent(at), request: Request::new(update, member, Some(engine)) })
         });
-        let this = Member { leads: self.leading.borrow().is_some(), is_active: true, standing: Standing::new(bundle, self.bundle, self.trial.borrow().as_ref()) };
+        let this = Member { leads: self.leading.borrow().is_some(), is_active: true, request: Some(Request::Open { version: version.clone() }) };
         let members = others.chain([(own.clone(), this)]).collect();
-        let trial = Trial { bundle, version: version.to_owned(), since: Timestamp::now(), refusal: None };
-        Ok(is_next(own, &members).then_some(Next { machine: own, update, asset: &member.asset, trial }))
+        let trial = Trial { bundle: update.fingerprint, version, since: Timestamp::now(), refusal: None };
+        Ok((next(&members) == Some(own)).then_some(Next { machine: own, update, asset: &member.asset, trial }))
     }
 }
 
@@ -86,19 +88,12 @@ impl Controller {
 
 impl Controller {
     pub(super) async fn update(&self, run: &Run, enrollment: &Enrollment) -> Result<Option<Exit>, DeploymentError> {
-        let updating = async || {
-            if self.next_engine(enrollment).await?.is_none() {
-                return Ok(None);
-            }
-            let installing = async {
-                let latest = self.fleet.read().await?;
-                let is_superseded = self.is_superseded().await?;
-                let next = self.next_engine(&latest).await?.filter(|_| !is_superseded);
-                Ok(OptionFuture::from(next.map(|next| self.install(run, next))).await.transpose()?.flatten())
-            };
-            Machine::LOCAL.root().while_locked(&self.installation.lock, installing, DeploymentError::from).await
+        let updating = async {
+            let next = if self.is_superseded().await? { None } else { self.next_engine(enrollment).await? };
+            Ok(OptionFuture::from(next.map(|next| self.install(run, next))).await.transpose()?.flatten())
         };
-        let updated = run.renewed().within(self.document.timeout).bounded(updating).await;
+        let locked = async || Machine::LOCAL.root().while_locked(&self.installation.lock, updating).await?;
+        let updated = run.renewed().within(self.document.timeout).bounded(locked).await;
         DeploymentError::cleaned(updated, self.forget_trial().await)
     }
 
@@ -118,8 +113,8 @@ impl Controller {
             tracing::info!(%machine, version = trial.version, "activated controller engine");
             return Ok(Some(Exit::Restart));
         };
-        let reason = Report::new(&refusal).to_string();
-        self.begin_on_trial(run).await.map_err(|error| error.during(format!("repeat what engine {} failed at: {reason}", trial.version)))?;
+        let reason = refusal.to_string();
+        self.begin_on_trial(run).await.map_err(during(format_args!("repeat what engine {} failed at: {reason}", trial.version)))?;
         tracing::warn!(%machine, version = trial.version, reason, "refused controller engine");
         self.settle(Some(Trial { refusal: Some(reason), ..trial })).await?;
         installation.prune().await?;

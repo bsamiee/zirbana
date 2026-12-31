@@ -73,15 +73,16 @@ pub async fn watch_shop(endpoint: Url, receiver: Url) -> Result<(), Box<dyn Erro
 
 Each check is one attempt over a new connection, without a retry. It passes when the address answers in time:
 
-| [INDEX] | [TARGET]              | [PASSES_WITH]                                                                     |
-| :-----: | :-------------------- | :-------------------------------------------------------------------------------- |
-|  [01]   | `http://`, `https://` | Status from 200 to 226 and the first MiB of the body. `HttpRequest` changes both  |
-|  [02]   | `tcp://host:port`     | Connection                                                                        |
-|  [03]   | `tls://host`          | Handshake with a trusted certificate, on port 443 unless you name another         |
-|  [04]   | `Target::Grpc`        | `SERVING` from `grpc.health.v1.Health/Check`, for one service or the whole server |
+| [INDEX] | [TARGET]              | [PASSES_WITH]                                                                    |
+| :-----: | :-------------------- | :------------------------------------------------------------------------------- |
+|  [01]   | `http://`, `https://` | Status from 200 to 226 and the first MiB of the body. `HttpRequest` changes both |
+|  [02]   | `tcp://host:port`     | Connection                                                                       |
+|  [03]   | `tls://host`          | Handshake with a trusted certificate, on port 443 unless you name another        |
+|  [04]   | `grpc://`, `grpcs://` | `SERVING` from `grpc.health.v1.Health/Check`, for the service in the path        |
 
 - Names with IPv6 and IPv4 addresses are tried in turn over `tcp://` and `tls://`, 250 ms apart or once one fails, and the first to connect wins
-- Without a named `service`, a gRPC server that lacks the health service passes too, as it answered
+- Without a path, gRPC asks about the whole server, and one that lacks the health service passes too, as it answered
+- `Target::with_any_answer` lets each status from 200 to 451 pass without reading the body, for a page that only has to be there
 - Redirects are not followed and fail. Event streams pass on their status alone
 - Requests go through the proxy in `HTTP_PROXY` or `HTTPS_PROXY`, so the check fails when the proxy does. Loopback addresses skip it
 - No alert warns of a certificate that expires soon. `Check` has its `Validity`, and `Validity::left` the share of its lifetime that remains
@@ -117,7 +118,7 @@ pub async fn record_minute(store: &MonitoringStore, started: Timestamp, traffic:
 - Unread intervals count at worst as failed, with the requests of an average interval, or with one request while none was seen
 - `outages` begin with an interval that fails more often than the target allows, and end with one that does not
 
-Pass all results you have for a probe to `record_checks` in one call, as when a store begins with days of history. A later result with the same start replaces the former one. `MonitoringStore` deletes checks after 90 days, and `retain` changes that. `retention` reads the ages in force. `evaluate` refuses a longer window. The file can be the one of a `TelemetryStore`, by its [rules for sharing](../telemetry/README.md#05-store).
+Pass all results you have for a probe to `record_checks` in one call, as when a store begins with days of history. When results share a start, the one that counted more requests stays, then the one with more failures. `MonitoringStore` deletes checks after 90 days, and `retain` changes that. `retention` reads the ages in force. `evaluate` refuses a longer window. The file can be the one of a `TelemetryStore`, by its [rules for sharing](../telemetry/README.md#05-store).
 
 ## [03]-[ALERTS]
 
@@ -134,6 +135,7 @@ Call `observe` with an `Evaluation`: the rules of a definition, their alerts and
 - Without a stated coverage, an evaluation read every source: `Except` with an empty list
 - List a source that nobody could read by the labels its subjects share, such as `host.name=web`. One without labels stands for all
 - State in `Alert::since` when the condition began, if the evidence shows it. [Peers](#034-peers) then give the occurrence the same ID
+- Each occurrence opens once the former one of its alert has ended, or later
 - Use one definition name per group of rules. Open alerts of a rule that the evaluation no longer names recover
 - Send the pages of a large scan as `Continued` with one definition and time, then the last one as `Except`. The first alert per subject wins
 - Evaluations at a later time supersede a scan. One at the same time counts after `Only` and `Continued`, and not after `Except`
@@ -198,21 +200,30 @@ Rules have a text form, which `Display` writes and `FromStr` reads. It has no se
 
 `Delivery::state` says what became of a notification, `at` since or until when, and `outcome` what the last attempt brought, a receipt or a failure:
 
-| [INDEX] | [STATE]      | [MEANING]                                                                        |
-| :-----: | :----------- | :------------------------------------------------------------------------------- |
-|  [01]   | `Pending`    | Due at `at`. After a failure the wait doubles from a second up to five minutes   |
-|  [02]   | `Sending`    | One sender has it until `at`. After that another may repeat it                   |
-|  [03]   | `Refused`    | Receiver refused it, as with a revoked key. It is offered again after 15 minutes |
-|  [04]   | `Suppressed` | Silenced, acknowledged, or told by another monitor. It is not sent any more      |
-|  [05]   | `Accepted`   | Receiver confirmed every part                                                    |
+| [INDEX] | [STATE]     | [MEANING]                                                                         |
+| :-----: | :---------- | :-------------------------------------------------------------------------------- |
+|  [01]   | `Pending`   | Due at `at`. After a failure the wait doubles from a second up to five minutes    |
+|  [02]   | `Sending`   | One sender has it until `at`. After that another may repeat it                    |
+|  [03]   | `Throttled` | Receiver asked with `Retry-After` for nothing before `at`, whichever alert is due |
+|  [04]   | `Refused`   | Receiver refused it, as with a revoked key. It is offered again after 15 minutes  |
+|  [05]   | `Accepted`  | Receiver confirmed it                                                             |
 
-- `notice` has the severity and evidence the notification tells, as long as it is to be sent
-- Receivers that send `Retry-After` get nothing before that time, whichever alert is due and whatever becomes of the one they refused
+`withheld` says why nobody sends the notification of a firing alert, whatever its state. `is_owed` holds for what is neither withheld nor accepted:
+
+| [INDEX] | [REASON]       | [WITHHELD]                                                                         |
+| :-----: | :------------- | :--------------------------------------------------------------------------------- |
+|  [01]   | `Acknowledged` | For good                                                                           |
+|  [02]   | `Silenced`     | For good, as the alert ended in a silence                                          |
+|  [03]   | `Repeats`      | While the named occurrence of the same alert, which the receiver knows of, goes on |
+|  [04]   | `Refused`      | For good, as the alert ended after its refusal, and somebody else knows of it      |
+
+- Peers share what a receiver asked for with `Retry-After`, also when the alert it refused is acknowledged
 - Refused notifications are offered again while the alert fires, and also after it ended if no receiver took it
+- `Receiver::with_delay` holds each notification back for that long. Use it on [monitors behind another](#034-peers)
 - `accepted` returns alert identities with a firing receipt in retained history
 - `DeliveryReport::failures` names each failure with its cause, and `retry_at` the time of the next attempt
 
-When every receiver fails, no alert can say so. `unaccepted` lists the alerts that nobody took within a stated time, except those acknowledged. The time begins once a silence has ended and the [monitors ahead](#034-peers) had their turn. Send a heartbeat to an outside service only while that list is empty.
+When every receiver fails, no alert can say so. `unaccepted` lists the alerts that nobody took within a stated time, except those acknowledged. The time begins once a silence and the `with_delay` of the receiver have ended and the [monitors ahead](#034-peers) had their turn. Send a heartbeat to an outside service only while that list is empty.
 
 Keep a receiver's name and endpoint to resume outstanding deliveries. An endpoint change starts a separate queue. Webhooks and Slack use their URLs, PagerDuty uses its URL and routing key, and mail uses sender and recipient. Name and endpoint together give the ID under which `recipients` holds an entry. Restoring a previous endpoint resumes its queue.
 
@@ -220,28 +231,28 @@ Keep a receiver's name and endpoint to resume outstanding deliveries. An endpoin
 | :-----: | :--------- | :--------------------------------------------------------------------- |
 |  [01]   | Webhook    | JSON POST with a stable `Idempotency-Key`                              |
 |  [02]   | PagerDuty  | Events API v2 trigger and resolve with the occurrence as `dedup_key`   |
-|  [03]   | Slack      | Summary, times, evidence and occurrence ID through an incoming webhook |
+|  [03]   | Slack      | Summary, times, occurrence ID and evidence through an incoming webhook |
 |  [04]   | Mail       | Firing and recovery messages through SMTP with stable `Message-ID`     |
 
-Slack messages split at 4,000 characters, with the occurrence ID on every part. Each part is a request of its own, with its own timeout and delay. Slack takes about one message per second, so a sender waits that long after each. Only acceptance of every part completes delivery. A receiver that may have seen any part of a firing still gets its recovery.
+Every notification is one request. Slack takes 50 sections of 3,000 characters in a message, and PagerDuty 512,000 bytes. Both get the beginning of longer evidence, with a line that says how much more the monitor has. The store keeps all of it. Slack takes about one message per second, so a sender waits that long after each.
 
-### [03.3]-[UNCONFIRMED_PARTS]
+### [03.3]-[UNCONFIRMED_DELIVERIES]
 
-Senders record each part before they send it. When one stops or loses the reply, `in_doubt` of the delivery says that the part after `completed_parts` may have arrived. With `completed_parts: 2` and `in_doubt: true`, Slack may already have posted part 3, which `Delivery::part` returns. Part numbers start at 1, and other receivers take one part.
+Senders record each attempt before they make it. `in_doubt` of a delivery says that an earlier attempt may have arrived, as its reply was lost or its sender stopped. In the state `Sending`, the present one may have arrived too.
 
-At the next due attempt, the sender skips the confirmed parts and repeats the unconfirmed one. Notifications to webhooks, PagerDuty and mail have a key by which the receiver can recognize the repeat. Slack takes none, so `DeliveryReport::resent` names each part that was sent to it again.
+At the next due attempt, the sender repeats the notification. Webhooks, PagerDuty and mail get a key by which the receiver can recognize the repeat. Slack takes none, so `DeliveryReport::resent` names each notification that was sent to it again. A receiver that may have seen the firing still gets its recovery.
 
 - Refusal of a repeat leaves the earlier outcome unknown. Confirmation clears it
 - When the outcome was not recorded, `DeliveryError::Unrecorded` holds the receipt or refusal. Without a `source`, another sender took over meanwhile
 - Read `history` for what the current sender knows
 - `DeliveryError::kind` says in the words of `std::io::ErrorKind` whether to repeat, and `is_refusal` whether the receiver refused for good
+- Redirects are refusals, as HTTP 4xx are except 408, 409, 425 and 429
 
 ### [03.4]-[PEERS]
 
 Run the same evaluations on a second machine, and alerts continue when the first is lost. Each monitor keeps its own `MonitoringStore` and tells its peers what it knows through log records in a `TelemetryStore`. Let the telemetry store of each machine [deliver](../telemetry/README.md#06-export) to the other, here under the name `other`. Call `exchange` every few seconds.
 
 ```rust
-use std::path::Path;
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -250,25 +261,34 @@ use zirbana_monitoring::alerts::Peers;
 use zirbana_monitoring::storage::StoreError;
 use zirbana_telemetry::{ServiceIdentity, TelemetryStore};
 
-pub fn open_monitor(file: &Path, position: u32) -> MonitoringStore { MonitoringStore::new(file).with_peer_position(position, Duration::from_secs(60)) }
-
 pub async fn exchange(store: &MonitoringStore, telemetry: &TelemetryStore) -> Result<(), StoreError> {
     let origin = ServiceIdentity::new("shop", "production", "monitor");
-    let peers = Peers { telemetry, origin, destinations: &["other"], definitions: &["shop"], probes: &[] };
+    let peers = Peers { telemetry, origin, destinations: &["other"], definitions: &["shop"], probes: &[], receivers: &[], wait: Duration::ZERO };
     store.exchange(&peers, Timestamp::now()).await
 }
 ```
 
-Monitors at position 0 send at once. One at position 2 waits for twice the timeout, then sends what no record shows as told. If the first monitor is lost, its alerts arrive that much later. An alert keeps the wait of the `MonitoringStore` through which it came into the file. To send what you find yourself at once, call `exchange` through one with a position and everything else through one without. Set the timeout longer than a record takes from one `exchange` to that of the other.
+Let one monitor tell the receivers first. Set the time below longer than a record takes from one `exchange` to that of the other, such as a minute, and give the next monitor twice as much:
 
-Monitors that cannot reach each other all send, as a repeated alert is better than a missing one. If `Alert::since` is the same for both, so are the occurrence and delivery IDs, and PagerDuty and webhooks can recognize the repeat. Otherwise each has an occurrence of its own. Once they meet, the older one is told and the younger one stays quiet.
+| [INDEX] | [WHO_EVALUATES]               | [SET]                                        | [EFFECT]                                          |
+| :-----: | :---------------------------- | :------------------------------------------- | :------------------------------------------------ |
+|  [01]   | All monitors, all the time    | `Receiver::with_delay` on each but the first | Others tell what no record shows as told          |
+|  [02]   | One, and another in its place | `Peers::wait` on all of them                 | Own alerts are told at once, those heard of later |
+
+If the first monitor is lost, its alerts arrive that much later. A notification keeps the `wait` of the `exchange` that brought it, and it counts from whatever let the notification go: the end of a silence, the time of its next attempt or that of a `Retry-After`. The recovery of an alert you only heard of counts as your own once you find it.
 
 - Monitors with one namespace, environment and service name in `origin` are peers. Add the host to it if you like
 - `exchange` takes alerts whose definition lies below one of `definitions`. Keep machine names out of definitions that peers share
-- Records in any order give the same state. Recovery is final, and the earliest acknowledgement counts
+- Records in any order give the same state. Recovery is final, and the earliest end and acknowledgement count
+- Occurrences of one alert that overlap are told once. The receiver hears of the oldest, unless it accepted a younger one before
+- When all monitors evaluate, state in `since` when the readings began to fail, the same on each monitor
+- Monitors that state another beginning hold an occurrence each, and an acknowledgement reaches one of them
+- When the first monitor cannot reach a receiver, the next one tells it after its time
 - States replace each other in the history, and one that returns, such as a former severity, is written again
 - All that is open is written again once a day, or twice within the retention of logs if that is shorter
 - Alerts too large for the telemetry store stay with their monitor, and a `tracing` warning names them
+
+Machines that probe and have no receivers call `forward` with their evaluations in place of `observe`. Their `exchange` writes the newest one of each definition, and every monitor that reads it applies it. State in `Peers::receivers` whom to tell of them on the monitor whose turn it is, and leave the list empty on the others. That monitor tells at once, and the others after their `wait`. Forward whole evaluations, as a newer one replaces the former.
 
 New machines learn the open alerts with their deliveries, the silences and the series that `absent` rules know, and continue where the lost monitor stopped. The position in the history is part of the `MonitoringStore`, so a restart continues as well.
 

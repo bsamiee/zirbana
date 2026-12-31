@@ -13,9 +13,11 @@ use zirbana_code_hosts::github::actions::login::Login;
 use zirbana_code_hosts::github::actions::toolchain::Toolchain;
 use zirbana_code_hosts::github::actions::workflow::{Access, Concurrency, Dispatch, Environment, Expression, Filter, Job, Queue, Schedule, Step, Triggers, Workflow, escape_pattern};
 
-use super::{BRANCH, ENVIRONMENT, FROM, PLAN_BASIS, PREVIEW, PREVIEW_FOR, Policy, RELEASE, ReconcileError, TOKEN};
+use super::{BRANCH, ENVIRONMENT, FROM, PLAN_BASIS, PREVIEW, PREVIEW_FOR, Policy, RELEASE, TOKEN, undeclared};
+use crate::DeploymentError;
 use crate::accounts::credentials::{ROOT_KEY, Secret};
 use crate::definition::Language;
+use crate::requests::describe;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -27,7 +29,7 @@ const DEPLOYING: [(&str, Access); 2] = [("deployments", Access::Write), ("status
 
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(inline)]
+#[schemars(inline, transform = describe::<Self>)]
 pub struct PipelineSettings {
     #[arg(long)]
     pub runner: Option<Runner>,
@@ -56,8 +58,7 @@ pub(super) struct Pipeline<'settings> {
 }
 
 impl<'settings> Pipeline<'settings> {
-    pub(super) fn new(settings: PipelineSettings, language: Language, policy: &'settings Policy, document: Option<&Document>) -> Result<Self, ReconcileError> {
-        let undeclared = |setting, option| ReconcileError::Undeclared { setting, option };
+    pub(super) fn new(settings: PipelineSettings, language: Language, policy: &'settings Policy, document: Option<&Document>) -> Result<Self, DeploymentError> {
         let declared = document.and_then(|document| document.delivery.as_ref()).map(|Delivery::GitHub(declared)| declared);
         let engine = declared.and_then(|declared| declared.engine.as_ref());
         let run = settings.engine_run.or(engine.and_then(|engine| engine.run));
@@ -91,16 +92,13 @@ impl<'settings> Pipeline<'settings> {
         let start = self.stage(first, None, (is_event("push") | is_event("workflow_dispatch")) & is_branch("github.ref"));
         let next = from.map(|from| self.stage(environment, Some(from), context(&format!("needs.promote-{from}.outputs.release")).is_set()));
         let queued = is_event("merge_group") & is_branch("github.event.merge_group.base_ref");
-        let check = Job { env: [(ENVIRONMENT.to_owned(), first.to_string())].into(), ..self.job(queued, format!("{first}-plan"), &[], "zirbana delivery plan", None) };
+        let check = self.job(first, queued, format!("{first}-plan"), &[], "zirbana delivery plan", None);
         let upkeep = match (schedule, preview) {
             (None, None) => "zirbana delivery report",
             (Some(_), _) | (None, Some(_)) => "zirbana delivery drift",
         };
         let access = iter::chain([("actions", Access::Read), ("deployments", Access::Write)], PLANNING).collect::<Vec<_>>();
-        let maintenance = iter::chain(from, [environment]).map(|name| {
-            let upkeep = self.job(is_event("schedule"), format!("{name}-maintenance"), &access, upkeep, None);
-            (format!("maintenance-{name}"), Job { env: [(ENVIRONMENT.to_owned(), name.to_string())].into(), ..upkeep })
-        });
+        let maintenance = iter::chain(from, [environment]).map(|name| (format!("maintenance-{name}"), self.job(name, is_event("schedule"), format!("{name}-maintenance"), &access, upkeep, None)));
         let branches = vec![escape_pattern(branch.as_ref())];
         let pulls = preview.as_ref().map(|_| Filter { branches: branches.clone(), types: ["opened", "reopened", "synchronize", "edited", "closed"].map(str::to_owned).into(), .. });
         let triggers = Triggers {
@@ -111,7 +109,6 @@ impl<'settings> Pipeline<'settings> {
             schedule: vec![Schedule { cron: schedule.as_ref().map_or("*/5 * * * *", AsRef::as_ref).to_owned(), .. }],
             ..
         };
-        let settings = [(ENVIRONMENT, environment.to_string()), (BRANCH, branch.to_string())];
         let previews = preview.as_ref().map(|(template, lifetime)| [(PREVIEW, template.to_string()), (PREVIEW_FOR, lifetime.to_string())]);
         let queue = |part: &str, property| Expression::call("format", [literal(&format!("{}-{part}-{{0}}", group(environment))), context(property)]);
         let queues = [
@@ -125,7 +122,7 @@ impl<'settings> Pipeline<'settings> {
             name: format!("Deliver {environment}"),
             on: triggers,
             concurrency: Some(Concurrency { group: Expression::call("case", queues).embedded(), queue: Queue::Max }),
-            env: iter::chain(settings, previews.into_iter().flatten()).map(|(name, value)| (name.to_owned(), value)).collect(),
+            env: iter::chain([(BRANCH, branch.to_string())], previews.into_iter().flatten()).map(|(name, value)| (name.to_owned(), value)).collect(),
             jobs: start.into_iter().chain(next.into_iter().flatten()).chain(maintenance).chain([("check".to_owned(), check)]).chain(self.previews().into_iter().flatten()).collect(),
             ..
         }
@@ -133,31 +130,23 @@ impl<'settings> Pipeline<'settings> {
 
     fn stage(&self, environment: &Name, from: Option<&Name>, condition: Expression) -> [(String, Job); 2] {
         let [planning, promoting] = ["plan", "promote"].map(|step| format!("{step}-{environment}"));
-        let before = from.map(|from| format!("promote-{from}"));
         let basis = Expression::context(&format!("needs.{planning}.outputs.basis"));
-        let output = |name: &str| [(name.to_owned(), Expression::context(&format!("steps.delivery.outputs.{name}")))].into();
-        let tested = from.zip(before.as_ref()).map(|(from, job)| [(FROM, from.to_string()), (RELEASE, Expression::context(&format!("needs.{job}.outputs.release")).embedded())]);
-        let env = iter::chain([(ENVIRONMENT, environment.to_string())], tested.into_iter().flatten()).map(|(name, value)| (name.to_owned(), value)).collect::<BTreeMap<_, _>>();
-        let concurrency = Some(Concurrency { group: group(environment), .. });
-        let plan = Job {
-            needs: before.iter().cloned().collect(),
-            concurrency: concurrency.clone(),
-            env: env.clone(),
-            outputs: output("basis"),
-            ..self.job(condition, format!("{environment}-plan"), &PLANNING, "zirbana delivery plan", None)
+        let plan = self.job(environment, condition, format!("{environment}-plan"), &PLANNING, "zirbana delivery plan", None);
+        let promote = self.job(environment, basis.is_set(), environment.to_string(), &DEPLOYING, "zirbana delivery promote", Some(&basis));
+        let tested = from.map(|from| [(FROM, from.to_string()), (RELEASE, Expression::context(&format!("needs.promote-{from}.outputs.release")).embedded())]);
+        let tested = tested.into_iter().flatten().map(|(name, value)| (name.to_owned(), value)).collect::<Vec<_>>();
+        let staged = |planned: Option<String>, job: Job| Job {
+            needs: from.map(|from| format!("promote-{from}")).into_iter().chain(planned).collect(),
+            concurrency: Some(Concurrency { group: group(environment), .. }),
+            env: iter::chain(job.env, tested.clone()).collect(),
+            ..job
         };
-        let promote = Job {
-            needs: iter::chain(before, [planning.clone()]).collect(),
-            concurrency,
-            env,
-            outputs: output("release"),
-            ..self.job(basis.is_set(), environment.to_string(), &DEPLOYING, "zirbana delivery promote", Some(&basis))
-        };
-        [(planning, plan), (promoting, promote)]
+        [(planning.clone(), staged(None, plan)), (promoting, staged(Some(planning), promote))]
     }
 
     fn previews(&self) -> Option<[(String, Job); 2]> {
-        let (template, _) = self.policy.preview.as_ref()?;
+        let Policy { environment, preview, .. } = self.policy;
+        let (template, _) = preview.as_ref()?;
         let (context, literal) = (Expression::context, Expression::literal);
         let is_action = |name| context("github.event.action").equals(&literal(name));
         let own_pull = context("github.event_name").equals(&literal("pull_request_target"))
@@ -165,24 +154,23 @@ impl<'settings> Pipeline<'settings> {
             & (!is_action("edited") | context("github.event.changes.base"));
         let basis = context("needs.preview-plan.outputs.basis");
         let is_planned = context("needs.preview-plan.result").equals(&literal("success")) & basis.is_set();
-        let plan = Job {
-            outputs: [("basis".to_owned(), context("steps.delivery.outputs.basis"))].into(),
-            ..self.job(own_pull.clone() & !is_action("closed"), format!("{template}-plan"), &PLANNING, "zirbana delivery plan", None)
-        };
+        let plan = self.job(environment, own_pull.clone() & !is_action("closed"), format!("{template}-plan"), &PLANNING, "zirbana delivery plan", None);
         let condition = !Expression::call("cancelled", []) & own_pull & (is_action("closed") | is_planned);
         let access = iter::chain([("pull-requests", Access::Read)], DEPLOYING).collect::<Vec<_>>();
-        let preview = Job { needs: vec!["preview-plan".to_owned()], ..self.job(condition, template.to_string(), &access, "zirbana delivery", Some(&basis)) };
+        let preview = Job { needs: vec!["preview-plan".to_owned()], ..self.job(environment, condition, template.to_string(), &access, "zirbana delivery", Some(&basis)) };
         Some([("preview-plan".to_owned(), plan), ("preview".to_owned(), preview)])
     }
 
-    fn job(&self, condition: Expression, environment: String, access: &[(&str, Access)], command: &str, basis: Option<&Expression>) -> Job {
+    fn job(&self, environment: &Name, condition: Expression, gate: String, access: &[(&str, Access)], command: &str, basis: Option<&Expression>) -> Job {
         let bundle = self.engine.run.map(|_| ("actions", Access::Read));
         let permissions = [("contents", Access::Read), ("id-token", Access::Write)].into_iter().chain(bundle).chain(access.iter().copied());
         Job {
             condition: Some(condition),
             runs_on: self.runner.as_ref().into(),
-            environment: Some(Environment { name: environment, deployment: false, .. }),
+            environment: Some(Environment { name: gate, deployment: false, .. }),
+            env: [(ENVIRONMENT.to_owned(), environment.to_string())].into(),
             permissions: permissions.map(|(scope, level)| (scope.to_owned(), level)).collect(),
+            outputs: ["basis", "release"].map(|name| (name.to_owned(), Expression::context(&format!("steps.delivery.outputs.{name}")))).into(),
             steps: self.steps(command, basis),
             ..
         }
@@ -210,17 +198,27 @@ impl<'settings> Pipeline<'settings> {
             Language::CSharp => vec![Toolchain::DotNet { version: or_default("DELIVERY_DOTNET_VERSION", "11.0.x") }],
             Language::Rust => vec![Toolchain::Rust { channel: env!("RUST_TOOLCHAIN").to_owned() }],
         };
-        let installed = toolchains.into_iter().flat_map(Toolchain::steps).chain([self.installation(&Sdk::from(self.language))]);
+        let installed = toolchains.into_iter().flat_map(Toolchain::steps).chain([self.installation()]);
         installed.chain(logins.map(Step::from)).chain([delivery(command, basis, &self.archives)]).collect()
     }
 
-    fn installation(&self, Sdk { asset, folder, install, location }: &Sdk) -> Step {
+    fn installation(&self) -> Step {
+        const UNPACKED: &str = r#"mkdir "$evaluator"
+tar -xzf "$packages"/$asset --strip-components=1 -C "$evaluator""#;
+        const WHEELS: &str = r#"UV_PYTHON_BIN_DIR="$bundle" uv python install --default 3.15
+uv pip install --python "$bundle/python3" --target "$evaluator" --no-index --find-links "$packages" "zirbana==$ENGINE_VERSION""#;
+        let (asset, folder, location, install) = match self.language {
+            Language::TypeScript => ("zirbana-$ENGINE_VERSION.tgz", "npm", "$evaluator/dist/evaluation.js", UNPACKED),
+            Language::Python => ("zirbana-*.whl", "wheels/engine-${ENGINE_ASSET#zirbana-}", "$evaluator", WHEELS),
+            Language::CSharp => ("Zirbana.Definition.*.nupkg", "nuget", "$packages", ""),
+            Language::Rust => ("zirbana-declarations-*.crate", "cargo", "$evaluator", UNPACKED),
+        };
         let release = r#"gh release download "v$ENGINE_VERSION" --repo "$ENGINE_REPOSITORY""#;
         let download = self.engine.run.map_or_else(
             || {
                 format!(
                     r#"{release} --dir "$bundle/engines" --pattern "$ENGINE_ASSET" --pattern 'zirbana-linux-*' --pattern SHA256SUMS
-{release} --dir "$packages" --pattern "{asset}""#
+{release} --dir "$packages" --pattern "$asset""#
                 )
             },
             |run| format!(r#"gh run download {run} --repo "$ENGINE_REPOSITORY" --name "install-$ENGINE_VERSION" --dir "$bundle""#),
@@ -228,6 +226,7 @@ impl<'settings> Pipeline<'settings> {
         let script = format!(
             r#"bundle=$(mktemp -d "$RUNNER_TEMP/delivery.XXXXXX")
 packages="$bundle/{folder}"
+asset="{asset}"
 evaluator="$bundle/evaluator"
 {download}
 unset GH_TOKEN
@@ -249,42 +248,6 @@ printf '%s=%s\n' ZIRBANA_ENGINE_ASSETS "$bundle/engines" {} "{location}" >>"$GIT
             ),
         ];
         Step { name: Some("Install the pinned engine and definition SDK".to_owned()), env: env.map(|(name, value)| (name.to_owned(), value.to_owned())).into(), ..Step::run(script) }
-    }
-}
-
-struct Sdk {
-    asset: &'static str,
-    folder: &'static str,
-    install: &'static str = "",
-    location: &'static str = "$evaluator",
-}
-
-impl From<Language> for Sdk {
-    fn from(language: Language) -> Self {
-        match language {
-            Language::TypeScript => Self {
-                asset: "zirbana-$ENGINE_VERSION.tgz",
-                folder: "npm",
-                install: r#"mkdir "$evaluator"
-tar -xzf "$packages/zirbana-$ENGINE_VERSION.tgz" --strip-components=1 -C "$evaluator""#,
-                location: "$evaluator/dist/evaluation.js",
-            },
-            Language::Python => Self {
-                asset: "zirbana-*.whl",
-                folder: "wheels/engine-${ENGINE_ASSET#zirbana-}",
-                install: r#"UV_PYTHON_BIN_DIR="$bundle" uv python install --default 3.15
-uv pip install --python "$bundle/python3" --target "$evaluator" --no-index --find-links "$packages" "zirbana==$ENGINE_VERSION""#,
-                ..
-            },
-            Language::CSharp => Self { asset: "Zirbana.Definition.*.nupkg", folder: "nuget", location: "$packages", .. },
-            Language::Rust => Self {
-                asset: "zirbana-declarations-*.crate",
-                folder: "cargo",
-                install: r#"mkdir "$evaluator"
-tar -xzf "$packages"/zirbana-declarations-*.crate --strip-components=1 -C "$evaluator""#,
-                ..
-            },
-        }
     }
 }
 

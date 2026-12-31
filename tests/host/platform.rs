@@ -23,7 +23,7 @@ use zirbana_deployment::machines::daemons::service_prefix;
 use zirbana_filesystem::existing;
 
 use crate::support::checkout::Workspace;
-use crate::support::fixtures::until;
+use crate::support::fixtures::{eventually, settles};
 use crate::support::programs::kill_on_stop;
 use crate::support::{BUSYBOX, Invocation, Report, link_sdk, succeeded, unique};
 
@@ -77,7 +77,7 @@ async fn a_daemon_of_a_checkout_runs_each_build_of_its_program_and_leaves_with_i
     let mac = Mac::new("daemon")?;
     let (program, log, label) = (mac.root.path().join("sample"), mac.path("runs"), format!("{}sample", service_prefix(&mac.project)));
     let build = |word: &str| fs_err::write(&program, format!("#!/bin/sh\necho {word} >>'{}'\nexec sleep 600\n", log.display()));
-    let runs = async |last: &str| until(async || Ok(existing(fs_err::read_to_string(&log))?.unwrap_or_default()), |runs| runs.lines().last() == Some(last)).await;
+    let ran = async |builds: &str| settles(async || Ok(existing(fs_err::read_to_string(&log))?.unwrap_or_default()), builds, "each start of the daemon").await;
     let installed = || -> io::Result<[bool; 3]> {
         let is_loaded = Command::new("/bin/sh").args(["-c", LOADED, "sh", &label]).output()?.status.success();
         Ok([is_loaded, fs_err::exists(mac.agents().join(format!("{label}.plist")))?, fs_err::exists(mac.file(Location::Programs).join(&label))?])
@@ -85,11 +85,11 @@ async fn a_daemon_of_a_checkout_runs_each_build_of_its_program_and_leaves_with_i
     let sample = || local().daemons(daemon("sample", ["sample"]).binary(binary("./sample")));
     build("first")?;
     mac.apply(sample()).await?;
-    assert_eq!(runs("first").await?, "first\n");
+    ran("first\n").await?;
     mac.apply(sample()).await?;
     build("second")?;
     mac.apply(sample()).await?;
-    assert_eq!(runs("second").await?, "first\nsecond\n", "an apply that changes nothing starts nothing");
+    ran("first\nsecond\n").await?;
     assert_eq!(installed()?, [true; 3], "its job, its unit and its copy of the program");
     mac.apply(local().daemons(daemon("sample", ["/usr/bin/tail", "-f", "/dev/null"]))).await?;
     assert_eq!((installed()?, fs_err::exists(&program)?), ([true, true, false], true), "a program of the Mac needs no copy, and the file in the checkout stays");
@@ -112,13 +112,7 @@ async fn a_mac_without_docker_gets_a_guest_whose_containers_and_data_outlast_a_r
     let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build()?;
     let starts = async || -> Outcome<Vec<(u16, Uuid, String)>> {
         let url = format!("http://{}:{}/", Ipv4Addr::LOCALHOST, mac.port(&web).await?);
-        let answer = async || -> Outcome<Option<String>> {
-            match client.get(&url).send().await {
-                Err(error) if error.is_connect() || error.is_request() => Ok(None),
-                answer => Ok(Some(answer?.error_for_status()?.text().await?)),
-            }
-        };
-        let page = until(answer, Option::is_some).await?.ok_or_else(|| format!("nothing answers at {url}"))?;
+        let page = eventually(async || Ok(client.get(&url).send().await?.error_for_status()?.text().await?)).await?;
         let start = |line: &str| -> Outcome<_> {
             let [cpus, boot, greeting] = line.split(' ').collect_array().ok_or_else(|| format!("a start of the container wrote {line:?}"))?;
             Ok((cpus.parse()?, boot.parse()?, greeting.to_owned()))

@@ -1,14 +1,14 @@
-use core::{mem::DropGuard, net::IpAddr, num::NonZero, pin::pin, time::Duration};
+use core::{error::Error, mem::DropGuard, net::IpAddr, num::NonZero, time::Duration};
 use std::{collections::HashMap, error::Report, io, sync::Arc};
 
-use backon::{BackoffBuilder, ExponentialBuilder};
+use backon::{BackoffBuilder, ExponentialBuilder, Retryable};
 use bollard::models::{NetworkInspect, SystemInfo};
-use futures::{FutureExt, Stream, StreamExt, future, future::BoxFuture, future::OptionFuture, stream};
+use futures::{FutureExt, Stream, StreamExt, future, future::BoxFuture, stream};
 use itertools::Itertools;
 use oci_spec::image::Platform;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::runtime::Handle;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::Instrument;
@@ -20,7 +20,6 @@ use crate::{errors::DockerError, ownership::Project, progress::Observer};
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub mod hosts;
-pub(crate) mod subscription;
 mod transport;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -45,15 +44,12 @@ pub struct Daemon {
     pub info: SystemInfo,
 }
 
-#[derive(Debug, Clone)]
-struct Effects {
+#[derive(Debug, Clone, Default)]
+struct Background {
     running: TaskTracker,
     abandoned: TaskTracker,
+    releases: TaskTracker,
     closed: CancellationToken,
-}
-
-impl Effects {
-    fn new() -> Self { Self { running: awaited_tasks(), abandoned: awaited_tasks(), closed: CancellationToken::new() } }
 }
 
 #[derive(derive_more::Debug, Clone)]
@@ -63,15 +59,14 @@ pub struct Docker {
     requests: Arc<RequestPolicy>,
     #[debug(skip)]
     pub(crate) observer: Option<Observer>,
-    pub(crate) registry: Option<Arc<Client>>,
-    effects: Effects,
-    releases: TaskTracker,
+    pub(crate) registry: Arc<Client>,
+    background: Background,
 }
 
 impl Docker {
     pub fn connect(host: Host) -> Result<Self, DockerError> {
         let connector = Connector::new(host);
-        Ok(Self { api: transport::connect(connector.clone())?, connector, requests: Arc::default(), observer: None, registry: None, effects: Effects::new(), releases: awaited_tasks() })
+        Ok(Self { api: transport::connect(connector.clone())?, connector, requests: Arc::default(), observer: None, registry: Arc::default(), background: Background::default() })
     }
 
     pub fn project(&self, project: &Project, concurrency: NonZero<usize>) -> ProjectClient { ProjectClient { docker: self.clone(), project: project.clone(), concurrency } }
@@ -82,7 +77,7 @@ impl Docker {
 
     pub fn observed(self, observer: Observer) -> Self { Self { observer: Some(observer), ..self } }
 
-    pub fn with_registry(self, registry: Arc<Client>) -> Self { Self { registry: Some(registry), ..self } }
+    pub fn with_registry(self, registry: Arc<Client>) -> Self { Self { registry, ..self } }
 
     pub fn observer(&self) -> Option<Observer> { self.observer.clone() }
 
@@ -90,18 +85,13 @@ impl Docker {
         self.with_requests(|requests| RequestPolicy { fence: Some(Arc::new(fence)), ..requests })
     }
 
-    pub(crate) async fn pass_fence(&self) -> Result<(), DockerError> {
-        let passing = self.requests.fence.as_ref().map(|fence| fence());
-        OptionFuture::from(passing).await.unwrap_or(Ok(())).map_err(DockerError::Fenced)
-    }
+    pub(crate) async fn pass_fence(&self) -> Result<(), DockerError> { self.requests.pass().await }
 
     pub(crate) fn unfenced(&self) -> Self { self.clone().with_requests(|requests| RequestPolicy { fence: None, ..requests }) }
 
     pub fn with_request_timeout(self, limit: Duration) -> Self { self.with_requests(|requests| RequestPolicy { timeout: Some(limit), ..requests }) }
 
     pub(crate) fn response_limit(&self) -> Duration { self.requests.timeout.unwrap_or(RESPONSE_LIMIT) }
-
-    pub(crate) fn notify_on_headers(&self, accepted: Arc<Notify>) -> Self { self.clone().with_requests(|requests| RequestPolicy { accepted: Some(accepted), ..requests }) }
 
     fn with_requests(self, change: impl FnOnce(RequestPolicy) -> RequestPolicy) -> Self {
         let requests = Arc::new(change((*self.requests).clone()));
@@ -126,7 +116,7 @@ impl Docker {
             let _connection = connection;
             let done = tokio::select! {
                 biased;
-                () = docker.effects.closed.cancelled() => Err(interrupted()),
+                () = docker.background.closed.cancelled() => Err(interrupted()),
                 done = docker.unless_silent(effect) => done,
             };
             match abandonment.try_recv() {
@@ -137,37 +127,44 @@ impl Docker {
                 Err(_) => done,
             }
         };
-        let running = self.effects.running.spawn(finishing.in_current_span());
-        let waiting = DropGuard::new(caller, |caller| drop(caller.send(self.effects.abandoned.token())));
+        let running = self.background.running.spawn(finishing.in_current_span());
+        let waiting = DropGuard::new(caller, |caller| drop(caller.send(self.background.abandoned.token())));
         let done = running.await;
         drop(DropGuard::dismiss(waiting));
         joined(done)?
     }
 
-    pub(crate) async fn abandoned(&self) { self.effects.abandoned.wait().await; }
+    pub(crate) async fn abandoned(&self) { ended(&self.background.abandoned).await; }
 
-    pub fn release_later<Release>(&self, runtime: &Handle, release: impl FnOnce(Self) -> Release + Send + 'static)
-    where Release: Future<Output = ()> + Send + 'static {
-        let (connection, running) = (self.host().machine.keep_open(), self.effects.running.clone());
-        let docker = Self { effects: Effects::new(), ..self.unfenced() };
-        let releasing = async move {
-            let _connection = connection;
-            running.wait().await;
-            let engine = docker.clone();
-            let released = engine.unless_silent(release(docker).map(Ok::<_, DockerError>).boxed()).await;
-            released.unwrap_or_else(|silent| tracing::warn!(error = %Report::new(silent), "Docker fell silent while something was released in the background"));
+    pub fn guard<T, E, Release>(&self, held: T, left: &'static str, release: impl FnOnce(Self, T) -> Release + Send + Sync + 'static) -> DropGuard<T, Box<dyn FnOnce(T) + Send + Sync>>
+    where
+        T: Send + 'static,
+        E: Error + From<DockerError> + Send + 'static,
+        Release: Future<Output = Result<(), E>> + Send + 'static,
+    {
+        let (docker, runtime) = (self.clone(), Handle::current());
+        let leave = move |held| {
+            let (connection, releases) = (docker.host().machine.keep_open(), docker.background.releases.clone());
+            let own = Self { background: Background { releases: releases.clone(), ..Background::default() }, ..docker.unfenced() };
+            let releasing = async move {
+                let _connection = connection;
+                ended(&docker.background.running).await;
+                let released = own.unless_silent(release(own.clone(), held).boxed()).await;
+                released.unwrap_or_else(|failure| tracing::warn!(error = %Report::new(failure), "{left}"));
+            };
+            drop(releases.spawn_on(releasing.in_current_span(), &runtime));
         };
-        drop(self.releases.spawn_on(releasing.in_current_span(), runtime));
+        DropGuard::new(held, Box::new(leave))
     }
 
     pub async fn finished(&self) {
-        self.effects.running.wait().await;
-        self.releases.wait().await;
+        ended(&self.background.running).await;
+        ended(&self.background.releases).await;
     }
 
     pub async fn shutdown(&self) {
-        self.effects.closed.cancel();
-        self.effects.running.wait().await;
+        self.background.closed.cancel();
+        ended(&self.background.running).await;
     }
 
     // --- [ANSWERS]
@@ -192,13 +189,10 @@ impl Docker {
 
     async fn answers(&self, patience: Duration) -> Result<(), DockerError> {
         let (deadline, limit) = (Instant::now() + patience, if patience.is_zero() { ANSWER_LIMIT } else { patience.min(ANSWER_LIMIT) });
-        let mut pauses = pin!(pauses(Duration::from_secs(1)));
-        loop {
-            match within(limit, "ping", self.api.ping()).await {
-                Err(failure) if failure.is_disconnected() && Instant::now() < deadline => pauses.next().await.unwrap_or_default(),
-                Err(failure) if failure.status().is_none() || failure.is_disconnected() => break Err(failure),
-                Ok(_) | Err(_) => break Ok(()),
-            }
+        let asked = (|| within(limit, "ping", self.api.ping())).retry(repeats(Duration::from_secs(1))).when(|failure| failure.is_disconnected() && Instant::now() < deadline);
+        match asked.await {
+            Err(silent) if silent.status().is_none() || silent.is_disconnected() => Err(silent),
+            Ok(_) | Err(_) => Ok(()),
         }
     }
 
@@ -234,31 +228,16 @@ pub struct ProjectClient {
 }
 
 impl ProjectClient {
-    fn with(self, change: impl FnOnce(Docker) -> Docker) -> Self { Self { docker: change(self.docker), ..self } }
-
-    pub fn observed(self, observer: Observer) -> Self { self.with(|docker| docker.observed(observer)) }
-
-    pub fn with_registry(self, registry: Arc<Client>) -> Self { self.with(|docker| docker.with_registry(registry)) }
-
-    pub fn fenced(self, fence: impl Fn() -> BoxFuture<'static, io::Result<()>> + Send + Sync + 'static) -> Self { self.with(|docker| docker.fenced(fence)) }
+    pub fn with(self, change: impl FnOnce(Docker) -> Docker) -> Self { Self { docker: change(self.docker), ..self } }
 
     pub(crate) fn unfenced(&self) -> Self { self.clone().with(|docker| docker.unfenced()) }
-
-    pub fn with_request_timeout(self, limit: Duration) -> Self { self.with(|docker| docker.with_request_timeout(limit)) }
-
-    pub fn release_later<Release>(&self, runtime: &Handle, release: impl FnOnce(Self) -> Release + Send + 'static)
-    where Release: Future<Output = ()> + Send + 'static {
-        let client = self.clone();
-        self.docker.release_later(runtime, move |docker| release(Self { docker, ..client }));
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn awaited_tasks() -> TaskTracker {
-    let tasks = TaskTracker::new();
+async fn ended(tasks: &TaskTracker) {
     tasks.close();
-    tasks
+    tasks.wait().await;
 }
 
 fn identity(id: Option<String>) -> Result<String, DockerError> { id.filter(|id| !id.is_empty()).ok_or_else(|| DockerError::missing("daemon ID")) }
@@ -271,13 +250,12 @@ fn gateway(bridge: Option<NetworkInspect>) -> Result<Gateway, DockerError> {
 
 pub(crate) fn joined<T>(task: Result<T, tokio::task::JoinError>) -> Result<T, DockerError> { task.map_err(|source| io::Error::from(source).into()) }
 
-pub(crate) fn pauses(longest: Duration) -> impl Stream<Item = ()> {
-    let delays = ExponentialBuilder::default().with_min_delay(Duration::from_millis(10)).with_max_delay(longest).with_jitter().without_max_times().build();
-    stream::iter(delays).then(sleep)
-}
+pub(crate) fn repeats(longest: Duration) -> ExponentialBuilder { ExponentialBuilder::default().with_min_delay(Duration::from_millis(10)).with_max_delay(longest).with_jitter().without_max_times() }
+
+pub(crate) fn pauses(longest: Duration) -> impl Stream<Item = ()> { stream::iter(repeats(longest).build()).then(sleep) }
 
 pub(crate) async fn within<T, E: Into<DockerError>>(limit: Duration, subject: &str, work: impl Future<Output = Result<T, E>>) -> Result<T, DockerError> {
-    timeout(limit, work).await.map_err(|source| DockerError::TimedOut { subject: subject.to_owned(), source })?.map_err(E::into)
+    timeout(limit, work).await.map_err(|_| DockerError::TimedOut { subject: subject.to_owned() })?.map_err(E::into)
 }
 
 pub(crate) async fn run_bounded<T>(attempts: Vec<impl Future<Output = Result<T, DockerError>>>, bound: NonZero<usize>) -> Result<Vec<T>, DockerError> {

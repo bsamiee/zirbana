@@ -11,6 +11,8 @@ pub mod export;
 mod histogram;
 #[cfg(feature = "signals")]
 pub mod metrics;
+#[cfg(any(feature = "export", feature = "receive", feature = "storage"))]
+mod payload;
 #[cfg(feature = "prometheus")]
 pub mod prometheus;
 mod protocol;
@@ -29,9 +31,9 @@ mod traffic;
 #[cfg(feature = "export")]
 pub use export::OtlpExporter;
 pub use histogram::{Estimate, Histogram, Spacing};
+#[cfg(any(feature = "export", feature = "receive", feature = "storage"))]
+pub use payload::{Acceptance, Payload, Provenance};
 pub use protocol::Protocol;
-#[cfg(any(feature = "export", feature = "receive"))]
-pub use protocol::exchange::{Acceptance, Identity, Payload, Provenance};
 #[cfg(feature = "receive")]
 pub use receive::OtlpReceiver;
 #[cfg(feature = "serve")]

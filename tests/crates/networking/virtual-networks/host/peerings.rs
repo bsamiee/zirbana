@@ -2,8 +2,7 @@ use core::future::ready;
 use std::collections::BTreeSet;
 use std::error::Report;
 
-use futures::TryStreamExt;
-use uuid::Uuid;
+use futures::{FutureExt, TryStreamExt};
 use zirbana_accounts::Condition;
 use zirbana_accounts_tests::{Cloud, Outcome};
 use zirbana_virtual_networks::resources::{NextHop, Resource};
@@ -17,7 +16,7 @@ use crate::fixtures::{opening, spec, topology, with_subnet};
 fn pair() -> Outcome<[(&'static str, NetworkSpec); 2]> {
     let populated = |range: &str, subnet: &str| {
         let machines = BTreeSet::from([format!("machine in {subnet}")]);
-        with_subnet(&NetworkSpec { owner: Uuid::new_v5(&Uuid::NAMESPACE_URL, range.as_bytes()), ..spec(range, &[])? }, subnet, SubnetSpec { machines, ..in_zone(ZONE) })
+        with_subnet(&spec(range, &[])?, subnet, SubnetSpec { machines, ..in_zone(ZONE) })
     };
     let shop = NetworkSpec { peers: BTreeSet::from(["warehouse".to_owned()]), ..populated("10.20.0.0/16", "10.20.1.0/24")? };
     Ok([("shop", shop), ("warehouse", populated("10.30.0.0/16", "10.30.1.0/24")?)])
@@ -58,7 +57,10 @@ fn peered_networks_route_to_each_other_until_the_peering_is_removed() -> Outcome
 
 #[test]
 fn a_peering_that_fails_tells_its_reason_and_stands_in_no_removal() -> Outcome {
-    let failing = moto()?.altered(|_, answer| answer.map(|body| String::from_utf8_lossy(&body).replace("pending-acceptance", "failed").into()));
+    let failing = moto()?.interposed(usize::MAX, |cloud, request| {
+        let answered = async move { cloud.answer(request.clone()).await.map(|body| String::from_utf8_lossy(&body).replace("pending-acceptance", "failed").into()) };
+        Some(answered.boxed())
+    });
     on_aws(failing, async |_, client, networks| {
         let peered = topology(networks, pair()?)?;
         let refused = Report::new(peered.reconcile(None, WITHIN).await.err().ok_or("a failed peering settles")?).to_string();

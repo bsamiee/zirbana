@@ -4,15 +4,16 @@ use itertools::Itertools;
 use rstest::rstest;
 use zirbana::literal;
 use zirbana::reference::Address;
+use zirbana_costs::quotas::{QuotaDemand, Slots};
 use zirbana_declarations::digitalocean::{Launch, droplet};
 use zirbana_declarations::{Cluster, Environment, MachineConnection, MachinePool, Place, Process, Rate, RatePeriod, Replicas, ResourceKind, Standbys, VolumeAccess};
 use zirbana_declarations::{app, aws, cluster, instance, k3s, machine_pool, node, place, postgres, queue, receive, shared_filesystem, subnet, volume, vpc};
 use zirbana_placement::PlacementConflict;
 use zirbana_placement::candidates::Assignment;
-use zirbana_placement::inventory::{Availability, FailureDomain, Quota, Reservation, Resource};
+use zirbana_placement::inventory::{Availability, FailureDomain, Resource};
 use zirbana_placement::scheduling::Unmet;
 
-use crate::{Failure, Fleet, copies, hourly, in_cluster, office, on, production, program, range, server, studio, waking, web};
+use crate::{Failure, Fleet, copies, hourly, in_cluster, office, on, production, program, range, refusals, server, studio, waking, web};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -20,12 +21,12 @@ fn pool(name: &str) -> MachinePool { machine_pool(name, droplet("s-2vcpu-4gb").r
 
 fn spending(amount: u32, per: RatePeriod) -> MachinePool { pool("burst").spend(Rate::new(amount, "EUR", per)) }
 
-fn priced(fleet: Fleet) -> Fleet { fleet.each(|limits| limits.cost = hourly(3, "EUR").and_then(|rate| rate.capped(2_000.into()).ok())) }
+fn priced(fleet: Fleet) -> Fleet { fleet.each(|limits| limits.cost = hourly(3, "EUR").map(|cost| cost.capped(2_000.into()))) }
 
 fn reserving(fleet: Fleet, available: u64) -> Fleet {
     let members = [1, 2, 3].map(|number| Address::from(&literal!(Id<Machine>, &format!("burst-{number}"))));
-    let reservations = vec![Reservation { orders: BTreeSet::from(members.clone()), available, units: 2 }];
-    fleet.within(Quota { scope: "fra1".to_owned(), name: "vcpus".to_owned(), remaining: 2, orders: members.map(|member| (member, 2)).into(), reservations })
+    let slots = vec![Slots { orders: BTreeSet::from(members.clone()), available, units: 2 }];
+    fleet.within(QuotaDemand { scope: "fra1".to_owned(), name: "vcpus".to_owned(), remaining: 2, is_steady: true, required: members.map(|member| (member, 2)).into(), slots })
 }
 
 fn installed() -> Cluster { cluster("main", k3s("v1.37.4+k3s1", server("box"))) }
@@ -173,6 +174,17 @@ fn copies_stand(#[case] production: Environment, #[case] replicas: impl Into<Rep
     Ok(())
 }
 
+#[test]
+fn an_app_is_applied_alone_beside_another_on_a_shared_volume_of_several_machines() -> Result<(), Failure> {
+    let media = shared_filesystem("media", aws::efs("eu-central-1").subnets("subnet-1"));
+    let files = volume("files").storage(&media).access(VolumeAccess::shared());
+    let apps = ["blog", "shop"].map(|name| program(name, Process::new().mounts("/media", &files)));
+    let fleet = Fleet::new(&studio(production(["box", "web"]).networks(office(["box", "web"])).shared_filesystems(media).volumes(files)).apps(apps))?;
+    let placement = fleet.placed()?;
+    assert_eq!(refusals(fleet.deployed(&placement).applied("app:shop".parse()?))?, []);
+    Ok(())
+}
+
 #[rstest]
 #[case::in_service(Availability::Active, &[("burst-1", 1), ("web", 1)])]
 #[case::cordoned(Availability::Cordoned, &[("web", 2)])]
@@ -203,10 +215,10 @@ fn a_shared_volume_stands_wherever_a_range_may_start_a_copy_and_reaches_its_file
 
 #[rstest]
 #[case::before_any_has_data(1, &[], &["box", "yard"])]
-#[case::where_each_has_data(1, &["box", "web"], &["box"])]
-#[case::before_the_last_one_has_data(2, &["box", "web"], &["box", "yard"])]
-#[case::before_any_other_has_data(2, &["web"], &["box", "yard"])]
-fn servers_with_standbys_stand_apart_and_wait_for_one_on_a_lost_machine(#[case] standbys: u32, #[case] stored: &[&str], #[case] want: &[&str]) -> Result<(), Failure> {
+#[case::where_each_has_data(1, &["box", "web"], &["box", "web"])]
+#[case::before_the_last_one_has_data(2, &["box", "web"], &["box", "web", "yard"])]
+#[case::before_any_other_has_data(2, &["web"], &["box", "web", "yard"])]
+fn servers_with_standbys_stand_apart_and_keep_the_one_on_a_lost_machine(#[case] standbys: u32, #[case] stored: &[&str], #[case] want: &[&str]) -> Result<(), Failure> {
     let machines = ["box", "web", "yard"];
     let main = instance(ResourceKind::Postgres, "main").standbys(Standbys::new(standbys));
     let shop = app("shop", node("shop")).resources("db", postgres());
@@ -240,6 +252,6 @@ fn a_release_starts_as_many_copies_as_fit_beside_the_present_ones(
     let fleet = Fleet::new(&studio(production(["web"]).machine_pools(pool("burst")).place(place(&shop).replicas(2).on((server("web"), pool("burst"))))).apps(shop))?;
     let placement = fleet.placed()?;
     let present = observed(fleet.deployed(&placement));
-    assert_eq!(placement.surge(&web("shop"), most, &present.evidence)?, want.map(on));
+    assert_eq!(placement.surge(&web("shop"), most, Some(&present.evidence))?, want.map(on));
     Ok(())
 }

@@ -1,44 +1,44 @@
 use core::fmt::{self, Display};
 use core::iter;
-use core::mem::{self, Discriminant, discriminant};
+use core::mem::{Discriminant, discriminant};
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use futures::future::{join, join_all};
 use itertools::{Either, Itertools};
 use jiff::{SignedDuration, Timestamp};
+use nonempty_collections::nev;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
-use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Kind};
 use zirbana_docker::projects::plan::{Desired, at_once};
 use zirbana_machine::Machine;
 use zirbana_machine::facts::network::{Program, Socket};
+use zirbana_placement::selection::Target;
 
-use super::checkouts::CheckoutError;
-use super::environment::{Lease, LocalEnvironment, Reached, Scope};
+use super::environment::{Lease, LocalEnvironment, Scope};
 use super::sessions::members;
-use crate::DeploymentError;
-use crate::accounts::Secrets;
 use crate::continuity::data::Captured;
 use crate::definition::target::local_resources;
 use crate::definition::{EvaluationError, bind};
 use crate::errors::{both, refused};
 use crate::host::{DefinitionSource, Host};
 use crate::operator::{Claimed, Context, Operator};
-use crate::services::containers::{ServiceHost, ServiceLifetime, assemble};
-use crate::services::hosts::durable;
+use crate::services::containers::{ServiceHost, within};
 use crate::services::traefik::Overwrites;
 use crate::services::{ServiceTarget, Terms};
 use crate::state::checkouts::{BranchedDatabase, Writers};
-use crate::state::copies::{CopiedResource, CopySource, DataCopy, PublishedCopy};
-use crate::state::record::Instance;
+use crate::state::copies::{CopiedResource, CopySource, DataCopy};
+use crate::state::record::{Engine, Instance};
+use crate::state::volumes::VolumeEntry;
 use crate::state::work::continuity::{Data, Database, Resource};
 use crate::state::{ClaimStore, Snapshot};
+use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -67,9 +67,9 @@ impl From<String> for CopyFrom {
 }
 
 impl CopyRequest {
-    fn publish(&self, resources: BTreeMap<Address, CopiedResource>) -> PublishedCopy {
+    fn publish(&self, resources: BTreeMap<Address, CopiedResource>) -> DataCopy {
         let now = Timestamp::now();
-        PublishedCopy { resources, schedules: self.schedules.then_some(now), expires: self.expire.map(|within| now.checked_add(within).unwrap_or(Timestamp::MAX)) }
+        DataCopy { resources, schedules: self.schedules.then_some(now), expires: self.expire.map(|within| now.checked_add(within).unwrap_or(Timestamp::MAX)) }
     }
 }
 
@@ -77,7 +77,7 @@ impl CopyRequest {
 
 #[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct Copied {
-    pub copy: PublishedCopy,
+    pub copy: DataCopy,
     pub empty: BTreeSet<Address>,
     pub omitted: BTreeSet<Address>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -117,7 +117,7 @@ pub struct Connection {
 
 impl Display for Copied {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { copy: PublishedCopy { resources, schedules, expires }, empty, omitted, branches, unbranched, original } = self;
+        let Self { copy: DataCopy { resources, schedules, expires }, empty, omitted, branches, unbranched, original } = self;
         resources.iter().try_for_each(|(owner, CopiedResource { source, captured, cleared })| {
             writeln!(out, "{owner} from {source}, as it was at {captured}")?;
             cleared.iter().try_for_each(|cleared| write!(out, "{cleared}"))
@@ -137,95 +137,101 @@ impl Display for Copied {
 
 // --- [CHECKOUTS]
 
-struct Side<'run> {
-    context: &'run Context<'run>,
+struct Checkout<'run> {
+    context: Context<'run>,
     state: Snapshot,
-    data: BTreeMap<Address, Resource>,
-    kept: BTreeSet<Address>,
+    data: BTreeMap<Address, Data>,
 }
 
-impl<'run> Side<'run> {
-    async fn open(context: &'run Context<'run>) -> Result<Self, DeploymentError> {
+impl<'run> Checkout<'run> {
+    async fn open(context: Context<'run>) -> Result<Self, DeploymentError> {
         let state = context.state().await?;
-        let declared = local_resources(context.document, &state.native())?;
-        let data = context.copied_resources(&declared.instances, declared.volumes.iter().map(|volume| Address::from(&volume.id)));
-        let services = state.services.instances.values().filter(|instance| instance.keeps_data()).flat_map(Instance::owners);
-        let volumes = state.volumes.named.keys().map(Address::from).filter(|owner| data.contains_key(owner));
-        let branched = state.branched_databases().map(|(owner, _)| owner.clone());
-        let kept = services.cloned().chain(volumes).filter(|owner| !state.awaited().contains(owner)).chain(branched).collect();
-        Ok(Self { context, state, data, kept })
+        let servers = state.services.instances.iter().filter(|(_, held)| held.keeps_data()).filter_map(|(name, held)| Some((name, held.ownership.as_deref()?)));
+        let shares = servers.flat_map(|(instance, held)| held.shares.iter().map(move |(native, owner)| (&held.engine, instance.clone(), native.clone(), owner)));
+        let stored = shares.filter_map(|(engine, instance, name, owner)| match engine {
+            Engine::Postgres(_) => Some((owner, Data::Database(Database { instance, name }))),
+            Engine::KeyValue(_) => Some((owner, Data::Keys { instance, namespace: name })),
+            Engine::ObjectStorage(_) => Some((owner, Data::Bucket { owner: owner.clone(), instance, name, writable: true })),
+            Engine::ReverseProxy => None,
+        });
+        let managed = state.services.instances.values().flat_map(Instance::volumes).collect::<BTreeSet<_>>();
+        let volumes = state.volumes.iter().filter(|volume| !managed.contains(volume.name())).filter_map(VolumeEntry::id).map(Address::from);
+        let data = stored.map(|(owner, data)| (owner.clone(), data)).chain(volumes.map(|owner| (owner.clone(), Data::Volume(owner))));
+        let data = data.filter(|(owner, _)| !state.awaited.contains(owner)).collect();
+        Ok(Self { context, state, data })
     }
 
-    fn select(&mut self, chosen: &BTreeSet<Address>) -> Result<(BTreeMap<Address, Resource>, BTreeSet<Address>), DeploymentError> {
-        let unknown = chosen.iter().filter(|address| !self.data.contains_key(*address));
+    // --- [RECEIVER]
+
+    fn select(&self, chosen: &BTreeSet<Address>) -> Result<(BTreeMap<Address, Resource>, BTreeSet<Address>), DeploymentError> {
+        let declared = local_resources(self.context.document, &self.state.native())?;
+        let resources = self.context.copied_resources(&declared.instances, declared.volumes.iter().map(|volume| Address::from(&volume.id)));
+        let unknown = chosen.iter().filter(|address| !resources.contains_key(*address));
         DeploymentError::all(unknown.map(|address| refused(address, "is no database, key-value store, bucket or volume that this checkout declares and stores itself")))?;
         let is_selected = |owner: &Address| if chosen.is_empty() { owner.kind() != Kind::Volume } else { chosen.contains(owner) };
-        let (selected, others) = mem::take(&mut self.data).into_iter().partition::<BTreeMap<_, _>, _>(|(owner, _)| is_selected(owner));
+        let (selected, others) = resources.into_iter().partition::<BTreeMap<_, _>, _>(|(owner, _)| is_selected(owner));
         Ok((selected, others.into_keys().filter(|_| chosen.is_empty()).collect()))
     }
 
-    fn admit(&self, copied: &BTreeSet<Address>, request: &CopyRequest) -> Result<(), CheckoutError> {
-        let (replaced, others): (BTreeSet<_>, BTreeSet<_>) = self.kept.iter().cloned().partition(|owner| copied.contains(owner));
-        let root = || self.context.host.root.clone();
-        (request.replace || replaced.is_empty()).ok_or_else(|| CheckoutError::Occupied { root: root(), resources: replaced })?;
-        let is_copy = self.state.copy.as_ref().and_then(DataCopy::published).is_some();
-        (request.expire.is_none() || is_copy || others.is_empty()).ok_or_else(|| CheckoutError::Mixed { root: root(), resources: others })
-    }
+    fn owners(&self) -> BTreeSet<Address> { self.data.keys().chain(self.state.branched_databases().map(|(owner, _)| owner)).cloned().collect() }
 
-    async fn require_idle(&self) -> Result<(), DeploymentError> {
-        let Context { run, host, project, .. } = self.context;
+    async fn admit(&self, copied: &BTreeSet<Address>, request: &CopyRequest) -> Result<(), DeploymentError> {
+        let (replaced, others): (BTreeSet<_>, BTreeSet<_>) = self.owners().into_iter().partition(|owner| copied.contains(owner));
+        let refuse = |reason: String| DeploymentError::refused(self.context.host.root.display(), reason);
+        (request.replace || replaced.is_empty()).ok_or_else(|| refuse(format!("already holds {}. State `--replace` to give up what is there", replaced.iter().join(", "))))?;
+        let is_copy = self.state.copy.is_some();
+        let mixed = || format!("also holds {}, which this copy leaves alone. Expiry removes all data of a checkout, so leave out `--expire`", others.iter().join(", "));
+        (request.expire.is_none() || is_copy || others.is_empty()).ok_or_else(|| refuse(mixed()))?;
+        let Context { run, host, project, .. } = &self.context;
         let members = run.bounded(async || members(self.context.home(), &project.name).await).await?;
-        Ok(members.is_none_or(|members| members == 0).ok_or_else(|| CheckoutError::InUse { root: host.root.clone() })?)
+        let used = || format!("a session of checkout `{}` is running. End its `up` and `exec` before you copy data into it", host.root.display());
+        members.is_none_or(|members| members == 0).ok_or_else(|| DeploymentError::reported(FailureClass::Retry, used()))
     }
 
-    async fn start(&self, owners: &BTreeSet<Address>) -> Result<Lease, DeploymentError> {
-        let environment = LocalEnvironment::open(self.context, Scope::Data(owners.clone()), Some(Secrets::default())).await?;
-        let lease = environment.lease().await?;
-        Box::pin(environment.with_lease(lease.clone()).start()).await.finish(Ok(lease)).await
+    async fn start(&self, owners: &BTreeSet<Address>) -> Result<Arc<Lease>, DeploymentError> {
+        let scope = Scope::Data(owners.iter().cloned().map(Target::Component).collect());
+        let environment = self.context.run.bounded(async || LocalEnvironment::select(&self.context, scope).await).await?;
+        let attempt = Box::pin(environment.start()).await;
+        let lease = attempt.lease.clone();
+        attempt.finish(Ok(lease)).await?.ok_or_else(|| DeploymentError::unresolved("a local Docker engine"))
     }
 
-    async fn branch(&self, operator: &Operator<'_>, owners: &BTreeSet<Address>, request: &CopyRequest) -> Result<Branched, DeploymentError> {
+    async fn branch(&self, operator: &Operator<'_>, owners: &BTreeSet<Address>, request: &CopyRequest) -> Result<(BTreeSet<Address>, Vec<String>), DeploymentError> {
         let (Self { context, .. }, name) = (self, operator.name());
-        if operator.environment.backup.as_ref().is_none_or(|policy| policy.branches.is_none()) {
-            return Ok(Branched::default());
-        }
+        let is_branching = operator.environment.backup.as_ref().is_some_and(|policy| policy.branches.is_some());
         let sample = BranchedDatabase { url: "postgresql://branch.invalid/db".to_owned(), environment: name.clone().into(), expires: None };
-        let databases = owners.iter().filter(|owner| owner.kind() == Kind::Database);
+        let databases = owners.iter().filter(|owner| is_branching && owner.kind() == Kind::Database);
         let (bindable, unbranched): (BTreeSet<_>, Vec<_>) = databases.partition_map(|owner| {
-            let bound = bind(context.document, [(owner, &sample)]).and_then(|document| Ok(document.compile()?));
+            let bound = bind(context.document, [(owner, &sample)]).compile().map_err(DeploymentError::from);
             match bound {
                 Ok(_) => Either::Left(owner.clone()),
-                Err(refusal) => Either::Right(format!("{owner} is loaded from its archive. {}", Report::new(context.located(refusal)))),
+                Err(refusal) => Either::Right(format!("{owner} is loaded from its archive. {}", context.located(refusal))),
             }
         });
+        if bindable.is_empty() {
+            return Ok((bindable, unbranched));
+        }
         let shared = Box::pin(operator.shared_branches(&bindable)).await?;
         if shared.is_empty() {
-            let missing = (!bindable.is_empty()).then(|| format!("none of {name} is ready. `zirbana backup create {name} --sanitized` makes one"));
-            return Ok(Branched { unbranched: unbranched.into_iter().chain(missing).collect(), ..Branched::default() });
+            let missing = format!("none of {name} is ready. `zirbana backup create {name} --sanitized` makes one");
+            return Ok((BTreeSet::new(), [unbranched, vec![missing]].concat()));
         }
-        self.require_idle().await?;
         context.register().await?;
-        let (command, published) = (format!("copy {name}"), request.publish(BTreeMap::new()));
-        let branching = context.entered(command, async |claimed| {
+        let branching = context.entered(format!("copy {name}"), async |claimed| {
             claimed.settle_copy().await?;
+            let published = request.publish(BTreeMap::new());
             let (resources, databases) = Box::pin(claimed.branch(name, &shared, &bindable, published.expires)).await?;
-            let published = PublishedCopy { resources, ..published };
+            let branched = resources.keys().cloned().collect();
             let recording = claimed.claim.update(|state| {
-                state.checkout.iter_mut().for_each(|checkout| checkout.databases.extend(databases.clone()));
-                state.publish_copy(published.clone());
-                Ok::<_, DeploymentError>(())
+                if let Some(checkout) = &mut state.checkout {
+                    checkout.databases.extend(databases);
+                }
+                state.publish_copy(DataCopy { resources, ..published });
             });
             recording.await?;
-            Ok((published, databases))
+            Ok(branched)
         });
-        let (published, databases) = Box::pin(branching).await?;
-        let now = Timestamp::now();
-        let aged = published.resources.iter().filter_map(|(owner, copied)| {
-            let age = SignedDuration::from_mins(now.duration_since(copied.captured).as_mins());
-            Some((owner.clone(), Branch { age, expires: databases.get(owner)?.expires }))
-        });
-        let databases = aged.collect();
-        Ok(Branched { published: Some(published), databases, unbranched })
+        Ok((Box::pin(branching).await?, unbranched))
     }
 
     async fn receive(
@@ -233,67 +239,29 @@ impl<'run> Side<'run> {
         request: &CopyRequest,
         owners: &BTreeSet<Address>,
         read: impl Future<Output = Result<(Vec<(Resource, CopySource, Captured)>, Option<Original>), DeploymentError>>,
-    ) -> Result<(PublishedCopy, Option<Original>), DeploymentError> {
-        let Self { context, kept, .. } = self;
-        self.require_idle().await?;
-        context.register().await?;
-        context.entered("copy", async |claimed| claimed.await_data(owners - kept).await).await?;
+    ) -> Result<(BTreeSet<Address>, Option<Original>), DeploymentError> {
+        let context = &self.context;
+        if owners.is_empty() {
+            return Ok((BTreeSet::new(), None));
+        }
+        context.occupied(None, async |claimed| claimed.await_data(owners - &self.owners()).await).await?;
         let (servers, taken) = tokio::join!(Box::pin(self.start(owners)), Box::pin(read));
         let (lease, (copies, original)) = both(servers, taken)?;
         let recorded = |(resource, source, held): (Resource, CopySource, Captured)| ((resource.owner.clone(), CopiedResource { source, captured: held.at, cleared: None }), (resource, held));
         let (resources, copies): (BTreeMap<_, _>, Vec<_>) = copies.into_iter().map(recorded).unzip();
-        let published = request.publish(resources);
+        let loaded = resources.keys().cloned().collect();
         let loading = context.entered(format!("copy {}", request.source), async |claimed| {
-            let pause = claimed.pause(&lease.reached, &[]).await?;
-            let loaded = Box::pin(claimed.load_copy(copies, published)).await;
-            let loaded = DeploymentError::cleaned(loaded, pause.end().await.map(drop))?;
-            let state = claimed.state();
-            let (schedules, expires) = state.copy.as_ref().and_then(DataCopy::published).map_or((loaded.schedules, loaded.expires), |copy| (copy.schedules, copy.expires));
-            Ok(PublishedCopy { schedules, expires, ..loaded })
+            let pause = claimed.pause(&lease, &[]).await?;
+            let loading = Box::pin(claimed.load_copy(copies, request.publish(resources))).await;
+            DeploymentError::cleaned(loading, pause.end().await.map(drop))
         });
-        Ok((Box::pin(loading).await?, original))
-    }
-}
-
-#[derive(Default)]
-struct Branched {
-    published: Option<PublishedCopy>,
-    databases: BTreeMap<Address, Branch>,
-    unbranched: Vec<String>,
-}
-
-// --- [ORIGINAL]
-
-struct Recorded<'run> {
-    context: Context<'run>,
-    state: Snapshot,
-    data: BTreeMap<Address, Data>,
-}
-
-impl<'run> Recorded<'run> {
-    async fn open(here: &Context<'run>, host: &'run Host) -> Result<Self, DeploymentError> {
-        let context = Context::new(here.run, host, here.document);
-        let (project, store) = (context.project.clone(), ClaimStore::checkout(context.home(), &context.project.name));
-        let context = context.with_project(project, store);
-        let state = context.state().await?;
-        let servers = state.services.instances.iter().filter(|(_, held)| held.keeps_data()).filter_map(|(name, held)| Some((name, held.ownership.as_deref()?)));
-        let stored = servers.flat_map(|(instance, held)| held.shares.iter().map(move |(native, owner)| (instance, native, owner))).filter_map(|(instance, native, owner)| {
-            let (instance, name) = (instance.clone(), native.clone());
-            match owner.kind() {
-                Kind::Database => Some((owner, Data::Database(Database { instance, name }))),
-                Kind::Kv => Some((owner, Data::Keys { instance, namespace: name })),
-                Kind::Bucket => Some((owner, Data::Bucket { owner: owner.clone(), instance, name, writable: true })),
-                _ => None,
-            }
-        });
-        let managed = state.services.instances.values().flat_map(Instance::volumes).collect::<BTreeSet<_>>();
-        let volumes = state.volumes.named.iter().filter(|(_, recorded)| !managed.contains(recorded.volume.as_str())).map(|(id, _)| Address::from(id));
-        let data = stored.map(|(owner, data)| (owner.clone(), data)).chain(volumes.map(|owner| (owner.clone(), Data::Volume(owner))));
-        let data = data.filter(|(owner, _)| !state.awaited().contains(owner)).collect();
-        Ok(Self { context, state, data })
+        Box::pin(loading).await?;
+        Ok((loaded, original))
     }
 
-    fn paired(&self, selected: BTreeMap<Address, Resource>, omitted: &BTreeSet<Address>) -> Result<Vec<(Data, Resource)>, CheckoutError> {
+    // --- [ORIGINAL]
+
+    fn paired(&self, selected: BTreeMap<Address, Resource>, omitted: &BTreeSet<Address>) -> Result<Vec<(Data, Resource)>, DeploymentError> {
         let renames = self.context.renames();
         let mut held = self.data.iter().map(|(owner, data)| (renames.current(owner), data.clone())).collect::<BTreeMap<_, _>>();
         let (mut pairs, others): (Vec<_>, Vec<_>) = selected.into_iter().partition_map(|(owner, resource)| match held.remove(&owner) {
@@ -304,48 +272,49 @@ impl<'run> Recorded<'run> {
             let (_, data) = held.extract_if(.., |_, data| native(data).is_some_and(|name| native(&resource.data) == Some(name))).next()?;
             Some((data, resource))
         }));
-        let volumes = held.into_keys().filter(|owner| omitted.contains(owner)).collect::<BTreeSet<_>>();
-        let root = || self.context.host.root.clone();
-        (!pairs.is_empty()).ok_or_else(|| if volumes.is_empty() { CheckoutError::Empty { root: root() } } else { CheckoutError::Unselected { root: root(), volumes } })?;
-        Ok(pairs)
+        let volumes = held.into_keys().filter(|owner| omitted.contains(owner)).collect::<Vec<_>>();
+        let refusal = || match volumes.as_slice() {
+            [] => empty(self.context.host),
+            volumes => {
+                let reason = format!("stores nothing but {}, and a copy leaves volumes out until `--resource` names each", volumes.iter().format(", "));
+                DeploymentError::refused(self.context.host.root.display(), reason)
+            }
+        };
+        pairs.is_empty().then(refusal).map_or(Ok(pairs), Err)
     }
 
-    async fn serve(&self, claimed: &Claimed<'_, Context<'_>>, Reached { docker, daemon, owner }: &Reached, needed: &BTreeSet<&Name>) -> Result<(), DeploymentError> {
+    async fn serve(&self, claimed: &Claimed<'_, Context<'_>>, Lease { docker, daemon, owner, .. }: &Lease, needed: &BTreeSet<&Name>) -> Result<(), DeploymentError> {
         let (Context { run, project, .. }, state) = (&self.context, claimed.state());
         let fronts = state.services.fronts(None, Overwrites::Refused, |name| needed.contains(name));
-        let is_needed = |name: &Name, held: &Instance| needed.contains(name) || !fronts.is_empty() && held.ownership.as_ref().is_some_and(|held| held.category == ServiceKind::ReverseProxy);
-        let stored = state.services.instances.iter().filter(|(name, held)| is_needed(name, held)).filter_map(|(name, _)| state.services.member(name, None).ok());
+        let stored = state.services.servers_on(None).filter(|server| needed.contains(server.name) || !fronts.is_empty() && matches!(server.instance.engine(), Some(Engine::ReverseProxy)));
         let docker = claimed.claim.fenced(docker.project(&project.clone().owned_by(owner.clone()), run.parallel));
         let observed = Box::pin(docker.observe()).await?;
-        let running = observed.containers.iter().filter(|held| held.is_running()).map(|held| held.name.as_str()).collect::<BTreeSet<_>>();
         let targets = stored.map(|stored| ServiceTarget { docker: &docker, stored });
-        let durable = durable(&observed).map(str::to_owned).collect();
-        let lifetime = ServiceLifetime::Session { owner, durable: &durable };
-        let absent = targets
-            .filter(|target| !running.contains(target.container().as_str()))
-            .map(|target| target.service(Terms { lifetime, memory: target.memory(), fronts: &fronts, .. }))
-            .collect::<Result<Vec<_>, _>>()?;
-        let servers = assemble(project, ServiceHost { gateway: daemon.gateway, lifetime, .. }, absent, &[])?.into_iter().map(|service| service.containers);
-        let plan = docker.plan(&Desired { containers: servers.collect(), keeps_undeclared: true, .. }, &observed)?;
+        let absent = targets.filter(|target| observed.running(&target.container()).is_none()).map(|target| {
+            let host = ServiceHost { gateway: daemon.gateway, session: within(Some(owner), observed.container(&target.container())), fronts: &fronts, .. };
+            Ok::<_, DeploymentError>(nev![target.service(&host, Terms { .. })?.container])
+        });
+        let absent = absent.collect::<Result<_, _>>()?;
+        let plan = docker.plan(&Desired { containers: absent, keeps_undeclared: true, .. }, &observed)?;
         Ok(Box::pin(docker.apply(plan, at_once)).await.into_result().map(drop)?)
     }
 
     async fn read(&self, pairs: Vec<(Data, Resource)>) -> Result<(Vec<(Resource, CopySource, Captured)>, Option<Original>), DeploymentError> {
         let Context { run, host, .. } = &self.context;
-        let recorded = self.state.checkout.as_ref().ok_or_else(|| CheckoutError::Empty { root: host.root.clone() })?;
-        let Lease { reached, .. } = &run.bounded(async || Box::pin(self.context.join_session(None, Some(recorded))).await).await?;
+        let recorded = self.state.checkout.as_ref().ok_or_else(|| empty(host))?;
+        let lease = &run.bounded(async || Box::pin(self.context.join_session(None, Some(recorded))).await).await?;
         let reading = self.context.entered("copy its data to another checkout", async |claimed| {
-            claimed.wake(&reached.docker).await?;
-            self.serve(claimed, reached, &pairs.iter().filter_map(|(data, _)| data.instance()).collect()).await?;
+            claimed.wake(&lease.docker).await?;
+            self.serve(claimed, lease, &pairs.iter().filter_map(|(data, _)| data.instance()).collect()).await?;
             let state = claimed.state();
-            let opening = pairs.iter().map(async |(data, resource)| Ok::<_, DeploymentError>((resource, data.open(&reached.docker, self.context.home(), &state).await?)));
+            let opening = pairs.iter().map(async |(data, resource)| Ok::<_, DeploymentError>((resource, data.open(&lease.docker, self.context.home(), &state).await?)));
             let opened = join_all(opening).await.into_iter().collect::<Result<Vec<_>, _>>()?;
             let (takes, taken): (Vec<_>, Vec<_>) = opened.iter().map(|_| oneshot::channel::<()>()).unzip();
             let databases = pairs.iter().filter_map(|(data, _)| data.database()).map(|database| {
-                let server = *ServiceTarget { docker: &reached.docker, stored: state.writer(&database.instance)? }.postgres()?;
+                let server = *ServiceTarget { docker: &lease.docker, stored: state.writer(&database.instance)? }.postgres()?;
                 Ok::<_, DeploymentError>((server, database.name.as_str()))
             });
-            let pause = claimed.pause(reached, &databases.collect::<Result<Vec<_>, _>>()?).await?;
+            let pause = claimed.pause(lease, &databases.collect::<Result<Vec<_>, _>>()?).await?;
             let writers = pause.writers.clone();
             let capturing = iter::zip(&opened, takes).map(async |((resource, opened), take)| {
                 opened.capture(|name: &[u8]| resource.omission.as_ref().is_some_and(|omission| omission.omits(name)), |_| take.send(()).unwrap_or_default()).await
@@ -359,7 +328,7 @@ impl<'run> Recorded<'run> {
             Ok((captured, waited, connected))
         });
         let (captured, waited, connected) = Box::pin(reading).await?;
-        let (first, last) = captured.iter().map(|held| held.at).minmax().into_option().ok_or(DeploymentError::Unresolved("moments of the captured data"))?;
+        let (first, last) = captured.iter().map(|held| held.at).minmax().into_option().ok_or(DeploymentError::unresolved("moments of the captured data"))?;
         let source = CopySource::Checkout(host.root.display().to_string());
         let copies = iter::zip(pairs, captured).map(|((_, resource), captured)| (resource, source.clone(), captured)).collect();
         Ok((copies, Some(Original { first, last, waited, connected })))
@@ -384,10 +353,7 @@ impl<'run> Recorded<'run> {
     }
 }
 
-fn native(data: &Data) -> Option<(Discriminant<Data>, &str)> {
-    let (Data::Database(Database { name, .. }) | Data::Bucket { name, .. } | Data::Keys { namespace: name, .. }) = data else { return None };
-    Some((discriminant(data), name))
-}
+fn native(data: &Data) -> Option<(Discriminant<Data>, &str)> { data.object().map(|(_, name)| (discriminant(data), name)) }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -395,76 +361,72 @@ fn native(data: &Data) -> Option<(Discriminant<Data>, &str)> {
 
 impl Context<'_> {
     pub async fn copy(&self, request: CopyRequest) -> Result<Copied, DeploymentError> {
-        let mut here = Side::open(self).await?;
-        let (selected, omitted) = here.select(&request.resources)?;
+        let here = Checkout::open(self.clone()).await?;
+        let (mut selected, omitted) = here.select(&request.resources)?;
         let declared = selected.keys().cloned().collect::<BTreeSet<_>>();
-        let (copy, original, branched) = match &request.source {
+        let (copied, unbranched, original) = match &request.source {
             CopyFrom::Checkout(folder) => {
                 let elsewhere = locate(self.host, folder).await?;
-                let original = Recorded::open(self, &elsewhere).await?;
+                let there = Context::new(self.run, &elsewhere, self.document);
+                let (project, store) = (there.project.clone(), ClaimStore::checkout(there.home(), &there.project.name));
+                let original = Checkout::open(there.with_project(project, store)).await?;
                 let pairs = original.paired(selected, &omitted)?;
                 let owners = pairs.iter().map(|(_, resource)| resource.owner.clone()).collect();
-                here.admit(&owners, &request)?;
-                let (copy, original) = Box::pin(here.receive(&request, &owners, original.read(pairs))).await?;
-                (copy, original, Branched::default())
+                here.admit(&owners, &request).await?;
+                let (loaded, original) = Box::pin(here.receive(&request, &owners, original.read(pairs))).await?;
+                (loaded, Vec::new(), original)
             }
             CopyFrom::Environment(name) => {
                 let operator = self.operator(name)?;
                 let archived = Box::pin(operator.latest_sanitized(&declared)).await?.into_iter().map(|(owner, _)| owner).collect::<BTreeSet<_>>();
-                here.admit(&archived, &request)?;
-                let mut branched = match Box::pin(here.branch(&operator, &archived, &request)).await {
-                    Err(ended @ DeploymentError::Ended { .. }) => return Err(ended),
-                    branched => DeploymentError::contained(branched)?.unwrap_or_else(|failure| Branched { unbranched: vec![Report::new(failure).to_string()], ..Branched::default() }),
+                here.admit(&archived, &request).await?;
+                let (branched, unbranched) = match Box::pin(here.branch(&operator, &archived, &request)).await {
+                    Err(ended) if ended.cancel().is_some() => return Err(ended),
+                    branched => DeploymentError::contained(branched)?.unwrap_or_else(|failure| (BTreeSet::new(), vec![failure.to_string()])),
                 };
-                let published = branched.published.take();
-                let owners = archived.into_iter().filter(|owner| !branched.databases.contains_key(owner)).collect::<BTreeSet<_>>();
+                let owners = &archived - &branched;
                 let reading = async {
-                    let mut selected = selected;
                     let archives = Box::pin(operator.download_sanitized(&owners)).await?;
                     let source = |archive| CopySource::Environment { name: name.clone().into(), archive };
                     Ok((archives.into_iter().filter_map(|(owner, archive, captured)| Some((selected.remove(&owner)?, source(archive), captured))).collect(), None))
                 };
-                let copy = match published {
-                    Some(published) if owners.is_empty() => published,
-                    published => {
-                        let (copy, _) = Box::pin(here.receive(&request, &owners, reading)).await?;
-                        let resources = published.into_iter().flat_map(|published| published.resources).chain(copy.resources).collect();
-                        PublishedCopy { resources, ..copy }
-                    }
-                };
-                (copy, None, branched)
+                let (loaded, original) = Box::pin(here.receive(&request, &owners, reading)).await?;
+                (&branched | &loaded, unbranched, original)
             }
         };
-        let empty = declared.into_iter().filter(|owner| !copy.resources.contains_key(owner) && !here.kept.contains(owner)).collect();
-        Ok(Copied { copy, empty, omitted, branches: branched.databases, unbranched: branched.unbranched, original })
+        let (state, now) = (self.state().await?, Timestamp::now());
+        let published = state.copy.clone().ok_or_else(|| DeploymentError::unresolved("the record of the copy"))?;
+        let resources = published.resources.into_iter().filter(|(owner, _)| copied.contains(owner)).collect::<BTreeMap<_, _>>();
+        let branches = state.branched_databases().filter_map(|(owner, branched)| {
+            let age = SignedDuration::from_mins(now.duration_since(resources.get(owner)?.captured).as_mins());
+            Some((owner.clone(), Branch { age, expires: branched.expires }))
+        });
+        let (branches, empty) = (branches.collect(), &(&declared - &copied) - &here.owners());
+        Ok(Copied { copy: DataCopy { resources, ..published }, empty, omitted, branches, unbranched, original })
     }
 
     pub(crate) async fn start_schedules(&self) -> Result<(), DeploymentError> {
-        let starting = self.registered("up --schedules", async |claimed| {
-            let starting = claimed.claim.update(|state| {
-                state.start_schedules(Timestamp::now());
-                Ok::<_, DeploymentError>(())
-            });
-            starting.await
-        });
+        let starting = self.registered("up --schedules", async |claimed| Ok(claimed.claim.update(|state| state.start_schedules(Timestamp::now())).await?));
         starting.await.map(drop)
     }
 
     async fn entered<T>(&self, command: impl Display, work: impl AsyncFnOnce(&Claimed<'_, Self>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        self.registered(command, work).await?.ok_or_else(|| CheckoutError::Empty { root: self.host.root.clone() }.into())
+        self.registered(command, work).await?.ok_or_else(|| empty(self.host))
     }
 }
+
+fn empty(host: &Host) -> DeploymentError { DeploymentError::refused(host.root.display(), "holds no data that this backend can copy. Run `zirbana up` there first") }
 
 async fn locate(host: &Host, source: &Path) -> Result<Host, DeploymentError> {
     let folder = fs_err::tokio::canonicalize(host.root.join(source)).await?;
     let root = DefinitionSource::Project.root(&folder).await?.ok_or(EvaluationError::Missing)?;
-    (root != host.root).ok_or_else(|| DeploymentError::Destination { name: root.display().to_string(), reason: "is this checkout itself".to_owned() })?;
+    (root != host.root).ok_or_else(|| DeploymentError::refused(root.display(), "is this checkout itself"))?;
     Ok(Host { definition: DefinitionSource::Project, workspace: None, ..host.staged(root) })
 }
 
 // --- [RECORDS]
 
 pub(super) fn announce(recorded: &Snapshot) {
-    let expires = recorded.copy.as_ref().and_then(DataCopy::published).and_then(|copy| copy.expires);
+    let expires = recorded.copy.as_ref().and_then(|copy| copy.expires);
     expires.into_iter().for_each(|expires| tracing::info!(%expires, "this checkout holds a copy, and all of its data is removed then"));
 }

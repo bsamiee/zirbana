@@ -5,13 +5,14 @@ use aws_sdk_s3::primitives::SdkBody;
 use aws_smithy_runtime_api::client::http::{HttpClient, HttpConnector, HttpConnectorFuture, SharedHttpConnector, http_client_fn};
 use aws_smithy_runtime_api::{client::orchestrator::HttpRequest, client::result::ConnectorError};
 use uuid::Uuid;
+use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_accounts::{Lookup, ObjectReference, Provider, Supplier};
 use zirbana_docker_tests::Service;
 use zirbana_faults::{Failpoint, wire};
 use zirbana_object_storage::ObjectStorage;
 use zirbana_object_storage::buckets::{Bucket, BucketSpec, Versions};
 
-use super::{Failure, config, every_fault, intact};
+use super::{Failure, config, every_fault};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -45,7 +46,7 @@ impl HttpConnector for ConcurrentBucketWriter {
 fn account(endpoint: &str, point: &Arc<Failpoint>) -> ObjectStorage {
     let client = aws_smithy_http_client::Builder::new().build_http();
     let shared = http_client_fn(move |settings, components| SharedHttpConnector::new(ConcurrentBucketWriter(client.http_connector(settings, components))));
-    let config = config(endpoint, "testing", "testing", point).http_client(wire::sdk(shared, point)).build();
+    let config = config(AccessKey { id: "testing", secret: "testing", session_token: None }, endpoint, point).http_client(wire::sdk(shared, point)).build();
     ObjectStorage::open(Provider::Aws, &config)
 }
 
@@ -62,12 +63,12 @@ async fn reconcile_bucket(buckets: &dyn Supplier<Bucket>, name: &str, spec: &Buc
 #[tokio::test]
 async fn a_bucket_cut_at_any_request_is_made_changed_and_removed_once_beside_another_writer() -> Result<(), Failure> {
     let endpoint = Service::moto()?.url();
-    let whole = account(&endpoint, &intact());
+    let whole = account(&endpoint, &Failpoint::off());
     let spec = BucketSpec { public: true, versions: Versions::Locked, expiration_days: NonZero::new(30), ..BucketSpec::default() };
     let making = every_fault(4, async |point| {
         let (name, owner, other) = (Uuid::new_v4().to_string(), Uuid::new_v4(), Uuid::new_v4());
         let ended = point.run(reconcile_bucket(&account(&endpoint, point), &name, &spec, owner)).await;
-        let [finishing, further] = [intact(), intact()];
+        let [finishing, further] = [Failpoint::off(), Failpoint::off()];
         let reference = reconcile_bucket(&account(&endpoint, &finishing), &name, &spec, owner).await.map_err(|failure| format!("{failure:?} after {ended:?}"))?;
         reconcile_bucket(&account(&endpoint, &further), &name, &spec, owner).await?;
         assert!((finishing.calls() == 0 || !matches!(ended, Some(Ok(_)))) && further.calls() == 0, "{ended:?} left {} writes, and the next run {}", finishing.calls(), further.calls());

@@ -11,18 +11,18 @@ $$;
 create or replace function jobs.destinations() returns table (destination text, sending text[]) language sql stable as $$
     select q.destination, array_agg(q.name order by q.name) filter (where not q.retired or waiting.is_present)
     from jobs.queue q cross join lateral (select exists (select from jobs.outbox o where o.queue = q.name and o.acknowledged_at is null and o.conflicted_at is null) as is_present) waiting
-    where not q.stored and q.moving is null and q.destination is not null
+    where q.stage = 'sending' and q.destination is not null
       and (not q.retired or q.pruned_through > q.receipts_pruned_through or exists (select from jobs.outbox o where o.queue = q.name))
     group by q.destination
 $$;
 
 create or replace function jobs.answer_route(asked jobs.route, source uuid) returns jobs.route language sql stable as $$
-    select asked.queue, asked.route, case a.answer when 'moved' then q.receiver else i.origin end, asked.is_stream, a.answer, case a.answer when 'moved' then q.destination end,
+    select asked.queue, asked.route, case a.answer when 'moved' then q.peer else i.origin end, asked.is_stream, a.answer, case a.answer when 'moved' then q.destination end,
            q.retention, i.recoverable_since, coalesce(h.accepted, 0), coalesce(h.pruned, 0)
     from jobs.installation i left join jobs.queue q on q.name = asked.queue left join jobs.inbox_position h on (h.origin, h.queue) = (answer_route.source, asked.queue) cross join lateral (select case
         when asked.receiver <> i.origin and (q.former ? asked.receiver::text) is not true then 'foreign'
         when q.stream = asked.is_stream and q.stored then 'served'
-        when q.stream = asked.is_stream and q.moving is null and q.destination is not null and q.receiver <> answer_route.source then 'moved'
+        when q.stream = asked.is_stream and q.stage = 'sending' and q.destination is not null and q.peer <> answer_route.source then 'moved'
         else 'missing' end::jobs.route_answer as answer) a
 $$;
 
@@ -74,10 +74,10 @@ declare
     quiet text[];
 begin
     perform jobs.prepare_write(), jobs.number_beyond((next_batch.reply->>'seen')::bigint);
-    update jobs.queue q set destination = coalesce(a.destination, q.destination), receiver = a.receiver, retention = a.retention, recoverable_since = a.recoverable_since,
+    update jobs.queue q set destination = coalesce(a.destination, q.destination), peer = a.receiver, retention = a.retention, recoverable_since = a.recoverable_since,
                             receipts_pruned_through = a.pruned, route = case a.answer when 'moved' then uuidv7() else q.route end
         from unnest(answered) a where q.name = a.queue and (a.answer = 'moved' or a.answer = 'served'
-            and (q.receiver, q.retention, q.recoverable_since, q.receipts_pruned_through) is distinct from (a.receiver, a.retention, a.recoverable_since, a.pruned));
+            and (q.peer, q.retention, q.recoverable_since, q.receipts_pruned_through) is distinct from (a.receiver, a.retention, a.recoverable_since, a.pruned));
     perform jobs.notify_workers('') from unnest(answered) a where a.answer = 'moved';
     conflicts := jobs.settle_messages(served, next_batch.reply->'receipts');
     with lost as (select o.id from unnest(answered) a cross join lateral (
@@ -91,10 +91,10 @@ begin
     messages := jobs.pending_messages(served);
     quiet := array(select q.name from jobs.queue q where q.name = any(served) and q.pruned_through > q.receipts_pruned_through and current_setting('transaction_isolation') = 'read committed' for update skip locked);
     select json_build_object('origin', i.origin, 'at', clock_timestamp(), 'messages', array_to_json(messages), 'routes', r.routes) into batch from jobs.installation i cross join (
-        select json_agg(json_build_object('queue', q.name, 'route', q.route, 'receiver', q.receiver, 'is_stream', q.stream, 'pruned', p.position)) as routes, bool_or(a.queue is null or p.position is not null) as is_open
+        select json_agg(json_build_object('queue', q.name, 'route', q.route, 'receiver', q.peer, 'is_stream', q.stream, 'pruned', p.position)) as routes, bool_or(a.queue is null or p.position is not null) as is_open
         from jobs.queue q left join unnest(answered) a on a.queue = q.name left join lateral (
             select nullif(greatest(least(q.pruned_through, (select min(o.position) - 1 from jobs.outbox o where o.queue = q.name and o.conflicted_at is null)), q.receipts_pruned_through), q.receipts_pruned_through) as position
-            where q.name = any(quiet)) p on true where not q.stored and q.moving is null and q.destination = next_batch.destination) r where cardinality(messages) > 0 or r.is_open;
+            where q.name = any(quiet)) p on true where q.stage = 'sending' and q.destination = next_batch.destination) r where cardinality(messages) > 0 or r.is_open;
 end $$;
 
 create or replace function jobs.accept_queue(named jobs.queue, sender jobs.inbox_position, messages json[]) returns json[] language plpgsql as $$
@@ -169,17 +169,15 @@ declare
     own jobs.inbox_position;
     messages json[];
 begin
-    insert into jobs.inbox_position as h (origin, queue) select i.origin, named.name from jobs.installation i on conflict (origin, queue) do select returning h.* into own;
+    insert into jobs.inbox_position as h (origin, queue, accepted, seen)
+        select i.origin, named.name, jobs.microseconds(clock_timestamp() - timestamptz 'epoch'), coalesce((select max(o.position) from jobs.outbox o where o.queue = named.name), 0) from jobs.installation i
+        on conflict (origin, queue) do update set accepted = greatest(h.accepted + 1, excluded.accepted), seen = greatest(h.seen, excluded.seen) returning h.* into own;
     perform jobs.number_beyond(own.seen);
     messages := jobs.pending_messages(array[named.name]);
     while cardinality(messages) > 0 loop
         perform jobs.settle_messages(array[named.name], array_to_json(jobs.accept_queue(named, own, messages)));
         messages := jobs.pending_messages(array[named.name]);
     end loop;
-    delete from jobs.outbox o where o.queue = named.name and o.conflicted_at is null;
-    delete from jobs.inbox r where r.queue = named.name and r.origin = own.origin;
-    delete from jobs.inbox_position h where (h.origin, h.queue) = (own.origin, named.name);
-    update jobs.queue q set pruned_through = default, receipts_pruned_through = default, pruned_accepted_position = default where q.name = named.name;
     perform jobs.notify_workers(named.name);
 end $$;
 
@@ -214,12 +212,12 @@ create or replace function jobs.redirect(name text, destination text, receiver u
 declare
     named constant jobs.queue := jobs.require_queue(redirect.name, (select q from jobs.queue q where q.name = redirect.name for no key update));
 begin
-    if named.stored or named.moving is not null or (named.receiver = any(redirect.former || redirect.receiver)) is not true then
-        raise exception 'queue or stream % sends to % (%), which did not hand it over to % (%)', named.name, coalesce(named.destination, 'no known database'), named.receiver, redirect.destination, redirect.receiver
+    if named.stage <> 'sending' or (named.peer = any(redirect.former || redirect.receiver)) is not true then
+        raise exception 'queue or stream % sends to % (%), which did not hand it over to % (%)', named.name, coalesce(named.destination, 'no known database'), named.peer, redirect.destination, redirect.receiver
             using errcode = 'JB005';
     end if;
-    update jobs.queue q set destination = redirect.destination, receiver = redirect.receiver, retention = null, recoverable_since = null, route = default
-        where q.name = named.name and (q.destination, q.receiver) is distinct from (redirect.destination, redirect.receiver);
+    update jobs.queue q set destination = redirect.destination, peer = redirect.receiver, retention = null, recoverable_since = null, route = default
+        where q.name = named.name and (q.destination, q.peer) is distinct from (redirect.destination, redirect.receiver);
     perform jobs.notify_workers('') where found;
     return found;
 end $$;

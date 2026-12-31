@@ -2,11 +2,11 @@ use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use futures::future::OptionFuture;
+use futures::future::{OptionFuture, join_all};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use validated::Validated;
-use zirbana_machine::files::{Entry, Node};
+use zirbana_machine::files::{Content, Node};
 use zirbana_machine::{Machine, Privilege};
 
 use crate::collections::grouped;
@@ -23,9 +23,9 @@ use crate::{systemd, units::Units};
 
 #[derive(Debug, Default)]
 pub struct Observation {
-    pub files: BTreeMap<PathBuf, Entry>,
+    pub files: BTreeMap<PathBuf, Content>,
     pub program_files: BTreeMap<PathBuf, Node<[u8; 32]>>,
-    pub records: BTreeMap<PathBuf, Entry>,
+    pub records: BTreeMap<PathBuf, Content>,
     pub services: BTreeMap<ServiceId, ServiceStatus>,
     pub programs: BTreeMap<PathBuf, [u8; 32]>,
     pub sources: BTreeMap<PathBuf, [u8; 32]>,
@@ -93,32 +93,37 @@ impl ServiceManager {
         let supervisor = self.connect(scope, privilege, login).await?;
         OptionFuture::from(supervisor.as_deref().map(|supervisor| supervisor.services(prefix))).await.transpose()
     }
+
+    pub async fn services(&self, prefix: &str) -> Result<BTreeMap<ServiceId, ServiceStatus>, ServiceError> {
+        let reading = Scope::ALL.map(async |scope| {
+            let read = self.statuses(scope, prefix, None).await?.unwrap_or_default();
+            Ok::<_, ServiceError>(read.into_iter().map(move |(name, status)| (ServiceId::new(name, scope), status)))
+        });
+        join_all(reading).await.into_iter().flatten_ok().collect()
+    }
 }
 
 // --- [HOST]
 
 impl ServiceManager {
     pub async fn installed(&self, prefix: &str, scope: Scope) -> Result<Vec<InstalledService>, NEVec<ServiceError>> {
-        let read = self.read_units(scope, prefix).await?.into_iter().filter_map(|(path, entry)| {
-            let (service, _) = self.identify(&path).filter(|(id, kind)| id.scope == scope && matches!(kind, FileKind::Service | FileKind::Plist))?;
-            Some(InstalledService { service, path, command: self.command_words(&entry) })
+        let read = self.read_units(scope, prefix).await?.into_iter().filter_map(|(path, content)| {
+            let (service, kind) = self.identify(&path).filter(|(id, _)| id.scope == scope)?;
+            let command = match kind {
+                FileKind::Service => content.bytes().and_then(systemd::command_words),
+                FileKind::Plist => content.bytes().and_then(launchd::command_words),
+                FileKind::Timer | FileKind::Env | FileKind::Record | FileKind::Logs | FileKind::Journal | FileKind::Link | FileKind::Programs => return None,
+            };
+            Some(InstalledService { service, path, command })
         });
         Ok(read.collect())
-    }
-
-    pub(crate) fn command_words(&self, unit: &Entry) -> Option<BTreeSet<String>> {
-        match (self.manager, unit) {
-            (Manager::Launchd, Entry::File(bytes)) => launchd::command_words(bytes),
-            (Manager::Systemd, Entry::File(bytes)) => systemd::command_words(bytes),
-            (Manager::Launchd | Manager::Systemd, Entry::Link(_)) => None,
-        }
     }
 
     pub async fn observe(&self, prefix: &str, services: &[Service]) -> Result<Observation, NEVec<ServiceError>> {
         let observing = async |scope: Scope| {
             let uploads = services.iter().filter(|service| service.id.scope == scope).filter_map(|service| self.upload_paths(service));
             let (programs, sources) = uploads.map(|(program, source)| (program, source.clone())).unzip();
-            let digested = async |machine: Machine, files: BTreeSet<PathBuf>| machine.contents::<[u8; 32]>(files.iter().map(PathBuf::as_path)).await;
+            let digested = async |machine: Machine, files: BTreeSet<PathBuf>| machine.contents::<[u8; 32]>(files.iter()).await;
             let (files, supervisor, programs, sources) = tokio::join!(
                 self.read_units(scope, prefix),
                 self.connect(scope, Privilege::User, None),
@@ -129,7 +134,7 @@ impl ServiceManager {
             let Some(supervisor) = supervisor? else { return Ok(Observation { offline: BTreeSet::from([scope]), ..read }) };
             let (services, limit, release) = tokio::join!(supervisor.services(prefix), supervisor.open_file_limit(), supervisor.release());
             let services = services?.into_iter().map(|(name, status)| (ServiceId::new(name, scope), status)).collect();
-            Ok::<_, ServiceError>(Observation { services, open_file_limit: limit?.filter(|_| scope == Scope::User), release: release?, ..read })
+            Ok::<_, ServiceError>(Observation { services, open_file_limit: limit?, release: release?, ..read })
         };
         let (in_user, in_system) = tokio::join!(Box::pin(observing(Scope::User)), Box::pin(observing(Scope::System)));
         let both = |user: Observation, system: Observation| Observation {
@@ -143,9 +148,9 @@ impl ServiceManager {
             ..Observation::default()
         };
         let observation = Validated::from(in_user).map2(Validated::from(in_system), both).ok()?;
-        let declared = services.iter().map(|service| self.program_files(service).map(|files| files.into_keys().map(move |path| (service.id.scope, path))));
-        let declared = declared.flatten_ok().collect::<Result<BTreeSet<_>, _>>()?;
         let claims = self.claims(&observation.files, &observation.program_files);
+        let declared = services.iter().map(|service| self.program_files(service).map(|files| files.into_keys().map(|path| (claims.keeper(&service.id), path)).collect::<Vec<_>>()));
+        let declared = declared.flatten_ok().collect::<Result<BTreeSet<_>, _>>()?;
         let paths = declared.iter().map(|(scope, path)| (*scope, path)).chain(claims.paths());
         let paths = grouped::<_, _, BTreeSet<_>>(paths.map(|(scope, path)| (scope, [path.as_path()])));
         let (records, program_files) = self.read_claims(paths).await?;

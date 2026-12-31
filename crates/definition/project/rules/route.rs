@@ -6,36 +6,36 @@ use itertools::Itertools;
 use crate::app::App;
 use crate::cluster::Cluster;
 use crate::container::Container;
-use crate::environment::Environment;
 use crate::errors::{Refusal, Site, contested, divided, grouped, listed, prefixed, repeated};
 use crate::network::host_bits;
 use crate::provider::{DnsZone, cloudflare};
 use crate::reference::Segment;
 use crate::route::{Addressed, Edge, Entrance, Gateway, Ingress, Route, Target, Translation, Visibility};
+use crate::rules::Place;
 use crate::values::View;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn check_hostnames<'document>(views: impl Iterator<Item = View<'document>>) -> Vec<Refusal> {
-    let first = views.flat_map(|view| view.addressed_routes().0.into_iter().rev().map(|(at, routed)| ((routed.is_published(), routed.hostname), at)).collect::<BTreeMap<_, _>>());
+pub(super) fn check_hostnames(places: &[Place<'_>]) -> Vec<Refusal> {
+    let first = places.iter().flat_map(|Place { view, .. }| view.addressed().0.iter().rev().map(|(at, routed)| ((routed.is_published(), &routed.hostname), at.clone())).collect::<BTreeMap<_, _>>());
     repeated(first, |(_, hostname)| format!("another environment already answers at `{hostname}`. Give one of them a `label`"))
 }
 
-pub(super) fn check(view: View<'_>, environment: &Environment) -> Vec<Refusal> {
-    let (site, (routes, unaddressed)) = (view.site(), view.addressed_routes());
+pub(super) fn check(view: &View<'_>) -> Vec<Refusal> {
+    let (site, environment, (routes, unaddressed)) = (view.site(), view.environment, view.addressed());
     let zones = divided(environment.zones().map(|(at, zone)| (zone.id(), zone, at)), |zone| format!("`{zone}` is one zone, and {} states it differently elsewhere", site.subject));
-    let stated = site.rows("routes", &environment.routes).flat_map(|(at, route)| route.check(&at, view, environment));
+    let stated = site.rows("routes", &environment.routes).flat_map(|(at, route)| route.check(&at, view));
     let unrouted = view.apps().filter(|_| environment.zone.is_some() && environment.routes.is_empty()).flat_map(App::listening).collect::<BTreeSet<_>>();
     let unchosen = (unrouted.len() > 1).then(|| {
         let several = unrouted.iter().format_with(", ", |address, write| write(&format_args!("`{address}`")));
         site.key("zone").refuse(format!("no route says which of {several} answers here"))
     });
     let entered = match (&environment.ingress, routes.first()) {
-        (Some(ingress), _) => ingress.check(&site.key("ingress"), view, &routes),
+        (Some(ingress), _) => ingress.check(&site.key("ingress"), view, routes),
         (None, Some((_, routed))) => vec![site.key("ingress").refuse(format!("no machine receives the requests for `{}`. State an `ingress` on one of the environment's machines", routed.hostname))],
         (None, None) => Vec::new(),
     };
-    stated.chain(unaddressed).chain(zones).chain(unchosen).chain(check_paths(&routes)).chain(check_records(&routes)).chain(entered).chain(check_certificates(view, environment, &routes)).collect()
+    stated.chain(unaddressed.iter().cloned()).chain(zones).chain(unchosen).chain(check_paths(routes)).chain(check_records(routes)).chain(entered).chain(check_certificates(view, routes)).collect()
 }
 
 fn check_paths(routes: &[(Site, Addressed)]) -> Vec<Refusal> {
@@ -65,17 +65,15 @@ fn check_records(routes: &[(Site, Addressed)]) -> Vec<Refusal> {
     iter::chain(records, tunnels).collect()
 }
 
-fn check_certificates(view: View<'_>, environment: &Environment, routes: &[(Site, Addressed)]) -> Vec<Refusal> {
-    let at = view.site().keys(&["ingress", "certificates", "challenge"]);
+fn check_certificates(view: &View<'_>, routes: &[(Site, Addressed)]) -> Vec<Refusal> {
+    let (at, environment) = (view.site().keys(&["ingress", "certificates", "challenge"]), view.environment);
     if let Some(zone) = environment.challenge_zone().filter(|zone| zone.managed().is_none()) {
         return vec![at.refuse(format!("the engine cannot write into `{}`, which is managed elsewhere. State a zone at its provider", zone.id()))];
     }
-    let certificates = environment.certificates(routes.iter().map(|(_, routed)| routed));
-    let unprovable = grouped::<_, _, BTreeSet<_>>(certificates.into_iter().filter_map(|(hostname, issuance)| Some((issuance.err()?, [hostname]))));
-    let refused = unprovable.into_iter().map(|(reason, hostnames)| {
-        let names = hostnames.iter().format_with(", ", |hostname, write| write(&format_args!("`{hostname}`")));
-        let related = routes.iter().filter(|(_, routed)| routed.route.is_direct() && hostnames.contains(&routed.hostname)).map(|(at, _)| at.clone());
-        Refusal { related: related.collect(), ..at.clone().refuse(format!("{names} cannot get a certificate: {reason}")) }
+    let unprovable = grouped::<_, _, BTreeSet<_>>(routes.iter().filter_map(|(at, routed)| Some((environment.issuance(routed)?.err()?, [(&routed.hostname, at)]))));
+    let refused = unprovable.into_iter().map(|(reason, stated)| {
+        let names = stated.iter().map(|(hostname, _)| hostname).dedup().format_with(", ", |hostname, write| write(&format_args!("`{hostname}`")));
+        Refusal { related: stated.iter().map(|&(_, at)| at.clone()).collect(), ..at.clone().refuse(format!("{names} cannot get a certificate: {reason}")) }
     });
     refused.collect()
 }
@@ -83,8 +81,8 @@ fn check_certificates(view: View<'_>, environment: &Environment, routes: &[(Site
 // --- [ROUTES]
 
 impl Route {
-    fn check(&self, at: &Site, view: View<'_>, environment: &Environment) -> impl Iterator<Item = Refusal> + use<> {
-        let (Self { target, subdomain, visibility, edge, .. }, zone) = (self, environment.route_zone(self));
+    fn check(&self, at: &Site, view: &View<'_>) -> impl Iterator<Item = Refusal> + use<> {
+        let (Self { target, subdomain, visibility, edge, .. }, zone) = (self, view.environment.route_zone(self));
         let unnamed = subdomain.as_ref().filter(|_| *target == Target::Identity && self.is_wildcard());
         let unnamed = unnamed.map(|subdomain| format!("apps know `identity` by one hostname, and `{subdomain}` stands for many. State one name"));
         let unanswered = target.declared().and_then(|address| match address.segments() {
@@ -105,7 +103,7 @@ impl Route {
 // --- [ENTRANCES]
 
 impl Ingress {
-    fn check(&self, at: &Site, view: View<'_>, routes: &[(Site, Addressed)]) -> Vec<Refusal> {
+    fn check(&self, at: &Site, view: &View<'_>, routes: &[(Site, Addressed)]) -> Vec<Refusal> {
         let Self { entrances, ttl, certificates, trusted_proxies } = self;
         let twice = listed(&at.key("entrances"), entrances.iter().map(|entrance| entrance.machine().map_or_else(|| entrance.to_string(), ToString::to_string)));
         let ranges = at.rows("trustedProxies", trusted_proxies).filter_map(|(at, range)| Some(at.refuse(host_bits(range)?)));

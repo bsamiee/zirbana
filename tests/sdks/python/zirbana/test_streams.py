@@ -51,10 +51,10 @@ class Server:
         match values:
             case [str(name)] if "jobs.channel" in text and name == STREAM.name:
                 return str(TABLE["channel"])
-            case [str(name), bool(from_start), position] if "jobs.stream_cursor" in text and self.begins is not None:
-                assert (name, from_start, position) == (STREAM.name, self.begins["from_start"], self.begins["at_position"])
+            case ["stream_cursor", str(name), str(place)] if self.begins is not None:
+                assert (name, place) == (STREAM.name, self.begins["from"])
                 return str(self.begins["cursor"])
-            case [str(name), str(after)] if "jobs.records" in text and name == STREAM.name:
+            case ["records", str(name), str(after)] if name == STREAM.name:
                 assert self.connection.execute.called, "The stream was read before anybody listened"
                 self.asked.append(after)
                 page = self.pages.get(after, {})
@@ -205,7 +205,7 @@ def test_a_page_that_takes_a_cursor_holds_up_no_reader(connection: Callable[...,
 
     def answer(statement: Template) -> str:
         seen.append("ask")
-        return "g/7" if "jobs.stream_cursor" in "".join(statement.strings) else ""
+        return "g/7" if statement.interpolations[0].value == "stream_cursor" else ""
 
     page = connection(kind, transaction(), answer)
     cursor: Any = stream_cursor(page, STREAM)
@@ -342,10 +342,10 @@ def test_readers_share_a_session_that_outlives_the_wrong_cursor_of_one(start: Ca
 def test_csharp_clients_get_each_item_of_a_stream_once(dotnet: Callable[..., Any]) -> None:
     """Play every row over real connections to a stand-in for PostgreSQL, which nobody listens to in the end."""
 
-    def begun(row: Mapping[str, Any]) -> list[list[str | None]]:
+    def begun(row: Mapping[str, Any]) -> list[list[str]]:
         match row:
-            case {"begins": {"from_start": bool(from_start), "at_position": position}}:
-                return [[STREAM.name, json.dumps(from_start), None if position is None else str(position)]]
+            case {"begins": {"from": str(place)}}:
+                return [[STREAM.name, place]]
             case _:
                 return []
 

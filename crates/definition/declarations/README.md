@@ -72,6 +72,8 @@ Functions take what a declaration cannot do without, as `container("search", "bu
 
 - Handles come back from functions. Pass them on by reference, or read their outputs, such as `db.pool_url()`
 - Outputs with the name of a method end in `_output`, as `port_output` of a container
+- Objects of other backends come from `granted`
+- `granted::database(address)` is a `Postgres<Granted>`, which has the outputs of `postgres()` and none of its methods
 - Queues, buckets and secrets take a name or `Unnamed`. Without one, a secret of a setting reads the entry of its key, and a queue belongs to its app
 - `receive` takes a queue with a name alone
 - `join!` keeps outputs until the program runs. `format!` takes plain values alone
@@ -79,6 +81,10 @@ Functions take what a declaration cannot do without, as `container("search", "bu
 - `json` and `toml` write data as text: `json(tree!({ "hosts": [db.host(), "localhost"], "retries": 3 }))`
 - Records such as `Process` also take plain JSON, as in `.keep(json!({ "ready": { "http": "/" } }))`. The engine checks these, not the compiler
 - Suppliers have modules of their own, as in `cloudflare::r2("state")`
+- Functions of your own can take what ours do: `impl Into<Zone>` for a choice and `impl Into<Input>` for a value of a program
+- For a build argument, they take `impl Into<Input<Public>>`
+- They return a handle such as `App`, or an `Expression`
+- Traits this crate exports stand in its own signatures alone, so your functions need none of them
 
 ### [01.1]-[COMMANDS]
 

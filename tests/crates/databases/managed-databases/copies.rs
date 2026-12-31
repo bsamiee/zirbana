@@ -77,7 +77,7 @@ fn a_failed_copy_of_a_cloud_sql_server_is_discarded_without_a_backup() -> Outcom
         instances(objects);
         let copy = Owner::name("copy", OWNER);
         let settings = json!({ "tier": "db-custom-2-7680", "dataDiskSizeGb": "100" });
-        objects.stock("instances", &format!("v1/projects/shop/instances/{copy}"), &json!({ "name": copy, "state": "FAILED", "settings": settings }));
+        objects.stock(&format!("v1/projects/shop/instances/{copy}"), &json!({ "name": copy, "state": "FAILED", "settings": settings }));
     });
     online(shelf, async |internet| {
         let (service, copy) = (service(Provider::Google, internet).await?, Owner::name("copy", OWNER));

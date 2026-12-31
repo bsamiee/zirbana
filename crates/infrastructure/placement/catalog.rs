@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use zirbana::app::source::ImageDigest;
 use zirbana::hosting::{ResourceKind, SelfHostedService, ServiceKind};
 use zirbana::{names::Name, quantities::Size};
-use zirbana_postgres::installation::{Installation, POOLER_PORT, PORT};
+use zirbana_postgres::installation::{Installation, PORT};
 
 use crate::postgres::max_login_length;
 
@@ -44,12 +44,7 @@ pub enum ServiceEngine {
 impl ServiceEngine {
     const fn server(self) -> Server {
         match self {
-            Self::Postgres => Server {
-                serves: const { &[(ServiceKind::Resource(ResourceKind::Postgres), Some(Size(NonZero::new(512 << 20).unwrap())))] },
-                ports: &[PORT, POOLER_PORT],
-                secrets: Some(&[Generated::Password]),
-                ..
-            },
+            Self::Postgres => Server { serves: const { &[(ServiceKind::Resource(ResourceKind::Postgres), Some(Size(NonZero::new(512 << 20).unwrap())))] }, ports: &[PORT], .. },
             Self::Valkey | Self::Redis => Server {
                 serves: const {
                     &[
@@ -59,17 +54,13 @@ impl ServiceEngine {
                 },
                 ports: &[zirbana_valkey::PORT],
                 tls_port: Some(zirbana_valkey::TLS_PORT),
-                secrets: Some(&[Generated::Password]),
-            },
-            Self::Seaweedfs | Self::Rustfs => Server {
-                serves: const { &[(ServiceKind::Resource(ResourceKind::Bucket), Some(Size(NonZero::new(256 << 20).unwrap())))] },
-                ports: &[zirbana_object_storage::PORT],
-                secrets: Some(&[Generated::KeyEncryptionKey]),
                 ..
             },
-            Self::Traefik => Server { serves: const { &[(ServiceKind::ReverseProxy, Some(Size(NonZero::new(64 << 20).unwrap())))] }, secrets: Some(&[]), .. },
-            Self::Zitadel => Server { serves: &[(ServiceKind::Resource(ResourceKind::Identity), None)], .. },
-            Self::Cloudflared => Server { serves: &[], .. },
+            Self::Seaweedfs | Self::Rustfs =>
+                Server { serves: const { &[(ServiceKind::Resource(ResourceKind::Bucket), Some(Size(NonZero::new(256 << 20).unwrap())))] }, ports: &[zirbana_object_storage::PORT], .. },
+            Self::Traefik => Server { serves: const { &[(ServiceKind::ReverseProxy, Some(Size(NonZero::new(64 << 20).unwrap())))] }, .. },
+            Self::Zitadel => Server { serves: &[(ServiceKind::Resource(ResourceKind::Identity), None)], is_runnable: false, .. },
+            Self::Cloudflared => Server { serves: &[], is_runnable: false, .. },
         }
     }
 
@@ -98,9 +89,7 @@ impl ServiceEngine {
 
     pub const fn serves_tls(self) -> bool { self.tls_port().is_some() || matches!(self, Self::Postgres | Self::Traefik) }
 
-    pub const fn secrets(self) -> Option<&'static [Generated]> { self.server().secrets }
-
-    pub const fn is_runnable(self) -> bool { self.secrets().is_some() }
+    pub const fn is_runnable(self) -> bool { self.server().is_runnable }
 }
 
 impl From<SelfHostedService> for ServiceEngine {
@@ -116,17 +105,7 @@ struct Server {
     serves: &'static [(ServiceKind, Option<Size>)],
     ports: &'static [NonZero<u16>] = &[],
     tls_port: Option<NonZero<u16>> = None,
-    secrets: Option<&'static [Generated]> = None,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, zirbana::Rewrite)]
-#[serde(rename_all = "kebab-case")]
-#[display(rename_all = "kebab-case")]
-pub enum Generated {
-    Password,
-    AccessKeyId,
-    SecretAccessKey,
-    KeyEncryptionKey,
+    is_runnable: bool = true,
 }
 
 // --- [CATEGORIES]

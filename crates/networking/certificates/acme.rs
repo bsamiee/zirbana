@@ -92,7 +92,12 @@ impl Account {
         Ok(self.session.revoke(&RevocationRequest { certificate: &certificate.leaf, reason }).await?)
     }
 
-    pub async fn deactivate(self) -> Result<(), RequestError> { Ok(self.session.deactivate().await?) }
+    pub async fn deactivate(self) -> Result<(), RequestError> {
+        match self.session.deactivate().await.map_err(RequestError::from) {
+            Err(RequestError::Refused { problem, .. }) if matches!(problem.kind, Some(ProblemKind::AccountDoesNotExist | ProblemKind::Unauthorized)) => Ok(()),
+            ended => ended,
+        }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

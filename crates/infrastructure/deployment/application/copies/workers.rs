@@ -1,6 +1,5 @@
 use core::convert;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::error::Report;
 
 use futures::future::join_all;
 use itertools::Itertools;
@@ -8,18 +7,16 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 use zirbana::app::App;
 use zirbana::errors::grouped;
-use zirbana::resource::Request;
-use zirbana::resource::queue::Role;
+use zirbana::resource::connection::Capability;
 use zirbana_jobs::postgres::schema::Schema;
 use zirbana_jobs::{JobsError, WorkerOrigin};
 
-use super::Reconciler;
-use super::process::Process;
+use super::process::{Process, Round};
+use super::{Finding, Reconciler};
 use crate::DeploymentError;
 use crate::application::Platform;
 use crate::operator::Operator;
 use crate::services::RecordSource;
-use crate::services::postgres::queues::session;
 use crate::state::Snapshot;
 use crate::state::release::Contents;
 use crate::state::replicas::{Replicas, Service};
@@ -51,23 +48,24 @@ impl Process<'_> {
 }
 
 impl<P: Platform> Reconciler<'_, P> {
-    async fn ask<T>(&self, database: &Database, work: impl AsyncFn(&mut PgConnection) -> Result<T, JobsError>) -> Option<T> {
-        let asked = self.claimed.administer(self.claimed.claim.into(), &database.instance, async |server| session(&server, &database.name, work).await);
-        asked.await.inspect_err(|error| tracing::warn!(%database, error = %Report::new(error), "could not ask what its workers handle")).ok()
+    async fn ask<T>(&self, database: &Database, work: impl AsyncFn(&mut PgConnection, &Schema) -> Result<T, JobsError>) -> Option<T> {
+        let asked = self.claimed.with_queues(self.claimed.claim.into(), database, work);
+        asked.await.inspect_err(|error| tracing::warn!(%database, %error, "could not ask what its workers handle")).ok()
     }
 
-    pub(super) async fn busy(&self, processes: &[Process<'_>]) -> BTreeSet<String> {
-        let databases = processes.iter().filter(|process| !process.status.is_down).flat_map(Process::databases).collect::<BTreeSet<_>>();
-        let asking = databases.iter().map(async |database| self.ask(database, async |connection| Schema::default().statistics(connection).await).await);
+    pub(super) async fn busy(&self, process: &Process<'_>) -> Vec<Finding> {
+        let databases = process.databases();
+        let is_leaving = |round: Round| round.members.values().any(|member| matches!(member.service, Service::Leaving { .. }));
+        if process.status.busy.is_some() || databases.is_empty() || !process.round(self.request.platform).is_ok_and(is_leaving) {
+            return Vec::new();
+        }
+        let asking = databases.iter().map(async |database| self.ask(database, async |connection, schema| schema.statistics(connection).await).await);
         let workers = join_all(asking).await.into_iter().flatten().flat_map(|statistics| statistics.workers);
-        workers.filter(|worker| !worker.handling.is_empty()).filter_map(|worker| worker.replica).collect()
+        vec![Finding::Busy(workers.filter(|worker| !worker.handling.is_empty()).filter_map(|worker| worker.replica).collect())]
     }
 
     pub(super) async fn mark(&self, processes: &[Process<'_>]) -> Result<HashSet<WorkerOrigin>, DeploymentError> {
         let marking = processes.iter().map(|process| (process, process.workers())).filter(|(_, Workers { returning, leaving })| !returning.is_empty() || !leaving.is_empty()).collect_vec();
-        if marking.is_empty() {
-            return Ok(HashSet::new());
-        }
         let recording = self.claimed.claim.update(|next| {
             let Snapshot { replicas, releases, .. } = next;
             for (process, Workers { leaving, .. }) in &marking {
@@ -76,7 +74,6 @@ impl<P: Platform> Reconciler<'_, P> {
                 drained.extend(leaving);
                 drained.retain(|release| present.contains(release) || releases.find(*release).is_some());
             }
-            Ok::<_, DeploymentError>(())
         });
         recording.await?;
 
@@ -87,7 +84,7 @@ impl<P: Platform> Reconciler<'_, P> {
         let asking = grouped::<_, _, Vec<_>>(asked).into_iter().map(async |(database, origins)| {
             let (leaving, returning): (Vec<_>, Vec<_>) = origins.into_iter().unzip();
             let (leaving, returning) = (leaving.concat(), returning.concat());
-            let open = self.ask(&database, async |connection| Schema::default().drain(connection, &leaving, &returning).await).await;
+            let open = self.ask(&database, async |connection, schema| schema.drain(connection, &leaving, &returning).await).await;
             (database, open.map(|open| open.into_iter().flat_map(|work| work.origins).collect_vec()).ok_or(leaving))
         });
         let answers = join_all(asking).await.into_iter().collect::<BTreeMap<_, _>>();
@@ -96,7 +93,6 @@ impl<P: Platform> Reconciler<'_, P> {
             for (process, Workers { returning, .. }) in marking.iter().filter(|(process, _)| is_answered(process)) {
                 next.replicas.get_mut(&process.address).into_iter().for_each(|replicas| replicas.drained.retain(|release| !returning.contains(release)));
             }
-            Ok::<_, DeploymentError>(())
         });
         resuming.await?;
         Ok(answers.into_values().flat_map(|answer| answer.unwrap_or_else(convert::identity)).collect())
@@ -108,9 +104,8 @@ impl Operator<'_> {
         let contents = state.archived().filter_map(|(_, request)| request.work_of::<Contents>());
         let databases = contents.flat_map(|contents| state.received(&contents.app)).collect::<BTreeSet<_>>();
         let asking = databases.iter().map(async |database| {
-            let work = async |connection: &mut PgConnection| Schema::default().open_work(connection).await;
-            let asked = self.administer(records, &database.instance, async |server| session(&server, &database.name, work).await);
-            asked.await.inspect_err(|error| tracing::warn!(%database, error = %Report::new(error), "could not ask which versions its open jobs need"))
+            let asked = self.with_queues(records, database, async |connection, schema| schema.open_work(connection).await);
+            asked.await.inspect_err(|error| tracing::warn!(%database, %error, "could not ask which versions its open jobs need"))
         });
         join_all(asking).await.into_iter().collect()
     }
@@ -118,7 +113,7 @@ impl Operator<'_> {
 
 impl Snapshot {
     fn received(&self, app: &App) -> BTreeSet<Database> {
-        let requests = app.resources.iter().filter(|(_, request)| matches!(request.queue_role(), Some(Role::Private | Role::Receiver)) || matches!(request, Request::Stream(_)));
+        let requests = app.resources.iter().filter(|(_, request)| request.capabilities().iter().any(|capability| *capability != Capability::Sender));
         let homes = requests.filter_map(|(key, request)| {
             let logical = request.address(&app.id, key);
             let message = self.work_of::<databases::Message>(&logical);

@@ -21,7 +21,8 @@ use gix::traverse::tree::recorder::Entry;
 use gix::validate::path::component;
 use gix::worktree::state::checkout;
 use gix::{ObjectId, Repository, ThreadSafeRepository};
-use itertools::Itertools;
+use serde::Serialize;
+use serde_with::{DisplayFromStr, serde_as};
 use tempfile::TempDir;
 use tokio::task;
 use zirbana_filesystem::existing;
@@ -40,9 +41,13 @@ impl File {
     pub(super) fn indexed(entry: &gix::index::Entry) -> Option<Self> { entry.mode.to_tree_entry_mode().map(|mode| Self { kind: mode.kind(), id: entry.id }) }
 }
 
-#[derive(Debug, Clone)]
+#[serde_as]
+#[derive(Debug, Clone, Serialize)]
+#[serde(transparent)]
 pub struct Snapshot {
+    #[serde_as(as = "DisplayFromStr")]
     pub(super) tree: ObjectId,
+    #[serde(skip)]
     pub(super) store: Store,
 }
 
@@ -51,14 +56,15 @@ impl Snapshot {
 
     pub fn repository(&self) -> &Path { self.store.folder.path() }
 
+    pub(crate) fn at(&self, tree: ObjectId) -> Self { Self { tree, store: self.store.clone() } }
+
     pub(crate) async fn open<T: Send + 'static>(&self, work: impl FnOnce(Repository, ObjectId) -> Result<T, SourceError> + Send + 'static) -> Result<T, SourceError> {
         let Self { tree, store } = self.clone();
         blocking(move || work(store.repository(), tree)).await
     }
 
     pub(crate) async fn derive(&self, work: impl FnOnce(&Repository, ObjectId) -> Result<ObjectId, SourceError> + Send + 'static) -> Result<Self, SourceError> {
-        let tree = self.open(move |repository, tree| work(&repository, tree)).await?;
-        Ok(Self { tree, store: self.store.clone() })
+        self.open(move |repository, tree| work(&repository, tree)).await.map(|tree| self.at(tree))
     }
 
     pub(crate) async fn with_files(&self, files: BTreeMap<String, Vec<u8>>) -> Result<Self, SourceError> {
@@ -90,15 +96,16 @@ impl Store {
         checkout
     }
 
-    pub(super) fn link(self, databases: impl IntoIterator<Item = PathBuf>) -> Result<Self, SourceError> {
-        let own = fs_err::canonicalize(self.folder.path().join("objects"))?;
+    pub(super) fn link(&mut self, database: &Path) -> Result<(), SourceError> {
+        let (own, database) = (fs_err::canonicalize(self.folder.path().join("objects"))?, fs_err::canonicalize(database)?);
         let alternates = own.join("info/alternates");
+        let line = [gix::quote::ansi_c::quote(database.as_os_str().as_bytes().as_bstr()).as_bytes(), b"\n"].concat();
         let linked = existing(fs_err::read(&alternates))?.unwrap_or_default();
-        let folders = databases.into_iter().map(fs_err::canonicalize).filter_ok(|folder| *folder != own);
-        let lines = folders.map_ok(|folder| [gix::quote::ansi_c::quote(folder.as_os_str().as_bytes().as_bstr()).as_bytes(), b"\n"].concat());
-        let added = lines.filter_ok(|line| linked.lines_with_terminator().all(|database| database != line.as_slice())).collect::<io::Result<Vec<_>>>()?;
-        fs_err::OpenOptions::new().create(true).append(true).open(&alternates)?.write_all(&added.concat())?;
-        Ok(Self { git: Arc::new(ThreadSafeRepository::open_opts(self.folder.path(), options())?), ..self })
+        if database != own && linked.lines_with_terminator().all(|known| known != line.as_slice()) {
+            fs_err::OpenOptions::new().create(true).append(true).open(&alternates)?.write_all(&line)?;
+        }
+        self.git = Arc::new(ThreadSafeRepository::open_opts(self.folder.path(), options())?);
+        Ok(())
     }
 }
 

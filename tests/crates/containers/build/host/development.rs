@@ -7,14 +7,14 @@ use std::process::{Command, Output};
 use nonempty_collections::nev;
 use rstest::rstest;
 use tempfile::TempDir;
-use zirbana_build::{Application, Archives, Build, BuildError, Builder, Capture, Content, Development, DevelopmentStage, Dockerfile, Ecosystem, Evaluation, Evaluator, Image, Reaction, WorkingTree};
+use zirbana_build::{Application, Archives, Build, BuildError, Builder, Capture, Content, Development, DevelopmentStage, Dockerfile, Ecosystem, Evaluator, Image, Reaction, Variable, WorkingTree};
 use zirbana_docker::{Docker, containers::temporary::IMAGES};
 use zirbana_docker_tests::{docker as command, unique_name};
 use zirbana_filesystem::Cache;
-use zirbana_registry::{AuthConfig, Client, PinnedImage};
+use zirbana_registry::{Client, PinnedImage};
 
 use super::{Outcome, application, checkout, engine, evaluating, evaluator, loaded, repository};
-use crate::shell;
+use crate::{capture, shell};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -22,7 +22,7 @@ const APP: &str = "apps/portfolio";
 
 fn app() -> Content { Content::Application(application(Ecosystem::Node { folder: APP.into(), .. })) }
 
-async fn developed(docker: &Docker, folder: &Path, content: Content, reaction: Reaction, earlier: Option<&Development>) -> Outcome<Development> {
+async fn developed(docker: &Docker, folder: &Path, content: Content, reaction: Reaction) -> Outcome<Development> {
     let generated = match &content {
         Content::Application(Application { ecosystem, .. }) => {
             let (path, text) = match ecosystem {
@@ -33,16 +33,16 @@ async fn developed(docker: &Docker, folder: &Path, content: Content, reaction: R
             };
             [(path.display().to_string(), text.to_owned())].into()
         }
-        Content::Dockerfile(_) | Content::Files { .. } => <_>::default(),
+        Content::Dockerfile(_) | Content::Files(_) => <_>::default(),
     };
     let platform = docker.daemon().await?.platform;
-    let (image, evaluator, registry) = (Image { content, generated, .. }, evaluator()?, Client::new(AuthConfig::default()));
+    let (image, evaluator, registry) = (Image { content, generated, .. }, evaluator()?, Client::default());
     let paths = async |capture: &Capture| evaluator.paths(docker, &platform, &registry, "web", capture).await;
-    Ok(WorkingTree::read(folder, None).await?.develop(&image, &platform, reaction, earlier, evaluating(docker, &platform, BTreeMap::new())?, paths).await?)
+    Ok(WorkingTree::read(folder, None).await?.develop(&image, &platform, reaction, evaluating(docker, &platform, BTreeMap::new())?, paths).await?)
 }
 
 async fn started(docker: &Docker, development: &Development, image: &PinnedImage, archives: &Path, program: &[&str]) -> Outcome<Output> {
-    let (registry, builders) = (Client::new(AuthConfig::default()), [Builder::docker(docker).await?]);
+    let (registry, builders) = (Client::default(), [Builder::docker(docker).await?]);
     let locked = development.revision(&Archives::new(archives.to_owned()), &Build { builders: &builders, registry: &registry, .. }).await?;
     let (name, digest) = (unique_name("zirbana-build-run")?, image.digest.to_string());
     command(&[["create", "--name", &name, &digest].as_slice(), program].concat(), "")?;
@@ -62,7 +62,7 @@ async fn started(docker: &Docker, development: &Development, image: &PinnedImage
 async fn an_edited_library_reaches_the_app_in_the_image_that_was_there(#[case] fixture: &str) -> Outcome<()> {
     let (docker, home, archives, repository) = (engine()?, TempDir::new()?, TempDir::new()?, repository()?);
     shell(home.path(), r#"cp -R "$1/." ."#, &[&checkout(fixture).display().to_string()]).await?;
-    let first = developed(&docker, home.path(), app(), Reaction::Restart, None).await?;
+    let first = developed(&docker, home.path(), app(), Reaction::Restart).await?;
     let image = loaded(&docker, first.image(), &repository).await?;
     let run = async |development: &Development, program: &str| {
         let Output { status, stdout, stderr } = started(&docker, development, &image, archives.path(), &["node", program]).await?;
@@ -71,10 +71,10 @@ async fn an_edited_library_reaches_the_app_in_the_image_that_was_there(#[case] f
     assert_eq!(run(&first, "dist/server.js").await?, (Some(0), "ui 37\n".to_owned(), String::new()));
 
     fs_err::write(home.path().join("packages/ui/index.js"), "export default 'edited';\n")?;
-    let second = developed(&docker, home.path(), app(), Reaction::Restart, Some(&first)).await?;
+    let second = developed(&docker, home.path(), app(), Reaction::Restart).await?;
     assert_eq!(second.image().digest(), first.image().digest());
     assert_eq!(run(&second, "dist/server.js").await?, (Some(0), "edited 37\n".to_owned(), String::new()));
-    let reloaded = developed(&docker, home.path(), app(), Reaction::Reload, None).await?;
+    let reloaded = developed(&docker, home.path(), app(), Reaction::Reload).await?;
     assert_eq!(run(&reloaded, "zirbana/server.js").await?, (Some(0), "edited 37\n".to_owned(), String::new()), "the sources themselves, as a reloader runs them beside the library it was built");
     Ok(())
 }
@@ -85,7 +85,7 @@ async fn a_build_script_that_fails_says_so_once_and_leaves_no_archive() -> Outco
     shell(home.path(), r#"cp -R "$1/." ."#, &[&checkout("node").display().to_string()]).await?;
     let manifest = home.path().join(APP).join("package.json");
     fs_err::write(&manifest, fs_err::read_to_string(&manifest)?.replace("cp -R zirbana/. dist", "printf 'no %s' bundle && exit 3"))?;
-    let broken = developed(&docker, home.path(), app(), Reaction::Restart, None).await?;
+    let broken = developed(&docker, home.path(), app(), Reaction::Restart).await?;
     let image = loaded(&docker, broken.image(), &repository).await?;
     let failure = started(&docker, &broken, &image, archives.path(), &["true"]).await.err().ok_or("a build that fails")?.downcast::<BuildError>()?;
     assert_matches!(&*failure, BuildError::Command { output, .. } if output.matches("no bundle").count() == 1, "what the script printed, through its package manager");
@@ -111,7 +111,7 @@ async fn an_edited_python_library_reaches_the_app_that_was_installed_once(
     shell(home.path(), r#"cp -R "$1/." ."#, &[&checkout("python").display().to_string()]).await?;
     let (library, content) = (home.path().join(library), || Content::Application(application(Ecosystem::Python { folder: folder.into() })));
     let word = printed.split(' ').next().unwrap_or_default();
-    let first = developed(&docker, home.path(), content(), Reaction::Restart, None).await?;
+    let first = developed(&docker, home.path(), content(), Reaction::Restart).await?;
     let image = loaded(&docker, first.image(), &repository).await?;
     let run = async |development: &Development, program: &[&str]| {
         assert_eq!(development.image().digest(), first.image().digest());
@@ -121,10 +121,10 @@ async fn an_edited_python_library_reaches_the_app_that_was_installed_once(
     assert_eq!(run(&first, program).await?, (Some(0), printed.to_owned(), String::new()), "with the group `dev` where the lockfile has one");
 
     fs_err::write(&library, fs_err::read_to_string(&library)?.replace(&format!("\"{word}\""), "\"edited\""))?;
-    let second = developed(&docker, home.path(), content(), Reaction::Restart, Some(&first)).await?;
+    let second = developed(&docker, home.path(), content(), Reaction::Restart).await?;
     let edited = (Some(0), printed.replace(word, "edited"), String::new());
     assert_eq!(run(&second, program).await?, edited);
-    let reloading = developed(&docker, home.path(), content(), Reaction::Reload, None).await?;
+    let reloading = developed(&docker, home.path(), content(), Reaction::Reload).await?;
     assert_eq!(run(&reloading, watcher).await?, edited, "through the package manager, which finds nothing to install");
     assert_eq!(fs_err::read_dir(archives.path())?.count(), 2 + installations, "one archive for each edit and one for what was installed");
     Ok(())
@@ -137,7 +137,7 @@ async fn an_own_build_of_a_python_app_runs_on_the_packages_that_were_installed_b
     shell(home.path(), r#"cp -R "$1/." ."#, &[&checkout("python").display().to_string()]).await?;
     let command = nev!["uv".to_owned(), "run".to_owned(), "sh".to_owned(), "-c".to_owned(), BUILD.to_owned()];
     let content = || Content::Application(Application { command: Some(command.clone()), ..application(Ecosystem::Python { folder: "services/apps/ingest".into() }) });
-    let first = developed(&docker, home.path(), content(), Reaction::Restart, None).await?;
+    let first = developed(&docker, home.path(), content(), Reaction::Restart).await?;
     let image = loaded(&docker, first.image(), &repository).await?;
     let built = async |development: &Development| {
         let Output { stdout, .. } = started(&docker, development, &image, archives.path(), &["cat", "/app/services/built"]).await?;
@@ -148,7 +148,7 @@ async fn an_own_build_of_a_python_app_runs_on_the_packages_that_were_installed_b
 
     let library = home.path().join("services/packages/lib/lib/word.py");
     fs_err::write(&library, fs_err::read_to_string(&library)?.replace("\"lib\"", "\"edited\""))?;
-    let second = developed(&docker, home.path(), content(), Reaction::Restart, Some(&first)).await?;
+    let second = developed(&docker, home.path(), content(), Reaction::Restart).await?;
     assert_eq!(built(&second).await?, before.replace("lib 37", "edited 37"), "the build sees the edit, and packages with the time of their first installation");
     Ok(())
 }
@@ -169,7 +169,7 @@ async fn a_compiled_app_runs_each_edit_in_the_image_that_was_there_and_a_watcher
     shell(home.path(), r#"cp -R "$1/." ."#, &[&checkout(fixture).display().to_string()]).await?;
     let (library, content) = (home.path().join(library), || Content::Application(application(ecosystem.clone())));
     let original = fs_err::read_to_string(&library)?;
-    let first = developed(&docker, home.path(), content(), Reaction::Restart, None).await?;
+    let first = developed(&docker, home.path(), content(), Reaction::Restart).await?;
     let image = loaded(&docker, first.image(), &repository).await?;
     let run = async |development: &Development| {
         assert_eq!(development.image().digest(), first.image().digest());
@@ -179,20 +179,20 @@ async fn a_compiled_app_runs_each_edit_in_the_image_that_was_there_and_a_watcher
     assert_eq!(run(&first).await?, (Some(0), format!("{word} 37\n"), String::new()));
 
     fs_err::write(&library, original.replace(word, "edited"))?;
-    let second = developed(&docker, home.path(), content(), Reaction::Restart, Some(&first)).await?;
+    let second = developed(&docker, home.path(), content(), Reaction::Restart).await?;
     assert_eq!(run(&second).await?, (Some(0), "edited 37\n".to_owned(), String::new()));
 
     fs_err::write(&library, format!("{original}}}"))?;
-    let broken = developed(&docker, home.path(), content(), Reaction::Restart, Some(&second)).await?;
+    let broken = developed(&docker, home.path(), content(), Reaction::Restart).await?;
     let failure = run(&broken).await.err().ok_or("a compile that fails")?.downcast::<BuildError>()?;
     let file = library.file_name().and_then(|name| name.to_str()).ok_or("a file name")?;
     assert_matches!(&*failure, BuildError::Command { output, .. } if output.contains(file), "the compiler names the file");
 
     fs_err::write(&library, format!("{original}\n"))?;
-    let restored = developed(&docker, home.path(), content(), Reaction::Restart, Some(&broken)).await?;
+    let restored = developed(&docker, home.path(), content(), Reaction::Restart).await?;
     assert_eq!(run(&restored).await?, (Some(0), format!("{word} 37\n"), String::new()), "no output of the edits in between is left");
 
-    let reloading = developed(&docker, home.path(), content(), Reaction::Reload, None).await?;
+    let reloading = developed(&docker, home.path(), content(), Reaction::Reload).await?;
     let toolchain = loaded(&docker, reloading.image(), &repository).await?;
     let Output { status, stdout, .. } = started(&docker, &reloading, &toolchain, archives.path(), watcher).await?;
     assert_eq!((status.code(), String::from_utf8(stdout)?), (Some(0), format!("{word} 37\n")));
@@ -207,10 +207,10 @@ async fn a_dockerfile_that_copies_a_synchronized_folder_builds_without_its_files
     let sync = [("src", "/srv/src"), ("words.txt", "/srv/words.txt")].map(|(source, place)| (source.into(), place.to_owned()));
     let stage = DevelopmentStage { sync: sync.into(), .. };
     let content = || Content::Dockerfile(Dockerfile { path: "Dockerfile".into(), develop: Some(stage.clone()), .. });
-    let first = developed(&docker, home.path(), content(), Reaction::Restart, None).await?;
+    let first = developed(&docker, home.path(), content(), Reaction::Restart).await?;
     let image = loaded(&docker, first.image(), &repository).await?;
     fs_err::write(home.path().join("src/page.txt"), "second\n")?;
-    let second = developed(&docker, home.path(), content(), Reaction::Restart, Some(&first)).await?;
+    let second = developed(&docker, home.path(), content(), Reaction::Restart).await?;
     assert_eq!(second.image().digest(), first.image().digest());
     let printed = started(&docker, &second, &image, archives.path(), &["/built", "/srv/src/page.txt", "/srv/words.txt"]).await?;
     assert_eq!((String::from_utf8(printed.stdout)?, String::from_utf8(printed.stderr)?), ("second\nwords\n".to_owned(), String::new()));
@@ -232,11 +232,10 @@ async fn a_dockerfile_that_copies_a_synchronized_folder_builds_without_its_files
 async fn a_dockerfile_reads_what_buildkit_makes_of_its_copies_and_mounts(#[case] text: &str, #[case] expected: &[&str]) -> Outcome<()> {
     let (docker, home, readings) = (engine()?, TempDir::new()?, TempDir::new()?);
     fs_err::write(home.path().join("Dockerfile"), text)?;
-    let dockerfile = Dockerfile { path: "Dockerfile".into(), arguments: [("PAGE".parse()?, "page".to_owned())].into(), .. };
-    let unasked = async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new());
-    let capture = WorkingTree::read(home.path(), None).await?.capture(&Image { content: Content::Dockerfile(dockerfile), .. }, unasked).await?;
+    let dockerfile = Dockerfile { path: "Dockerfile".into(), variables: [("PAGE".parse()?, Variable::Argument("page".to_owned()))].into(), .. };
+    let capture = capture(home.path(), &Image { content: Content::Dockerfile(dockerfile), .. }).await?;
     let evaluator = Evaluator { cache: Cache::new(readings.path().join("answers"), home.path().to_owned()), ..evaluator()? };
-    let read = evaluator.paths(&docker, &docker.daemon().await?.platform, &Client::new(AuthConfig::default()), "web", &capture).await?;
+    let read = evaluator.paths(&docker, &docker.daemon().await?.platform, &Client::default(), "web", &capture).await?;
     assert_eq!(read, expected.iter().map(|&path| path.to_owned()).collect::<BTreeSet<_>>(), "{text}");
     Ok(())
 }

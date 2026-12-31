@@ -1,12 +1,12 @@
-use core::{fmt, iter};
+use core::{fmt, iter, mem};
 use std::collections::BTreeMap;
 
 use itertools::Itertools;
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema};
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{Error, MapAccess, Unexpected};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Number;
+use serde_json::{Number, Value};
 use serde_untagged::UntaggedEnumVisitor;
 use validated::Validated;
 
@@ -53,11 +53,19 @@ impl From<&SettingValue> for Encoding {
 
 // --- [EXPRESSIONS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema, strum::VariantNames)]
-#[strum(serialize_all = "camelCase")]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(transform = Interface::outputs(), description = "Value a program, setting or build receives: a literal, a field of a declared object, a secret, a join of values, or structured data.")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(transform = flattened, transform = Interface::outputs())]
+#[schemars(description = "Value a program, setting or build receives: a literal, a field of a declared object, a secret, a join of values, or structured data.")]
 pub enum Expression {
+    Derived(Derived),
+    Literal(SettingValue),
+}
+
+#[record(strum::VariantNames)]
+#[strum(serialize_all = "camelCase")]
+#[schemars(inline)]
+pub enum Derived {
     #[schemars(description = "Field of a declared object, resolved for the program that reads it.", transform = builder(&["from", "field"]))]
     Output(Output),
     #[schemars(description = "Entry of the application secret source.", transform = builder(&["name"]))]
@@ -79,10 +87,8 @@ pub enum Expression {
     #[schemars(description = "Bytes that Base64 text stands for, such as a keystore from a secret store.", transform = builder(&["value"]))]
     Base64 {
         #[schemars(description = "Base64 text. It can have line breaks and leave out its padding.")]
-        value: Box<Self>,
+        value: Box<Expression>,
     },
-    #[serde(untagged)]
-    Literal(SettingValue),
 }
 
 #[record(PartialOrd, Ord, derive_more::Display)]
@@ -122,47 +128,21 @@ where SettingValue: From<T>
 impl<Owner> Rewrite<Owner> for Expression {
     fn rewritten(self, rewriter: &mut impl Rewriter) -> Self {
         match self {
+            Self::Derived(derived) => Self::Derived(Rewrite::<Definition>::rewritten(derived, rewriter)),
             Self::Literal(SettingValue::Text(text)) => Self::Literal(SettingValue::Text(rewriter.private(text))),
-            Self::Output(output) => Self::Output(Rewrite::<Definition>::rewritten(output, rewriter)),
-            Self::LocalValue(value) => Self::LocalValue(Rewrite::<Definition>::rewritten(value, rewriter)),
-            Self::Join(join) => Self::Join(Rewrite::<Definition>::rewritten(join, rewriter)),
-            Self::Json { value } => Self::Json { value: Rewrite::<Definition>::rewritten(value, rewriter) },
-            Self::Toml { value } => Self::Toml { value: Rewrite::<Definition>::rewritten(value, rewriter) },
-            Self::Base64 { value } => Self::Base64 { value: Rewrite::<Definition>::rewritten(value, rewriter) },
-            Self::Secret(_) | Self::Literal(SettingValue::Integer(_) | SettingValue::Boolean(_)) => self,
+            Self::Literal(SettingValue::Integer(_) | SettingValue::Boolean(_)) => self,
         }
     }
 }
 
 impl<'de> Deserialize<'de> for Expression {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        enum Derived {
-            Output(Output),
-            Secret(Secret),
-            LocalValue(Box<LocalValue>),
-            Join(Join),
-            Json { value: Box<Tree> },
-            Toml { value: Box<Tree> },
-            Base64 { value: Box<Expression> },
-        }
         UntaggedEnumVisitor::new()
             .expecting("text, a whole number, a boolean, `output`, `secret`, `localValue`, `join`, `json`, `toml` or `base64`. Write a fraction as text, such as `\"1.1\"`")
             .string(|text| Ok(Self::from(text)))
             .i64(|number| Ok(Self::from(number)))
             .bool(|flag| Ok(Self::from(flag)))
-            .map(|fields| {
-                fields.deserialize().map(|derived| match derived {
-                    Derived::Output(output) => Self::Output(output),
-                    Derived::Secret(secret) => Self::Secret(secret),
-                    Derived::LocalValue(value) => Self::LocalValue(value),
-                    Derived::Join(join) => Self::Join(join),
-                    Derived::Json { value } => Self::Json { value },
-                    Derived::Toml { value } => Self::Toml { value },
-                    Derived::Base64 { value } => Self::Base64 { value },
-                })
-            })
+            .map(|fields| fields.deserialize().map(Self::Derived))
             .deserialize(deserializer)
     }
 }
@@ -253,7 +233,19 @@ impl<Leaf: fmt::Display> fmt::Display for Tree<Leaf> {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn flattened(schema: &mut Schema) {
+    let Some(Value::Array(forms)) = schema.get_mut("anyOf") else { return };
+    let cases = mem::take(forms).into_iter().flat_map(|mut form| match form.get_mut("oneOf").map(Value::take) {
+        Some(Value::Array(cases)) => cases,
+        _ => vec![form],
+    });
+    *forms = cases.collect();
+}
+
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use content::{Content, Field, Form, Source, Supplier};
+pub(crate) use content::Form;
+pub use content::{Content, Field, Source, Supplier};
 pub use view::View;

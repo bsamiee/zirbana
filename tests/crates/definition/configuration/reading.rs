@@ -1,18 +1,23 @@
 use core::{iter, net::SocketAddr, num::NonZero, ops::RangeInclusive};
-use std::{collections::BTreeSet, ffi::OsStr, os::unix::ffi::OsStrExt, path::Path, path::PathBuf, process::Command};
+use std::{collections::BTreeSet, ffi::OsStr, io, os::unix::ffi::OsStrExt, path::Path, path::PathBuf, process::Command};
 
 use heck::{AsShoutySnakeCase, AsSnakeCase};
 use itertools::Itertools;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zirbana::names::{Key, VariableName};
+use zirbana::app::source::Source;
+use zirbana::names::VariableName;
 use zirbana::resource::connection::{Encoding, Property};
-use zirbana::{app::App, app::source::Source};
-use zirbana_configuration::{Language, Library};
+use zirbana::{App, Document};
+use zirbana_configuration::{Inputs, Language, Library, Reader};
+use zirbana_declarations::{
+    Input, Process, Structure, StructureAllow, Unnamed, app, backend, bucket, cache, dotnet, files, identity, kv, node, postgres, python, queue, receive, rust, secret, stream,
+};
+use zirbana_project_tests::document;
 use zirbana_resources::{DatabaseUrl, Fault, Reason, Resource, Scalar, Secret, record};
 
-use crate::{Failure, PYTHON_PACKAGES, ROOT, SHARED_CSHARP, build_dotnet, document, run_command, write_apps, write_csproj};
+use crate::programs::{Failure, Project, ROOT, build_dotnet, run_command, write};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -68,31 +73,38 @@ type Row = [String; 4];
 
 // --- [INPUTS]
 
-pub(crate) fn app_definitions() -> Result<Vec<App>, Failure> {
-    let source = json!({ "node": { "path": "apps/server" } });
-    let resources = json!({
-        "db": { "postgres": { "extensions": ["vector"], "structure": { "folder": "./sql", "allow": { "drop-column": ["public.posts.likes"] } } } },
-        "userFiles": { "bucket": {} }, "cache": { "cache": {} }, "sessions": { "kv": {} }, "events": { "stream": {} }, "jobs": { "queue": {} }, "sent": { "queue": { "name": "mail" } },
-        "inbox": { "receive": { "queue": { "name": "orders" } } }, "login": { "identity": { "callback": "/login" } }, "api": { "identity": {} }, "peer": { "process": "app:peer/process:web" }
+fn definition(language: Language) -> io::Result<Document> {
+    let own = |name: &str| match language {
+        Language::TypeScript | Language::JavaScript => app(name, node(format!("apps/{name}"))),
+        Language::Python => app(name, python(format!("apps/{name}"))),
+        Language::Rust => app(name, rust(format!("apps/{name}"))),
+        Language::CSharp => app(name, dotnet(format!("apps/{name}/App.csproj"))),
+    };
+    let keys = KEYS.split_whitespace().filter(|key| document(&backend("readers").apps(own("keys").settings(*key, "text"))).is_ok()).collect_vec();
+    let hidden = keys.iter().fold(own("hidden"), |app, key| app.settings(*key, secret(Unnamed)));
+    let plain = keys.iter().enumerate().fold(own("plain"), |app, (index, key)| {
+        let value: Input<Unnamed> = match (*key, index % 3) {
+            ("bool" | "int", _) => secret(Unnamed).into(),
+            (_, 0) => "text".into(),
+            (_, 1) => 7.into(),
+            _ => true.into(),
+        };
+        app.settings(*key, value)
     });
-    let settings = |value: fn(usize, &str) -> Value| KEYS.split(' ').enumerate().map(|(index, key)| (key.to_owned(), value(index, key))).collect::<Value>();
-    let plain = settings(|index, key| match (key, index % 3) {
-        ("bool" | "int", _) => json!({ "secret": {} }),
-        (_, 0) => json!("text"),
-        (_, 1) => json!(7),
-        _ => json!(true),
+    let mail = queue("mail");
+    let peer = own("peer").resources("mail", receive(&mail)).processes("web", Process::new().port(8080));
+    let structure = Structure::new("./sql").allow(StructureAllow::new().drop_column("public.posts.likes"));
+    let [server, guide] = [own("server"), app("guide", files("public"))].map(|app| {
+        let app = app.resources("db", postgres().extensions("vector").structure(structure.clone())).resources("userFiles", bucket(Unnamed)).resources("cache", cache()).resources("sessions", kv());
+        app.resources("events", stream()).resources("jobs", queue(Unnamed)).resources("login", identity().callback("/login")).resources("api", identity())
     });
-    Ok(serde_path_to_error::deserialize(json!([
-        { "id": "app:hidden", "source": source, "settings": settings(|_, _| json!({ "secret": {} })) },
-        { "id": "app:plain", "source": source, "settings": plain },
-        { "id": "app:server", "source": source, "resources": resources, "settings": { "logLevel": "info", "retries": 3 }, "processes": { "web": { "port": 8080 }, "order-worker": {} } },
-        { "id": "app:guide", "source": { "files": { "folder": "public" } }, "resources": resources, "settings": { "title": "Studio" } },
-    ]))?)
+    let server = server.resources("sent", mail).resources("inbox", receive(queue("orders"))).resources("peer", peer.select("web"));
+    let server = server.settings("logLevel", "info").settings("retries", 3).processes("web", Process::new().port(8080)).processes("order-worker", Process::new());
+    document(&backend("readers").apps([hidden, plain, peer, server, guide.settings("title", "Studio")]))
 }
 
-fn variables(apps: &[App]) -> Vec<Variable<'_>> {
-    let document = document(apps);
-    let variables = apps.iter().flat_map(|app| {
+fn variables(document: &Document) -> Vec<Variable<'_>> {
+    let variables = document.apps.iter().flat_map(|app| {
         let connected = app.connections().flat_map(|(key, connection)| connection.fields.into_iter().map(move |field| (key, Some(field.property), field.variable, field.encoding)));
         let settings = document.settings(app).into_iter().map(|(key, encoding)| (key, None, VariableName::from(key), encoding));
         connected.chain(settings).map(move |(key, property, name, encoding)| Variable {
@@ -136,8 +148,30 @@ fn given(&Variable { encoding, is_nullable, .. }: &Variable<'_>, index: usize, r
 
 // --- [PROGRAMS]
 
-fn built(folder: &Path, (language, library): (Language, Library), apps: &[App], variables: &[Variable<'_>]) -> Result<Command, Failure> {
-    write_apps(folder, (language, library), apps)?;
+fn write_apps(folder: &Path, (language, library): (Language, Library), document: &Document) -> Result<(), Failure> {
+    document.apps.iter().try_for_each(|app| {
+        let name = app.id.name();
+        let path = match language {
+            Language::Python => format!("{name}/__init__.py"),
+            Language::Rust => format!("{name}/mod.rs"),
+            Language::CSharp => format!("{name}/Zirbana.g.cs"),
+            Language::TypeScript | Language::JavaScript => format!("{name}.ts"),
+        };
+        let files = Reader { path: path.into(), language, library, .. }.render(document, app, Inputs { .. }).map_err(|refusals| Failure::Refused(refusals.into()))?;
+        Ok(write(folder, files)?)
+    })
+}
+
+fn csproj(output: &str, items: &str) -> String {
+    format!(
+        r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net11.0</TargetFramework><OutputType>{output}</OutputType>
+        <ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><NuGetAudit>false</NuGetAudit></PropertyGroup><ItemGroup>{items}</ItemGroup></Project>"#,
+    )
+}
+
+fn built(folder: &Path, (language, library): (Language, Library), document: &Document, variables: &[Variable<'_>]) -> Result<Command, Failure> {
+    write_apps(folder, (language, library), document)?;
+    let apps = &document.apps;
     let mut program = match language {
         Language::TypeScript | Language::JavaScript => {
             fs_err::write(folder.join("package.json"), r#"{ "type": "module" }"#)?;
@@ -149,7 +183,7 @@ fn built(folder: &Path, (language, library): (Language, Library), apps: &[App], 
         }
         Language::Python => {
             let mut python = Command::new("python3");
-            python.arg("-B").arg(Path::new(READERS).join("reader.py")).env("PYTHONPATH", Path::new(ROOT).join(PYTHON_PACKAGES));
+            python.arg("-B").arg(Path::new(READERS).join("reader.py")).env("PYTHONPATH", Path::new(ROOT).join("sdks/python/zirbana/python"));
             python
         }
         Language::Rust => {
@@ -178,12 +212,12 @@ fn built(folder: &Path, (language, library): (Language, Library), apps: &[App], 
                 Library::Embedded => "",
                 Library::Referenced => {
                     fs_err::create_dir(folder.join("library"))?;
-                    write_csproj(&folder.join("library/Library.csproj"), "Library", SHARED_CSHARP)?;
+                    fs_err::write(folder.join("library/Library.csproj"), csproj("Library", &format!(r#"<ProjectReference Include="{ROOT}/sdks/dotnet/Zirbana/Zirbana.csproj" />"#)))?;
                     r#"<Compile Remove="library/**" /><ProjectReference Include="library/Library.csproj" />"#
                 }
             };
             let project = folder.join("Reader.csproj");
-            write_csproj(&project, "Exe", &format!(r#"<ItemGroup><Compile Include="{READERS}/Reader.cs" />{reference}</ItemGroup>"#))?;
+            fs_err::write(&project, csproj("Exe", &format!(r#"<Compile Include="{READERS}/Reader.cs" />{reference}"#)))?;
             build_dotnet(&project)?
         }
     };
@@ -293,22 +327,72 @@ fn an_app_reads_what_the_engine_supplies_names_what_it_does_not_and_prints_no_se
     #[case] language: Language,
     #[values(Library::Embedded, Library::Referenced)] library: Library,
 ) -> Result<(), Failure> {
-    let (is_reserved, whole): (fn(&Key) -> bool, _) = match language {
-        Language::CSharp => (Key::is_dotnet_member, i64::MIN..=i64::MAX),
-        Language::TypeScript | Language::JavaScript => (Key::is_javascript_member, -9_007_199_254_740_991..=9_007_199_254_740_991),
-        Language::Python | Language::Rust => (|_| false, i64::MIN..=i64::MAX),
+    let whole = match language {
+        Language::TypeScript | Language::JavaScript => -9_007_199_254_740_991..=9_007_199_254_740_991,
+        Language::Python | Language::Rust | Language::CSharp => i64::MIN..=i64::MAX,
     };
-    let apps = app_definitions()?.into_iter().map(|app| App { settings: app.settings.into_iter().filter(|(key, _)| !is_reserved(key)).collect(), ..app }).collect_vec();
-    let variables = variables(&apps);
+    let document = definition(language)?;
+    let variables = variables(&document);
     let folder = TempDir::new()?;
-    let mut program = built(folder.path(), (language, library), &apps, &variables)?;
+    let mut program = built(folder.path(), (language, library), &document, &variables)?;
     [None, Some(0), Some(8)].into_iter().try_for_each(|round| {
         let held = variables.iter().enumerate().map(|(index, variable)| (variable, given(variable, index, round, &whole))).collect_vec();
-        let (read, wanted) = (read(&mut program, &held)?, wanted((language, library), &apps, &held));
+        let (read, wanted) = (read(&mut program, &held)?, wanted((language, library), &document.apps, &held));
         let differing = [read.difference(&wanted), wanted.difference(&read)].map(|rows| rows.take(8).collect_vec());
         assert_eq!(differing, [Vec::<&Row>::new(), Vec::new()], "rows read and not wanted, then wanted and not read, in round {round:?}");
         Ok(())
     })
+}
+
+#[rstest]
+#[case::typescript(
+    Language::TypeScript,
+    "./server.ts",
+    &[
+        ("shop/consumer.ts", include_str!("readers/consumer.ts")),
+        (
+            "shop/tsconfig.json",
+            concat!(r#"{ "extends": ""#, env!("CARGO_MANIFEST_DIR"), r#"/../../../tests/fixtures/tsconfig.json", "compilerOptions": { "declaration": true, "isolatedDeclarations": true } }"#)
+        )
+    ]
+)]
+#[case::python(Language::Python, "server.connections", &[("shop/consumer.py", include_str!("readers/consumer.py"))])]
+fn app_code_is_checked_against_the_types_of_what_it_reads(
+    #[case] language: Language,
+    #[case] embedded: &str,
+    #[case] files: &[(&str, &str)],
+    #[values(Library::Embedded, Library::Referenced)] library: Library,
+) -> Result<(), Failure> {
+    let shared = if language == Language::Python { "zirbana.connections" } else { "zirbana/connections" };
+    let connections = if library == Library::Embedded { embedded } else { shared };
+    let files = files.iter().map(|(path, text)| (*path, text.replace(shared, connections))).collect_vec();
+    let project = Project::new(language, files.iter().map(|(path, text)| (*path, text.as_str())))?;
+    write_apps(&project.path("shop"), (language, library), &definition(language)?)?;
+    project.build().map(drop)
+}
+
+#[test]
+fn a_script_of_a_site_gets_its_types_from_the_file_beside_its_reader() -> Result<(), Failure> {
+    let config = r#"{ "compilerOptions": { "checkJs": true, "module": "nodenext", "noEmit": true, "strict": true, "types": [] }, "files": ["main.js"] }"#;
+    let project = Project::new(Language::JavaScript, [("shop/main.js", include_str!("readers/site.js")), ("shop/tsconfig.json", config)])?;
+    write_apps(&project.path("shop"), (Language::JavaScript, Library::Embedded), &definition(Language::JavaScript)?)?;
+    project.build().map(drop)
+}
+
+#[test]
+fn csharp_connection_strings_keep_each_address_and_the_options_of_its_url() -> Result<(), Failure> {
+    let printed = run_command(&mut Project::new(Language::CSharp, [("shop/Program.cs", include_str!("readers/Strings.cs"))])?.build()?)?;
+    let want = json!([
+        { "host": "primary.example.test", "port": "5544", "username": "portfolio@owner", "password": "hush:db;part", "database": "portfolio-db", "ssl mode": "VerifyFull",
+          "options": "-c search_path=billing" },
+        { "host": "replica.example.test", "port": "5546", "username": "readonly", "password": "hush@read", "database": "portfolio-db", "ssl mode": "verifyca",
+          "application name": "reports+jobs=\"night\"", "channel binding": "require" },
+        { "host": "::1", "username": "local", "database": "portfolio", "ssl mode": "Disable", "no reset on close": "True" },
+        { "host": "one.example.test:5432,two.example.test:5433", "username": "app", "password": "hush&more", "database": "shop", "ssl mode": "VerifyFull",
+          "target session attributes": "read-write", "no reset on close": "True" }
+    ]);
+    assert_eq!(zirbana::decoding::read::<Value>(printed.as_bytes())?, want);
+    Ok(())
 }
 
 #[rstest]

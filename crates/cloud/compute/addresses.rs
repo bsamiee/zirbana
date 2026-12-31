@@ -74,14 +74,9 @@ impl Resource for Address {
 
     fn compare(address: &Observation<Self>, change: &Change<'_>, (): ()) -> Comparison {
         let Self { attached, replaces, .. } = &address.observed;
-        let Change::Attach { to, from } = change else { return change.compare(address, attached, true, None) };
-        let (to, obstacle) = network_interface(to).map_or_else(|refusal| (*to, Some(refusal)), |interface| (Placement { interface, ..*to }, None));
-        let comparison = Change::Attach { to, from: *from }.compare(address, attached, true, obstacle);
-        match replaces {
-            Some(former) if comparison.differences.is_empty() =>
-                Comparison { is_changing: address.is_pending(), ..Comparison::of(SyncStatus::OutOfSync, Difference::new("replaces", None::<&str>, former)) },
-            Some(_) | None => comparison,
-        }
+        let comparison = change.compare(address, attached, |to| network_interface(&to).map(|interface| Placement { interface, ..to }));
+        let left = replaces.iter().filter(|_| matches!(change, Change::Attach { .. })).map(|former| Difference::new("replaces", (), former));
+        Comparison { differences: comparison.differences.into_iter().chain(left).collect(), ..comparison }
     }
 
     fn removal(address: &Observation<Self>) -> SyncStatus { removal(address, &address.observed.attached) }

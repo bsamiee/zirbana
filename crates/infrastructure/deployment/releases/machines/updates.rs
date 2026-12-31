@@ -2,7 +2,6 @@ use core::fmt;
 use core::pin::pin;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
 
 use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, stream};
@@ -14,21 +13,18 @@ use tokio::time::timeout;
 use zirbana::environment::Environment;
 use zirbana::machine::Machine;
 use zirbana::names::Name;
-use zirbana::reference::{Address, Id, Kind};
+use zirbana::reference::{Address, ComputeTarget, Id, Kind};
 use zirbana_docker::containers::names;
-use zirbana_machine::docker::{DISTRIBUTED, PACKAGES};
+use zirbana_docker::installation::{DISTRIBUTED, PACKAGES};
 use zirbana_maintenance::{Answer, Boot, Maintenance, Stop, Updates};
+use zirbana_provisioning::errors::StepError;
 use zirbana_provisioning::outputs::Outputs;
 use zirbana_provisioning::procedure::{Next, Obstacle, Until};
 use zirbana_provisioning::record::Waiting;
-use zirbana_service_manager::supervision::Scope;
 use zirbana_service_manager::{ActiveState, Control, ProcessState, ServiceId, ServiceStatus};
 
 use super::stages::{Lifecycle, RECHECK, action};
 use super::{PROGRESS, disturbed, is_overdue, operation};
-use crate::DeploymentError;
-use crate::errors::unsupported_by;
-use crate::host::ownership::ingress_project;
 use crate::host::paths::RESOURCE_PREFIX;
 use crate::machines::aliases::Aliases;
 use crate::machines::bootstrap::is_cleanup;
@@ -36,9 +32,11 @@ use crate::machines::daemons::{UnitName, service_prefix, services_on};
 use crate::operator::{Claimed, Operator};
 use crate::state::Snapshot;
 use crate::state::availability::{Availability, HostUpdate, UpdateOutcome};
+use crate::state::invocations::{Invocation, Status};
 use crate::state::work::Infrastructure;
 use crate::state::work::lifecycle::{MachineAddition, MachineChange, MachineOperation, MachineStage};
 use crate::state::work::steps::StepKind;
+use crate::{DeploymentError, during};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -88,37 +86,6 @@ impl Window {
     }
 }
 
-// --- [SCHEDULE]
-
-#[derive(Default)]
-struct Schedule<'run> {
-    due: Vec<&'run Machine>,
-    deferred: BTreeMap<Id<{ Kind::Machine }>, String>,
-}
-
-impl<'run> Schedule<'run> {
-    fn new(environment: &'run Environment, state: &Snapshot, window: Window, is_requested: bool) -> Self {
-        let last = |machine: &Machine| state.condition(machine.id.name())?.updated.as_ref().filter(|update| state.hosts.get(&machine.id) == Some(&update.host_key));
-        let is_due = |machine: &&Machine| {
-            let is_repeated = |update: &HostUpdate| match update.outcome {
-                _ if update.at < window.opens => true,
-                UpdateOutcome::Stopped { .. } => is_requested,
-                UpdateOutcome::Deferred { .. } => is_requested || Timestamp::now() > update.at + RECHECK,
-                UpdateOutcome::Completed | UpdateOutcome::Restarted | UpdateOutcome::RestartDue => false,
-            };
-            !is_builder(state, machine) && last(machine).is_none_or(is_repeated)
-        };
-        let due = environment.hosts().filter(is_due).sorted_by_key(|machine| (last(machine).map(|update| update.at), &machine.id));
-        let (due, deferred) = due.partition_map(|machine| match (state.availability(machine), last(machine).map(|update| &update.outcome)) {
-            _ if !is_recorded(state, machine) => Either::Right((machine.id.clone(), "maintenance needs a recorded host with its current connection and capacity".to_owned())),
-            (Availability::Active, Some(UpdateOutcome::Stopped { reason, repeats: false })) if !is_requested => Either::Right((machine.id.clone(), reason.clone())),
-            (Availability::Active, _) => Either::Left(machine),
-            (availability, _) => Either::Right((machine.id.clone(), format!("it is {availability}"))),
-        });
-        Self { due, deferred }
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [STAGES]
@@ -126,15 +93,10 @@ impl<'run> Schedule<'run> {
 impl Lifecycle<'_> {
     pub(super) async fn prepare(&self) -> Result<MachineStage, DeploymentError> {
         let (packages, services) = (PACKAGES.into_iter().chain(DISTRIBUTED), ["containerd", "docker"]);
-        let updates = Updates { packages: packages.map(str::to_owned).collect(), services: services.map(str::to_owned).into(), retries_kernel: self.is_requested };
+        let updates = Updates { packages: packages.map(str::to_owned).collect(), services: services.map(str::to_owned).into(), retries_kernel: self.run.waits };
         let host = self.connect(&self.state()).await?;
         let (boot, services) = (Boot::observe(&host).await?, services_on(host.clone()).await?);
-        let prefix = service_prefix(&self.project);
-        let running = async |scope| {
-            let listed = services.statuses(scope, &prefix, None).await?.unwrap_or_default();
-            Ok::<_, DeploymentError>(listed.into_iter().filter(|(_, status)| is_running(status)).map(move |(name, _)| ServiceId { name, scope }))
-        };
-        let running = running(Scope::System).await?.chain(running(Scope::User).await?).collect();
+        let running = services.services(&service_prefix(&self.project)).await?.into_iter().filter(|(_, status)| is_running(status)).map(|(id, _)| id).collect();
         Ok(MachineStage::Updating { maintenance: Box::new(Maintenance::new(boot, updates, UPDATE)), running })
     }
 
@@ -160,15 +122,14 @@ impl Lifecycle<'_> {
     pub(super) async fn update(&self, maintenance: Maintenance, running: BTreeSet<ServiceId>) -> Result<Next<MachineStage, Outputs<Infrastructure>>, Obstacle<DeploymentError>> {
         let state = self.state();
         let stage = |maintenance| MachineStage::Updating { maintenance: Box::new(maintenance), running: running.clone() };
-        let refusal = match (maintenance.since, maintenance.silent_since) {
-            (None, None) if Window::current(self.environment).is_none() => Some("its window closed before the updates began".to_owned()),
-            (None, None) => self.admit_update(&state, self.machine).await.err().map(|refusal| Report::new(refusal).to_string()),
-            (Some(_), _) | (_, Some(_)) => None,
-        };
-        match (refusal, maintenance.work) {
-            (Some(reason), zirbana_maintenance::Work::Updates) => return Ok(self.conclude(UpdateOutcome::Deferred { reason }, running).await?),
-            (Some(_), zirbana_maintenance::Work::Restart) => return Ok(self.conclude(UpdateOutcome::RestartDue, running).await?),
-            (None, zirbana_maintenance::Work::Updates | zirbana_maintenance::Work::Restart) => (),
+        if maintenance.since.or(maintenance.silent_since).is_none()
+            && let Err(refusal) = self.admit_update(&state, self.machine).await
+        {
+            let outcome = match maintenance.work {
+                zirbana_maintenance::Work::Updates => UpdateOutcome::Deferred { reason: refusal.to_string() },
+                zirbana_maintenance::Work::Restart => UpdateOutcome::RestartDue,
+            };
+            return Ok(Next::Stage(self.conclude(outcome, running).await?));
         }
         let looking = async { Ok::<_, DeploymentError>(maintenance.perform(&self.connect(&state).await?).await?) };
         let answer = match timeout(LOOK, looking).await {
@@ -186,21 +147,21 @@ impl Lifecycle<'_> {
             zirbana_maintenance::Next::Restart { maintenance, .. } => Ok(Next::Stage(stage(maintenance))),
             zirbana_maintenance::Next::Stopped(stop) => {
                 let repeats = stop != Stop::Replaced;
-                Ok(self.conclude(UpdateOutcome::Stopped { reason: stop.to_string(), repeats }, running).await?)
+                Ok(Next::Stage(self.conclude(UpdateOutcome::Stopped { reason: stop.to_string(), repeats }, running).await?))
             }
-            zirbana_maintenance::Next::Complete { restarted } => Ok(self.conclude(if restarted { UpdateOutcome::Restarted } else { UpdateOutcome::Completed }, running).await?),
+            zirbana_maintenance::Next::Complete { restarted } => Ok(Next::Stage(self.conclude(if restarted { UpdateOutcome::Restarted } else { UpdateOutcome::Completed }, running).await?)),
         }
     }
 
-    async fn conclude(&self, outcome: UpdateOutcome, running: BTreeSet<ServiceId>) -> Result<Next<MachineStage, Outputs<Infrastructure>>, DeploymentError> {
+    async fn conclude(&self, outcome: UpdateOutcome, running: BTreeSet<ServiceId>) -> Result<MachineStage, DeploymentError> {
         self.record_update(self.machine, outcome).await?;
-        Ok(Next::Stage(MachineStage::returning(running)))
+        Ok(MachineStage::returning(running))
     }
 
     pub(super) async fn connect(&self, state: &Snapshot) -> Result<zirbana_machine::Machine, DeploymentError> {
         let client = self.client(self.machine, state).await?;
         let host_key = self.enrolled(self.machine, state, &client).await?;
-        (state.hosts.get(&self.machine.id) == Some(&host_key)).ok_or_else(|| unsupported_by(self.name(), "its SSH host identity changed during maintenance"))?;
+        (state.hosts.get(&self.machine.id) == Some(&host_key)).ok_or_else(|| DeploymentError::refused(self.name(), "its SSH host identity changed during maintenance"))?;
         Ok(client.into())
     }
 }
@@ -208,12 +169,32 @@ impl Lifecycle<'_> {
 // --- [ADMISSION]
 
 impl<'run> Operator<'run> {
+    fn updates<'state>(&self, state: &'state Snapshot, window: Window) -> impl Iterator<Item = (&'run Machine, Option<&'state HostUpdate>, Option<String>)> + use<'run, 'state> {
+        let last = |machine: &Machine| state.condition(machine.id.name()).updated.as_ref().filter(|update| state.hosts.get(&machine.id) == Some(&update.host_key));
+        let is_over = |update: &HostUpdate| update.at >= window.opens && matches!(update.outcome, UpdateOutcome::Completed | UpdateOutcome::Restarted | UpdateOutcome::RestartDue);
+        let due = self.environment.hosts().filter(|machine| !is_builder(state, machine)).map(|machine| (machine, last(machine))).filter(|(_, update)| !update.is_some_and(is_over));
+        due.sorted_by_key(|(machine, update)| (update.map(|update| update.at), &machine.id)).map(move |(machine, update)| {
+            let obstacle = match state.target(machine).availability {
+                _ if !is_recorded(state, machine) => Some("maintenance needs a recorded host with its current connection and capacity".to_owned()),
+                Availability::Active => None,
+                availability => Some(format!("it is {availability}")),
+            };
+            (machine, update, obstacle)
+        })
+    }
+
     pub(super) async fn next_update(&self, state: &Snapshot) -> Result<Option<&'run Machine>, DeploymentError> {
         let Some(window) = Window::current(self.environment).filter(|_| !state.is_stopped()) else { return Ok(None) };
-        let admitted = stream::iter(Schedule::new(self.environment, state, window, false).due).map(Ok).try_filter_map(async |machine| match self.admit_update(state, machine).await {
+        let is_repeated = |update: &HostUpdate| match update.outcome {
+            UpdateOutcome::Stopped { repeats, .. } => repeats && update.at < window.opens,
+            UpdateOutcome::Deferred { .. } => update.at < window.opens.max(Timestamp::now() - RECHECK),
+            UpdateOutcome::Completed | UpdateOutcome::Restarted | UpdateOutcome::RestartDue => true,
+        };
+        let due = self.updates(state, window).filter(|(_, update, obstacle)| obstacle.is_none() && update.is_none_or(is_repeated)).map(|(machine, ..)| machine);
+        let admitted = stream::iter(due).map(Ok).try_filter_map(async |machine| match self.admit_update(state, machine).await {
             Ok(()) => Ok::<_, DeploymentError>(Some(machine)),
             Err(refusal) => {
-                let outcome = UpdateOutcome::Deferred { reason: Report::new(refusal).to_string() };
+                let outcome = UpdateOutcome::Deferred { reason: refusal.to_string() };
                 self.claimed(zirbana_state::Scope::write([operation(machine)]), format_args!("defer {}", machine.id), async |claimed| claimed.record_update(machine, outcome).await).await?;
                 Ok(None)
             }
@@ -223,27 +204,29 @@ impl<'run> Operator<'run> {
 
     async fn admit_update(&self, state: &Snapshot, machine: &Machine) -> Result<(), DeploymentError> {
         let name = machine.id.name();
-        let reasons = timeout(LOOK, Box::pin(self.interruptions(state, machine))).await.map_err(|_| unsupported_by(name, format!("it did not say within {LOOK:?} what runs there")))??;
-        reasons.is_empty().ok_or_else(|| unsupported_by(name, reasons.iter().format(", ").to_string()))
+        Window::current(self.environment).ok_or_else(|| DeploymentError::refused(name, "its window closed before the updates began"))?;
+        let reasons = timeout(LOOK, Box::pin(self.interruptions(state, machine))).await.map_err(|_| DeploymentError::refused(name, format!("it did not say within {LOOK:?} what runs there")))??;
+        reasons.is_empty().ok_or_else(|| DeploymentError::refused(name, reasons.iter().format(", ").to_string()))
     }
 
     async fn interruptions(&self, state: &Snapshot, machine: &Machine) -> Result<BTreeSet<String>, DeploymentError> {
-        let frontend = ingress_project(&self.project);
+        let frontend = self.entrance();
         let client = self.client(machine, state).await?;
         let runtime = state.work(&StepKind::Runtime(machine.id.name()).into());
         let docker = runtime.map(|_| self.engine(&client)).transpose()?;
         let host = zirbana_machine::Machine::from(client);
         let services = services_on(host.clone()).await?;
-        let active = async |scope| Ok::<_, DeploymentError>(services.statuses(scope, RESOURCE_PREFIX, None).await?.unwrap_or_default());
-        let (aliases, occupied, running, system, user) =
-            tokio::join!(Aliases::read(self, state), self.busy_machines(), OptionFuture::from(docker.as_ref().map(|docker| docker.running_containers())), active(Scope::System), active(Scope::User));
-        let shared = aliases.map_err(|error| error.during("read the servers of other environments"))?.sharing(machine.id.name(), None);
-        let occupied = occupied?.contains(&machine.id).then(|| "a scheduled or requested workload is running there".to_owned());
+        let running = OptionFuture::from(docker.as_ref().map(|docker| docker.running_containers()));
+        let is_here = |Invocation { run, .. }: &Invocation| run.status != Status::Queued && run.target.as_ref().and_then(ComputeTarget::try_as_machine_ref) == Some(&machine.id);
+        let occupied = self.pending_workloads(|invocation| is_here(invocation).then_some(invocation.run.id));
+        let (aliases, occupied, running, units) = tokio::join!(Aliases::read(self, state), occupied, running, services.services(RESOURCE_PREFIX));
+        let shared = aliases.map_err(during("read the servers of other environments"))?.sharing(machine.id.name(), None);
+        let occupied = occupied?.first().map(|_| "a scheduled or requested workload is running there".to_owned());
         let containers = running.transpose()?.into_iter().flatten().filter(|container| ![&self.project, &frontend].into_iter().any(|project| project.owns(container.labels.as_ref())));
         let containers = containers.map(|container| format!("it also interrupts container {}", names(&container).next().or(container.id.as_deref()).unwrap_or("without an ID or name")));
         let prefix = service_prefix(&self.project);
-        let units = system?.into_iter().chain(user?).filter(|(unit, status)| status.needs_stop() && !unit.starts_with(&prefix) && !is_cleanup(unit));
-        let units = units.map(|(unit, _)| format!("it also interrupts service {unit}"));
+        let units = units?.into_iter().filter(|(unit, status)| status.needs_stop() && !unit.name.starts_with(&prefix) && !is_cleanup(&unit.name));
+        let units = units.map(|(unit, _)| format!("it also interrupts service {}", unit.name));
         Ok(shared.into_iter().chain(occupied).chain(containers).chain(units).collect())
     }
 }
@@ -254,48 +237,53 @@ impl Operator<'_> {
     pub(crate) async fn maintain_machines(&self) -> Result<(MaintenanceReport, Option<DeploymentError>), DeploymentError> {
         let (environment, state) = (self.environment, self.state().await?);
         let window = Window::current(environment).filter(|_| !state.is_stopped());
-        let Schedule { due, deferred } = window.map_or_default(|window| Schedule::new(environment, &state, window, true));
         let is_updating = |state: &Snapshot, machine: &Machine| state.machine_operation(machine.id.name()).is_some_and(|open| *open.operation == MachineOperation::Change(MachineChange::Update));
+        let left = window.into_iter().flat_map(|window| self.updates(&state, window)).filter(|(machine, ..)| !is_updating(&state, machine));
+        let (due, deferred): (Vec<_>, Vec<_>) = left.partition_map(|(machine, _, obstacle)| match obstacle {
+            Some(obstacle) => Either::Right((machine.id.clone(), obstacle)),
+            None => Either::Left(machine),
+        });
         let updating = environment.machines.iter().filter(|machine| is_updating(&state, machine)).chain(due).collect::<Vec<_>>();
-        let updated = stream::iter(updating.iter().copied()).map(Ok).try_take_while(|&machine| self.may_update(machine));
-        let updated = updated.and_then(async |machine| Ok((&machine.id, self.update_machine(machine).await))).try_collect::<BTreeMap<_, _>>().await?;
+        let updated = stream::iter(updating).then(async |machine| (&machine.id, self.update_machine(machine).await)).collect::<Vec<_>>().await;
 
         let state = self.state().await?;
-        let untouched = updating.iter().filter(|machine| !updated.contains_key(&machine.id));
-        let untouched = untouched.map(|machine| (machine.id.clone(), "its window closed first, or another machine is updated, replaced or lost".to_owned())).collect::<Vec<_>>();
-        let failures = updated.into_iter().filter_map(|(machine, updated)| Some((machine, updated.err()?))).map(|(machine, failure)| {
-            let waiting = state.machine_operation(machine.name()).and_then(|open| open.request.waiting());
-            let (reason, is_left) = (Report::new(&failure).to_string(), failure.is_awaited() && waiting.as_ref().is_some_and(Waiting::requires_action));
-            let failure = if is_left { DeploymentError::Unresolved("the update of this machine") } else { failure };
-            ((machine.clone(), reason), failure.at(machine))
+        let left = updated.iter().filter_map(|(machine, updated)| match updated {
+            Ok(true) => None,
+            Ok(false) => Some(((*machine).clone(), "its window closed first, or another machine is updated, replaced or lost".to_owned())),
+            Err(failure) => Some(((*machine).clone(), failure.to_string())),
         });
-        let (reasons, failures): (Vec<_>, Vec<_>) = failures.unzip();
-        let updated = |machine: &Machine| Some((machine.id.clone(), state.condition(machine.id.name())?.updated.clone().filter(|update| window.is_none_or(|window| update.at >= window.opens))?));
+        let deferred = deferred.into_iter().chain(left).collect();
+        let failures = updated.into_iter().filter_map(|(machine, updated)| {
+            let (failure, waiting) = (updated.err()?, state.machine_operation(machine.name()).and_then(|open| open.request.waiting()));
+            let is_left = failure.awaited().is_some() && waiting.as_ref().is_some_and(Waiting::requires_action);
+            Some(if is_left { DeploymentError::unresolved("the update of this machine") } else { failure }.at(machine))
+        });
+        let failure = DeploymentError::all(failures).err();
+        let updated = |machine: &Machine| Some((machine.id.clone(), state.condition(machine.id.name()).updated.clone().filter(|update| window.is_none_or(|window| update.at >= window.opens))?));
         let report = MaintenanceReport {
             environment: self.name().clone(),
             window,
             hosts: environment.machines.iter().filter_map(updated).collect(),
             pending: environment.machines.iter().find(|machine| is_updating(&state, machine)).map(|machine| machine.id.clone()),
-            deferred: deferred.into_iter().chain(untouched).chain(reasons).collect(),
+            deferred,
         };
-        Ok((report, DeploymentError::all(failures).err()))
+        Ok((report, failure))
     }
 
-    async fn may_update(&self, machine: &Machine) -> Result<bool, DeploymentError> {
+    async fn update_machine(&self, machine: &Machine) -> Result<bool, DeploymentError> {
         let state = self.state().await?;
-        let is_alone = disturbed(&state, &self.environment.machines, &machine.id).is_none();
-        Ok(is_alone && (state.machine_operation(machine.id.name()).is_some() || Window::current(self.environment).is_some()))
-    }
-
-    async fn update_machine(&self, machine: &Machine) -> Result<(), DeploymentError> {
-        let state = self.state().await?;
-        if state.machine_operation(machine.id.name()).is_none() {
+        let is_open = state.machine_operation(machine.id.name()).is_some();
+        if disturbed(&state, &self.environment.machines, Some(&machine.id)).is_some() || !is_open && Window::current(self.environment).is_none() {
+            return Ok(false);
+        }
+        if !is_open {
             self.admit_update(&state, machine).await?;
         }
-        self.change_machine(machine, Some(MachineChange::Update.into()), None).await?;
-        match self.state().await?.condition(machine.id.name()).and_then(|condition| condition.updated.as_ref()).map(|update| &update.outcome) {
-            Some(UpdateOutcome::Stopped { reason, .. } | UpdateOutcome::Deferred { reason }) => Err(unsupported_by(machine.id.name(), reason.clone())),
-            Some(UpdateOutcome::Completed | UpdateOutcome::Restarted | UpdateOutcome::RestartDue) | None => Ok(()),
+        self.change_machine(machine, MachineChange::Update.into()).await?;
+        let state = self.state().await?;
+        match state.condition(machine.id.name()).updated.as_ref().map(|update| &update.outcome) {
+            Some(UpdateOutcome::Stopped { reason, .. } | UpdateOutcome::Deferred { reason }) => Err(DeploymentError::refused(machine.id.name(), reason)),
+            Some(UpdateOutcome::Completed | UpdateOutcome::Restarted | UpdateOutcome::RestartDue) | None => Ok(true),
         }
     }
 }
@@ -305,11 +293,7 @@ impl Operator<'_> {
 impl Claimed<'_> {
     async fn record_update(&self, machine: &Machine, outcome: UpdateOutcome) -> Result<(), DeploymentError> {
         let updated = self.state().hosts.get(&machine.id).map(|host_key| HostUpdate { host_key: host_key.clone(), at: Timestamp::now(), outcome });
-        let recording = self.claim.update(|draft| {
-            draft.conditions.entry(machine.id.clone()).or_default().updated = updated;
-            Ok(())
-        });
-        recording.await
+        Ok(self.claim.update(|draft| draft.conditions.entry(machine.id.clone()).or_default().updated = updated).await?)
     }
 }
 

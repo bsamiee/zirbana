@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use zirbana_rollouts::copies::{Action, Versions, Weight, Workload};
-use zirbana_rollouts::rollout::{Next, Rollback, Rollout, Strategy, Verdict};
+use zirbana_rollouts::rollout::{Next, Rollback, Rollout, Strategy, Until, Verdict};
 
 pub fn release(
     strategy: &Strategy,
@@ -37,14 +37,18 @@ pub fn release(
             perform(workload.actions(rollout.split()));
         }
         let (fleet, now) = (read(), Timestamp::now());
-        let verdict = rollout.analysis().map(|analysis| compare(analysis.since()));
-        rollout = match rollout.next(verdict, strategy, &fleet, Duration::from_mins(1), now) {
+        let verdict = rollout.since().map(&compare);
+        rollout = match rollout.next(strategy, &fleet, None, verdict, now) {
             Next::Stage(stage) => stage,
-            Next::Wait { stage, after: Some(after) } => {
-                sleep(after);
+            Next::Wait { stage, until: Until::Person } => return Err(stage.to_string().into()),
+            Next::Wait { stage, until: Until::Time(left) } => {
+                sleep(left.min(Duration::from_mins(1)));
                 stage
             }
-            Next::Wait { stage, after: None } => return Err(stage.to_string().into()),
+            Next::Wait { stage, until: Until::Change } => {
+                sleep(Duration::from_secs(5));
+                stage
+            }
             Next::Complete => return Ok(()),
             Next::Undone(cause) => return Err(cause.to_string().into()),
         };
@@ -67,16 +71,28 @@ With steps of 10 and 50 percent, a program of ten copies runs 1, 5 and 10 new on
 |  [02]   | `Start`  | One new copy at a place                                                                       |
 |  [03]   | `Drain`  | Others serve. The copy takes nothing new, and ends when its connections or jobs do            |
 |  [04]   | `Stop`   | Another copy needs the place of a draining one. End it within its stop budget and wait for it |
-|  [05]   | `Scale`  | New number of copies, at a place that counts them itself                                      |
 
-- Copies leave when enough others serve, whether a step, a smaller count or a drained place asks for it
+Each place has a slot for every copy it takes, and offers them to a version in this order:
+
+| [INDEX] | [SLOT]                                | [ACTION]                                |
+| :-----: | :------------------------------------ | :-------------------------------------- |
+|  [01]   | Has a copy of the version that serves | None, as the copy stays                 |
+|  [02]   | Has a copy of the version that drains | `Resume`                                |
+|  [03]   | Is free                               | `Start`, or `Resume` for a stopped copy |
+|  [04]   | Has another copy that drains          | `Stop`, then the row above              |
+|  [05]   | Has another copy that serves          | `Drain`, then the rows above            |
+
+Each version takes the best offer of all places until it has its copies. The earliest row is best, then the slot for which the fewest copies have to go, superseded and idle ones first, then the place where the version has the fewest copies for the `desired` part. During a step the new version chooses first and otherwise the current one. The other version then gets what the split leaves to it. Copies without a slot leave.
+
+- Copies whose slot another one takes leave first, then superseded ones, then those beyond what their place takes
+- Idle copies leave after those, first from the place with the most beyond its part
+- Of equal copies at a place, the first you name leaves first. The last one to leave is the first to be resumed
+- Copies leave once enough others serve. Where no slot opens otherwise, a single copy leaves before the next one starts
 - Missing room is no reason to leave. Copies without another place stay and serve, also when the only machine is drained
-- While places are missing and fewer copies serve than desired, a step takes none of them. A return goes on
-- Without room for one more, a single copy leaves before the next one starts
-- Superseded copies leave first, then those at a place that is too full. Busy ones leave last
-- Of equal copies at a place, the first you name leaves first
+- While the places hold fewer copies than desired, a step ends none of them for a new one. A return goes on
+- Steps below the whole leave the former version room for the copies it still needs, and for one at least
+- Where one place alone has room for either version, it keeps the former one until the step that has the whole
 - Each version gets its part of the visitors, within what its copies can carry. A version without a serving copy gets none
-- Places for one copy keep the former version until the step that has the whole
 - Programs of one release move toward the same split, each as fast as its places allow
 
 What to pass:
@@ -84,20 +100,21 @@ What to pass:
 - Copies that exclude each other, as with a fixed port or a GPU, have `room: Some(0)`, also while none of them runs
 - `is_exclusive` is for a place where one version runs at a time, as with a volume that one version may mount
 - At an exclusive place, all former copies stop before the first new one starts
-- In the step that has the whole, former copies at exclusive places with `desired: 0` serve until the first new one starts
+- Former copies at exclusive places with `desired: 0` need no slot to serve on, so the new version takes the place the process moves to
 - Drained places have `desired: 0` and `room: Some(0)`. Leave out a place that is lost
 - Treat a place that does not answer as drained, and its copies as `Draining`. They count as none and get no visitors until it answers
 - Copies that run and are not ready yet are `Draining`, so that they are resumed before another one starts
 - Copies that are ready at a place visitors cannot reach yet are `Ready`. They count as serving and get no part of the visitors
 - While some are `Ready`, copies that visitors reach leave only as far as the others they reach suffice. A return goes on
-- `Members::Count` is for a place that chooses its copies itself, such as a cluster. Lower its number after the weights for it are published
+- At a place that runs all copies of a version under one name, such as a cluster, repeat that ID once per copy
+- Count the actions per ID at such a place. `Start` asks for one more there too
 - `only` names the version that has the program, when the other one lacks it. In a first release, that is the candidate for every program
 - Programs that both versions run unchanged have `only: Some(Version::Stable)`, and no step touches them
 - Take the use of all other programs and of older versions off `room`
 
-Copies can need a successor although their version stays, such as after a moved volume or address. `Workload::renewed` marks those you name, so that the next rounds replace them within the `surge`. Where no place has room for one more, or the copies exclude each other, they serve on. To replace a copy all the same, pass it with `is_superseded`.
+Copies can need a successor although their version stays, such as after a moved volume or address. Pass them as `Standing::Outdated`, and the next rounds replace them within the `surge`. Where no place has room for one more, or the copies exclude each other, they serve on. To replace a copy all the same, pass it as `Standing::Superseded`.
 
-With an open release, its copies are the `candidate`, and everything else that serves is `stable`. A newer release can begin at any moment, whatever the stage of the open one. Drop that stage, pass its copies among the stable ones with `is_superseded`, and call `Rollout::begin`. They serve until enough others do, and are never started or resumed again. At a place that counts its copies, give a superseded version a place of its own, drained.
+With an open release, its copies are the `candidate`, and everything else that serves is `stable`. A newer release can begin at any moment, whatever the stage of the open one. Drop that stage, pass its copies among the stable ones as `Superseded`, and call `Rollout::begin`. They serve until enough others do, and are never started or resumed again.
 
 Between releases, the current version is `stable`, everything else is the `candidate`, and the split is `Split::Stable`. A count that changes at any time, as with [autoscaling](#06-autoscaling), goes into `desired`.
 
@@ -110,10 +127,13 @@ Between releases, the current version is `stable`, everything else is the `candi
 - Steps that change neither copies nor visitors are skipped. A first release goes to the whole at once, without an analysis
 - `Bake` has the time a step serves at least, and `within` for the time its limits may take. A verdict within the limits ends the step between both
 - Copies that are missing during a step start again, and then its time begins anew
+- Former copies that a step keeps start elsewhere when the new version takes their place
 - While an environment is stopped, or lost a place and has no room for its copies, it passes no step
 - `Strategy::undecidable` names the steps whose limits need more time than `within`, from a sample of each running program that serves requests
 - That calculation takes the part a step really sends, such as 50 percent when one copy of a pair changes
-- `Workload::outlook` plays the rounds until nothing is left to do, and answers how many copies of each version run then, with their parts
+- `Workload::outlook` answers how many copies of each version run once nothing is left to do, with their parts
+- `Workload::is_reached` says whether nothing is left to do
+- `Split::share` is the least part of its visitors that the new version gets in any program
 - `Strategy::weights` lists the steps a release of these programs takes. With the outlook of each, a plan can show both before anything starts
 - At 5 percent of the traffic, a verdict can take over ten times as long as at the whole
 
@@ -124,9 +144,17 @@ Between releases, the current version is `stable`, everything else is the `candi
 |  [03]   | Undecided     | Another look with the next reading. After `within`, the step waits for a person              |
 |  [04]   | No time helps | Step waits for a person after the least time, as the measurements are too coarse for a limit |
 
-Pass `None` as the verdict while a step still moves its copies, or when nobody could compare the versions. A compared step is then looked at again.
+`Next::Wait` keeps the stage, and its `until` says what ends the wait:
 
-`Next::Wait` without a time waits for a person. `Rollout::promote` passes that step at the next look, and also one below the whole that still waits for a former copy to start. While the places have too little room for the desired copies, a step waits with a time.
+| [INDEX] | [UNTIL]  | [WHAT_ENDS_THE_WAIT]                                                                                   |
+| :-----: | :------- | :----------------------------------------------------------------------------------------------------- |
+|  [01]   | `Change` | Round that completes the copies, more room, the end of the `Hold`, or a verdict where you passed none  |
+|  [02]   | `Time`   | Time that is left at least. Look earlier as well, as a new version that does worse returns at any look |
+|  [03]   | `Person` | `Rollout::promote`, which passes the step at the next look                                             |
+
+`Rollout::promote` also passes a step below the whole that still waits for a former copy to start. `Rollout::since` answers while a step is compared, and `Rollout::pause` says why it waits for a person.
+
+Pass a `Hold` for what the counts do not show. `Starting` lets a comparison go on while copies become ready, and with `Obstructed`, as for a machine that does not answer, it begins again once they are back. A step passes under neither, and a new version that does worse returns all the same.
 
 ## [04]-[RETURNS]
 
@@ -144,7 +172,7 @@ Pass `None` as the verdict while a step still moves its copies, or when nobody c
 
 ## [05]-[RECORDED_PROCEDURES]
 
-With the feature `provisioning`, a rollout runs as a step of [`zirbana-provisioning`](../provisioning/README.md). `Next` converts into the `Next` of a procedure, and `Rollout::undo_step` is the function that `Step::proceed` and `Record::withdraw` ask. A change that a newer one supersedes ends without an undo, as the newer release takes over from all copies. The feature `schema` adds JSON schemas for declared and stored types.
+With the feature `provisioning`, a rollout runs as a step of [`zirbana-provisioning`](../provisioning/README.md). Record the stage beside what else your procedure keeps, and answer `Until::Change` with a wait for what holds the copies. `Rollout::undo_step` is the function that `Step::proceed` and `Record::withdraw` ask. A change that a newer one supersedes ends without an undo, as the newer release takes over from all copies.
 
 ## [06]-[AUTOSCALING]
 
@@ -160,15 +188,16 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use nonempty_collections::nev;
-use zirbana_rollouts::autoscaling::{Autoscaler, Backlog, Load, Policy, Target};
+use zirbana_rollouts::autoscaling::{Autoscaler, Backlog, Cause, Desired, Load, Policy, Target};
 
 pub fn follow(mut read: impl FnMut() -> (usize, Backlog), mut start_or_stop: impl FnMut(usize)) -> Result<(), Box<dyn Error>> {
     let most = NonZero::new(8).ok_or("at least one copy")?;
     let policy = Policy::new(0, most, nev![Target::QueueAge(Duration::from_secs(30))], None)?;
-    let mut scaler = Autoscaler::new(&policy, None, 0, Timestamp::now());
+    let since = Timestamp::now();
+    let mut scaler = Autoscaler::new(Desired { copies: 0, since, cause: Cause::Declared }, since);
     loop {
         let (serving, backlog) = read();
-        scaler = scaler.advance(&Load { serving, queues: Some(vec![backlog]), .. }, Timestamp::now());
+        scaler = scaler.advance(&policy, &Load { serving, queues: Some(vec![backlog]), .. }, Timestamp::now());
         start_or_stop(scaler.desired().copies);
         sleep(Duration::from_secs(1));
     }
@@ -191,7 +220,7 @@ pub fn follow(mut read: impl FnMut() -> (usize, Backlog), mut start_or_stop: imp
 - Copies of both versions side by side share requests and CPU, but each has memory of its own. That second memory is no need
 - Queues never get more copies than their jobs have need of slots, counting those that arrive within the age
 
-Keep one `Autoscaler` per program and call `advance` at each reading. Store `Desired` when it changes and pass it to `new` after a restart. The scaler then waits a whole stabilization before it stops a copy, as it has lost its former readings. `Desired::cause` is the target behind the count, also when a former reading still holds it.
+Keep one `Autoscaler` per program and call `advance` at each reading, with the policy as it is declared then. Another range or target takes part at once, and what former readings needed still holds. Store `Desired` when it changes and pass it to `new` after a restart. The scaler then waits a whole stabilization before it stops a copy, as it has lost its former readings. `Desired::cause` is the target behind the count, also when a former reading still holds it.
 
 `None` in a `Load` is a measure nobody read, so that reading stops no copy.
 
@@ -199,6 +228,6 @@ Keep one `Autoscaler` per program and call `advance` at each reading. Store `Des
 - Leave copies that still start out of `serving` and out of the readings, as their start uses more than their work
 - `cpu` and `memory` hold one reading per copy, as a part of its limit. A copy without one counts as idle for more copies and as busy for fewer
 - `Requests::is_complete` is false when a proxy was not read. What the others counted can ask for more copies and never for fewer
-- `Worker` says what a fully busy copy does: how many jobs it holds at once and how many it finishes per second
+- `Worker` says what a fully busy copy does: how many jobs it holds at once, and how long one attempt takes
 - Without a `Worker`, one ready job wakes one copy, and copies double while the oldest job is too old
 - `next_ready` wakes a copy for a delayed job that comes due within the age

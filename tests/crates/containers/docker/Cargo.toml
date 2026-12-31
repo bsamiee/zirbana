@@ -12,21 +12,28 @@ doctest = false
 bench   = false
 
 [dependencies]
-axum = { workspace = true, features = ["http1", "tokio"] }
+axum = { workspace = true, features = ["http1", "json", "query", "tokio"] }
+bollard.workspace = true
+derive_more = { workspace = true, features = ["debug", "is_variant"] }
 fs-err.workspace = true
+futures.workspace = true
 hex.workspace = true
 http.workspace = true
 ipnet.workspace = true
 itertools.workspace = true
+jiff.workspace = true
 object_store = { workspace = true, features = ["azure"] }
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["net", "rt", "time"] }
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
 toml.workspace = true
+url.workspace = true
 uuid = { workspace = true, features = ["v4"] }
+zirbana-docker.workspace = true
 zirbana-faults.workspace = true
+zirbana-filesystem.workspace = true
 
 [lints]
 workspace = true

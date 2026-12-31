@@ -2,33 +2,20 @@ use core::{fmt, num::NonZero};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use derive_more::{Deref, Display};
+use derive_more::Display;
 use itertools::Itertools;
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::value::RawValue;
 
 use crate::errors::{Call, ProviderError};
-use crate::http::{self, Protocol, Response, parse};
+use crate::http::{Client, Protocol, Response, parse};
 use crate::{provider::Provider, supplier::Scope};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const PROVIDER: Provider = Provider::Cloudflare;
+pub const PROVIDER: Provider = Provider::Cloudflare;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [CLIENTS]
-
-#[derive(Debug, Clone, Deref)]
-pub struct Client(http::Client);
-
-impl From<http::Client> for Client {
-    fn from(api: http::Client) -> Self { Self(api.with_protocol(Protocol { open, .. })) }
-}
-
-impl Client {
-    pub fn connect(token: &str) -> Result<Self, ProviderError> { http::Client::hosted(PROVIDER, "https://api.cloudflare.com/client/v4/")?.authorized("Bearer", token).map(Self::from) }
-}
 
 // --- [ANSWERS]
 
@@ -49,9 +36,12 @@ fn open(answer: Response) -> Result<Response, ProviderError> {
         (true, Err(undecoded)) => Err(undecoded),
         (_, Ok(Envelope { errors: Some(problems), .. })) if !problems.is_empty() => {
             let (codes, body) = (problems.iter().flat_map(Problem::codes).collect(), problems.iter().format(", ").to_string());
-            Err(ProviderError::Answered { after: answer.retry_after(), call: answer.call, status: answer.status, codes, body })
+            Err(ProviderError::Answered { answer: answer.answer(), call: answer.call, status: answer.status, codes, body })
         }
-        _ => Err(answer.refused()),
+        _ => {
+            let refusal = answer.answer();
+            Err(answer.refused(refusal))
+        }
     }
 }
 
@@ -67,9 +57,9 @@ impl Pagination {
     fn next(self, call: &Call, result: Option<&RawValue>) -> Option<String> {
         let received = || result.and_then(|rows| parse::<Vec<IgnoredAny>>(rows.get().as_bytes()).ok()).map_or(0, |rows| rows.len() as u64);
         let last = self.total_pages.or_else(|| self.total_count.zip(self.per_page).map(|(total, size)| total.div_ceil(size.get())));
-        let is_followed = last.map_or_else(|| self.per_page.is_some_and(|size| size.get() <= received()), |last| call.page() < last);
+        let last = last.unwrap_or_else(|| if self.per_page.is_some_and(|size| size.get() <= received()) { u64::MAX } else { 0 });
         let cursor = self.cursor.filter(|cursor| !cursor.is_empty()).map(|cursor| call.with("cursor", &cursor));
-        cursor.or_else(|| is_followed.then(|| call.next_page()))
+        cursor.or_else(|| call.next_page(last))
     }
 }
 
@@ -111,7 +101,13 @@ struct AccountSummary {
     name: String,
 }
 
+impl From<Client> for Account {
+    fn from(client: Client) -> Self { Self { client: client.with_protocol(Protocol { open, .. }), id: None } }
+}
+
 impl Account {
+    pub fn connect(token: &str) -> Result<Self, ProviderError> { Client::hosted(PROVIDER, "https://api.cloudflare.com/client/v4/")?.authorized("Bearer", token).map(Self::from) }
+
     pub async fn id(&self) -> Result<String, ProviderError> {
         match &self.id {
             Some(id) => Ok(id.clone()),
@@ -119,7 +115,7 @@ impl Account {
         }
     }
 
-    pub async fn at<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<http::Client, ProviderError> { self.client.at(["accounts", &self.id().await?])?.at(path) }
+    pub async fn at<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Client, ProviderError> { self.client.at(["accounts", &self.id().await?])?.at(path) }
 
     async fn accounts(&self) -> Result<Vec<AccountSummary>, ProviderError> { self.client.cache.get("accounts", async || self.client.list(["accounts"], []).await).await }
 }
@@ -128,12 +124,7 @@ impl Account {
 impl Scope for Account {
     fn provider(&self) -> Provider { PROVIDER }
 
-    async fn account(&self) -> Result<Option<String>, ProviderError> {
-        match &self.id {
-            Some(id) => Ok(Some(id.clone())),
-            None => Ok(self.accounts().await?.into_iter().exactly_one().ok().map(|account| account.id)),
-        }
-    }
+    async fn account(&self) -> Result<Option<String>, ProviderError> { self.id().await.map(Some) }
 
     async fn reaches(&self, account: &str) -> Result<bool, ProviderError> {
         Ok(self.id.as_deref().is_none_or(|selected| selected == account) && self.accounts().await?.iter().any(|listed| listed.id == account))

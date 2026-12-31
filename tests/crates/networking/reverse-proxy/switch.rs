@@ -10,15 +10,15 @@ use jiff::SignedDuration;
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretSlice};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 use zirbana_faults::{Failpoint, Fault, block_on_paused, sweep};
-use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Tls};
-use zirbana_reverse_proxy::traefik::{
-    Administration, Backend, Check, Expected, Failure, HealthRequest, Host, Http, Probe, Protocol, Proxies, Proxy, Revision, Route, RouteError, RouteState, Routes, SwitchError,
-};
+use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Startup, Tls};
+use zirbana_reverse_proxy::traefik::{Backend, Check, Expected, Failure, HealthRequest, Host, Http, Probe, Protocol, Proxies, Proxy, Revision, Route, RouteError, RouteState, Routes, SwitchError};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
+const DIRECTORY: &str = "/routes";
 const FILE: &str = "orders";
 const HOST: &str = "orders.example.com";
 const WITHIN: Duration = Duration::from_secs(10);
@@ -50,9 +50,9 @@ impl Traefik {
 
     fn report(&self) -> Value {
         let http = [("http", "routers", "routers"), ("http", "middlewares", "middlewares"), ("http", "services", "services")];
-        let sections = [http.as_slice(), &[("tcp", "routers", "tcpRouters"), ("tcp", "services", "tcpServices"), ("udp", "services", "udpServices")]].concat().into_iter();
+        let sections = http.into_iter().chain([("tcp", "routers", "tcpRouters"), ("tcp", "services", "tcpServices")]);
         let reported = sections.map(|(layer, section, key)| (key, self.entries(layer, section).map(|(name, entry)| (format!("{name}@file"), self.with_status(layer, entry))).collect::<Value>()));
-        reported.collect()
+        reported.chain([("udpServices", self.files.values().flat_map(marked).collect())]).collect()
     }
 
     fn with_status(&self, layer: &str, entry: &Value) -> Value {
@@ -98,6 +98,20 @@ impl Traefik {
     }
 }
 
+fn document(contents: &SecretSlice<u8>) -> Result<Value, RouteError> {
+    let quoted = contents.expose_secret().split(|byte| *byte == b'`').nth(1).unwrap_or_default();
+    Ok(serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(quoted))?)
+}
+
+fn marked(document: &Value) -> impl Iterator<Item = (String, Value)> {
+    let digest = hex::encode(Sha256::digest(document.to_string().replace('`', r"\u0060")));
+    let services = document.pointer("/udp/services").and_then(Value::as_object).into_iter().flatten();
+    services.map(move |(name, service)| {
+        let marker = service.pointer("/loadBalancer/servers/0").cloned().unwrap_or_default();
+        (format!("{name}@file"), json!({ "loadBalancer": { "servers": [marker, { "address": digest }] } }))
+    })
+}
+
 fn servers(service: &Value) -> impl Iterator<Item = &str> {
     let servers = service.pointer("/loadBalancer/servers").and_then(Value::as_array).into_iter().flatten();
     servers.filter_map(|server| server.get("url").or_else(|| server.get("address"))?.as_str())
@@ -124,8 +138,7 @@ impl Host for Connected {
     async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, RouteError> { self.call(|traefik| traefik.files.get(path).map(|file| file.to_string().into_bytes())).await }
 
     async fn write(&self, files: &BTreeMap<String, Option<SecretSlice<u8>>>) -> Result<(), RouteError> {
-        let decode = |contents: &SecretSlice<u8>| serde_path_to_error::deserialize::<_, Value>(&mut serde_json::Deserializer::from_slice(contents.expose_secret()));
-        let decoded = files.iter().map(|(path, contents)| Ok((path.clone(), contents.as_ref().map(decode).transpose()?))).collect::<Result<Vec<_>, RouteError>>()?;
+        let decoded = files.iter().map(|(path, contents)| Ok((path.clone(), contents.as_ref().map(document).transpose()?))).collect::<Result<Vec<_>, RouteError>>()?;
         let replace = |traefik: &mut Traefik| {
             for (path, contents) in decoded {
                 match contents {
@@ -137,6 +150,10 @@ impl Host for Connected {
             }
         };
         self.call(replace).await
+    }
+
+    async fn restart_with(&self, files: &BTreeMap<String, SecretSlice<u8>>) -> Result<(), RouteError> {
+        self.write(&files.iter().map(|(path, contents)| (path.clone(), Some(contents.clone()))).collect()).await
     }
 
     async fn get(&self, url: &str) -> Result<Vec<u8>, RouteError> {
@@ -173,7 +190,7 @@ impl Entrances {
     fn proxies(&self, point: &Arc<Failpoint>) -> Proxies<'static, String, Connected> {
         let proxy = |traefik: &Arc<Mutex<Traefik>>| {
             let host = Connected { traefik: Arc::clone(traefik), point: Arc::clone(point) };
-            Proxy { host, administration: Administration { .. }, directory: "/routes".to_owned() }
+            Proxy { host, directory: DIRECTORY.to_owned(), .. }
         };
         Proxies { members: self.traefiks.iter().map(|(name, traefik)| (name.clone(), proxy(traefik))).collect(), loads_within: WITHIN, interchangeable: &[PUBLIC, TLS, EDGE], .. }
     }
@@ -359,8 +376,9 @@ async fn a_first_switch_can_return_to_routes_that_only_a_file_holds() -> Result<
     let request_headers = BTreeMap::from([("X-Shop".to_owned(), Some("orders".to_owned())), ("X-Debug".to_owned(), None)]);
     let http = Http { host: Some(HOST.to_owned()), path: Some("/api".to_owned()), methods: vec![Method::GET], request_headers, response_timeout: Some(TIMEOUT) };
     let former = Routes::new([Route { entry_point: PUBLIC.into(), http: Some(http), revisions }])?;
-    let contents = serde_path_to_error::deserialize::<_, Value>(&mut serde_json::Deserializer::from_slice(former.render(FILE).expose_secret()))?;
-    entrances.change(|traefik| drop(traefik.files.insert(format!("/routes/{FILE}.yml"), contents.clone())));
+    let files = Startup { directory: DIRECTORY, entry_points: &[PUBLIC], routes: &[(FILE, &former)], .. }.files();
+    let files = files.iter().map(|(path, contents)| Ok((path.clone(), document(contents)?))).collect::<Result<BTreeMap<_, _>, RouteError>>()?;
+    entrances.change(|traefik| traefik.files.extend(files.clone()));
 
     let switched = entrances.switch(vec![orders(PUBLIC, "v2", [probed(backend(2), "/ready")])], &point).await?;
     let previous = switched.get(FILE).and_then(|state| state.former.get("web"));
@@ -383,6 +401,23 @@ async fn a_file_whose_routes_nobody_can_read_leaves_the_proxy() -> Result<(), Bo
     assert_eq!(proxy.loaded().await?.files().collect::<Vec<_>>(), [FILE]);
     proxy.install([(FILE, &Routes::default())], WITHIN).await?;
     assert_eq!(entrances.shares(PUBLIC), [BTreeMap::new()]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rule_that_somebody_changed_in_a_file_comes_back_with_the_next_switch_to_the_same_routes() -> Result<(), Box<dyn Error>> {
+    let (entrances, point) = (Entrances::new(["web"]), Failpoint::off());
+    let release = || vec![orders(PUBLIC, "v1", [probed(backend(1), "/ready")])];
+    let documents = || entrances.traefiks.values().map(|traefik| traefik.lock().files.clone()).collect::<Vec<_>>();
+    entrances.switch(release(), &point).await?;
+    let written = documents();
+    entrances.change(|traefik| {
+        let routers = traefik.files.values_mut().filter_map(|file| file.pointer_mut("/http/routers")?.as_object_mut()).flatten();
+        routers.for_each(|(_, router)| *router = json!({ "entryPoints": ["public"], "rule": "PathPrefix(`/`)" }));
+    });
+    assert_ne!(documents(), written, "its marker is as before");
+    entrances.switch(release(), &point).await?;
+    assert_eq!(documents(), written);
     Ok(())
 }
 
@@ -502,7 +537,7 @@ async fn a_backend_that_gives_no_answer_keeps_its_part_and_is_checked_earlier_th
     let shares = [(first, 0.125), (second, 0.125), (candidate, 0.75)].map(|(backend, share)| (backend.to_string(), share));
     assert_eq!(entrances.shares(PUBLIC), [BTreeMap::from(shares)]);
     let early = (Some(SignedDuration::from_millis(500)), Some(SignedDuration::from_secs(5)));
-    assert_eq!(intervals()?, [early, regular, regular], "Traefik takes {first} for up after the change, until it looks");
+    assert_eq!(intervals()?, [regular, regular, early], "Traefik takes {first} for up after the change, until it looks");
     entrances.change(|traefik| traefik.down.clear());
     assert_eq!(entrances.switch(split(3), &point).await?, shifted, "{first} is back without another change");
     Ok(())
@@ -525,6 +560,8 @@ async fn backends_of_an_app_that_is_down_can_leave_and_the_last_one_that_answers
     let earlier = entrances.states.borrow().clone();
     entrances.proxies(&point).switch(|_| release.clone(), &earlier, async |states| entrances.save(states, &point).await).await?;
     assert_eq!(entrances.shares(PUBLIC), [BTreeMap::from([second, search].map(|backend| (backend.to_string(), 1.0)))], "an app that is down holds up no other");
+    let moved = entrances.switch(vec![orders(EDGE, "v1", [probed(second, "/ready")])], &point).await;
+    assert_matches!(moved, Err(SwitchError::Refused(Failure::Proxies(_))), "a route at another entry point is a new one, and nobody answers for it");
     Ok(())
 }
 
@@ -551,7 +588,8 @@ async fn a_backend_that_leaves_is_asked_only_where_no_other_one_answers() -> Res
 fn a_visitor_waits_for_a_connection_as_long_as_a_probe_also_with_a_single_backend(#[case] is_http: bool) -> Result<(), Box<dyn Error>> {
     let route = orders(PUBLIC, "v1", [probed(backend(1), "/ready")]);
     let routes = Routes::new([Route { http: route.http.filter(|_| is_http), ..route }])?;
-    let document = String::from_utf8(routes.render(FILE).expose_secret().to_vec())?;
+    let files = Startup { directory: DIRECTORY, entry_points: &[PUBLIC], routes: &[(FILE, &routes)], .. }.files();
+    let document = files.values().map(|contents| String::from_utf8(contents.expose_secret().to_vec())).collect::<Result<String, _>>()?;
     assert!(document.contains(&format!(r#""dialTimeout":"{}ns""#, TIMEOUT.as_nanos())), "{document}");
     Ok(())
 }
@@ -564,7 +602,7 @@ fn a_visitor_waits_for_a_connection_as_long_as_a_probe_also_with_a_single_backen
 async fn a_new_backend_one_proxy_cannot_use_stops_the_switch_before_anything_changes(#[case] check: Check, #[case] protocol: Protocol, #[case] hostname: Option<&str>) -> Result<(), Box<dyn Error>> {
     let [current, next] = [1, 2].map(backend);
     let (entrances, point) = (Entrances::new(["east", "west"]), Failpoint::off());
-    let checked = |backend: SocketAddr| Backend { endpoint: backend.into(), protocol, probe: Some(Probe { check: check.clone(), interval: INTERVAL, timeout: TIMEOUT }), .. };
+    let checked = |backend: SocketAddr| Backend { endpoint: backend.into(), protocol, probe: Some(Probe { check: check.clone(), interval: INTERVAL, timeout: TIMEOUT }) };
     let route = |revision: &str, backend: SocketAddr| {
         let route = orders(PUBLIC, revision, [checked(backend)]);
         Route { http: route.http.filter(|_| hostname.is_some()), ..route }

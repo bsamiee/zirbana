@@ -8,6 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use zirbana::daemon::HostDuty;
 use zirbana::environment::Environment;
+use zirbana::machine::Machine;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_service_manager::supervision::Scope;
@@ -20,7 +21,7 @@ use crate::errors::refused;
 use crate::host::each;
 use crate::host::paths::EngineHome;
 use crate::machines::daemons::{UnitName, services_on};
-use crate::operator::{Claimed, Context, Operator};
+use crate::operator::{Claimed, Context};
 use crate::state::Snapshot;
 use crate::state::checkouts::locked;
 use crate::state::work::continuity::Database;
@@ -74,19 +75,20 @@ struct Lookup<'run> {
 }
 
 impl Lookup<'_> {
-    fn refused(&self, reason: impl Into<String>) -> DeploymentError { refused(&self.daemon.into(), reason) }
+    fn refused(&self, reason: impl Display) -> DeploymentError { refused(&self.daemon.into(), reason) }
 
-    fn report(&self, instances: Vec<DaemonInstance>) -> DaemonReport { DaemonReport { daemon: self.daemon.clone(), environment: self.context.name(), machine: self.machine.cloned(), instances } }
+    fn report(&self, instances: Vec<DaemonInstance>) -> DaemonReport {
+        DaemonReport { daemon: self.daemon.clone(), environment: self.context.name().clone(), machine: self.machine.cloned(), instances }
+    }
 
     // --- [UNITS]
 
-    async fn here(&self) -> Result<Vec<Result<(ServiceManager, DaemonInstance), DeploymentError>>, DeploymentError> {
-        self.machine.is_none().ok_or_else(|| self.refused("select a named environment to use --machine"))?;
-        Ok(self.installed(None, &EngineHome::User(&self.context.host.home).services()).await)
-    }
-
-    async fn on_machines(&self, operator: &Operator<'_>, state: &Snapshot) -> Result<Vec<Result<(ServiceManager, DaemonInstance), DeploymentError>>, DeploymentError> {
-        let is_present = |machine: &&zirbana::machine::Machine| state.record(&(&machine.id).into()).is_none_or(|record| !record.is_vacant());
+    async fn installed(&self, state: &Snapshot) -> Result<Vec<Result<(ServiceManager, DaemonInstance), DeploymentError>>, DeploymentError> {
+        let Some(operator) = self.context.to_operator() else {
+            self.machine.is_none().ok_or_else(|| self.refused("select a named environment to use --machine"))?;
+            return Ok(self.units(None, &EngineHome::User(&self.context.host.home).services()).await);
+        };
+        let is_present = |machine: &&Machine| state.record(&(&machine.id).into()).is_none_or(|record| !record.is_vacant());
         let recorded = state.declared.iter().flat_map(|prior| &prior.machines).filter(is_present);
         let machines = recorded.chain(&operator.environment.machines).unique_by(|machine| &machine.id).cloned().collect();
         let environment = Environment { machines, ..operator.environment.clone() };
@@ -94,25 +96,25 @@ impl Lookup<'_> {
         let operator = operator.with_environment(&environment);
         let installed = each(targets, operator.run.parallel, async |machine| {
             let reaching = async { services_on(operator.client(machine, state).await?.into()).await };
-            let installed = match reaching.await {
-                Ok(services) => self.installed(Some(machine.id.name()), &services).await,
+            let units = match reaching.await {
+                Ok(services) => self.units(Some(machine.id.name()), &services).await,
                 Err(silent) => vec![Err(silent)],
             };
-            installed.into_iter().map(|unit| unit.map_err(|error| error.at(Address::from(&machine.id)))).collect::<Vec<_>>()
+            units.into_iter().map(|unit| unit.map_err(|error| error.at(&machine.id))).collect::<Vec<_>>()
         });
         Ok(installed.await.into_iter().flatten().collect())
     }
 
-    fn targets<'named>(&self, environment: &'named Environment) -> impl Iterator<Item = &'named zirbana::machine::Machine> {
+    fn targets<'named>(&self, environment: &'named Environment) -> impl Iterator<Item = &'named Machine> {
         environment.hosts().filter(|machine| self.machine.is_none_or(|selected| machine.id == *selected))
     }
 
     fn unit(&self, scope: Scope) -> ServiceId { UnitName::Daemon(self.daemon.clone()).id(&self.context.project, scope) }
 
-    async fn installed(&self, machine: Option<&Name>, services: &ServiceManager) -> Vec<Result<(ServiceManager, DaemonInstance), DeploymentError>> {
+    async fn units(&self, machine: Option<&Name>, services: &ServiceManager) -> Vec<Result<(ServiceManager, DaemonInstance), DeploymentError>> {
         let reading = Scope::ALL.map(async |scope| {
             let id = self.unit(scope);
-            let refused = |reason: String| DeploymentError::Destination { name: id.to_string(), reason };
+            let refused = |reason: String| DeploymentError::refused(&id, reason);
             let files = services.installed(&id.name, scope).await?.into_iter().filter(|file| file.service == id);
             let file = files.at_most_one().map_err(|several| refused(format!("it has several files, at {}", several.format_with(", ", |file, write| write(&file.path.display())))))?;
             let Some(InstalledService { path, .. }) = file else { return Ok(None) };
@@ -126,23 +128,10 @@ impl Lookup<'_> {
 
     // --- [RESTART]
 
-    fn require_continuous(&self, state: &Snapshot) -> Result<(), DeploymentError> {
-        (!recorded(state, &self.daemon.into())).ok_or_else(|| self.refused("runs on a calendar. Use `workload runs` to see its occurrences"))
-    }
-
-    fn require_data(&self, operator: &Operator<'_>, state: &Snapshot) -> Result<(), DeploymentError> {
-        state.require_idle(operator.name(), None)?;
-        let is_written = |database: &Database| state.writer(&database.instance).is_ok_and(|server| self.machine.is_none_or(|selected| server.machine == Some(selected)));
-        let relay = HostDuty::try_from(self.daemon.name()) == Ok(HostDuty::OutboxRelay) && Awaited::of(state).databases(state).iter().any(is_written);
-        (!relay && !operator.waiting_writers(state)?.contains(&Address::from(self.daemon))).ok_or_else(|| self.refused("waits for data restoration"))
-    }
-
-    async fn restart(
-        &self,
-        installed: Vec<Result<(ServiceManager, DaemonInstance), DeploymentError>>,
-        admit: impl AsyncFnOnce() -> Result<(), DeploymentError>,
-    ) -> Result<DaemonReport, DeploymentError> {
-        let [(services, instance)] = <[_; 1]>::try_from(DeploymentError::collected(installed)?).map_err(|units| match units.as_slice() {
+    async fn restart(&self, state: &Snapshot, admit: impl AsyncFnOnce() -> Result<(), DeploymentError>) -> Result<DaemonReport, DeploymentError> {
+        (!recorded(state, &self.daemon.into())).ok_or_else(|| self.refused("runs on a calendar. Use `workload runs` to see its occurrences"))?;
+        let installed = DeploymentError::collected::<_, Vec<_>>(self.installed(state).await?)?;
+        let [(services, instance)] = <[_; 1]>::try_from(installed).map_err(|units| match units.as_slice() {
             [] => self.refused(format!("it has no installed unit{}", on(self.machine))),
             several => {
                 let places = several.iter().format_with(", ", |(_, DaemonInstance { machine, scope, .. }), write| write(&format_args!("{} ({scope})", place(machine.as_ref()))));
@@ -162,12 +151,8 @@ impl Lookup<'_> {
 impl Context<'_> {
     pub async fn daemon_status(&self, daemon: &Id<{ Kind::Daemon }>, machine: Option<&Id<{ Kind::Machine }>>) -> Result<(DaemonReport, Vec<DeploymentError>), DeploymentError> {
         let lookup = Lookup { context: self, daemon, machine };
-        let observing = async || match self.to_operator() {
-            Some(operator) => lookup.on_machines(&operator, &operator.state().await?).await,
-            None => lookup.here().await,
-        };
-        let installed = self.run.bounded(observing).await?.into_iter().map_ok(|(_, instance)| instance);
-        let (instances, unread) = installed.partition_result();
+        let installed = self.run.bounded(async || lookup.installed(&self.state().await?).await).await?;
+        let (instances, unread) = installed.into_iter().map_ok(|(_, instance)| instance).partition_result();
         Ok((lookup.report(instances), unread))
     }
 
@@ -176,8 +161,7 @@ impl Context<'_> {
         let Some(operator) = self.to_operator() else {
             let restarting = async || {
                 let _holding = locked(self.home(), &self.project.name).await?;
-                lookup.require_continuous(&self.state().await?)?;
-                lookup.restart(lookup.here().await?, async || Ok(())).await
+                lookup.restart(&self.state().await?, async || Ok(())).await
             };
             return self.run.bounded(restarting).await;
         };
@@ -186,11 +170,13 @@ impl Context<'_> {
         operator.finish_restores().await?;
         let restarting = async |claimed: &Claimed<'_>| {
             let state = claimed.state();
-            lookup.require_continuous(&state)?;
-            lookup.require_data(claimed, &state)?;
-            lookup.restart(lookup.on_machines(claimed, &state).await?, async || Ok(claimed.claim.admit().await?)).await
+            state.require_idle(claimed.name(), None)?;
+            let is_written = |database: &Database| state.writer(&database.instance).is_ok_and(|server| machine.is_none_or(|selected| server.machine == Some(selected)));
+            let is_relay = HostDuty::try_from(daemon.name()) == Ok(HostDuty::OutboxRelay) && Awaited::of(&state).databases(&state).iter().any(is_written);
+            (!is_relay && !claimed.waiting_writers(&state)?.contains(&Address::from(daemon))).ok_or_else(|| lookup.refused("waits for data restoration"))?;
+            self.run.bounded(async || lookup.restart(&state, async || Ok(claimed.claim.admit().await?)).await).await
         };
-        operator.claimed(scope, format_args!("daemon restart {daemon}"), async |claimed| self.run.bounded(async || restarting(claimed).await).await).await
+        operator.claimed(scope, format_args!("daemon restart {daemon}"), restarting).await
     }
 }
 

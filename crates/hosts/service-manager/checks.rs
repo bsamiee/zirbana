@@ -1,6 +1,7 @@
-use core::{error::Error, future::pending, net::SocketAddr, num::NonZero};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use core::{error::Error, future::pending, num::NonZero};
 
-use futures::future::BoxFuture;
+use futures::future::{self, BoxFuture, Either};
 use http::{Request, StatusCode, Uri, header::HOST, uri::PathAndQuery};
 use http_body_util::{BodyExt, Empty};
 use hyper::body::{Bytes, Incoming};
@@ -52,7 +53,18 @@ impl<E> From<Elapsed> for CheckError<E> {
     fn from(_: Elapsed) -> Self { Self::Stalled }
 }
 
+impl<E> CheckError<E> {
+    pub(crate) const fn is_answer(&self) -> bool { matches!(self, Self::Answered { .. } | Self::Health(HealthError::NotServing(_) | HealthError::Refused(_))) }
+}
+
 impl Check {
+    pub(crate) const fn address(&self) -> Option<IpAddr> {
+        match self {
+            Self::Tcp(_) | Self::Http { .. } | Self::Grpc { .. } => None,
+            Self::Command(_) => Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        }
+    }
+
     pub async fn ask<Stream, E>(
         &self,
         until: Instant,
@@ -79,6 +91,17 @@ impl Check {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) async fn first_good_answer<E>(address: Option<IpAddr>, ask: impl AsyncFn(IpAddr) -> Result<(), CheckError<E>>) -> Result<(), CheckError<E>> {
+    let Some(address) = address else {
+        let [six, four] = [IpAddr::from(Ipv6Addr::LOCALHOST), Ipv4Addr::LOCALHOST.into()].map(|address| Box::pin(ask(address)));
+        return match future::select(six, four).await {
+            Either::Left((Err(first), other)) | Either::Right((Err(first), other)) => other.await.map_err(|last| if last.is_answer() || matches!(first, CheckError::Reach(_)) { last } else { first }),
+            ready => ready.factor_first().0,
+        };
+    };
+    ask(address).await
+}
 
 async fn fetch<E>(stream: impl AsyncRead + AsyncWrite + Unpin, address: SocketAddr, path: &str, until: Instant) -> Result<(), CheckError<E>> {
     let path = PathAndQuery::try_from(path).map_err(http::Error::from)?;

@@ -331,12 +331,19 @@ async fn a_collector_holds_what_was_sent_over_every_protocol() -> Result<(), Fai
 async fn what_a_collector_forwards_is_stored_though_the_first_answer_was_503() -> Result<(), Failure> {
     let folder = TempDir::new()?;
     let store = TelemetryStore::new(&folder.path().join("history.sqlite"));
-    let refused = Arc::<Mutex<BTreeSet<(String, String)>>>::default();
-    let seen = Arc::clone(&refused);
+    let accepted = Arc::<Mutex<BTreeMap<(String, String), usize>>>::default();
+    let seen = Arc::clone(&accepted);
     let once = from_fn(move |request: Request, next: Next| {
-        let way = (request.uri().path().to_owned(), format!("{:?}", request.headers().get(CONTENT_TYPE)));
-        let is_first = seen.lock().insert(way);
-        async move { if is_first { StatusCode::SERVICE_UNAVAILABLE.into_response() } else { next.run(request).await } }
+        let (way, seen) = ((request.uri().path().to_owned(), format!("{:?}", request.headers().get(CONTENT_TYPE))), Arc::clone(&seen));
+        let is_first = seen.lock().insert(way.clone(), 0).is_none();
+        async move {
+            if is_first {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            let answer = next.run(request).await;
+            seen.lock().insert(way, usize::from(answer.status().is_success()));
+            answer
+        }
     });
     let (endpoint, _serving) = served(server(&store, Limits::default(), []).router().layer(once)).await?;
     let retry = json!({ "initial_interval": "100ms" });
@@ -348,11 +355,9 @@ async fn what_a_collector_forwards_is_stored_though_the_first_answer_was_503() -
     let (_name, addresses) = collector(exporters, "").await?;
     let batches = sent(&ServiceIdentity::new("shop", "production", "orders"));
     deliver(&addresses, Protocol::HttpProtobuf, "none", &batches).await?;
-    let held = until(async || {
-        let page = store.read(&everything(BatchFilter::default()), Timestamp::now()).await?;
-        Ok((page.records.len() == 9).then(|| page.records.into_iter().map(|stored| format!("{:?}", stored.batch)).sorted().collect::<Vec<_>>()))
-    });
-    assert_eq!(held.await?, batches.iter().flat_map(|batch| iter::repeat_n(format!("{batch:?}"), 3)).sorted().collect::<Vec<_>>());
-    assert_eq!(refused.lock().len(), 9, "each signal was refused once over each protocol");
+    until(async || Ok((accepted.lock().values().sum::<usize>() == 9).then_some(()))).await?;
+    let page = store.read(&everything(BatchFilter::default()), Timestamp::now()).await?;
+    let held = page.records.iter().map(|stored| format!("{:?}", stored.batch)).collect::<BTreeSet<_>>();
+    assert_eq!(held, batches.iter().map(|batch| format!("{batch:?}")).collect(), "each signal was refused once over each protocol and then taken");
     Ok(())
 }

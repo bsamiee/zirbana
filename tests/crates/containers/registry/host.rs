@@ -15,7 +15,7 @@ use zirbana_docker_tests::Service;
 use zirbana_faults::{Failpoint, Fault, sweep, wire};
 use zirbana_registry::layout::Layer;
 use zirbana_registry::removal::StoredManifest;
-use zirbana_registry::{AuthConfig, Client, Layout, PinnedImage, RegistryError, platforms, sha256, tagged};
+use zirbana_registry::{Client, Layout, PinnedImage, RegistryError, platforms, sha256, tagged};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -25,7 +25,7 @@ const KIND: &str = "application/x.capture+json";
 
 type Outcome<T> = Result<T, Box<dyn Error>>;
 
-fn client() -> Client { Client::new(AuthConfig::default()) }
+fn client() -> Client { Client::default() }
 
 fn named(host: &str, repository: &str, tag: &str) -> Reference { Reference::with_tag(host.to_owned(), repository.to_owned(), tag.to_owned()) }
 
@@ -88,7 +88,7 @@ async fn interrupted_publishes_preserve_complete_images_and_resume(#[values(Faul
         assert_eq!(finished.calls(), 1, "a finished publish writes its tag alone");
         Outcome::Ok(())
     };
-    sweep(fault, 4, run).await.map(drop).map_err(|broken| broken.to_string().into())
+    sweep(fault, 4, run).await.map_err(|broken| broken.to_string().into())
 }
 
 #[rstest]
@@ -150,7 +150,7 @@ async fn concurrent_tag_claims_agree_on_the_published_image() -> Outcome<()> {
 async fn a_cleanup_leaves_what_the_kept_image_the_filter_and_their_referrers_need() -> Outcome<()> {
     let (client, host) = (client(), Service::registry(None)?.address);
     let (apps, owner) = (named(&host, "apps", "current"), BTreeMap::from([("example.owner".to_owned(), "shop".to_owned())]));
-    let published = async |tag: &str, programs: &[(&str, &str)], owner: &BTreeMap<String, String>| client.publish(&packed(programs).await?.annotated(owner.clone())?, &tagged(&apps, tag)).await;
+    let published = async |tag: &str, programs: &[(&str, &str)], owner: &BTreeMap<String, String>| client.publish(&packed(programs).await?.annotated(owner.clone()).await?, &tagged(&apps, tag)).await;
     let [former, current, single, foreign] = [
         published("former", &[("linux/amd64", "former"), ("linux/arm64", "shared")], &owner).await?,
         published("current", &[("linux/amd64", "current"), ("linux/arm64", "shared")], &owner).await?,

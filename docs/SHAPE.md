@@ -333,7 +333,7 @@ id=$(jq -r '.value.id' <<<"$receipt")
 zirbana run follow "$id" production --progress json --json
 ```
 
-In SDKs and MCP, set `detach: true` or `handoff: true`. `apply` can answer with a receipt or a result, so its report has a `kind` and a `value`, also with `--json`. A receipt gives the run's `id` and `environment`. When `result.kind` is `receipt`, pass `result.value` to `run-follow`. After submission, `failure.run` or the first `run` progress event can identify the run even when the final receipt never arrives.
+In SDKs and MCP, set `submission: 'detach'` or `submission: 'handoff'`. `apply` can answer with a receipt or a result, so its report has a `kind` and a `value`, also with `--json`. A receipt gives the run's `id` and `environment`. When `result.kind` is `receipt`, pass `result.value` to `run-follow`. After submission, `failure.run` or the first `run` progress event can identify the run even when the final receipt never arrives.
 
 `run follow` waits for the run to finish. Even a completed call can report a failed deployment. Read `status.state` in the CLI report or `result.status.state` in the SDK reply. Success gives `status.result`. On failure, inspect `status.failure` and any partial report.
 

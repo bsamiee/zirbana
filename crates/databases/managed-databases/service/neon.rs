@@ -1,5 +1,5 @@
 use core::{future::ready, iter, num::NonZero};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -7,23 +7,20 @@ use futures::future::{OptionFuture, join3};
 use futures::{StreamExt, TryStreamExt, stream, stream::BoxStream};
 use itertools::{Itertools, chain};
 use jiff::{SignedDuration, Timestamp};
-use reqwest::{Method, StatusCode};
+use reqwest::Method;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Host;
 use uuid::Uuid;
-use zirbana_accounts::http::omit_nulls;
-use zirbana_accounts::neon::Account;
-use zirbana_accounts::{
-    Condition, Guarantees, Idempotency, Kind, Location, Lookup, Mutations, Natives, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Scope, Submission, present,
-};
+use zirbana_accounts::http;
+use zirbana_accounts::neon::{Account, PROVIDER};
+use zirbana_accounts::{Condition, Kind, Location, Lookup, Mutations, Natives, Observation, Operation, Owner, ProviderError, Refusal, Scope, Status, Submission, present};
 
 use super::DatabaseService;
 use crate::offers::{Offer, Terms};
 use crate::servers::{
-    AdministratorLogin, AdministratorSource, Billing, Capabilities, Capacity, Change, CopyMethod, Copying, Endpoint, Engine, Login, Missing, Origin, Point, Request, Role, Server, Source,
-    SuspendTimeout,
+    AdministratorLogin, AdministratorSource, Billing, Capabilities, Capacity, CopyMethod, Copying, Endpoint, Engine, Origin, Point, Request, Role, Server, Setting, Source, SuspendTimeout,
 };
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -31,8 +28,6 @@ use crate::servers::{
 mod offers;
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-const PROVIDER: Provider = Provider::Neon;
 
 const CAPABILITIES: Capabilities = Capabilities { administrator: AdministratorSource::Supplier, opens_alone: true, most_nodes: NonZero::<u32>::MAX, sizes_storage: false, suspends: true, .. };
 
@@ -44,7 +39,7 @@ const BRANCHES_PER_PAGE: (&str, &str) = ("limit", "10000");
 
 #[derive(Deserialize)]
 struct Answer<T> {
-    #[serde(alias = "databases", alias = "endpoints", alias = "project", alias = "regions", alias = "role")]
+    #[serde(alias = "branches", alias = "databases", alias = "endpoints", alias = "project", alias = "regions", alias = "role")]
     content: T,
 }
 
@@ -115,21 +110,8 @@ impl ProjectSettings {
 // --- [BRANCHES]
 
 #[derive(Deserialize)]
-struct BranchPage {
-    branches: Vec<Branch>,
-    #[serde(default)]
-    annotations: BTreeMap<String, Annotation>,
-}
-
-#[derive(Deserialize)]
 struct BranchAnswer {
     branch: Branch,
-    annotation: Option<Annotation>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct Annotation {
-    value: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -257,7 +239,6 @@ struct Password {
 pub struct BranchServer {
     project: Arc<Project>,
     branch: Branch,
-    annotation: Option<Annotation>,
     computes: Vec<Compute>,
     database: Option<Database>,
 }
@@ -269,11 +250,8 @@ impl BranchServer {
 
     fn marked_name(&self) -> (&str, Option<Owner>) {
         let name = if self.branch.default { &self.project.name } else { &self.branch.name };
-        let mark = name.rsplit_once('-').and_then(|(name, owner)| Some((name, Uuid::try_parse(owner).ok()?)));
-        match mark {
-            Some((name, owner)) => (name, Some(Owner::Request(owner))),
-            None => (name, self.annotation.as_ref().and_then(|annotation| Owner::among(&annotation.value))),
-        }
+        let marked = name.rsplit_once('-').and_then(|(name, owner)| Some((name, Some(Owner::Request(Uuid::try_parse(owner).ok()?)))));
+        marked.unwrap_or((name.as_str(), None))
     }
 
     fn condition(&self) -> Condition {
@@ -287,48 +265,41 @@ impl BranchServer {
         }
     }
 
-    fn resized<'native>(&'native self, capacity: &Capacity) -> Result<(Vec<&'native Compute>, Vec<(Method, Vec<&'native str>, Value)>), ProviderError> {
+    fn resize<'work>(&'work self, project: &'work http::Client, capacity: &Capacity, mutations: Mutations<'work>) -> Result<Mutations<'work>, ProviderError> {
         let desired = Autoscaling::try_from(capacity)?;
         let replicas = self.computes.iter().filter(|compute| compute.kind == ComputeKind::Replica).sorted_by_key(|compute| &compute.id).collect::<Vec<_>>();
         let count = capacity.nodes.map_or(replicas.len(), |nodes| nodes.get() as usize - 1);
         let (retained, surplus) = replicas.split_at(count.min(replicas.len()));
-        let add = |kind| (Method::POST, vec!["endpoints"], json!({ "endpoint": ComputeOrder { kind, branch_id: Some(&self.branch.id), autoscaling: desired } }));
-        let resize = |compute: &'native Compute| {
+        let add = |kind| submit(project, Method::POST, vec!["endpoints"], json!({ "endpoint": ComputeOrder { kind, branch_id: Some(&self.branch.id), autoscaling: desired } }));
+        let resize = |compute: &'work Compute| {
             let desired = Autoscaling { suspend_timeout_seconds: desired.suspend_timeout_seconds.or(compute.autoscaling.suspend_timeout_seconds), ..desired };
-            (desired != compute.autoscaling).then(|| (Method::PATCH, vec!["endpoints", &*compute.id], json!({ "endpoint": desired })))
+            (desired != compute.autoscaling).then(|| submit(project, Method::PATCH, vec!["endpoints", &*compute.id], json!({ "endpoint": desired })))
         };
-        let added = iter::repeat_with(|| add(ComputeKind::Replica)).take(count.saturating_sub(replicas.len()));
+        let added = iter::repeat_with(|| add(ComputeKind::Replica)).take(count - retained.len());
         let writer = self.writer().map_or_else(|| Some(add(ComputeKind::Writer)), resize);
-        Ok((surplus.to_vec(), chain!(retained.iter().copied().filter_map(resize), added, writer).collect()))
+        let changing = chain!(retained.iter().copied().filter_map(resize), added, writer);
+        Ok(mutations.then_each(surplus.iter().map(|compute| project.delete(["endpoints", &compute.id]))).then_each(changing))
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait]
 impl Natives<BranchServer> for Account {
-    type Endpoint = ();
-
-    fn rows(&self, (): (), lookup: Option<Lookup<'_>>) -> BoxStream<'_, Result<BranchServer, ProviderError>> {
-        match lookup {
-            Some(Lookup::Owner(owner)) => servers(self, projects(self, Some(owner)), None).chain(servers(self, projects(self, None), Some(owner))).boxed(),
-            Some(Lookup::Id(_)) | None => servers(self, projects(self, None), None),
-        }
-    }
+    fn rows(&self, (): (), _: Option<Lookup<'_>>) -> BoxStream<'_, Result<BranchServer, ProviderError>> { servers(self, projects(self, None), None) }
 
     async fn fetch(&self, (): (), id: &str) -> Result<Option<BranchServer>, ProviderError> {
         let [project, branch] = path(id)?;
         let answer = self.client.find::<BranchAnswer>(["projects", project, "branches", branch]);
         let computes = self.client.find::<Answer<Vec<Compute>>>(["projects", project, "branches", branch, "endpoints"]);
         let (project, answer, computes) = join3(read_project(self, project), answer, computes).await;
-        let (Some(project), Some(BranchAnswer { branch, annotation }), computes) = (project?, answer?, computes?) else { return Ok(None) };
-        Ok(Some(BranchServer { project: Arc::new(project), branch, annotation, computes: computes.map_or_default(|answer| answer.content), database: None }))
+        let (Some(project), Some(BranchAnswer { branch }), computes) = (project?, answer?, computes?) else { return Ok(None) };
+        Ok(Some(BranchServer { project: Arc::new(project), branch, computes: computes.map_or_default(|answer| answer.content), database: None }))
     }
 
     async fn erase<T: Sync>(&self, (): (), server: &Observation<T>, _: Uuid) -> Result<Operation, ProviderError> {
         let id = &server.identity.id;
         let [project, branch] = path(id)?;
-        let branches = self.client.pages(["projects", project, "branches"], [BRANCHES_PER_PAGE], |page: BranchPage| page.branches).try_collect::<Vec<_>>().await?;
+        let branches = self.client.pages(["projects", project, "branches"], [BRANCHES_PER_PAGE], |page: Answer<Vec<Branch>>| page.content).try_collect::<Vec<_>>().await?;
         let is_first = branches.iter().any(|other| other.default && other.id == branch);
         let depends = |other: &&Branch| if is_first { other.id != branch } else { other.parent_id.as_deref() == Some(branch) };
         match branches.iter().filter(depends).map(|other| &other.name).collect::<Vec<_>>().as_slice() {
@@ -340,12 +311,8 @@ impl Natives<BranchServer> for Account {
     }
 }
 
-#[async_trait]
 impl Kind<Account> for Server {
     type Native = BranchServer;
-
-    const ENDPOINT: () = ();
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::None };
 
     fn capabilities() -> Capabilities { CAPABILITIES }
 
@@ -356,7 +323,7 @@ impl Kind<Account> for Server {
 
     fn observe(_: &Account, server: BranchServer, (): &()) -> Result<Observation<Self>, ProviderError> {
         let (id, condition, (name, owner)) = (server.id(), server.condition(), server.marked_name());
-        let BranchServer { project, branch, computes, database, .. } = &server;
+        let BranchServer { project, branch, computes, database } = &server;
         let private = (!project.settings.block_public_connections).then_some(false);
         let observed = Self {
             engine: Engine::Postgres.into(),
@@ -381,7 +348,6 @@ impl Kind<Account> for Server {
     // --- [ORDERS]
 
     fn check(_: &Account, request: &Request<'_>) -> Result<(), ProviderError> {
-        request.check(PROVIDER, CAPABILITIES)?;
         let refuse = |reason| Err(PROVIDER.refuse(request.name, Refusal::Unsupported(reason)));
         Autoscaling::try_from(request.capacity)?;
         request.sources.map(|sources| ProjectSettings::default().admitting(sources, false)).transpose()?;
@@ -394,7 +360,7 @@ impl Kind<Account> for Server {
         }
     }
 
-    async fn find_order(account: &Account, request: &Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn find_order(account: &Account, request: &Self::Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
         let candidates = match request.origin {
             Origin::Empty { .. } => servers(account, projects(account, Some(owner)), None),
             Origin::Restored { server, .. } => {
@@ -402,14 +368,13 @@ impl Kind<Account> for Server {
                 servers(account, stream::iter(read_project(account, project).await.transpose()).boxed(), Some(owner))
             }
         };
-        let ordered = candidates.try_filter(|server| ready(server.marked_name().1 == Some(Owner::Request(owner)))).take(2).try_collect::<Vec<_>>().await?;
-        let Some(server) = PROVIDER.unique(Lookup::Owner(owner), ordered)? else { return Ok(None) };
-        <Self as Kind<Account>>::observe(account, <Self as Kind<Account>>::complete(account, server).await?, &()).map(Some)
+        let observed = candidates.and_then(async |server| <Self as Kind<Account>>::observe(account, <Self as Kind<Account>>::complete(account, server).await?, &()));
+        Lookup::Owner(owner).select(PROVIDER, observed.boxed()).await
     }
 
-    async fn create(account: &Account, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let (autoscaling, name, marks) = (Autoscaling::try_from(request.capacity)?, Owner::name(request.name, owner), json!({ (Owner::KEY): owner }));
-        let (BranchAnswer { branch, .. }, operation) = match request.origin {
+    async fn create(account: &Account, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let (autoscaling, name) = (Autoscaling::try_from(request.capacity)?, Owner::name(request.name, owner));
+        let (BranchAnswer { branch }, operation) = match request.origin {
             Origin::Empty { version, .. } => {
                 let settings = request.sources.map(|sources| ProjectSettings::default().admitting(sources, false)).transpose()?;
                 let organization = account.organization().await?;
@@ -419,11 +384,10 @@ impl Kind<Account> for Server {
                     "region_id": account.region()?,
                     "pg_version": version.map(str::parse::<u16>).transpose().map_err(ProviderError::sdk(PROVIDER, "read the major version"))?,
                     "store_passwords": true,
-                    "branch": { "annotations": marks },
                     "default_endpoint_settings": autoscaling,
                     "settings": settings.filter(|settings| *settings != ProjectSettings::default()),
                 });
-                account.client.start(Method::POST, ["projects"], &omit_nulls(json!({ "project": project }))).await
+                account.client.start(Method::POST, ["projects"], &json!({ "project": project })).await
             }
             Origin::Restored { server, point } => {
                 let [project, branch] = path(server)?;
@@ -436,9 +400,8 @@ impl Kind<Account> for Server {
                 let order = json!({
                     "branch": { "name": name, "parent_id": branch, "parent_timestamp": at, "expires_at": request.expires_at.map(whole_second) },
                     "endpoints": kinds.map(|kind| ComputeOrder { kind, branch_id: None, autoscaling }).collect::<Vec<_>>(),
-                    "annotation_value": marks,
                 });
-                account.client.start(Method::POST, ["projects", project, "branches"], &omit_nulls(order)).await
+                account.client.start(Method::POST, ["projects", project, "branches"], &order).await
             }
         }?;
         Ok(Submission::new(format!("{}/{}", branch.project_id, branch.id), operation))
@@ -455,20 +418,20 @@ impl Kind<Account> for Server {
         }
     }
 
-    async fn apply(account: &Account, server: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
+    async fn apply(account: &Account, server: &Observation<Self>, change: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
         let native = <Self as Kind<Account>>::current(account, server).await?;
-        let (Missing { capacity, sources, expires_at, .. }, BranchServer { project, branch, .. }) = (change.missing(Some(&server.observed)), &native);
-        let settings = sources.map(|sources| {
-            branch.expires_at.is_none().ok_or_else(|| PROVIDER.refuse(native.id(), Refusal::Unsupported("a copy that ends has the allowed addresses of its project")))?;
-            project.settings.admitting(&sources, branch.protected)
+        let (BranchServer { project, branch, .. }, client) = (&native, account.client.at(["projects", &native.project.id])?);
+        let mutations = change.lacking(Some(&server.observed)).into_iter().try_fold(Mutations::new(), |mutations, setting| match setting {
+            Setting::ExpiresAt(at) => Ok(mutations.then([submit(&client, Method::PATCH, vec!["branches", &*branch.id], json!({ "branch": { "expires_at": whole_second(at) } }))])),
+            Setting::Sources(_) if branch.expires_at.is_some() => Err(PROVIDER.refuse(native.id(), Refusal::Unsupported("a copy that ends has the allowed addresses of its project"))),
+            Setting::Sources(sources) => {
+                let settings = project.settings.admitting(&sources, branch.protected)?;
+                Ok(mutations.then([submit(&client, Method::PATCH, Vec::new(), json!({ "project": { "settings": settings } }))]))
+            }
+            Setting::Capacity(capacity) => native.resize(&client, &capacity, mutations),
+            Setting::Administrator(_) => Ok(mutations),
         });
-        let settings = settings.transpose()?.map(|settings| (Method::PATCH, Vec::new(), json!({ "project": { "settings": settings } })));
-        let (surplus, computes) = capacity.map(|capacity| native.resized(&capacity)).transpose()?.unwrap_or_default();
-        let expiry = expires_at.map(|at| (Method::PATCH, vec!["branches", &*branch.id], json!({ "branch": { "expires_at": whole_second(at) } })));
-        let client = account.client.at(["projects", &project.id])?;
-        let removing = surplus.into_iter().map(|compute| client.delete(["endpoints", &compute.id]));
-        let changing = chain!(settings, computes, expiry).map(async |(method, path, body)| client.submit(method, path, Some(&body)).await);
-        Mutations::new().then_each(removing).then_each(changing).await
+        mutations?.await
     }
 }
 
@@ -476,19 +439,18 @@ impl Kind<Account> for Server {
 impl DatabaseService for Account {
     // --- [CONNECTIONS]
 
-    async fn administrator_login(&self, server: &Observation<Server>, _: &Endpoint) -> Result<Option<Login>, ProviderError> {
+    async fn administrator_password(&self, server: &Observation<Server>) -> Result<Option<SecretString>, ProviderError> {
         let id = &server.identity.id;
-        let Some(AdministratorLogin { user, .. }) = server.observed.administrator.clone() else { return Ok(None) };
+        let Some(AdministratorLogin { user, .. }) = &server.observed.administrator else { return Ok(None) };
         let [project, branch] = path(id)?;
-        let password = match self.client.get::<Password>(["projects", project, "branches", branch, "roles", &user, "reveal_password"], &[]).await {
-            Err(error) if error.status() == Some(StatusCode::PRECONDITION_FAILED) && server.owner.is_some() => {
-                let (Answer { content: Password { password } }, operation) = reset_password(self, id, &user).await?;
+        match self.client.get::<Password>(["projects", project, "branches", branch, "roles", user, "reveal_password"], &[]).await {
+            Err(error) if error.status() == Status::Unsupported && server.owner.is_some() => {
+                let (Answer { content: Password { password } }, operation) = reset_password(self, id, user).await?;
                 self.finish(&operation, "reset the password of the database administrator", self.limits().step).await?;
-                password
+                Ok(password)
             }
-            revealed => revealed?.password,
-        };
-        Ok(password.map(|password| Login { user, password }))
+            revealed => Ok(revealed?.password),
+        }
     }
 
     async fn reset_administrator(&self, server: &Observation<Server>, user: &str, _: Option<&SecretString>, _: Uuid) -> Result<Operation, ProviderError> {
@@ -497,9 +459,10 @@ impl DatabaseService for Account {
 
     // --- [COPIES]
 
-    fn copying(&self, _: &Observation<Server>, _: &Point) -> Result<Copying, ProviderError> {
+    fn copying(&self, server: &Observation<Server>, _: &Point) -> Result<Copying, ProviderError> {
+        server.observed.expires_at.is_none().ok_or_else(|| PROVIDER.refuse(&server.identity.id, Refusal::Unsupported("a branch with an end has no branches of its own. Copy its source")))?;
         let billing = Billing { increment_seconds: const { NonZero::new(3_600).unwrap() }, .. };
-        Ok(Copying { method: CopyMethod::Branch, billing, lifetime: Some(SignedDuration::from_hours(30 * 24)), nests: false, .. })
+        Ok(Copying { method: CopyMethod::Branch, billing, lifetime: Some(SignedDuration::from_hours(30 * 24)), .. })
     }
 
     // --- [OFFERS]
@@ -542,21 +505,21 @@ fn servers<'scope>(account: &'scope Account, projects: BoxStream<'scope, Result<
 async fn branches(account: &Account, project: Project, owner: Option<Uuid>) -> Result<Vec<BranchServer>, ProviderError> {
     let search = owner.map(|owner| owner.simple().to_string());
     let query = iter::chain([BRANCHES_PER_PAGE], search.as_deref().map(|name| ("search", name)));
-    let rows = account.client.pages(["projects", &project.id, "branches"], query, |BranchPage { branches, mut annotations }: BranchPage| {
-        branches.into_iter().map(|branch| (annotations.remove(&branch.id), branch)).collect::<Vec<_>>()
-    });
-    let rows = present(rows.try_collect::<Vec<_>>().await)?.unwrap_or_default();
-    let computes = OptionFuture::from(rows.first().map(|_| account.client.find::<Answer<Vec<Compute>>>(["projects", &project.id, "endpoints"]))).await.transpose()?.flatten();
+    let rows = account.client.pages(["projects", &project.id, "branches"], query, |page: Answer<Vec<Branch>>| page.content);
+    let branches = present(rows.try_collect::<Vec<_>>().await)?.unwrap_or_default();
+    let computes = OptionFuture::from(branches.first().map(|_| account.client.find::<Answer<Vec<Compute>>>(["projects", &project.id, "endpoints"]))).await.transpose()?.flatten();
     let mut computes = computes.map_or_default(|answer| answer.content).into_iter().into_group_map_by(|compute| compute.branch_id.clone());
     let project = Arc::new(project);
-    let servers = rows.into_iter().map(|(annotation, branch)| {
+    let servers = branches.into_iter().map(|branch| {
         let computes = computes.remove(&branch.id).unwrap_or_default();
-        BranchServer { project: Arc::clone(&project), branch, annotation, computes, database: None }
+        BranchServer { project: Arc::clone(&project), branch, computes, database: None }
     });
     Ok(servers.collect())
 }
 
 // --- [WRITES]
+
+async fn submit(project: &http::Client, method: Method, path: Vec<&str>, body: Value) -> Result<Operation, ProviderError> { project.submit(method, path, Some(&body)).await }
 
 async fn reset_password(account: &Account, id: &str, user: &str) -> Result<(Answer<Password>, Operation), ProviderError> {
     let [project, branch] = path(id)?;

@@ -1,12 +1,14 @@
 use core::error::Error;
+use core::fmt;
 use core::num::NonZero;
 use core::time::Duration;
-use core::{fmt, iter};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::error::Report;
 
+use bytesize::ByteSize;
+use futures::FutureExt;
 use futures::future::join_all;
-use futures::{FutureExt, StreamExt, stream};
 use itertools::{Itertools, chain};
 use jiff::Timestamp;
 use opentelemetry::KeyValue;
@@ -19,12 +21,11 @@ use serde_with::skip_serializing_none;
 use tokio::time::{Instant, timeout_at};
 use zirbana::app::process::Ready;
 use zirbana::names::Name;
-use zirbana::reference::{Id, Kind};
 use zirbana_docker::statistics::ContainerUsage;
 use zirbana_docker::{Project, ProjectClient};
-use zirbana_machine::{Machine, MachineError, facts};
+use zirbana_machine::{Machine, facts};
 use zirbana_postgres::pgbouncer::PoolerSample;
-use zirbana_postgres::statistics::{DatabaseSizes, ServerSample};
+use zirbana_postgres::statistics::ServerSample;
 use zirbana_telemetry::metrics::{Instrument, Observation, Point, metrics, number, points};
 use zirbana_telemetry::prometheus::Scraper;
 use zirbana_telemetry::signals::{resource_logs, resource_metrics, text};
@@ -32,9 +33,9 @@ use zirbana_telemetry::{Batch, ServiceIdentity};
 
 use super::{Recorder, Source};
 use crate::host::{boxed, each};
-use crate::operator::{Context, Operator};
+use crate::operator::Context;
 use crate::state::Snapshot;
-use crate::{DeploymentError, Failure, FailureClass};
+use crate::{DeploymentError, FailureClass};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -57,35 +58,25 @@ const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VE
 pub struct Collection {
     namespace: Name,
     environment: Name,
-    machines: BTreeMap<Name, MachineSample>,
+    machines: BTreeMap<Name, Vec<Reading>>,
     prometheus: Vec<Reading>,
 }
 
 impl Collection {
-    pub fn has_failures(&self) -> bool { self.attempts().flat_map(|(first, others)| iter::once(first).chain(others)).any(|reading| reading.failure.is_some()) }
+    pub fn has_failures(&self) -> bool { self.batches().flatten().any(|reading| reading.failure.is_some()) }
 
     pub(super) async fn retain(&self, recorder: Recorder<'_>, received: Timestamp) -> Result<(), DeploymentError> {
-        let failed = stream::iter(self.attempts()).filter_map(async |(first, others)| first.retain(others, recorder, received).await.err());
-        DeploymentError::all(failed.collect::<Vec<_>>().await)
+        DeploymentError::settled(self.batches().map(|readings| retain(readings, recorder, received))).await
     }
 
-    fn attempts(&self) -> impl Iterator<Item = (&Reading, &[Reading])> {
-        let machines = self.machines.values().map(|MachineSample { host, readings }| (host, readings.as_slice()));
-        machines.chain(self.prometheus.iter().map(|reading| (reading, <&[Reading]>::default())))
-    }
+    fn batches(&self) -> impl Iterator<Item = &[Reading]> { self.machines.values().map(Vec::as_slice).chain(self.prometheus.chunks(1)) }
 }
 
 impl fmt::Display for Collection {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.machines.iter().try_for_each(|(name, MachineSample { host, readings })| write!(out, "Machine {name}\n{host}{}", readings.iter().format("")))?;
+        self.machines.iter().try_for_each(|(name, readings)| write!(out, "Machine {name}\n{}", readings.iter().format("")))?;
         write!(out, "{}", self.prometheus.iter().format(""))
     }
-}
-
-#[derive(Debug, Serialize, schemars::JsonSchema)]
-struct MachineSample {
-    host: Reading,
-    readings: Vec<Reading>,
 }
 
 // --- [READINGS]
@@ -107,14 +98,14 @@ impl Subject {
     fn reading<S, E>(&self, source: Source, outcome: Result<S, E>) -> Reading
     where
         Sample: From<S>,
-        Failure: From<E>,
+        DeploymentError: From<E>,
     {
         outcome.map_or_else(|error| self.failed(source, error), |sample| self.measured(source, sample))
     }
 
     fn measured(&self, source: Source, sample: impl Into<Sample>) -> Reading { Reading { subject: self.clone(), source, sample: Some(sample.into()), failure: None } }
 
-    fn failed(&self, source: Source, error: impl Into<Failure>) -> Reading { Reading { subject: self.clone(), source, sample: None, failure: Some(error.into()) } }
+    fn failed(&self, source: Source, error: impl Into<DeploymentError>) -> Reading { Reading { subject: self.clone(), source, sample: None, failure: Some(error.into()) } }
 
     fn metrics(&self, readings: impl IntoIterator<Item = (&'static str, &'static str, Instrument, Option<Value>)>) -> Vec<Metric> {
         metrics(Observation { time: self.observed, start: None }.points([], readings))
@@ -130,7 +121,7 @@ struct Reading {
     subject: Subject,
     source: Source,
     sample: Option<Sample>,
-    failure: Option<Failure>,
+    failure: Option<DeploymentError>,
 }
 
 impl Reading {
@@ -143,16 +134,6 @@ impl Reading {
     fn log(&self) -> Option<ResourceLogs> {
         let record = self.source.failure(self.subject.observed, self.failure.as_ref()?);
         Some(resource_logs(self.subject.resource(), vec![record]))
-    }
-
-    async fn retain(&self, others: &[Self], recorder: Recorder<'_>, received: Timestamp) -> Result<(), DeploymentError> {
-        let Self { subject, source, .. } = self;
-        let readings = || iter::once(self).chain(others);
-        let stored = recorder.record(&readings().flat_map(Self::metrics).collect(), received).await;
-        let lost = stored.err().map(|error| subject.failed(*source, error.during(format!("retain the {source} sample of {}", subject.identity))));
-        let marked = recorder.record(&lost.iter().flat_map(Self::metrics).collect(), received).await;
-        let logged = recorder.record(&readings().chain(&lost).filter_map(Self::log).collect(), received).await;
-        DeploymentError::all(chain!(lost.and_then(|reading| reading.failure).map(DeploymentError::from), marked.err(), logged.err()))
     }
 }
 
@@ -169,8 +150,9 @@ impl fmt::Display for Reading {
 #[derive(Debug, Serialize, derive_more::Display, derive_more::From, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 enum Sample {
-    #[from]
-    Host(HostSample),
+    #[from(facts::Host)]
+    #[display("  {_0}\n")]
+    Host(Box<facts::Host>),
     #[from]
     #[display("  {_0} listed\n")]
     Listing(usize),
@@ -178,8 +160,6 @@ enum Sample {
     Container(Box<ContainerUsage>),
     #[from(ServerSample)]
     Postgres(Box<ServerSample>),
-    #[from]
-    Databases(DatabaseSizes),
     #[from]
     Pooler(PoolerSample),
     #[from]
@@ -192,24 +172,14 @@ enum Sample {
     Metrics(#[schemars(with = "Vec<serde_json::Value>")] Vec<Metric>),
 }
 
-#[derive(Debug, Serialize, derive_more::Display, schemars::JsonSchema)]
-#[display("  {facts}\n")]
-struct HostSample {
-    #[schemars(with = "String")]
-    observed: Timestamp,
-    #[serde(flatten)]
-    facts: Box<facts::Host>,
-}
-
 impl Sample {
     fn metrics(&self, subject: &Subject) -> Vec<ResourceMetrics> {
         let metrics = match self {
             Self::Exposition(Batch::Metrics(exposed)) => return exposed.resource_metrics.clone(),
             Self::Exposition(Batch::Logs(_) | Batch::Traces(_)) | Self::Listing(_) => Vec::new(),
-            Self::Host(HostSample { observed, facts }) => facts.metrics(*observed).collect(),
+            Self::Host(facts) => facts.metrics(subject.observed).collect(),
             Self::Container(usage) => usage.metrics().collect(),
             Self::Postgres(server) => server.metrics().collect(),
-            Self::Databases(sizes) => sizes.metrics().collect(),
             Self::Pooler(pools) => pools.metrics().collect(),
             Self::KeyValue(server) => server.metrics().collect(),
             Self::Metrics(metrics) => metrics.clone(),
@@ -223,6 +193,7 @@ impl Sample {
 struct Sampler<'run> {
     machine: Machine,
     project: &'run Project,
+    entrance: Cow<'run, Project>,
     identity: ServiceIdentity,
     parallel: NonZero<usize>,
     until: Option<Instant>,
@@ -238,7 +209,7 @@ impl Sampler<'_> {
 
     async fn within<T, E>(&self, source: Source, work: impl Future<Output = Result<T, E>>) -> Result<T, DeploymentError>
     where DeploymentError: From<E> {
-        Ok(timeout_at(self.deadline(), work).await.map_err(|error| DeploymentError::foreign(FailureClass::Unavailable, error).during(format!("sample {source}")))??)
+        Ok(timeout_at(self.deadline(), work).await.map_err(|error| DeploymentError::reported(FailureClass::Unavailable, error).during(format!("sample {source}")))??)
     }
 
     async fn attempt<T, E>(&self, source: Source, work: impl Future<Output = Result<T, E>>) -> (Source, Result<Sample, DeploymentError>)
@@ -249,31 +220,21 @@ impl Sampler<'_> {
         (source, self.within(source, work).await.map(Sample::from))
     }
 
-    async fn sample(&self, attempted: Timestamp, docker: Result<ProjectClient, DeploymentError>, sources: &Sources) -> MachineSample {
+    async fn sample(&self, docker: Result<ProjectClient, DeploymentError>, sources: &Sources) -> Vec<Reading> {
         let (docker, unreached) = docker.map_or_else(|error| (None, Some(self.subject([]).failed(Source::Docker, error))), |docker| (Some(docker), None));
         let contained = docker.iter().flat_map(|docker| {
             [self.containers(docker, &sources.servers).boxed_local(), self.queues(docker, &sources.servers, &sources.queues).boxed_local(), self.ingress(docker, &sources.routes).boxed_local()]
         });
         let beside = [self.hosted(&sources.hosted).boxed_local(), self.supervised(&sources.daemons).boxed_local(), self.edge_certificates(&sources.routes).boxed_local()];
-        let (host, readings) = tokio::join!(self.host(attempted), join_all(contained.chain(beside)));
-        MachineSample { host, readings: unreached.into_iter().chain(readings.into_iter().flatten()).collect() }
+        let (host, readings) = tokio::join!(self.host(), join_all(contained.chain(beside)));
+        chain!([host], unreached, readings.into_iter().flatten()).collect()
     }
 
-    async fn sample_recorded(&self, context: &Context<'_>, state: &Snapshot, on: Option<&Id<{ Kind::Machine }>>, docker: Result<ProjectClient, DeploymentError>) -> MachineSample {
-        let attempted = Timestamp::now();
-        let (sources, unread) = Sources::recorded(self, context, state, on).await;
-        let sample = self.sample(attempted, docker, &sources).await;
-        MachineSample { readings: sample.readings.into_iter().chain(unread).collect(), ..sample }
-    }
-
-    async fn host(&self, attempted: Timestamp) -> Reading {
-        let observing = async {
-            let facts = Box::new(facts::Host::observe(&self.machine).await?);
-            Ok::<_, MachineError>(HostSample { observed: Timestamp::now(), facts })
-        };
-        let observed = self.within(Source::Host, observing).await;
-        let unread = failures(observed.iter().flat_map(|sample| sample.facts.failures()));
-        let reading = Subject { observed: attempted, ..self.subject([]) }.reading(Source::Host, observed);
+    async fn host(&self) -> Reading {
+        let attempted = self.subject([]);
+        let facts = self.within(Source::Host, facts::Host::observe(&self.machine)).await;
+        let unread = failures(facts.iter().flat_map(facts::Host::failures));
+        let reading = attempted.reading(Source::Host, facts);
         Reading { failure: reading.failure.or(unread), ..reading }
     }
 }
@@ -282,22 +243,32 @@ impl Sampler<'_> {
 
 // --- [RECORDS]
 
-pub(crate) fn machine_service(namespace: &Name, environment: &Name, host: Option<&Name>) -> ServiceIdentity {
-    ServiceIdentity { namespace: Some(namespace.to_string()), environment: Some(environment.to_string()), host: host.map(ToString::to_string), ..ServiceIdentity::default() }
+async fn retain(readings: &[Reading], recorder: Recorder<'_>, received: Timestamp) -> Result<(), DeploymentError> {
+    let stored = recorder.record(&readings.iter().flat_map(Reading::metrics).collect(), received).await;
+    let lost = readings.first().zip(stored.err()).map(|(Reading { subject, source, .. }, error)| {
+        let retaining = format!("retain the {source} sample of {}", subject.identity);
+        subject.failed(*source, error.during(retaining))
+    });
+    let marked = recorder.record(&lost.iter().flat_map(Reading::metrics).collect(), received).await;
+    let logged = recorder.record(&readings.iter().chain(&lost).filter_map(Reading::log).collect(), received).await;
+    DeploymentError::all(chain!(lost.and_then(|reading| reading.failure), marked.err(), logged.err()))
 }
 
-fn failures(errors: impl IntoIterator<Item = impl Error>) -> Option<Failure> {
-    DeploymentError::all(errors.into_iter().map(|error| DeploymentError::reported(FailureClass::Unavailable, Report::new(error).to_string()))).err().map(Failure::from)
+fn failures(errors: impl IntoIterator<Item = impl Error>) -> Option<DeploymentError> {
+    DeploymentError::all(errors.into_iter().map(|error| DeploymentError::reported(FailureClass::Unavailable, Report::new(error).to_string()))).err()
 }
 
 fn attributes<S: Serializer>(attributes: &[KeyValue], serializer: S) -> Result<S::Ok, S::Error> { Attributes::from(attributes.iter().cloned()).0.serialize(serializer) }
 
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "A number of bytes is whole and above zero")]
 fn listed(metrics: &[Metric]) -> impl fmt::Display {
     fmt::from_fn(move |out| {
         metrics.iter().flat_map(points).flat_map(Point::readings).try_for_each(|reading| {
             let labels = reading.point.attributes.iter().filter_map(|attribute| text(reading.point.attributes, &attribute.key)).map(str::to_owned);
-            let value = reading.value.map_or_else(|| "unknown".to_owned(), |value| value.to_string());
-            let unit = Some(reading.unit.to_owned()).filter(|unit| unit != "1");
+            let (value, unit) = match (reading.value, reading.unit) {
+                (Some(bytes), "By") => (ByteSize(bytes as u64).to_string(), None),
+                (value, unit) => (value.map_or_else(|| "unknown".to_owned(), |value| value.to_string()), Some(unit.to_owned()).filter(|unit| unit != "1")),
+            };
             writeln!(out, "  {} {}", reading.name, chain!(labels, [value], unit).format(" "))
         })
     })
@@ -307,58 +278,50 @@ fn listed(metrics: &[Metric]) -> impl fmt::Display {
 
 impl Context<'_> {
     pub async fn sample(&self) -> Result<Collection, DeploymentError> {
-        let unlimited = self.run.unlimited();
-        let (context, name) = (self.with_run(&unlimited), self.name());
+        let (until, unlimited, name) = (self.run.deadline(), self.run.unlimited(), self.name());
+        let (context, scraper) = (self.with_run(&unlimited), Scraper::new(USER_AGENT));
         let sampling = unlimited.bounded(async || {
-            let (machines, prometheus) = match context.to_operator() {
-                None => (BTreeMap::from([(name.clone(), boxed(|| context.sample_here(self.run.deadline())).await)]), Vec::new()),
-                Some(operator) => {
-                    let (scraper, sampler) = (Scraper::new(USER_AGENT), context.sampler(Machine::LOCAL, None, self.run.deadline()));
-                    let scrapes = operator.scrapes();
-                    tokio::join!(operator.sample_machines(self.run.deadline()), sampler.endpoints(&scraper, &scrapes))
-                }
-            };
-            Ok::<_, DeploymentError>(Collection { namespace: self.document.backend.clone(), environment: name, machines, prometheus })
+            let (sampler, scrapes) = (context.sampler(None, until), context.scrapes().collect::<Vec<_>>());
+            let state = sampler.within(Source::Placements, context.state()).await;
+            let hosts = chain!(context.environment.is_local().then_some(None), context.environment.hosts().map(Some));
+            let sampling = each(hosts, self.run.parallel, async |machine| {
+                let host = machine.map_or(name, |machine| machine.id.name());
+                (host.clone(), boxed(|| context.sample_host(host, machine, &state, until)).await)
+            });
+            let (machines, prometheus) = tokio::join!(sampling, sampler.endpoints(&scraper, &scrapes));
+            Ok::<_, DeploymentError>(Collection { namespace: self.document.backend.clone(), environment: name.clone(), machines: machines.into_iter().collect(), prometheus })
         });
         sampling.await
     }
 
-    fn sampler(&self, machine: Machine, host: Option<&Name>, until: Option<Instant>) -> Sampler<'_> {
-        Sampler { machine, project: &self.project, identity: machine_service(&self.document.backend, &self.name(), host), parallel: self.run.parallel, until }
+    fn sampler(&self, host: Option<&Name>, until: Option<Instant>) -> Sampler<'_> {
+        let identity = ServiceIdentity { host: host.map(ToString::to_string), ..self.origin() };
+        Sampler { machine: Machine::LOCAL, project: &self.project, entrance: self.entrance(), identity, parallel: self.run.parallel, until }
     }
 
-    async fn sample_here(&self, until: Option<Instant>) -> MachineSample {
-        let sampler = self.sampler(Machine::LOCAL, Some(&self.name()), until);
-        let (state, unplaced) = match sampler.within(Source::Placements, self.state()).await {
-            Ok(state) => (state, None),
-            Err(error) => (Snapshot::default(), Some(sampler.subject([]).failed(Source::Placements, error))),
+    async fn sample_host(&self, host: &Name, declared: Option<&zirbana::machine::Machine>, state: &Result<Snapshot, DeploymentError>, until: Option<Instant>) -> Vec<Reading> {
+        let (sampler, unrecorded) = (self.sampler(Some(host), until), Snapshot::default());
+        let attempted = sampler.subject([]);
+        let connecting = async {
+            let Some((operator, machine)) = self.to_operator().zip(declared) else { return Ok(None) };
+            Ok::<_, DeploymentError>(Some(operator.client(machine, state.as_ref().map_err(DeploymentError::clone)?).await?))
         };
-        let docker = sampler.within(Source::Docker, self.docker(None, &state)).await;
-        let sample = sampler.sample_recorded(self, &state, None, docker).await;
-        MachineSample { readings: sample.readings.into_iter().chain(unplaced).collect(), ..sample }
-    }
-}
-
-impl Operator<'_> {
-    async fn sample_machines(&self, until: Option<Instant>) -> BTreeMap<Name, MachineSample> {
-        let state = self.sampler(Machine::LOCAL, None, until).within(Source::Placements, self.state()).await.map_err(Failure::from);
-        let sampled = each(self.environment.hosts(), self.run.parallel, async |machine| {
-            let sampler = self.sampler(Machine::LOCAL, Some(machine.id.name()), until);
-            let attempt = sampler.subject([]);
-            let reached = async {
-                let state = state.as_ref().map_err(Failure::clone)?;
-                let connection = sampler.within(Source::Host, self.client(machine, state)).await?;
-                let docker = self.engine(&connection);
-                Ok::<_, Failure>(Sampler { machine: connection.into(), ..sampler }.sample_recorded(self, state, Some(&machine.id), docker).await)
-            };
-            let sample = boxed(|| reached).await.unwrap_or_else(|error| MachineSample { host: attempt.failed(Source::Host, error), readings: Vec::new() });
-            (machine.id.name().clone(), sample)
-        });
-        sampled.await.into_iter().collect()
+        let connection = match sampler.within(Source::Host, connecting).await {
+            Ok(connection) => connection,
+            Err(error) => return vec![attempted.failed(Source::Host, error)],
+        };
+        let docker = match &connection {
+            Some(connection) => self.engine(connection),
+            None => sampler.within(Source::Docker, self.local_docker()).await,
+        };
+        let sampler = Sampler { machine: connection.map_or(Machine::LOCAL, Machine::from), ..sampler };
+        let (sources, unread) = Sources::recorded(&sampler, self, state.as_ref().unwrap_or(&unrecorded), declared.map(|machine| &machine.id)).await;
+        let unplaced = state.as_ref().err().map(|failure| attempted.failed(Source::Placements, failure.clone()));
+        chain!(sampler.sample(docker, &sources).await, unread, unplaced).collect()
     }
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub(crate) use self::daemons::Daemons;
-pub(crate) use self::sources::Sources;
+pub use self::daemons::Daemons;
+pub use self::sources::Sources;

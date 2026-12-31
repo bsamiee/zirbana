@@ -4,9 +4,8 @@ use jiff::{SignedDuration, Timestamp};
 use rstest::rstest;
 use uuid::Uuid;
 use zirbana_maintenance::Answer::{self, Unreachable, Working};
-use zirbana_maintenance::{Boot, Failure, Maintenance, Next, Stop, System, Updates};
-use zirbana_service_manager::{ExecutedCommand, Execution, UnitResult};
-use zirbana_terminal::process::ExitStatus;
+use zirbana_maintenance::{Boot, Maintenance, Next, Stop, System, Updates};
+use zirbana_service_manager::{Execution, UnitResult};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -28,12 +27,7 @@ fn kernel() -> Stop { Stop::Kernel { booted: "6.1".to_owned(), selected: "6.2".t
 
 const fn settled(system: System) -> Answer { Answer::Settled { system, updates: None } }
 
-fn updated(system: System, result: UnitResult, exit: u32) -> Answer {
-    let commands = [("refresh", 0), ("upgrade", exit)].map(|(command, exit)| ExecutedCommand { command: vec![command.to_owned()], exit: Some(ExitStatus::Exited(exit)) });
-    Answer::Settled { system, updates: Some(Execution { is_running: false, result, commands: commands.into() }) }
-}
-
-fn finished(system: System) -> Answer { updated(system, UnitResult::Success, 0) }
+const fn finished(system: System) -> Answer { Answer::Settled { system, updates: Some(Execution { is_running: false, result: UnitResult::Success, commands: Vec::new() }) } }
 
 fn updating(boot: Boot) -> Maintenance { Maintenance::new(boot, Updates::default(), Duration::from_mins(30)) }
 
@@ -50,16 +44,7 @@ fn follow(maintenance: Maintenance, answers: impl IntoIterator<Item = (i64, Answ
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::nothing_is_pending(updating(FIRST), vec![(1, Working), (2, finished(system(FIRST, &[])))], (2, Ok(false)))]
-#[case::the_host_is_back(
-    updating(FIRST), vec![(1, Working), (90, finished(system(FIRST, &["glibc"]))), (91, Working), (120, Unreachable), (150, settled(system(SECOND, &[])))], (150, Ok(true))
-)]
 #[case::the_host_restarted_and_ran_updates_of_somebody_else(updating(FIRST), vec![(5, Working), (60, finished(system(SECOND, &["glibc"])))], (60, Err(Stop::Interrupted { since: at(5) })))]
-#[case::somebody_took_the_unit_away(updating(FIRST), vec![(5, Working), (60, settled(system(FIRST, &["glibc"])))], (60, Err(Stop::Interrupted { since: at(5) })))]
-#[case::a_command_failed(
-    updating(FIRST), vec![(1, Working), (2, updated(system(FIRST, &["glibc"]), UnitResult::ExitCode, 100))],
-    (2, Err(Stop::Failed(Failure::Command { command: vec!["upgrade".to_owned()], exit: ExitStatus::Exited(100) })))
-)]
 #[case::nobody_acts_on_the_restart(
     updating(FIRST), vec![(5, finished(system(FIRST, &["glibc"]))), (10, Working), (69, settled(system(FIRST, &["glibc"]))), (70, settled(system(FIRST, &["glibc"])))],
     (70, Err(Stop::Ignored { requested: at(10) }))

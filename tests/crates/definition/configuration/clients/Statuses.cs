@@ -2,7 +2,7 @@ using System.Net;
 using System.Net.ServerSentEvents;
 using System.Text.Json;
 using Zirbana;
-using Zirbana.ShopApp.StatusesApi;
+using Zirbana.ShopApp.OrdersApi;
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -12,7 +12,7 @@ internal static class StatusCalls
     {
         const string Json = "application/json";
         const string Changes = "event: change\ndata: {\"added\":1}\n\nevent: change\ndata: {\"removed\":2}\n\nevent: later\ndata: 3\n\ndata: 4\n\n";
-        StatusesClient statuses = new(new HttpClient(new Gateway(
+        OrdersClient statuses = new(new HttpClient(new Gateway(
             (HttpStatusCode.Created, Json, "{\"id\":\"a\"}"),
             (HttpStatusCode.Accepted, Json, "{\"receipt\":\"b\"}"),
             (HttpStatusCode.Conflict, Json, "{\"holder\":\"c\"}"),
@@ -46,7 +46,7 @@ internal static class StatusCalls
         Expect.Equal("+1, -2, later 3, message 4", string.Join(", ", changes));
     }
 
-    private static async Task<string> PlaceAsync(StatusesClient statuses)
+    private static async Task<string> PlaceAsync(OrdersClient statuses)
     {
         try
         {

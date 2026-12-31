@@ -1,29 +1,26 @@
-use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
 
 use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, stream};
+use itertools::chain;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
-use zirbana::errors::Site;
-use zirbana::quantities;
+use zirbana::app::App;
 use zirbana::reference::Address;
 use zirbana::secrets;
 use zirbana::values::View;
-use zirbana_backup::{Archive, Expiry, Problem, Repository, RepositoryError, Selection, Subject, Versions};
+use zirbana_backup::{Archive, Expiry, Problem, Repository, RepositoryError, Selection, Subject};
 use zirbana_placement::services::{Instance, ServicePlacement, ShareKind};
 use zirbana_provisioning::errors::StepError;
-use zirbana_state::Claim;
+use zirbana_state::{Claim, Scope};
 
 use super::data::Captured;
-use super::sources::Sources;
-use super::{Archives, Backups, CreatedArchives, branches, listed_in, refused};
+use super::sources::{ArchiveSource, Sources, is_past};
+use super::{Archives, CreatedArchives, branches};
 use crate::accounts::Secrets;
 use crate::accounts::requirements::sanitizing;
-use crate::definition::target::placement;
 use crate::operator::Operator;
 use crate::state::controllers::Fleet;
 use crate::state::work::duties::ArchiveFolder;
@@ -43,10 +40,7 @@ struct Attempt {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn subjects(view: &View<'_>) -> BTreeSet<Subject> {
-    let requests = view.apps().flat_map(|app| app.resources.iter().map(move |(key, request)| (app, key, request)));
-    requests.filter(|(.., request)| request.is_copied()).map(|(app, key, request)| subject(&request.address(&app.id, key))).collect()
-}
+pub(super) fn subjects(view: &View<'_>) -> BTreeSet<Subject> { view.apps().flat_map(App::copied).map(|owner| subject(&owner)).collect() }
 
 pub(super) fn subject(owner: &Address) -> Subject { Subject { service: owner.to_string(), name: owner.kind().to_string() } }
 
@@ -61,17 +55,16 @@ pub(super) fn copied<'placed, P>(view: &View<'_>, instances: &'placed [Instance<
 
 // --- [MAKING]
 
-async fn attempted(claim: &Claim<Address, Attempt>, subject: &Address, work: impl AsyncFnOnce() -> Result<CreatedArchives, DeploymentError>) -> Result<(), DeploymentError> {
+async fn attempted(claim: &Claim<Address, Attempt>, subject: &Address, making: impl Future<Output = CreatedArchives>) -> Result<(), DeploymentError> {
     let begun = Attempt { at: Timestamp::now(), failures: BTreeSet::from(["the controller ended while it made sanitized archives".to_owned()]) };
     claim.set(subject.clone(), Some(begun.clone())).await?;
-    let failures = work().await.map_or_else(|error| vec![error], |made| made.failures);
     let is_unattempted = |failure: &DeploymentError| failure.is_postponed() && failure.pending().is_none();
-    let (postponed, failed): (Vec<_>, Vec<_>) = failures.into_iter().partition(is_unattempted);
+    let (postponed, failed): (Vec<_>, Vec<_>) = making.await.failures.into_iter().partition(is_unattempted);
     if let postponed @ Err(_) = DeploymentError::all(postponed) {
         let restored = claim.set(subject.clone(), claim.found().get(subject).cloned()).await;
         return DeploymentError::cleaned(postponed, restored.map_err(DeploymentError::from));
     }
-    let failures = failed.into_iter().map(|failure| Report::new(failure).to_string()).collect();
+    let failures = failed.iter().map(ToString::to_string).collect();
     Ok(claim.set(subject.clone(), Some(Attempt { failures, ..begun }).filter(|attempt| !attempt.failures.is_empty())).await?)
 }
 
@@ -94,11 +87,11 @@ impl Operator<'_> {
         let enrolled = OptionFuture::from(enrolled).await.transpose()?.unwrap_or_default();
         let shared = match self.secret_sources().suppliers {
             secrets::Source::Environment {} => None,
-            source => Some(Secrets::read(source, self.host).await?),
+            source => Some(Secrets::read(source, &self.run.reads, self.host).await?),
         };
         let known = |has_file: bool| shared.clone().or_else(|| (!has_file).then(|| Secrets::new(BTreeMap::new(), true)));
         let controllers = enrolled.into_iter().map(|(machine, has_file)| (machine, known(has_file))).collect();
-        sanitizing(self.environment, servers, &controllers).map_err(|refusals| DeploymentError::Refused { refusals, environment: None })
+        sanitizing(self.environment, servers, &controllers).map_err(DeploymentError::from)
     }
 
     pub(crate) async fn sanitize_archives(&self) -> Result<(), DeploymentError> {
@@ -106,63 +99,54 @@ impl Operator<'_> {
         let limited = || self.run.unlimited().renewed().within(Some(schedule.limit()));
         let run = &limited();
         let operator = &self.with_run(run);
-        let archives = Archives::open(operator)?;
-        let recorded = operator.state().await?;
-        let instances = placement(self.document, self.environment, &recorded.native())?.resources.instances;
-        let (servers, others): (Vec<_>, Vec<_>) = copied(self, &instances).partition(|(instance, _)| instance.hosting.provider().is_some());
-        let is_branched = archives.policy.branches.is_some() && !(servers.is_empty() && others.is_empty());
-        if servers.is_empty() && !is_branched {
+        let (archives, state) = (Archives::open(operator)?, &operator.state().await?);
+        let instances = state.intent(self)?.resources.instances;
+        let hosted = instances.iter().filter(|instance| instance.hosting.provider().is_some());
+        let Sources { found, unread, .. } = operator.sources(ArchiveFolder::Sanitized, hosted, [], state, None).await;
+        let is_branched = archives.policy.branches.is_some() && copied(self, &instances).next().is_some();
+        if found.is_empty() && unread.is_empty() && !is_branched {
             return Ok(());
         }
-        let archiver = &run.bounded(async || archives.archiver(ArchiveFolder::Sanitized, Expiry::Scheduled).await).await?;
-        let holder = self.host.claimant("make sanitized archives on schedule");
-        let claim = operator.partition().await?.child(ATTEMPTS).claim::<Address, Attempt>(zirbana_state::Scope::everything(), &holder).await?;
-        let every = Duration::from(quantities::Duration::from(schedule.every));
-        let is_past = |at: Timestamp| Timestamp::now().duration_since(at).unsigned_abs() >= every;
-        let may_repeat = |subject: &Address| claim.found().get(subject).is_none_or(|failed| is_past(failed.at));
-        let working = async {
-            let listed = run.bounded(async || Ok::<_, DeploymentError>(archiver.repository.list(None, Versions::Current).await?)).await?.archives;
-            let current = listed.into_iter().filter(|archive| archive.expiry == Expiry::Scheduled && !is_past(archive.captured)).map(|archive| archive.subject).collect::<BTreeSet<_>>();
-            let servers = servers.iter().map(|(instance, owners)| (recorded.services.address(instance.name()), (*instance, owners))).collect::<BTreeMap<_, _>>();
-            let due = servers.iter().filter(|(server, (_, owners))| may_repeat(server) && owners.iter().any(|owner| !current.contains(&subject(owner))));
-            let copying = stream::iter(due).then(async |(server, &(instance, _))| {
-                let run = &limited();
-                let operator = &operator.with_run(run);
-                let copying = async || {
-                    let Sources { found, unread, .. } = operator.sources(ArchiveFolder::Sanitized, [instance], [], &recorded, None).await;
-                    Ok::<_, DeploymentError>(Box::pin(operator.sanitize_server_copy(&recorded, &found, archiver)).await.lacking(unread))
+        let servers = found.chunk_by(ArchiveSource::is_made_with).filter_map(|sources| Some((sources.first()?.data.server(state)?, sources))).collect::<BTreeMap<_, _>>();
+        let (root, holder) = (branches::root(), self.host.claimant("make sanitized archives on schedule"));
+        let attempts = operator.partition().await?.child(ATTEMPTS);
+        let attempts = attempts.claim::<Address, Attempt>(Scope::everything(), &holder);
+        let working = attempts.during(async |claim| {
+            let may_repeat = |subject: &Address| claim.found().get(subject).is_none_or(|failed| is_past(failed.at, schedule.every));
+            let making = archives.with_archiver(ArchiveFolder::Sanitized, Expiry::Scheduled, async |archiver| {
+                let copying = stream::iter(&servers).then(async |(server, &sources)| {
+                    let run = &limited();
+                    if !may_repeat(server) || !archiver.is_due(run, sources, state, schedule.every).await? {
+                        return Ok(());
+                    }
+                    attempted(claim, server, operator.with_run(run).make(archiver, sources, state)).await
+                });
+                let copied = copying.collect::<Vec<_>>().await;
+                let renewing = async {
+                    let run = &limited();
+                    let archives = Archives::open(&operator.with_run(run))?;
+                    if !is_branched || !may_repeat(&root) || !archives.are_branches_behind(&archiver.repository, state, &instances, schedule.every).await? {
+                        return Ok(());
+                    }
+                    attempted(claim, &root, Box::pin(archives.renew_branches(&instances))).await
                 };
-                attempted(&claim, server, copying).await
+                Ok::<_, DeploymentError>(copied.into_iter().chain([renewing.await]).filter_map(Result::err).collect::<Vec<_>>())
             });
-            let copied = copying.collect::<Vec<_>>().await;
-            let root = branches::root();
-            let renewing = (is_branched && may_repeat(&root)).then(async || {
-                let run = &limited();
-                let archives = Archives::open(&operator.with_run(run))?;
-                let renew = async || Ok::<_, DeploymentError>(Box::pin(archives.renew_branches(&instances, CreatedArchives::default())).await);
-                if archives.are_branches_behind(&archiver.repository, &recorded, &instances, is_past).await? { attempted(&claim, &root, renew).await } else { Ok(()) }
-            });
-            let renewed = OptionFuture::from(renewing).await.unwrap_or(Ok(()));
+            let failed = making.await?;
             let is_current = |subject: &Address| servers.contains_key(subject) || is_branched && *subject == root;
-            let state = claim.state();
-            let (current, former): (Vec<_>, Vec<_>) = state.iter().partition(|(subject, _)| is_current(subject));
-            claim.update(|draft| former.into_iter().try_for_each(|(subject, _)| draft.set(subject.clone(), None))).await?;
-            let failures = current.into_iter().flat_map(|(_, attempt)| &attempt.failures).map(|reason| DeploymentError::reported(FailureClass::Unavailable, reason));
-            DeploymentError::all(copied.into_iter().chain([renewed]).filter_map(Result::err).chain(failures))
-        };
-        let worked = Box::pin(run.settling(working, archiver.repository.finished())).await;
-        claim.during(async |_| worked.map(drop)).await
+            let left = claim.update(|attempts| {
+                attempts.retain(|subject, _| is_current(subject));
+                attempts.iter().flat_map(|(_, attempt)| &attempt.failures).map(|reason| DeploymentError::reported(FailureClass::Unavailable, reason.as_str())).collect::<Vec<_>>()
+            });
+            DeploymentError::all(chain!(unread, failed, left.await?))
+        });
+        Box::pin(working).await
     }
 
     // --- [FINDING]
 
-    pub(crate) async fn sanitized_archives(&self, owner: Option<&Address>, versions: Versions) -> Result<Backups, DeploymentError> {
-        let stores = Archives::every(self, &self.state().await?)?;
-        listed_in(&stores, async |archives| Ok(archives.sanitized().await?.list(owner.map(subject).as_ref(), versions).await?)).await
-    }
-
     pub(crate) async fn latest_sanitized(&self, resources: &BTreeSet<Address>) -> Result<Vec<(Address, Archive)>, DeploymentError> {
-        self.each_sanitized(resources, async |repository, subject| Ok(repository.select(subject, &Selection::Latest).await?)).await
+        self.each_sanitized(resources, async |repository, subject| Ok(repository.find(subject, &Selection::Latest).await?)).await
     }
 
     pub(crate) async fn download_sanitized(&self, resources: &BTreeSet<Address>) -> Result<Vec<(Address, Uuid, Captured)>, DeploymentError> {
@@ -170,24 +154,25 @@ impl Operator<'_> {
     }
 
     async fn each_sanitized<T>(&self, resources: &BTreeSet<Address>, read: impl AsyncFn(&Repository, &Subject) -> Result<Option<T>, DeploymentError>) -> Result<Vec<(Address, T)>, DeploymentError> {
-        let (named, environment) = (self.environment, self.name());
-        let policy = named.backup.as_ref().ok_or_else(|| Site::from(&named.id).refuse("declares no `backup`, so it has no sanitized archives"))?;
+        let (archives, environment) = (Archives::open(&self.as_caller())?, self.name());
         let finding = self.run.bounded(async || {
-            let repository = self.as_caller().archive_folder(ArchiveFolder::Sanitized, &policy.store).await?;
+            let repository = archives.folder(ArchiveFolder::Sanitized).await?;
             let reading = stream::iter(resources).map(async |owner| Ok::<_, DeploymentError>(read(&repository, &subject(owner)).await?.map(|found| (owner.clone(), found))));
             reading.buffered(self.run.parallel.get()).try_filter_map(async |found| Ok(found)).try_collect::<Vec<_>>().await
         });
         let found = finding.await?;
-        (!found.is_empty()).then_some(found).ok_or_else(|| refused(environment, format_args!("has no sanitized archive of these resources. `backup create {environment} --sanitized` makes one")))
+        (!found.is_empty())
+            .then_some(found)
+            .ok_or_else(|| DeploymentError::refused(environment, format_args!("has no sanitized archive of these resources. `backup create {environment} --sanitized` makes one")))
     }
 }
 
 pub(super) async fn read(repository: &Repository, subject: &Subject) -> Result<Option<(Uuid, Captured)>, DeploymentError> {
     loop {
-        let Some(archive) = repository.select(subject, &Selection::Latest).await? else { return Ok(None) };
+        let Some(archive) = repository.find(subject, &Selection::Latest).await? else { return Ok(None) };
         match repository.download(&archive, NamedTempFile::new()?).await {
             Err(RepositoryError::Archive { problem: Problem::Missing, .. }) => {}
-            downloaded => return Ok(Some((archive.id, Captured { at: archive.captured, contents: archive.read_description()?, file: downloaded? }))),
+            downloaded => return Ok(Some((archive.id.uuid, Captured { at: archive.captured, contents: archive.read_description()?, file: downloaded?.file }))),
         }
     }
 }

@@ -1,7 +1,7 @@
 use core::cmp::Reverse;
-use core::iter;
 use core::num::NonZero;
-use core::ops::{Index, RangeInclusive};
+use core::ops::Index;
+use core::{iter, ptr};
 use std::collections::BTreeMap;
 
 use itertools::Itertools;
@@ -19,16 +19,10 @@ pub enum Version {
 
 impl Version {
     const BOTH: [Self; 2] = [Self::Candidate, Self::Stable];
-
-    const fn other(self) -> Self {
-        match self {
-            Self::Candidate => Self::Stable,
-            Self::Stable => Self::Candidate,
-        }
-    }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[schemars(rename = "VersionCopies")]
 pub struct Versions<T> {
     pub candidate: T,
     pub stable: T,
@@ -61,8 +55,8 @@ impl Versions<usize> {
 #[error("a weight is above 0 and at most 1, and {0} is not")]
 pub struct WeightError(f64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display, derive_more::Into)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(with = "f64", description = "Part of the whole, above zero and up to one.", extend("exclusiveMinimum" = 0, "maximum" = 1)))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display, derive_more::Into, schemars::JsonSchema)]
+#[schemars(with = "f64", description = "Part of the whole, above zero and up to one.", extend("exclusiveMinimum" = 0, "maximum" = 1))]
 #[serde(try_from = "f64", into = "f64")]
 #[display("{}%", f64::from(_0.get()) / 1e4)]
 pub struct Weight(NonZero<u32>);
@@ -70,7 +64,7 @@ pub struct Weight(NonZero<u32>);
 impl Weight {
     pub const WHOLE: Self = Self(const { NonZero::new(1_000_000).unwrap() });
 
-    pub(crate) const fn of(self, copies: usize) -> usize { copies.saturating_mul(self.0.get() as usize).div_ceil(Self::WHOLE.0.get() as usize) }
+    pub const fn of(self, copies: usize) -> usize { copies.saturating_mul(self.0.get() as usize).div_ceil(Self::WHOLE.0.get() as usize) }
 
     fn part(copies: usize, of: usize) -> Option<u32> { u32::try_from(copies.min(of).checked_mul(Self::WHOLE.0.get() as usize)?.checked_div(of)?).ok() }
 }
@@ -89,8 +83,8 @@ impl From<Weight> for f64 {
     fn from(Weight(millionths): Weight) -> Self { Self::from(millionths.get()) / Self::from(Weight::WHOLE.0.get()) }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "Versions of a program that run, and the part the new one gets while both do."))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, schemars::JsonSchema)]
+#[schemars(description = "Versions of a program that run, and the part the new one gets while both do.")]
 #[serde(rename_all = "camelCase")]
 pub enum Split {
     Stable,
@@ -113,6 +107,10 @@ impl Split {
         }
     }
 
+    pub fn share<'fleet, Key: Ord + 'fleet, Id: Ord + 'fleet>(self, fleet: impl IntoIterator<Item = &'fleet Workload<Key, Id>>) -> Option<Weight> {
+        fleet.into_iter().filter_map(|workload| workload.outlook(self).weights.candidate).min()
+    }
+
     fn weights(self, desired: usize, serving: Versions<usize>) -> Versions<Option<Weight>> {
         let carried = desired.min(serving.total());
         let declared = match self {
@@ -128,7 +126,7 @@ impl Split {
 
 // --- [MEMBERS]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum State {
     Serving,
     Ready,
@@ -136,43 +134,20 @@ pub enum State {
     Stopped,
 }
 
-impl State {
-    const SERVING: [Self; 2] = [Self::Serving, Self::Ready];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    Current,
+    Outdated,
+    Superseded,
 }
 
+#[expect(unevaluated_default_field_value, reason = "No default names the type parameter, so every instance evaluates it alike")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member<Id> {
     pub id: Id,
-    pub state: State,
-    pub is_busy: bool,
-    pub is_superseded: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Members<Id> {
-    Count(usize),
-    Each(Vec<Member<Id>>),
-}
-
-impl<Id> Members<Id> {
-    fn serving(&self) -> usize {
-        match self {
-            Self::Count(serving) => *serving,
-            Self::Each(_) => self.each(State::SERVING).count(),
-        }
-    }
-
-    fn visited(&self) -> usize { self.serving() - self.each([State::Ready]).count() }
-
-    fn own(&self) -> usize { self.serving() - self.each(State::SERVING).filter(|member| member.is_superseded).count() }
-
-    fn each<const N: usize>(&self, states: [State; N]) -> impl Iterator<Item = &Member<Id>> {
-        let members = match self {
-            Self::Count(_) => &[][..],
-            Self::Each(members) => members,
-        };
-        members.iter().filter(move |member| states.contains(&member.state)).sorted_by_key(|member| (!member.is_superseded, member.is_busy))
-    }
+    pub state: State = State::Serving,
+    pub standing: Standing = Standing::Current,
+    pub is_busy: bool = false,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,45 +155,11 @@ pub struct Place<Id> {
     pub desired: usize,
     pub room: Option<usize>,
     pub is_exclusive: bool,
-    pub members: Versions<Members<Id>>,
+    pub members: Versions<Vec<Member<Id>>>,
 }
 
 impl<Id> Place<Id> {
-    fn capacity(&self) -> usize { self.room.map_or(usize::MAX, |room| self.desired.saturating_add(room)) }
-
-    fn serving(&self) -> Versions<usize> { Versions::from_fn(|version| self.members[version].serving()) }
-
-    fn own(&self) -> Versions<usize> { Versions::from_fn(|version| self.members[version].own()) }
-
-    fn kept(&self, split: Split) -> Versions<usize> {
-        let (own, first) = (self.own(), split.destination());
-        Versions::from_fn(|version| {
-            let left = match (version != first).then_some(own[first]) {
-                None => self.capacity(),
-                Some(1..) if self.is_exclusive => 0,
-                Some(others) => self.capacity().saturating_sub(others),
-            };
-            own[version].min(left)
-        })
-    }
-
-    fn departures<'workload, Key>(&'workload self, key: &'workload Key, split: Split, version: Version) -> impl Iterator<Item = Departure<'workload, Key, Id>> {
-        let (serving, kept) = (self.serving(), self.kept(split)[version]);
-        let members = self.members[version].each(State::SERVING).map(|member| (member.is_superseded, member.is_busy, member.state == State::Serving && !self.is_exclusive, Some(&member.id)));
-        members.pad_using(serving[version], |_| (false, false, true, None)).enumerate().map(move |(index, (is_superseded, is_busy, is_visited, id))| Departure {
-            standing: match (is_superseded, index < serving[version] - kept) {
-                (true, _) => Standing::Superseded,
-                (false, true) => Standing::Misplaced,
-                (false, false) => Standing::Kept,
-            },
-            is_busy,
-            excess: Reverse((serving.total() - index).checked_signed_diff(self.desired)),
-            place: key,
-            version,
-            id,
-            is_visited,
-        })
-    }
+    pub fn capacity(&self) -> Option<usize> { self.room.map(|room| self.desired.saturating_add(room)) }
 }
 
 // --- [ACTIONS]
@@ -229,44 +170,144 @@ pub enum Action<'workload, Key, Id> {
     Start { place: &'workload Key, version: Version },
     Drain(&'workload Id),
     Stop(&'workload Id),
-    Scale { place: &'workload Key, version: Version, copies: usize },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Opening {
-    Draining,
-    Free,
-    Occupied,
-}
+// --- [SLOTS]
 
-struct Arrival<'workload, Key, Id> {
-    place: &'workload Key,
-    opening: Opening,
-    action: Action<'workload, Key, Id>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Standing {
-    Superseded,
-    Misplaced,
-    Kept,
-}
-
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct Departure<'workload, Key, Id> {
-    standing: Standing,
-    is_busy: bool,
-    excess: Reverse<Option<isize>>,
-    place: &'workload Key,
+#[derive(Clone, Copy)]
+struct PlacedCopy<Id> {
     version: Version,
-    id: Option<&'workload Id>,
-    is_visited: bool,
+    is_current: bool,
+    is_busy: bool,
+    state: State,
+    id: Id,
 }
 
-struct Bounds {
-    candidate: usize,
-    stable: RangeInclusive<usize>,
-    needed: usize,
+impl<Id> PlacedCopy<Id> {
+    fn is_of(&self, version: Version) -> bool { self.is_current && self.version == version }
+
+    const fn serves(&self) -> bool { matches!(self.state, State::Serving | State::Ready) }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Occupancy {
+    Held { is_idle: bool },
+    Returning,
+    Free,
+    Ending,
+    Occupied { copies: usize, is_current: bool, is_busy: bool },
+    Misplaced,
+}
+
+struct Slot<'workload, Key, Id> {
+    turn: (Occupancy, Option<isize>, &'workload Key),
+    version: Version,
+    copy: Option<PlacedCopy<&'workload Id>>,
+    leaving: Vec<PlacedCopy<&'workload Id>>,
+}
+
+impl<'workload, Key, Id> Slot<'workload, Key, Id> {
+    const fn is_held(&self) -> bool { matches!(self.turn.0, Occupancy::Held { .. } | Occupancy::Misplaced) }
+
+    const fn is_occupied(&self) -> bool { matches!(self.turn.0, Occupancy::Occupied { .. }) }
+
+    fn actions(self) -> Vec<Action<'workload, Key, Id>> {
+        let Self { turn: (occupancy, _, place), version, copy, leaving } = self;
+        match occupancy {
+            Occupancy::Returning | Occupancy::Free => vec![copy.map_or(Action::Start { place, version }, |copy| Action::Resume(copy.id))],
+            Occupancy::Ending => leaving.into_iter().map(|copy| Action::Stop(copy.id)).collect(),
+            Occupancy::Held { .. } | Occupancy::Occupied { .. } | Occupancy::Misplaced => Vec::new(),
+        }
+    }
+}
+
+struct Site<'workload, Key, Id> {
+    key: &'workload Key,
+    place: &'workload Place<Id>,
+    taken: usize,
+    copies: Vec<PlacedCopy<&'workload Id>>,
+}
+
+impl<'workload, Key: Ord, Id> Site<'workload, Key, Id> {
+    fn new((key, place): (&'workload Key, &'workload Place<Id>), is_renewing: bool) -> Self {
+        let is_current = |standing: Standing| match standing {
+            Standing::Current => true,
+            Standing::Outdated => !is_renewing || place.is_exclusive,
+            Standing::Superseded => false,
+        };
+        let copies = Version::BOTH.into_iter().flat_map(|version| {
+            place.members[version].iter().map(move |member| {
+                let Member { id, state, standing, is_busy } = member;
+                PlacedCopy { version, is_current: is_current(*standing), is_busy: *is_busy, state: *state, id }
+            })
+        });
+        Self { key, place, taken: 0, copies: copies.sorted_by_key(|copy| (Reverse(copy.state.max(State::Ready)), copy.is_current, copy.is_busy)).collect() }
+    }
+
+    fn capacity(&self) -> usize { self.place.capacity().unwrap_or(usize::MAX) }
+
+    fn room(&self, taken: usize) -> usize { if self.place.is_exclusive && taken > 0 { 0 } else { self.capacity().saturating_sub(taken) } }
+
+    fn slots(&self, version: Version, most: usize) -> impl Iterator<Item = Slot<'workload, Key, Id>> + use<'workload, Key, Id> {
+        let (key, desired, taken, room) = (self.key, self.place.desired, self.taken, self.room(self.taken));
+        let (others, own): (Vec<_>, Vec<_>) = self.copies.iter().copied().partition(|copy| !copy.is_of(version));
+        let others = others.into_iter().filter(|copy| copy.state < State::Stopped).collect_vec();
+        let own = own.into_iter().rev().collect_vec();
+        let [serving, present] = [State::Ready, State::Draining].map(|last| own.iter().filter(|copy| copy.state <= last).count());
+        let (undisturbed, shared) = if self.place.is_exclusive { (serving, 0) } else { (present, self.capacity()) };
+        (0..room.max(serving).min(most)).map(move |index| {
+            let gone = |slots: usize| if slots > undisturbed { (taken + slots + others.len()).saturating_sub(shared).min(others.len()) } else { 0 };
+            let (left, _) = others.split_at(gone(index + 1));
+            let (_, leaving) = left.split_at(gone(index));
+            let copy = own.get(index).copied();
+            let occupancy = match (left.last(), copy) {
+                (_, Some(copy)) if copy.serves() =>
+                    if index < room {
+                        Occupancy::Held { is_idle: !copy.is_busy }
+                    } else {
+                        Occupancy::Misplaced
+                    },
+                (Some(last), _) if last.serves() => Occupancy::Occupied { copies: leaving.iter().filter(|copy| copy.serves()).count(), is_current: last.is_current, is_busy: last.is_busy },
+                (Some(_), _) => Occupancy::Ending,
+                (None, Some(copy)) if copy.state == State::Draining => Occupancy::Returning,
+                (None, _) => Occupancy::Free,
+            };
+            Slot { turn: (occupancy, (taken + index).checked_signed_diff(desired), key), version, copy, leaving: leaving.to_vec() }
+        })
+    }
+
+    fn best(sites: &[Self], version: Version, most: usize, is_closed: bool) -> impl Iterator<Item = Slot<'workload, Key, Id>> + use<'workload, Key, Id> {
+        let slots = sites.iter().map(|site| site.slots(version, most).filter(move |slot| !(is_closed && slot.is_occupied())));
+        slots.kmerge_by(|slot, other| slot.turn < other.turn)
+    }
+
+    fn after(self, slots: &[Slot<'workload, Key, Id>]) -> Self {
+        let own = slots.iter().filter(|slot| slot.turn.2 == self.key).collect_vec();
+        let is_gone = |copy: &PlacedCopy<&Id>| own.iter().flat_map(|slot| slot.leaving.iter().chain(&slot.copy)).any(|other| ptr::eq(other.id, copy.id));
+        Self { taken: self.taken + own.len(), copies: self.copies.into_iter().filter(|copy| !is_gone(copy)).collect(), ..self }
+    }
+}
+
+// --- [WORKLOADS]
+
+struct Goal {
+    lead: Version,
+    wanted: usize,
+    count: usize,
+    beside: usize,
+    is_shared: bool,
+}
+
+struct Plan<'workload, Key, Id> {
+    wanted: usize,
+    arrivals: Vec<Slot<'workload, Key, Id>>,
+    departures: Vec<PlacedCopy<&'workload Id>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Outlook {
+    pub copies: Versions<usize>,
+    pub weights: Versions<Option<Weight>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,215 +319,101 @@ pub struct Workload<Key, Id> {
 }
 
 impl<Key: Ord, Id: Ord> Workload<Key, Id> {
-    pub fn renewed(self, is_outdated: impl Fn(&Id) -> bool) -> Self {
-        let has_room = self.surge > 0 && self.places.values().any(|place| place.room != Some(0));
-        let places = self.places.into_iter().map(|(key, place)| {
-            let is_replaced = |id: &Id| has_room && !place.is_exclusive && is_outdated(id);
-            let renewed = |members: Members<Id>| match members {
-                Members::Count(serving) => Members::Count(serving),
-                Members::Each(members) => Members::Each(members.into_iter().map(|member| Member { is_superseded: member.is_superseded || is_replaced(&member.id), ..member }).collect()),
-            };
-            let Versions { candidate, stable } = place.members;
-            (key, Place { members: Versions { candidate: renewed(candidate), stable: renewed(stable) }, ..place })
-        });
-        Self { places: places.collect(), ..self }
+    pub fn capacity(&self) -> Option<usize> { self.places.values().map(Place::capacity).sum() }
+
+    fn has_room(&self) -> bool { self.capacity().is_none_or(|capacity| capacity >= self.desired) }
+
+    pub(crate) fn is_short(&self) -> bool { self.only != Some(Version::Stable) && !self.has_room() }
+
+    pub fn serving(&self) -> Versions<usize> { self.count(State::Ready) }
+
+    fn count(&self, last: State) -> Versions<usize> { Versions::from_fn(|version| self.places.values().flat_map(|place| &place.members[version]).filter(|member| member.state <= last).count()) }
+
+    pub fn weights(&self, split: Split) -> Versions<Option<Weight>> { split.weights(self.desired, self.count(State::Serving)) }
+
+    pub fn is_reached(&self, split: Split) -> bool {
+        let Plan { arrivals, departures, .. } = self.plan(split);
+        arrivals.is_empty() && departures.is_empty()
     }
 
-    pub fn serving(&self) -> Versions<usize> { self.count(Place::serving) }
-
-    fn visited(&self) -> Versions<usize> { self.count(|place| Versions::from_fn(|version| place.members[version].visited())) }
-
-    pub fn weights(&self, split: Split) -> Versions<Option<Weight>> { split.weights(self.desired, self.visited()) }
+    pub fn outlook(&self, split: Split) -> Outlook {
+        let (serving, Plan { arrivals, departures, .. }) = (self.serving(), self.plan(split));
+        let copies = Versions::from_fn(|version| {
+            let arriving = arrivals.iter().filter(|slot| slot.version == version).count();
+            serving[version] + arriving - departures.iter().filter(|copy| copy.version == version).count()
+        });
+        Outlook { copies, weights: split.weights(self.desired, copies) }
+    }
 
     pub fn actions(&self, split: Split) -> Vec<Action<'_, Key, Id>> {
-        let (serving, visited) = (self.serving().total(), self.visited().total());
-        let returns = split == Split::Stable && self.only != Some(Version::Stable);
-        let spare = if visited == serving || returns { serving } else { visited.saturating_sub(self.desired) };
-        let (arrivals, departures) = self.changes(split);
-        let (visited, others): (Vec<_>, Vec<_>) = departures.into_iter().partition(|departure| departure.is_visited);
-        self.combined(arrivals, others.into_iter().chain(visited.into_iter().take(spare)).collect())
+        let Plan { wanted, arrivals, departures } = self.plan(split);
+        let (serving, visited) = (self.serving().total(), self.count(State::Serving).total());
+        let open = arrivals.into_iter().filter(|slot| !slot.is_occupied());
+        let entering = open.take(wanted.saturating_add(self.surge).saturating_sub(serving)).flat_map(Slot::actions).collect_vec();
+        let leaving = serving.saturating_sub(wanted).max(entering.is_empty().into());
+        let is_return = split == Split::Stable && self.only != Some(Version::Stable);
+        let replaceable = if visited == serving || is_return { serving } else { visited.saturating_sub(self.desired) };
+        let (visited, others): (Vec<_>, Vec<_>) = departures.into_iter().take(leaving).partition(|copy| copy.state == State::Serving);
+        entering.into_iter().chain(others.into_iter().chain(visited.into_iter().take(replaceable)).map(|copy| Action::Drain(copy.id))).collect()
     }
 
-    pub(crate) fn is_reached(&self, split: Split) -> bool {
-        let (arrivals, departures) = self.changes(split);
-        self.combined(arrivals, departures).is_empty()
-    }
+    // --- [PLANS]
 
-    fn changes(&self, split: Split) -> (Vec<Arrival<'_, Key, Id>>, Vec<Departure<'_, Key, Id>>) {
-        let is_waiting = matches!(split, Split::Both(_)) && self.capacity() < self.desired && self.serving().total() < self.desired;
-        self.round(split, !is_waiting)
-    }
-
-    fn round(&self, split: Split, may_replace: bool) -> (Vec<Arrival<'_, Key, Id>>, Vec<Departure<'_, Key, Id>>) {
-        let (serving, own, kept) = (self.serving(), self.count(Place::own), self.count(|place| place.kept(split)));
-        let (wanted, Bounds { candidate, stable, needed }) = (self.wanted(split), self.bounds(split));
-        let moved = Versions::from_fn(|version| own[version] - kept[version]);
-        let without_room = self.extent().min(wanted).saturating_sub(self.capacity());
-        let placed = Versions { candidate: kept.candidate + moved.candidate.min(without_room), stable: kept.stable + moved.stable.min(without_room.saturating_sub(moved.candidate)) };
-        let goal = Versions { candidate, stable: placed.stable.clamp(*stable.start(), *stable.end()) };
-        let missing = Versions::from_fn(|version| goal[version].saturating_sub(placed[version]));
-
-        let (first, second) = (split.destination(), split.destination().other());
-        let allowed = wanted.saturating_add(self.surge).saturating_sub(serving.total());
-        let openings = self.arrivals(split, first, missing[first], &[]);
-        let is_closed = openings.len() < missing[first];
-        let entering = openings.into_iter().take(allowed).collect_vec();
-        let following = self.arrivals(split, second, missing[second].min(allowed.saturating_sub(entering.len())), &entering);
-        let arrivals = iter::chain(entering, following).collect_vec();
-
-        let surplus = |version: Version| serving[version] - own[version] + own[version].saturating_sub(goal[version]);
-        let (spare, least) = (serving.total().saturating_sub(wanted), Versions { candidate, stable: *stable.start() });
-        let is_vacated = |place: &Place<Id>| {
-            let here = place.serving();
-            place.is_exclusive && place.capacity() > 0 && here[first] == 0 && (1..=spare.min(surplus(second))).contains(&here[second])
-        };
-        let vacated = self.places.iter().find(|(_, place)| is_closed && least[second] == 0 && is_vacated(place)).map(|(key, _)| key);
-        let stays = |departure: &Departure<'_, Key, Id>| vacated != Some(departure.place);
-        let departures = Version::BOTH.into_iter().flat_map(|version| self.departures(split, version).into_iter().sorted_by_key(stays).take(surplus(version)));
-        let departures = departures.sorted().sorted_by_key(stays).take(spare).collect_vec();
-
-        let is_stuck = may_replace && arrivals.is_empty() && departures.is_empty();
-        let mut short = [first, second].into_iter().filter(|&version| is_stuck && missing[version] > 0);
-        let replaced = short.find_map(|version| self.replaced(split, version, placed, Versions { candidate, stable: needed }));
-        (arrivals, departures.into_iter().chain(replaced.into_iter().flatten()).collect())
-    }
-
-    pub fn outlook(&self, split: Split) -> (Versions<usize>, Versions<Option<Weight>>) {
-        let places = self.places.iter().map(|(key, place)| {
-            let members = Versions::from_fn(|version| Members::<()>::Count(place.members[version].own()));
-            (key, Place { desired: place.desired, room: place.room, is_exclusive: place.is_exclusive, members })
-        });
-        let counted = Workload { desired: self.desired, surge: self.surge, only: self.only, places: places.collect() };
-        let settled = iter::successors(Some(counted), |workload| workload.scaled(split)).last();
-        let copies = settled.map_or_default(|workload| workload.serving());
-        (copies, split.weights(self.desired, copies))
-    }
-
-    pub(crate) fn is_short(&self) -> bool { self.only != Some(Version::Stable) && self.capacity() < self.desired }
-
-    const fn wanted(&self, split: Split) -> usize {
+    fn goal(&self, split: Split) -> Goal {
+        let most = self.desired.saturating_add(self.surge);
+        let room = self.capacity().map_or(most, |capacity| capacity.min(most));
+        let alone = |lead: Version, wanted: usize| Goal { lead, wanted, count: wanted, beside: 0, is_shared: false };
         match (split, self.only) {
-            (Split::Stable, Some(Version::Candidate)) => 0,
-            (Split::Stable, None | Some(Version::Stable)) | (Split::Both(_), _) => self.desired,
+            (Split::Stable, Some(Version::Candidate)) => alone(Version::Stable, 0),
+            (Split::Stable, None | Some(Version::Stable)) => alone(Version::Stable, self.desired),
+            (Split::Both(_), Some(only)) => alone(only, self.desired),
+            (Split::Both(weight), None) => {
+                let is_shared = weight < Weight::WHOLE;
+                let count = if is_shared { weight.of(self.desired).min(room.saturating_sub(1)) } else { self.desired };
+                Goal { lead: Version::Candidate, wanted: self.desired, count, beside: self.desired.min(room.saturating_sub(count)), is_shared }
+            }
         }
     }
 
-    fn capacity(&self) -> usize { self.places.values().map(Place::capacity).fold(0, usize::saturating_add) }
+    fn plan(&self, split: Split) -> Plan<'_, Key, Id> {
+        let Goal { lead, wanted, count, beside, is_shared } = self.goal(split);
+        let is_closed = split != Split::Stable && !self.has_room();
+        let is_renewing = self.surge > 0 && self.places.values().any(|place| place.room != Some(0));
+        let sites = self.places.iter().map(|place| Site::new(place, is_renewing)).collect_vec();
 
-    fn extent(&self) -> usize { self.places.values().map(|place| place.capacity().max(place.serving().total())).fold(0, usize::saturating_add) }
-
-    fn count(&self, copies: impl Fn(&Place<Id>) -> Versions<usize>) -> Versions<usize> { Versions::from_fn(|version| self.places.values().map(|place| copies(place)[version]).sum()) }
-
-    fn bounds(&self, split: Split) -> Bounds {
-        let wanted = self.wanted(split);
-        let capacity = self.capacity().max(self.extent().min(wanted));
-        let (desired, most) = (wanted.min(capacity), wanted.saturating_add(self.surge).min(capacity));
-        let candidate = match (split, self.only) {
-            (Split::Stable, _) | (Split::Both(_), Some(Version::Stable)) => 0,
-            (Split::Both(weight), None) if weight < Weight::WHOLE => weight.of(desired).min(most.saturating_sub(1)),
-            (Split::Both(_), None | Some(Version::Candidate)) => desired,
+        let misplaced = |site: &Site<'_, Key, Id>| site.copies.iter().filter(|copy| copy.serves() && copy.is_of(Version::Stable)).count().saturating_sub(site.capacity());
+        let needed = wanted.saturating_sub(count).max(is_shared.into()).min(beside).saturating_sub(sites.iter().map(misplaced).sum());
+        let room = |slots: &[Slot<'_, Key, Id>]| {
+            let taken = |site: &Site<'_, Key, Id>| slots.iter().filter(|slot| slot.turn.2 == site.key).count();
+            sites.iter().map(|site| site.room(taken(site))).fold(0, usize::saturating_add)
         };
-        let stable = match self.only {
-            Some(Version::Candidate) => 0,
-            None | Some(Version::Stable) => desired.min(most - candidate),
-        };
-        let needed = (desired - candidate).min(stable);
-        let least = match split {
-            Split::Both(weight) if weight < Weight::WHOLE => stable,
-            Split::Stable | Split::Both(_) => needed,
-        };
-        Bounds { candidate, stable: least..=stable, needed }
-    }
-
-    fn arrivals<'workload>(&'workload self, split: Split, version: Version, count: usize, taken: &[Arrival<'workload, Key, Id>]) -> Vec<Arrival<'workload, Key, Id>> {
-        let openings = self.places.iter().flat_map(|(key, place)| {
-            let (kept, capacity, serving) = (place.kept(split), place.capacity(), place.serving().total());
-            let earlier = taken.iter().filter(|arrival| arrival.place == key).collect_vec();
-            let is_named = &|id: &Id| earlier.iter().any(|arrival| matches!(arrival.action, Action::Resume(named) | Action::Stop(named) if named == id));
-            let superseded = place.members[version].each([State::Draining]).filter(|member| member.is_superseded);
-            let foreign = iter::chain(place.members[version.other()].each([State::Draining]), superseded).filter(|member| !is_named(&member.id)).collect_vec();
-            let is_open = !place.is_exclusive || (earlier.is_empty() && serving == place.own()[version]);
-            let is_vacant = !place.is_exclusive || foreign.is_empty();
-
-            let draining = Version::BOTH.into_iter().map(|version| place.members[version].each([State::Draining]).count()).sum::<usize>();
-            let starting = earlier.iter().filter(|arrival| arrival.opening == Opening::Free).count();
-            let free = if is_vacant { capacity.saturating_sub(serving + draining + starting) } else { 0 };
-            let resumed = |state| place.members[version].each([state]).filter(move |member| !member.is_superseded && !is_named(&member.id)).map(|member| Action::Resume(&member.id));
-            let returning = resumed(State::Draining).filter(|_| is_vacant).map(|action| (Opening::Draining, action));
-            let started = resumed(State::Stopped).chain(iter::repeat_with(|| Action::Start { place: key, version })).take(free).map(|action| (Opening::Free, action));
-            let vacated = foreign.iter().map(|member| (Opening::Occupied, Action::Stop(&member.id)));
-
-            let present = kept.total() + earlier.len();
-            let left = if is_open { capacity.saturating_sub(present).min(count) } else { 0 };
-            let openings = returning.chain(started).chain(vacated).take(left).enumerate();
-            let turned = openings.map(|(index, (opening, action))| {
-                let turn = (opening, (present + index).checked_signed_diff(place.desired), kept[version] + index, key);
-                (turn, Arrival { place: key, opening, action })
-            });
-            turned.collect_vec()
-        });
-        openings.k_smallest_by_key(count, |(turn, _)| *turn).map(|(_, arrival)| arrival).collect()
-    }
-
-    fn departures(&self, split: Split, version: Version) -> Vec<Departure<'_, Key, Id>> { self.places.iter().flat_map(|(key, place)| place.departures(key, split, version)).sorted().collect() }
-
-    fn replaced(&self, split: Split, short: Version, placed: Versions<usize>, needed: Versions<usize>) -> Option<Vec<Departure<'_, Key, Id>>> {
-        let vacating = self.places.iter().flat_map(|(key, place)| {
-            let departures = Version::BOTH.into_iter().flat_map(|version| place.departures(key, split, version));
-            let foreign = departures.filter(|departure| departure.version != short || departure.standing == Standing::Superseded).sorted().collect_vec();
-            match place.is_exclusive {
-                true if place.kept(split)[short] < place.capacity() => vec![foreign],
-                false if place.serving().total() <= place.capacity() => foreign.into_iter().map(|departure| vec![departure]).collect(),
-                true | false => Vec::new(),
+        let led = Site::best(&sites, lead, count, is_closed).fold(Vec::new(), |mut led, slot| {
+            if led.len() < count {
+                let least = if slot.is_held() { 0 } else { needed.min(room(&led)) };
+                led.push(slot);
+                let is_refused = room(&led) < least;
+                led.pop_if(|_| is_refused);
             }
+            led
         });
-        let has_opening = !self.arrivals(split, short, 1, &[]).is_empty();
-        let elsewhere = Version::BOTH.into_iter().flat_map(|version| self.departures(split, version));
-        let elsewhere = elsewhere.filter(|departure| has_opening && (departure.version != short || departure.standing != Standing::Kept)).map(|departure| vec![departure]);
-        let may_leave = |departures: &Vec<Departure<'_, Key, Id>>| {
-            let kept = departures.iter().filter(|departure| departure.standing == Standing::Kept).count();
-            !departures.is_empty() && (kept == 0 || placed[short.other()] >= needed[short.other()] + kept)
-        };
-        let crowded = || {
-            let returning = self.places.iter().filter(|(_, place)| split == Split::Stable && !place.is_exclusive && place.kept(split)[short] < place.capacity());
-            returning.flat_map(|(key, place)| place.departures(key, split, short.other())).min().map(|departure| vec![departure])
-        };
-        vacating.chain(elsewhere).filter(may_leave).min().or_else(crowded)
-    }
+        let sites = sites.into_iter().map(|site| site.after(&led)).collect_vec();
 
-    fn combined<'workload>(&'workload self, arrivals: Vec<Arrival<'workload, Key, Id>>, departures: Vec<Departure<'workload, Key, Id>>) -> Vec<Action<'workload, Key, Id>> {
-        let counts = self.places.iter().cartesian_product(Version::BOTH).filter_map(|((key, place), version)| match place.members[version] {
-            Members::Count(serving) => Some((key, version, serving)),
-            Members::Each(_) => None,
-        });
-        let is_start = |arrival: &Arrival<'_, Key, Id>, key: &Key, version: Version| arrival.place == key && matches!(arrival.action, Action::Start { version: started, .. } if started == version);
-        let scaled = counts.filter_map(|(key, version, serving)| {
-            let started = arrivals.iter().filter(|&arrival| is_start(arrival, key, version)).count();
-            let ended = departures.iter().filter(|departure| departure.place == key && departure.version == version).count();
-            (started != ended).then(|| Action::Scale { place: key, version, copies: serving + started - ended })
-        });
-        let scaled = scaled.collect_vec();
-        let is_counted =
-            |action: &Action<'_, Key, Id>| matches!(action, Action::Start { place, version } if self.places.get(*place).is_some_and(|place| matches!(place.members[*version], Members::Count(_))));
-        let entering = arrivals.into_iter().map(|arrival| arrival.action).filter(|action| !is_counted(action));
-        entering.chain(departures.into_iter().filter_map(|departure| departure.id.map(Action::Drain))).chain(scaled).collect()
-    }
-}
+        let beside = beside.max(wanted.saturating_sub(led.len()));
+        let following = Site::best(&sites, Version::Stable, beside, is_closed).take_while(|slot| is_shared || matches!(slot.turn.0, Occupancy::Held { .. })).take(beside).collect_vec();
+        let sites = sites.into_iter().map(|site| site.after(&following)).collect_vec();
 
-impl<Key: Copy + Ord> Workload<Key, ()> {
-    fn scaled(&self, split: Split) -> Option<Self> {
-        let (arrivals, departures) = self.round(split, true);
-        let actions = self.combined(arrivals, departures);
-        let count = |key: Key, version: Version| {
-            actions.iter().find_map(|action| match *action {
-                Action::Scale { place, version: scaled, copies } if *place == key && scaled == version => Some(copies),
-                Action::Resume(()) | Action::Start { .. } | Action::Drain(()) | Action::Stop(()) | Action::Scale { .. } => None,
+        let unfilled = wanted.saturating_sub(led.len() + following.len());
+        let arrivals = led.into_iter().chain(following).filter(|slot| !slot.is_held()).collect_vec();
+        let evicted = arrivals.iter().flat_map(|slot| &slot.leaving).copied().filter(PlacedCopy::serves).collect_vec();
+        let others = sites.iter().flat_map(|site| {
+            let serving = site.copies.iter().rev().filter(|copy| copy.serves());
+            iter::zip(site.taken.., serving).map(move |(number, copy)| {
+                let excess = Reverse(number.checked_signed_diff(site.place.desired));
+                ((copy.is_current, number < site.capacity(), copy.is_busy, excess, site.key), *copy)
             })
-        };
-        let places = self.places.iter().map(|(&key, place)| {
-            let serving = place.serving();
-            (key, Place { members: Versions::from_fn(|version| Members::Count(count(key, version).unwrap_or(serving[version]))), ..*place })
         });
-        (!actions.is_empty()).then(|| Self { places: places.collect(), ..*self })
+        let others = others.sorted_by_key(|(turn, _)| *turn).map(|(_, copy)| copy).collect_vec();
+        let leaving = others.len().saturating_sub(unfilled);
+        Plan { wanted, arrivals, departures: evicted.into_iter().chain(others.into_iter().take(leaving)).collect() }
     }
 }

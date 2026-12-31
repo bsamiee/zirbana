@@ -5,10 +5,9 @@ use std::collections::BTreeMap;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use zirbana::declaration::Lookup;
-use zirbana::environment::Environment;
 use zirbana::names::Name;
-use zirbana::project::Document;
 use zirbana::reference::{Address, LOCAL, Segment};
+use zirbana::values::View;
 use zirbana_provisioning::record::Record;
 use zirbana_state::records::Fingerprint;
 use zirbana_state::{Holder, Readers, Scope};
@@ -16,7 +15,7 @@ use zirbana_state::{Holder, Readers, Scope};
 use crate::DeploymentError;
 use crate::definition::disclosure::Withheld;
 use crate::errors::refused;
-use crate::host::Host;
+use crate::host::{Host, Run};
 use crate::operator::Context;
 use crate::releases::delivery::preview;
 use crate::rotation::Rotated;
@@ -186,12 +185,12 @@ impl Context<'_> {
         self.run.bounded(async || Ok(self.stored(environment, ClaimStore::declared).await?.inspect(environment).await?)).await
     }
 
-    async fn stored(&self, name: &Name, open: impl AsyncFnOnce(&Document, &Host, Option<&Environment>) -> Result<ClaimStore, DeploymentError>) -> Result<ClaimStore, DeploymentError> {
+    async fn stored(&self, name: &Name, open: impl AsyncFnOnce(&View<'_>, &Run, &Host) -> Result<ClaimStore, DeploymentError>) -> Result<ClaimStore, DeploymentError> {
         match (name.as_ref(), self.document.environments.find(name)) {
             (LOCAL, _) => Ok(ClaimStore::local(self.document, self.host)),
-            (_, Some(declared)) => open(self.document, self.host, Some(declared)).await,
+            (_, Some(declared)) => open(&View::new(self.document, declared), self.run, self.host).await,
             (_, None) => {
-                let store = open(self.document, self.host, preview::index_environment(self.document)).await?;
+                let store = open(&View::new(self.document, preview::index_environment(self.document)), self.run, self.host).await?;
                 let previews = store.previews();
                 Ok(if previews.environment(name).location().await?.is_some() { previews } else { store })
             }
@@ -203,4 +202,4 @@ impl Context<'_> {
 
 pub use adoption::Adoption;
 pub use partitions::{Partition, Rewrite, Rewritten};
-pub use settlement::{Recovery, Requests, Settlement};
+pub use settlement::{Decision, Recovery, Requests, Settlement};

@@ -1,7 +1,7 @@
-#![feature(array_try_map, default_field_values, nonpoison_mutex, sync_nonpoison, type_changing_struct_update)]
+#![feature(array_try_map, default_field_values, nonpoison_mutex, sync_nonpoison)]
 
 use core::sync::atomic::{AtomicUsize, Ordering};
-use core::{assert_matches, cmp::Reverse, error::Error, fmt, future::pending, future::ready, iter, num::NonZero, pin::pin, time::Duration};
+use core::{assert_matches, cmp::Reverse, error::Error, fmt, future::pending, iter, num::NonZero, pin::pin, time::Duration};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, nonpoison::Mutex};
 use std::{io, path::PathBuf, time::SystemTime};
@@ -21,14 +21,11 @@ use tempfile::NamedTempFile;
 use tokio::time::{Instant, sleep, timeout};
 use url::form_urlencoded;
 use uuid::Uuid;
-use zirbana_accounts::{Provider, ProviderError, Refusal};
+use zirbana_accounts::{Provider, ProviderError};
 use zirbana_accounts_tests::{Bytes, Request};
-use zirbana_backup::{
-    Archive, ArchiveId, Capture, Defect, Expiry, Extent, InvalidArchiveId, Need, Objects, Policy, Problem, Proof, Repository, RepositoryError, RetainedArchive, Selection, Store, Subject, Terms,
-    Unread, Versions,
-};
-use zirbana_backup_tests::{Archives, a_cut_backup_keeps_what_it_reports, a_store_keeps_what_a_backup_reports, contents, file, prune, prune_by, read, subject};
-use zirbana_faults::{Failpoint, Fault, Pause, Schedule, SweepError, Unreached, block_on, block_on_paused, sweep};
+use zirbana_backup::{Archive, Capture, Expiry, Extent, InvalidArchiveId, Need, Policy, Problem, Repository, RepositoryError, RetainedArchive, Selection, Store, Subject, Terms, Unread, Versions};
+use zirbana_backup_tests::{Archives, a_cut_backup_keeps_what_it_reports, contents, file, keeps_the_contract, prune, prune_by, read, subject};
+use zirbana_faults::{Failpoint, Fault, Pause, Schedule, SweepError, block_on, block_on_paused, interleave, sweep};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -38,7 +35,8 @@ mod host;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const PART: NonZero<u64> = NonZero::new(1 << 16).unwrap();
+const ARCHIVE: &[u8] = b"archive";
+const OTHER: &[u8] = b"other contents";
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -56,7 +54,6 @@ fn object_name(request: &Request<Bytes>) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Access {
     Read,
-    List,
     Delete,
 }
 
@@ -70,12 +67,6 @@ impl Arrivals {
     fn new(times: BTreeMap<Path, SystemTime>) -> Arc<Self> { Arc::new(Self { began: Instant::now(), times: Mutex::new(times) }) }
 }
 
-#[derive(Debug, Default)]
-struct Uploads {
-    begun: AtomicUsize,
-    ended: AtomicUsize,
-}
-
 #[derive(Debug, Clone)]
 struct FaultyStore {
     objects: Arc<InMemory>,
@@ -83,7 +74,7 @@ struct FaultyStore {
     refused: Option<(Access, Path)>,
     arrivals: Option<Arc<Arrivals>>,
     listed: Option<Arc<InMemory>>,
-    uploads: Arc<Uploads>,
+    uploads: Arc<AtomicUsize>,
 }
 
 impl FaultyStore {
@@ -91,7 +82,11 @@ impl FaultyStore {
 
     fn timed() -> Self { Self { arrivals: Some(Arrivals::new(BTreeMap::new())), ..Self::over(&Arc::default()) } }
 
-    fn repository(self) -> Repository { Repository::new(archive_store(self), "production") }
+    fn behind(self, point: &Arc<Failpoint>) -> Self { Self { point: Arc::clone(point), ..self } }
+
+    fn archives(self) -> io::Result<Archives> { Archives::new(self.store(1 << 16)) }
+
+    fn store(self, part_bytes: u64) -> Store { Store::objects(Arc::new(self), Provider::Google, NonZero::new(part_bytes)) }
 
     fn admit(&self, access: Access, path: &Path) -> Result<()> {
         let is_refused = self.refused.as_ref().is_some_and(|(refused, within)| *refused == access && path.prefix_matches(within));
@@ -114,7 +109,7 @@ impl ObjectStore for FaultyStore {
 
     async fn put_multipart_opts(&self, path: &Path, options: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
         let upload = self.point.call(self.objects.put_multipart_opts(path, options), connection_reset).await?;
-        self.uploads.begun.fetch_add(1, Ordering::Relaxed);
+        self.uploads.fetch_add(1, Ordering::Relaxed);
         Ok(Box::new(FaultyUpload { upload, store: self.clone(), parts: 0 }))
     }
 
@@ -136,14 +131,9 @@ impl ObjectStore for FaultyStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
-        match self.admit(Access::List, prefix.unwrap_or(&Path::ROOT)) {
-            Err(refusal) => stream::once(ready(Err(refusal))).boxed(),
-            Ok(()) => {
-                let received = self.arrivals.as_ref().map_or_default(|arrivals| arrivals.times.lock().clone());
-                let listed = self.listed.as_ref().unwrap_or(&self.objects).list(prefix);
-                listed.map_ok(move |meta| ObjectMeta { last_modified: received.get(&meta.location).map_or(meta.last_modified, |time| (*time).into()), ..meta }).boxed()
-            }
-        }
+        let received = self.arrivals.as_ref().map_or_default(|arrivals| arrivals.times.lock().clone());
+        let listed = self.listed.as_ref().unwrap_or(&self.objects).list(prefix);
+        listed.map_ok(move |meta| ObjectMeta { last_modified: received.get(&meta.location).map_or(meta.last_modified, |time| (*time).into()), ..meta }).boxed()
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> { self.objects.list_with_delimiter(prefix).await }
@@ -172,39 +162,34 @@ impl MultipartUpload for FaultyUpload {
 
     async fn complete(&mut self) -> Result<PutResult> {
         let completed = self.store.point.call(self.upload.complete(), connection_reset).await?;
-        self.store.uploads.ended.fetch_add(1, Ordering::Relaxed);
+        self.store.uploads.fetch_sub(1, Ordering::Relaxed);
         Ok(completed)
     }
 
     async fn abort(&mut self) -> Result<()> {
         self.upload.abort().await?;
-        self.store.uploads.ended.fetch_add(1, Ordering::Relaxed);
+        self.store.uploads.fetch_sub(1, Ordering::Relaxed);
         Ok(())
     }
 }
 
 // --- [ARCHIVES]
 
-fn archive_store(client: impl ObjectStore) -> Store { Store::objects(Objects { client: Arc::new(client), provider: Provider::Google, part_bytes: PART }) }
-
-fn archived(client: impl ObjectStore) -> io::Result<Archives> { Archives::new(archive_store(client)) }
-
-fn through(objects: &Arc<InMemory>, point: &Arc<Failpoint>) -> Repository { FaultyStore { point: Arc::clone(point), ..FaultyStore::over(objects) }.repository() }
+fn stored() -> io::Result<(Arc<InMemory>, Archives)> {
+    let objects = Arc::<InMemory>::default();
+    let orders = FaultyStore::over(&objects).archives()?;
+    Ok((objects, orders))
+}
 
 fn remaining(archive: &Archive, need: Need) -> RetainedArchive { RetainedArchive { archive: archive.clone(), need } }
 
-async fn proof(storage: &Repository, archive: &Archive) -> Result<Proof, RepositoryError> {
-    storage.fetch(archive, NamedTempFile::new()?).await?.rehearse(async |_| Ok(())).await.map(|(_, proof)| proof)
+async fn prove(storage: &Repository, archive: &Archive) -> Result<(), RepositoryError> {
+    let (_, proof) = storage.download(archive, NamedTempFile::new()?).await?.rehearse(async |_| Ok::<_, RepositoryError>(())).await?;
+    storage.record_rehearsal(proof).await
 }
 
-async fn prove(storage: &Repository, archive: &Archive) -> Result<(), RepositoryError> { storage.record_rehearsal(proof(storage, archive).await?).await }
-
-async fn kept(orders: &Archives) -> Result<Vec<(u128, Need)>, RepositoryError> {
-    Ok(orders.expire().await?.remaining.iter().map(|remaining| (remaining.archive.id.as_u128(), remaining.need)).collect())
-}
-
-fn unfinished(folder: &std::path::Path, key: &str, days: u64) -> io::Result<PathBuf> {
-    let received = SystemTime::try_from(Timestamp::now() - Duration::from_hours(24 * days)).map_err(io::Error::other)?;
+fn unfinished(folder: &std::path::Path, key: &str, age: Duration) -> io::Result<PathBuf> {
+    let received = SystemTime::try_from(Timestamp::now() - age).map_err(io::Error::other)?;
     let stage = folder.join(".unfinished").join(format!("{key}.a1b2c3"));
     fs_err::create_dir_all(&stage)?;
     fs_err::write(stage.join("contents"), b"half")?;
@@ -212,30 +197,91 @@ fn unfinished(folder: &std::path::Path, key: &str, days: u64) -> io::Result<Path
     Ok(stage)
 }
 
-// --- [LEASES]
+// --- [PROGRAMS]
 
-async fn take_turn(storage: &Repository, terms: Terms) -> Result<(), RepositoryError> { storage.leased(&subject("orders"), terms, async || Ok(())).await }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Act {
+    Save(u128),
+    Replace(u128),
+    Remove(u128),
+    Reserve(u128),
+    Prove(u128),
+    Prune,
+}
 
-async fn hang(storage: &Repository, terms: Terms) -> Result<(), RepositoryError> { storage.leased(&subject("orders"), terms, async || pending().await).await }
+impl Act {
+    const EVERY: [Self; 9] = [Self::Save(4), Self::Replace(4), Self::Remove(1), Self::Remove(2), Self::Remove(4), Self::Reserve(1), Self::Prove(1), Self::Prove(2), Self::Prune];
+
+    async fn run(self, store: FaultyStore, archives: &[Archive]) -> Result<(), RepositoryError> {
+        let orders = store.archives()?;
+        let receipt = |id| archives.iter().find(|archive| archive.id.uuid.as_u128() == id).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound));
+        let capture = |id| Capture { id: Uuid::from_u128(id), ..orders.capture(4) };
+        match self {
+            Self::Save(id) => orders.save(capture(id)).await.map(drop),
+            Self::Replace(id) => {
+                orders.remove(&orders.subject, &Uuid::from_u128(id).into()).await?;
+                let other = file(OTHER)?;
+                orders.save(Capture { file: other.path(), ..capture(id) }).await.map(drop)
+            }
+            Self::Remove(id) => orders.remove(&orders.subject, &Uuid::from_u128(id).into()).await,
+            Self::Reserve(id) => {
+                let request = Uuid::new_v4();
+                let reserved = orders.reserve(receipt(id)?, request, Extent::Archive).await;
+                if reserved.is_err() {
+                    orders.release(&orders.subject, request).await?;
+                }
+                reserved
+            }
+            Self::Prove(id) => prove(&orders, receipt(id)?).await,
+            Self::Prune => orders.expire().await.map(|pruned| assert_matches!(pruned.findings.as_slice(), [])),
+        }
+    }
+}
+
+struct Ended {
+    act: Act,
+    is_done: bool,
+    left: BTreeMap<u128, u64>,
+}
+
+impl Ended {
+    async fn after(act: Act, objects: &Arc<InMemory>, point: &Arc<Failpoint>, archives: &[Archive]) -> Result<Self, RepositoryError> {
+        let is_done = match Box::pin(act.run(FaultyStore::over(objects).behind(point), archives)).await {
+            Ok(()) => true,
+            Err(RepositoryError::Archive { .. }) => false,
+            Err(failure) => return Err(failure),
+        };
+        Ok(Self { act, is_done, left: held(objects).await? })
+    }
+
+    fn holds(&self, other: &Self) -> bool {
+        match self.act {
+            _ if !self.is_done => true,
+            Act::Save(id) => self.left.get(&id) == Some(&(ARCHIVE.len() as u64)),
+            Act::Replace(id) => self.left.get(&id) == Some(&(OTHER.len() as u64)),
+            Act::Remove(id) => !self.left.contains_key(&id) || [Act::Save(id), Act::Replace(id)].contains(&other.act),
+            Act::Reserve(id) | Act::Prove(id) => self.left.contains_key(&id),
+            Act::Prune => true,
+        }
+    }
+}
+
+async fn held(objects: &Arc<InMemory>) -> Result<BTreeMap<u128, u64>, RepositoryError> {
+    let orders = FaultyStore::over(&Arc::new(objects.fork())).archives()?;
+    Ok(orders.list(Some(&orders.subject), Versions::Current).await?.archives.into_iter().map(|archive| (archive.id.uuid.as_u128(), archive.bytes)).collect())
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-// --- [CAPTURE]
+// --- [STORES]
 
 #[rstest]
-#[case::memory(|_: &std::path::Path| archive_store(InMemory::new()))]
+#[case::memory(|_: &std::path::Path| FaultyStore::over(&Arc::default()).store(1 << 16))]
 #[case::folder(|folder: &std::path::Path| Store::folder(folder.join("archives")))]
 #[tokio::test]
-async fn a_store_keeps_first_contents_and_refuses_a_lock_it_cannot_keep(#[case] open: fn(&std::path::Path) -> Store) -> Result<(), Box<dyn Error>> {
+async fn a_store_keeps_the_contract(#[case] open: fn(&std::path::Path) -> Store) -> Result<(), Box<dyn Error>> {
     let folder = tempfile::tempdir()?;
-    let store = open(folder.path());
-    a_store_keeps_what_a_backup_reports(store.clone(), b"archive").await?;
-    let orders = Archives::new(store)?;
-    assert!(!orders.has_object_lock().await?, "{orders:?} locks single archives");
-    let refused = orders.save(Capture { retain_until: Some(Timestamp::now()), ..orders.capture(1) }).await;
-    assert_matches!(refused, Err(RepositoryError::Storage(ProviderError::Refused { refusal: Refusal::Unsupported(_), .. })));
-    assert_eq!(orders.find(&orders.subject, &Uuid::from_u128(1).into()).await?, None, "refused before the upload");
-    Ok(())
+    keeps_the_contract(open(folder.path()), &contents(200_000)).await
 }
 
 #[rstest]
@@ -243,38 +289,65 @@ async fn a_store_keeps_first_contents_and_refuses_a_lock_it_cannot_keep(#[case] 
 async fn interrupted_backups_preserve_listed_archives(#[values(Fault::LostRequest, Fault::LostReply, Fault::CrashBefore, Fault::CrashAfter)] fault: Fault) -> Result<(), SweepError<RepositoryError>> {
     let large = contents(200_000);
     sweep(fault, 1, async |point| {
-        let objects = Arc::<InMemory>::default();
-        let interrupted = archive_store(FaultyStore { point: Arc::clone(point), ..FaultyStore::over(&objects) });
-        a_cut_backup_keeps_what_it_reports(point, "production", archive_store(objects), interrupted, &large).await
+        let store = FaultyStore::over(&Arc::default());
+        let interrupted = store.clone().behind(point).store(1 << 16);
+        a_cut_backup_keeps_what_it_reports(store.store(1 << 16), interrupted, "production", &large, async |backup| point.run(backup).await).await
     })
     .await
-    .map(drop)
 }
+
+#[rstest]
+#[tokio::test]
+async fn programs_that_do_not_know_each_other_keep_what_they_report_and_delete_nothing_that_is_needed(#[values(&[], &[1], &[1, 2])] rehearsed: &'static [u128]) -> Result<(), Box<dyn Error>> {
+    let (base, orders) = stored()?;
+    let archives = orders.saved([1, 2, 3]).await?;
+    for archive in archives.iter().filter(|archive| rehearsed.contains(&archive.id.uuid.as_u128())) {
+        prove(&orders, archive).await?;
+    }
+    for (first, second) in Act::EVERY.into_iter().flat_map(|first| Act::EVERY.map(|second| (first, second))).filter(|(first, second)| first != second) {
+        let interleaved = interleave(async |point| {
+            let objects = Arc::new(base.fork());
+            let (one, other) = point.run(Ended::after(first, &objects, &point.first, &archives), Ended::after(second, &objects, &point.second, &archives)).await;
+            let (both, left) = ([one?, other?], held(&objects).await?);
+            let proven = rehearsed.iter().copied().chain(both.iter().filter_map(|ended| if let Act::Prove(id) = ended.act { ended.is_done.then_some(id) } else { None })).collect::<BTreeSet<_>>();
+            let [one, other] = &both;
+            for (ended, later) in [(one, other), (other, one)] {
+                assert!(ended.holds(later), "{:?} was reported and does not hold: {:?}", ended.act, ended.left);
+                let is_reserved = ended.is_done && matches!(ended.act, Act::Reserve(id) if !left.contains_key(&id));
+                assert!(!is_reserved, "{:?} deleted what {:?} had reserved", later.act, ended.act);
+                let [before, after] = [&ended.left, &left].map(|archives| proven.iter().any(|id| archives.contains_key(id)));
+                assert!(after || !before || matches!(later.act, Act::Remove(_) | Act::Replace(_)), "{:?} deleted the last rehearsed archive", later.act);
+                let newest = ended.left.last_key_value().map(|(id, _)| id);
+                assert!(later.act != Act::Prune || newest.is_none_or(|newest| left.contains_key(newest)), "a run deleted the newest archive {newest:?}");
+            }
+            Ok::<_, RepositoryError>(())
+        });
+        interleaved.await.map_err(|broken| format!("{first:?} beside {second:?}, {}: {}", broken.point, broken.source))?;
+    }
+    Ok(())
+}
+
+// --- [CAPTURE]
 
 #[tokio::test]
 async fn a_canceled_save_leaves_no_unfinished_upload() -> Result<(), Box<dyn Error>> {
-    let uploads = Arc::<Uploads>::default();
-    Pause::before_each(1, async |pause| {
-        let store = FaultyStore { point: Arc::clone(&pause.point), uploads: Arc::clone(&uploads), ..FaultyStore::over(&Arc::default()) };
-        let orders = Archives { source: file(&contents(200_000))?, ..archived(store)? };
-        match pause.during(orders.save(orders.capture(1))).await {
-            Ok(paused) => paused.resume(),
-            Err(Unreached { output, .. }) => drop(output?),
-        }
+    let large = contents(200_000);
+    sweep(Fault::Cancellation, 1, async |point| {
+        let store = FaultyStore::over(&Arc::default()).behind(point);
+        let orders = store.clone().archives()?.of(&large)?;
+        drop(point.run(orders.save(orders.capture(1))).await.transpose()?);
         orders.finished().await;
-        assert_eq!(uploads.begun.load(Ordering::Relaxed), uploads.ended.load(Ordering::Relaxed), "uploads that began and that ended");
+        assert_eq!(store.uploads.load(Ordering::Relaxed), 0, "uploads that began and did not end");
         Ok::<_, RepositoryError>(())
     })
     .await?;
-    assert_ne!(uploads.begun.load(Ordering::Relaxed), 0, "no save reached its upload");
     Ok(())
 }
 
 #[tokio::test]
 async fn an_archive_of_more_parts_than_a_store_takes_is_sent_in_larger_ones() -> Result<(), Box<dyn Error>> {
-    let (client, original) = (Arc::new(FaultyStore::over(&Arc::default())), contents(10_001));
-    let store = Store::objects(Objects { client, provider: Provider::Google, part_bytes: NonZero::<u64>::MIN });
-    let orders = Archives { source: file(&original)?, ..Archives::new(store)? };
+    let original = contents(10_001);
+    let orders = Archives::new(FaultyStore::over(&Arc::default()).store(1))?.of(&original)?;
     let [saved] = orders.saved([1]).await?;
     assert_eq!(read(&orders, &saved).await?, original, "one byte in each part makes one part too many");
     Ok(())
@@ -283,11 +356,11 @@ async fn an_archive_of_more_parts_than_a_store_takes_is_sent_in_larger_ones() ->
 #[tokio::test]
 async fn the_settings_of_a_database_fit_into_the_metadata_amazon_takes() -> Result<(), Box<dyn Error>> {
     const MOST_BYTES: usize = 2 << 10;
-    let objects = Arc::<InMemory>::default();
-    let orders = archived(Arc::clone(&objects))?;
+    let (objects, orders) = stored()?;
     let settings = (0..80).map(|index| (format!("autovacuum_vacuum_cost_limit_{index}"), format!("{}MB", index * 64))).collect::<BTreeMap<_, _>>();
-    let saved = orders.save(Capture { description: &settings, ..orders.capture(1) }).await?;
-    let attributes = objects.get(&orders.key(&orders.subject, saved.id).into()).await?.attributes;
+    let Capture { subject, id, captured, expiry, file, .. } = orders.capture(1);
+    let saved = orders.save(Capture { subject, id, captured, expiry, description: &settings, file, .. }).await?;
+    let attributes = objects.get(&orders.key(&orders.subject, saved.id.uuid).into()).await?.attributes;
     let sizes = attributes.iter().filter_map(|(name, value)| if let Attribute::Metadata(name) = name { Some(name.len() + value.len()) } else { None });
     let bytes = sizes.sum::<usize>();
     assert!(bytes <= MOST_BYTES, "{bytes} bytes of names and values");
@@ -296,72 +369,39 @@ async fn the_settings_of_a_database_fit_into_the_metadata_amazon_takes() -> Resu
 }
 
 #[tokio::test]
-async fn write_only_access_allows_creation_but_cannot_resolve_a_retry() -> Result<(), Box<dyn Error>> {
-    let orders = archived(FaultyStore { refused: Some((Access::Read, Path::ROOT)), ..FaultyStore::over(&Arc::default()) })?;
-    let [saved] = orders.saved([1]).await?;
-    assert_eq!(saved.bytes, orders.source.as_file().metadata()?.len(), "reported size without read access");
-    assert_matches!(orders.saved([1]).await, Err(RepositoryError::Storage(_)), "retry requires read access");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_repeated_save_over_damaged_contents_returns_no_receipt() -> Result<(), Box<dyn Error>> {
-    let objects = Arc::<InMemory>::default();
-    let orders = archived(Arc::clone(&objects))?;
-    let [saved] = orders.saved([1]).await?;
-    let key = Path::from(orders.key(&orders.subject, saved.id));
+async fn a_repeated_save_returns_no_receipt_without_read_access_or_over_damaged_contents() -> Result<(), Box<dyn Error>> {
+    let (objects, orders) = stored()?;
+    let writer = FaultyStore { refused: Some((Access::Read, Path::ROOT)), ..FaultyStore::over(&objects) }.archives()?;
+    let [saved] = writer.saved([1]).await?;
+    assert_eq!(saved.bytes, ARCHIVE.len() as u64, "reported size without read access");
+    assert_matches!(writer.saved([1]).await, Err(RepositoryError::Unread(unread)) if unread.bytes.is_none(), "nobody can compare it");
+    let key = Path::from(orders.key(&orders.subject, saved.id.uuid));
     let attributes = objects.get(&key).await?.attributes;
     objects.put_opts(&key, PutPayload::from_static(b"damaged"), attributes.into()).await?;
     assert_matches!(orders.saved([1]).await, Err(RepositoryError::Archive { problem: Problem::Damaged { actual }, .. }) if actual != saved.sha256);
     Ok(())
 }
 
-#[rstest]
-#[case::removed(None, Problem::Missing)]
-#[case::replaced(Some("changed"), Problem::Conflict)]
-#[tokio::test]
-async fn a_save_overtaken_by_a_deletion_returns_no_receipt(#[case] replacement: Option<&'static str>, #[case] want: Problem) -> Result<(), Box<dyn Error>> {
-    let (objects, uploaded) = (Arc::<InMemory>::default(), Pause::after(0));
-    let (orders, writer) = (archived(Arc::clone(&objects))?, through(&objects, &uploaded.point));
-    let mut saving = pin!(writer.save(orders.capture(1)));
-    let uploaded = uploaded.during(&mut saving).await?;
-    orders.remove(&orders.subject, &Uuid::from_u128(1).into()).await?;
-    if let Some(text) = replacement {
-        let changed = file(text.as_bytes())?;
-        orders.save(Capture { file: changed.path(), ..orders.capture(1) }).await?;
-    }
-    uploaded.resume();
-    assert_matches!(saving.await, Err(RepositoryError::Archive { problem, .. }) if problem == want);
-    Ok(())
-}
-
 // --- [FOLDERS]
 
 #[tokio::test]
-async fn a_run_drops_what_a_killed_save_left_in_a_folder() -> Result<(), Box<dyn Error>> {
+async fn what_killed_saves_left_in_a_folder_goes_by_its_age_unless_it_is_reserved() -> Result<(), Box<dyn Error>> {
+    const DAY: Duration = Duration::from_hours(24);
     let folder = tempfile::tempdir()?;
     let orders = Archives::new(Store::folder(folder.path().to_owned()))?;
+    let (mail, asked) = (subject("mail"), AtomicUsize::new(0));
+    let stages = [(&orders.subject, 1, 1), (&orders.subject, 2, 8), (&orders.subject, 3, 6), (&orders.subject, 4, 0), (&mail, 2, 8)];
+    let stages = stages.try_map(|(subject, id, days)| unfinished(folder.path(), &orders.key(subject, Uuid::from_u128(id)), DAY * days))?;
+    let left = || stages.each_ref().map(|stage| fs_err::exists(stage).ok()).map(Option::unwrap_or_default);
     let [archive] = orders.saved([1]).await?;
-    orders.reserve(&archive, Uuid::new_v4(), Extent::Archive).await?;
-    let stages = [(1, 1), (2, 1), (3, 0)].try_map(|(slot, days)| unfinished(folder.path(), &orders.key(&orders.subject, Uuid::from_u128(slot)), days))?;
-    let (policy, asked) = (Policy { keep: Duration::MAX, idle: Duration::from_hours(1) }, AtomicUsize::new(0));
-    let left = || stages.each_ref().map(|stage| fs_err::exists(stage).ok());
-    let refused = prune_by(&orders, &orders.subject, policy, || asked.fetch_add(1, Ordering::Relaxed) == 0, |_| false).await?;
-    assert_matches!(refused.findings.as_slice(), [RepositoryError::Unreached { archives, .. }] if archives.is_empty());
-    assert_eq!(left(), [Some(true); 3], "a run that lost its claim ends no upload");
-    assert_matches!(prune_by(&orders, &orders.subject, policy, || true, |_| false).await?.findings.as_slice(), []);
-    assert_eq!(left(), [Some(true), Some(false), Some(true)], "the upload of a reserved archive, of a killed save and of one that runs");
-    Ok(())
-}
+    assert_eq!(left(), [true, false, true, true, true], "a save ends what a killed one of its subject left more than a week ago");
 
-#[tokio::test]
-async fn the_next_archive_ends_what_a_killed_save_of_its_subject_left_a_week_ago() -> Result<(), Box<dyn Error>> {
-    let folder = tempfile::tempdir()?;
-    let orders = Archives::new(Store::folder(folder.path().to_owned()))?;
-    let (mail, killed, running) = (subject("mail"), Uuid::from_u128(2), Uuid::from_u128(3));
-    let stages = [(&orders.subject, killed, 8), (&orders.subject, running, 6), (&mail, killed, 8)].try_map(|(subject, id, days)| unfinished(folder.path(), &orders.key(subject, id), days))?;
-    orders.saved([1]).await?;
-    assert_eq!(stages.map(|stage| fs_err::exists(stage).ok()), [Some(false), Some(true), Some(true)], "the upload of a killed save, of one that can still run and of another subject");
+    orders.reserve(&archive, Uuid::new_v4(), Extent::Archive).await?;
+    let policy = Policy { keep: Duration::MAX, idle: Duration::from_hours(1) };
+    let refused = prune_by(&orders, &orders.subject, policy, || asked.fetch_add(1, Ordering::Relaxed) == 0, |_| false).await?;
+    assert_matches!((refused.findings.as_slice(), left()), ([RepositoryError::Unreached { .. }], [true, false, true, true, true]), "a run that lost its claim ends no upload");
+    assert_matches!(prune_by(&orders, &orders.subject, policy, || true, |_| false).await?.findings.as_slice(), []);
+    assert_eq!(left(), [true, false, false, true, true], "the uploads of a reserved archive, of killed saves, of one that runs and of another subject");
     Ok(())
 }
 
@@ -370,12 +410,12 @@ async fn a_damaged_archive_in_a_folder_is_listed_as_unread() -> Result<(), Box<d
     let folder = tempfile::tempdir()?;
     let orders = Archives::new(Store::folder(folder.path().to_owned()))?;
     let [whole, garbled, emptied] = orders.saved([1, 2, 3]).await?;
-    let path = |archive: &Archive, name: &str| folder.path().join(orders.key(&orders.subject, archive.id)).join(name);
-    fs_err::write(path(&garbled, "metadata.json"), b"half")?;
+    let path = |archive: &Archive, name: &str| folder.path().join(orders.key(&orders.subject, archive.id.uuid)).join(name);
+    fs_err::write(path(&garbled, "metadata"), b"half")?;
     fs_err::remove_file(path(&emptied, "contents"))?;
     let listing = orders.list(Some(&orders.subject), Versions::Current).await?;
     assert_eq!(listing.archives, [whole]);
-    assert_eq!(listing.unread.iter().map(|unread| unread.id).collect::<BTreeSet<_>>(), BTreeSet::from([garbled.id, emptied.id]));
+    assert_eq!(listing.unread.into_iter().map(|unread| unread.id).collect::<BTreeSet<_>>(), BTreeSet::from([garbled.id, emptied.id]));
     Ok(())
 }
 
@@ -386,8 +426,7 @@ fn listing_and_removal_match_the_exact_subject(#[strategy = "[a-z0-9 ./=%é-]{1,
     let own = Subject { service: service.clone(), name: name.clone() };
     let others = [Subject { service: format!("{service}{suffix}"), name: name.clone() }, Subject { service, name: format!("{name}{suffix}") }];
     let (listed, left) = block_on(async {
-        let objects = Arc::<InMemory>::default();
-        let repository = FaultyStore::over(&objects).repository();
+        let (objects, repository) = stored()?;
         for subject in iter::once(&own).chain(&others) {
             objects.put(&repository.key(subject, Uuid::nil()).into(), PutPayload::new()).await?;
         }
@@ -404,38 +443,33 @@ fn listing_and_removal_match_the_exact_subject(#[strategy = "[a-z0-9 ./=%é-]{1,
 #[case::read_denied(None)]
 #[tokio::test]
 async fn an_unread_archive_blocks_automatic_selection(#[case] metadata: Option<&'static str>) -> Result<(), Box<dyn Error>> {
-    let objects = Arc::<InMemory>::default();
-    let orders = archived(Arc::clone(&objects))?;
+    let (objects, orders) = stored()?;
     let [older, unread] = orders.saved([10, 20]).await?;
-    let key = Path::from(orders.key(&orders.subject, unread.id));
-    let refused = match metadata {
-        Some(text) => {
-            let mut attributes = objects.get(&key).await?.attributes;
-            attributes.insert(Attribute::Metadata("archive".into()), text.into());
-            objects.put_opts(&key, PutPayload::from_static(b"archive"), attributes.into()).await?;
-            None
-        }
-        None => Some((Access::Read, key)),
-    };
-    let reader = FaultyStore { refused, ..FaultyStore::over(&objects) }.repository();
-    let latest = async || reader.select(&orders.subject, &Selection::Latest).await;
-    let is_expected = |found: &Unread| found.id == unread.id && matches!(found.defect, Defect::Malformed { .. }) == metadata.is_some();
+    let key = Path::from(orders.key(&orders.subject, unread.id.uuid));
+    if let Some(text) = metadata {
+        let mut attributes = objects.get(&key).await?.attributes;
+        attributes.insert(Attribute::Metadata("archive".into()), text.into());
+        objects.put_opts(&key, PutPayload::from_static(ARCHIVE), attributes.into()).await?;
+    }
+    let reader = FaultyStore { refused: metadata.is_none().then_some((Access::Read, key)), ..FaultyStore::over(&objects) }.archives()?;
+    let latest = async || reader.find(&orders.subject, &Selection::Latest).await;
+    let is_expected = |found: &Unread| found.id == unread.id && found.bytes.is_some() == metadata.is_some();
     assert_matches!(latest().await, Err(RepositoryError::Unread(found)) if is_expected(&found), "the unread archive could be the newest");
     let [fresh] = orders.saved([30]).await?;
     assert_matches!(latest().await, Err(RepositoryError::Unread(found)) if is_expected(&found), "nobody knows when it was captured");
-    assert_eq!(reader.select(&orders.subject, &Selection::Exact(ArchiveId::from(&fresh))).await?.as_ref(), Some(&fresh), "explicit archive selection");
-    let pruned = prune(&reader, &orders.subject, Duration::ZERO).await?;
+    assert_eq!(reader.find(&orders.subject, &fresh.id.clone().into()).await?.as_ref(), Some(&fresh), "explicit archive selection");
+    let pruned = reader.expire().await?;
     assert_eq!(pruned.expired, [older]);
     assert_matches!(pruned.findings.as_slice(), [RepositoryError::Unread(found)] if is_expected(found), "retention reports unread archives");
-    reader.remove(&orders.subject, &unread.id.into()).await?;
+    reader.remove(&orders.subject, &unread.id).await?;
     assert_eq!(latest().await?, Some(fresh));
     Ok(())
 }
 
 #[tokio::test]
 async fn the_latest_archive_is_none_a_restore_set_aside() -> Result<(), Box<dyn Error>> {
-    let orders = archived(InMemory::new())?;
-    let select = async |text: &str| orders.select(&orders.subject, &text.parse()?).await.map_err(Box::<dyn Error>::from);
+    let (_, orders) = stored()?;
+    let select = async |text: &str| orders.find(&orders.subject, &text.parse()?).await.map_err(Box::<dyn Error>::from);
     assert_eq!(select("latest").await?, None, "nobody saved one");
     let [backup] = orders.saved([1]).await?;
     let former = orders.save(Capture { expiry: Expiry::At(Timestamp::MAX), ..orders.capture(2) }).await?;
@@ -449,72 +483,49 @@ async fn the_latest_archive_is_none_a_restore_set_aside() -> Result<(), Box<dyn 
 // --- [RESERVATIONS]
 
 #[rstest]
-#[case::archive(Extent::Archive, &[1])]
-#[case::subject(Extent::Subject, &[2, 1])]
 #[tokio::test]
-async fn a_reservation_keeps_its_extent_and_leaves_no_entry_behind(#[case] extent: Extent, #[case] protected: &[u128]) -> Result<(), Box<dyn Error>> {
-    let (objects, request) = (Arc::<InMemory>::default(), Uuid::from_u128(9));
-    let orders = archived(Arc::clone(&objects))?;
-    let [reserved, _, latest] = orders.saved([1, 2, 3]).await?;
+async fn a_reservation_keeps_its_extent_until_it_is_released_or_its_request_has_ended(
+    #[values(Extent::Archive, Extent::Subject)] extent: Extent,
+    #[values(true, false)] is_released: bool,
+) -> Result<(), Box<dyn Error>> {
+    let ((objects, orders), request) = (stored()?, Uuid::from_u128(9));
+    let [reserved, other, latest] = orders.saved([1, 2, 3]).await?;
     for _ in 0..2 {
         prove(&orders, &latest).await?;
     }
     orders.reserve(&reserved, request, extent).await?;
-    let protected = protected.iter().map(|&id| (id, Need::Reserved { request }));
-    assert_eq!(kept(&orders).await?, iter::once((3, Need::Recent)).chain(protected).collect::<Vec<_>>(), "archives beside the reservation");
-    let refused = orders.remove(&orders.subject, &reserved.id.into()).await;
-    assert_matches!(refused, Err(RepositoryError::Archive { id, problem: Problem::Needed(Need::Reserved { request: by }), .. }) if (id, by) == (reserved.id, request));
-    orders.release(&orders.subject, request).await?;
-    assert_matches!(orders.reserve(&reserved, request, extent).await, Err(RepositoryError::Released { .. }), "a late repetition would protect nothing");
-    assert_eq!(orders.expire().await?.remaining, [remaining(&latest, Need::Recent)], "nothing needs the others any more");
-    orders.remove(&orders.subject, &latest.id.into()).await?;
-    let emptied = orders.expire().await?;
-    assert_matches!((emptied.expired.as_slice(), emptied.remaining.as_slice(), emptied.restorable_since), ([], [], None), "every archive is gone");
-    let keys = objects.list(None).map_ok(|object| object.location).try_collect::<Vec<_>>().await?;
-    assert_matches!(keys.as_slice(), [], "retention clears what finished operations recorded");
-    Ok(())
-}
+    let refused = orders.remove(&orders.subject, &reserved.id).await;
+    assert_matches!(refused, Err(RepositoryError::Archive { id, problem: Problem::Needed(Need::Reserved { request: by }), .. }) if (id, by) == (reserved.id.uuid, request));
 
-#[tokio::test]
-async fn an_ended_request_keeps_its_archive_until_the_next_run() -> Result<(), Box<dyn Error>> {
-    let (orders, request) = (archived(InMemory::new())?, Uuid::from_u128(9));
-    let [older, latest] = orders.saved([1, 2]).await?;
-    orders.reserve(&older, request, Extent::Archive).await?;
-    for (has_ended, need) in [(false, Need::Reserved { request }), (true, Need::Released { request })] {
-        let pruned = prune_by(&orders, &orders.subject, Policy { keep: Duration::ZERO, idle: Duration::MAX }, || true, |asked| has_ended && asked == request).await?;
-        assert_eq!((pruned.expired, pruned.remaining), (Vec::new(), vec![remaining(&latest, Need::Recent), remaining(&older, need)]), "of a request that has ended: {has_ended}");
+    let (recent, older) = (remaining(&latest, Need::Recent), [other, reserved.clone()]);
+    let (free, protected) = older.split_at(usize::from(extent == Extent::Archive));
+    let staying = iter::once(recent.clone()).chain(protected.iter().map(|archive| remaining(archive, Need::Reserved { request }))).collect::<Vec<_>>();
+    for (has_ended, expired, staying) in [(false, free, staying), (true, protected, vec![recent])] {
+        if has_ended && is_released {
+            orders.release(&orders.subject, request).await?;
+            assert_matches!(orders.reserve(&reserved, request, extent).await, Err(RepositoryError::Released { .. }), "a late repetition would protect nothing");
+        }
+        let is_over = |asked: Uuid| has_ended && !is_released && asked == request;
+        let previewed = orders.preview(&orders.subject, Duration::ZERO, async |asked| is_over(asked)).await?;
+        let pruned = prune_by(&orders, &orders.subject, Policy { keep: Duration::ZERO, .. }, || true, is_over).await?;
+        for pruned in [previewed, pruned] {
+            assert_eq!((pruned.expired.as_slice(), &pruned.remaining), (expired, &staying), "beside a request that has ended: {has_ended}");
+        }
     }
-    assert_eq!(orders.expire().await?.expired, [older]);
+    orders.remove(&orders.subject, &latest.id).await?;
+    let emptied = orders.expire().await?;
+    assert_matches!((emptied.expired.as_slice(), emptied.remaining.as_slice(), emptied.restorable_since()), ([], [], None), "every archive is gone");
+    assert_eq!(objects.list(None).try_collect::<Vec<_>>().await?, [], "retention clears what finished operations recorded");
     Ok(())
-}
-
-#[property_test]
-fn a_reserved_archive_outlives_concurrent_deletions(schedule: Schedule) {
-    let (reserved, deleted, is_present) = block_on(async {
-        let objects = Arc::<InMemory>::default();
-        let orders = archived(Arc::clone(&objects))?;
-        let [archive, _] = orders.saved([1, 2]).await?;
-        let selected = ArchiveId::from(&archive);
-        let [restore, expiry, operator] = [(); 3].map(|()| through(&objects, &Failpoint::off()));
-        let programs = [
-            async { restore.reserve(&archive, Uuid::from_u128(9), Extent::Archive).await.is_ok() }.boxed_local(),
-            async { prune(&expiry, &orders.subject, Duration::ZERO).await.is_ok_and(|pruned| pruned.expired.contains(&archive)) }.boxed_local(),
-            async { operator.remove(&orders.subject, &selected).await.is_ok() }.boxed_local(),
-        ];
-        let [reserved, deletions @ ..] = <[bool; 3]>::try_from(schedule.run(programs).await).map_err(|outcomes| format!("{outcomes:?}"))?;
-        Ok((reserved, deletions.contains(&true), orders.find(&orders.subject, &selected).await?.is_some()))
-    })?;
-    prop_assert_eq!((reserved && deleted, is_present), (false, !deleted));
 }
 
 #[tokio::test]
 async fn a_listing_that_lags_admits_neither_a_restore_nor_a_deletion() -> Result<(), Box<dyn Error>> {
-    let objects = Arc::<InMemory>::default();
-    let orders = archived(Arc::clone(&objects))?;
+    let (objects, orders) = stored()?;
     let [archive] = orders.saved([1]).await?;
-    let lagging = FaultyStore { listed: Some(Arc::new(objects.fork())), ..FaultyStore::over(&objects) }.repository();
+    let lagging = FaultyStore { listed: Some(Arc::new(objects.fork())), ..FaultyStore::over(&objects) }.archives()?;
     assert_matches!(lagging.reserve(&archive, Uuid::from_u128(9), Extent::Archive).await, Err(RepositoryError::Storage(ProviderError::Unusable { .. })));
-    assert_matches!(lagging.remove(&orders.subject, &archive.id.into()).await, Err(RepositoryError::Storage(ProviderError::Unusable { .. })));
+    assert_matches!(lagging.remove(&orders.subject, &archive.id).await, Err(RepositoryError::Storage(ProviderError::Unusable { .. })));
     assert_eq!(orders.refresh(&archive).await?, archive);
     Ok(())
 }
@@ -524,18 +535,17 @@ async fn a_listing_that_lags_admits_neither_a_restore_nor_a_deletion() -> Result
 #[property_test]
 fn leased_work_takes_turns(schedule: Schedule) {
     let (peak, finished) = block_on_paused(async {
-        let (store, orders, inside, peak) = (FaultyStore::timed(), subject("orders"), AtomicUsize::new(0), AtomicUsize::new(0));
-        let storages = [(); 3].map(|()| store.clone().repository());
-        let working = async |storage: &Repository| {
+        let (store, inside, peak) = (FaultyStore::timed(), AtomicUsize::new(0), AtomicUsize::new(0));
+        let storages = [(); 3].map(|()| store.clone().archives());
+        let working = async |orders: &Archives| {
             let work = async || {
                 peak.fetch_max(inside.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
                 sleep(Duration::from_mins(1)).await;
                 inside.fetch_sub(1, Ordering::Relaxed);
-                Ok::<_, RepositoryError>(())
             };
-            storage.leased(&orders, Terms { patience: Duration::from_hours(6), .. }, work).await
+            orders.leased(&orders.subject, Terms { patience: Duration::from_hours(6), .. }, work).await
         };
-        let outcomes = schedule.run(storages.iter().map(|storage| working(storage).boxed_local())).await;
+        let outcomes = schedule.run(storages.iter().flatten().map(|orders| working(orders).boxed_local())).await;
         (peak.load(Ordering::Relaxed), outcomes.iter().filter(|outcome| outcome.is_ok()).count())
     })?;
     prop_assert_eq!((peak, finished), (1, 3));
@@ -544,14 +554,15 @@ fn leased_work_takes_turns(schedule: Schedule) {
 #[tokio::test(start_paused = true)]
 async fn a_request_that_died_holds_its_subject_for_the_term_it_stated() -> Result<(), Box<dyn Error>> {
     let (store, [long, short]) = (FaultyStore::timed(), [60, 1].map(|minutes| Terms { term: Duration::from_mins(minutes), .. }));
-    let [killed, next] = [(); 2].map(|()| store.clone().repository());
-    let renewed = timeout(long.term * 6, hang(&killed, long)).await;
+    let [killed, next] = [(); 2].try_map(|()| store.clone().archives())?;
+    let renewed = timeout(long.term * 6, killed.leased(&killed.subject, long, pending::<()>)).await;
     assert!(renewed.is_err(), "ended before it was killed: {renewed:?}");
+    let take_turn = async || next.leased(&next.subject, short, async || ()).await;
     sleep(short.term * 2).await;
-    assert_matches!(take_turn(&next, short).await, Err(RepositoryError::Leased { .. }), "the next request asks for a shorter term");
+    assert_matches!(take_turn().await, Err(RepositoryError::Leased { .. }), "the next request asks for a shorter term");
     sleep(long.term).await;
-    take_turn(&next, short).await?;
-    assert_matches!(prune(&next, &subject("orders"), Duration::ZERO).await?.findings.as_slice(), []);
+    take_turn().await?;
+    assert_matches!(next.expire().await?.findings.as_slice(), []);
     assert_eq!(store.objects.list(None).try_collect::<Vec<_>>().await?, [], "a run clears the entries of ended leases");
     Ok(())
 }
@@ -559,232 +570,97 @@ async fn a_request_that_died_holds_its_subject_for_the_term_it_stated() -> Resul
 #[tokio::test(start_paused = true)]
 async fn a_request_that_stalled_until_others_closed_it_does_no_work() -> Result<(), Box<dyn Error>> {
     let (store, stalling, terms) = (FaultyStore::timed(), Pause::after(0), Terms { .. });
-    let [stalled, next] = [Arc::clone(&stalling.point), Failpoint::off()].map(|point| FaultyStore { point, ..store.clone() }.repository());
-    let mut late = pin!(take_turn(&stalled, terms));
+    let (stalled, next) = (store.clone().behind(&stalling.point).archives()?, store.archives()?);
+    let mut late = pin!(stalled.leased(&stalled.subject, terms, async || ()));
     let stalling = stalling.during(&mut late).await?;
     sleep(terms.term * 2).await;
-    take_turn(&next, terms).await?;
+    next.leased(&next.subject, terms, async || ()).await?;
     stalling.resume();
-    assert_matches!(late.await, Err(RepositoryError::Lapsed { .. }), "a third request would not see it at work");
+    assert_matches!(late.await, Err(RepositoryError::Released { .. }), "a third request would not see it at work");
     Ok(())
 }
 
 #[rstest]
-#[case::a_renewal_without_an_answer(Fault::LostRequest, true)]
-#[case::a_store_that_stays_silent(Fault::CrashBefore, false)]
+#[case::a_renewal_without_an_answer(Fault::LostRequest.at(1), false, true)]
+#[case::a_store_that_stays_silent(Fault::CrashBefore.at(1), false, false)]
+#[case::an_operator_who_releases_its_request(Failpoint::off(), true, false)]
 #[tokio::test(start_paused = true)]
-async fn work_outlives_a_failed_renewal_and_ends_before_its_term(#[case] fault: Fault, #[case] is_finished: bool) {
-    let (terms, began) = (Terms { .. }, Instant::now());
-    let storage = FaultyStore { point: fault.at(1), ..FaultyStore::timed() }.repository();
-    let working = async || {
-        sleep(terms.term * 2).await;
-        Ok::<_, RepositoryError>(())
-    };
-    let outcome = storage.leased(&subject("orders"), terms, working).await;
-    let is_lapsed = matches!(outcome, Err(RepositoryError::Lapsed { .. }));
-    assert_eq!((outcome.is_ok(), is_lapsed, began.elapsed() < terms.term), (is_finished, !is_finished, !is_finished), "{outcome:?} after {:?}", began.elapsed());
-}
-
-#[tokio::test(start_paused = true)]
-async fn releasing_the_request_of_a_lease_ends_its_work() {
-    let (store, terms) = (FaultyStore::timed(), Terms { .. });
-    let [worker, operator] = [(); 2].map(|()| store.clone().repository());
+async fn leased_work_ends_before_somebody_else_could_begin(#[case] point: Arc<Failpoint>, #[case] is_released: bool, #[case] is_finished: bool) -> Result<(), Box<dyn Error>> {
+    let (store, terms, began) = (FaultyStore::timed(), Terms { .. }, Instant::now());
+    let (worker, operator) = (store.clone().behind(&point).archives()?, store.archives()?);
     let releasing = async {
         sleep(Duration::from_secs(1)).await;
-        let refused = take_turn(&operator, terms).await;
-        if let Err(RepositoryError::Leased { request, .. }) = &refused {
-            operator.release(&subject("orders"), *request).await?;
+        match operator.leased(&operator.subject, terms, async || ()).await {
+            Err(RepositoryError::Leased { request, .. }) if is_released => operator.release(&operator.subject, request).await,
+            Err(RepositoryError::Leased { .. }) => Ok(()),
+            taken => Err(io::Error::other(format!("two requests at a time: {taken:?}")).into()),
         }
-        refused
     };
-    let (ended, refused) = tokio::join!(timeout(terms.term, hang(&worker, terms)), releasing);
-    assert_matches!((ended, refused), (Ok(Err(RepositoryError::Lapsed { source: None, .. })), Err(RepositoryError::Leased { .. })));
+    let (outcome, released) = tokio::join!(worker.leased(&worker.subject, terms, || sleep(terms.term * 2)), releasing);
+    released?;
+    let is_lapsed = matches!(outcome, Err(RepositoryError::Lapsed { .. }));
+    assert_eq!((outcome.is_ok(), is_lapsed, began.elapsed() < terms.term), (is_finished, !is_finished, !is_finished), "{outcome:?} after {:?}", began.elapsed());
+    Ok(())
 }
 
 // --- [DELETION]
 
+#[rstest]
+#[case::the_last_rehearsed_one(&[1, 2], 2, 1)]
+#[case::the_newest_one(&[], 3, 2)]
 #[tokio::test]
-async fn an_id_takes_no_archive_while_its_deletion_is_pending() -> Result<(), Box<dyn Error>> {
-    let objects = Arc::<InMemory>::default();
-    let orders = archived(Arc::clone(&objects))?;
-    let changed = Archives { source: file(b"changed")?, ..archived(Arc::clone(&objects))? };
-    let (uploading, deleting) = (Pause::before(0), Pause::before(1));
-    let [writer, remover] = [&uploading, &deleting].map(|pause| through(&objects, &pause.point));
-    let mut replacement = pin!(writer.save(changed.capture(1)));
-    let uploading = uploading.during(&mut replacement).await?;
-    let [archive] = orders.saved([1]).await?;
-    let selected = ArchiveId::from(&archive);
-    let mut removal = pin!(remover.remove(&orders.subject, &selected));
-    let deleting = deleting.during(&mut removal).await?;
-    orders.remove(&orders.subject, &selected).await?;
-    assert_matches!(changed.saved([1]).await, Err(RepositoryError::Archive { problem: Problem::Deleting { .. }, .. }), "the first request still owns the key");
-    uploading.resume();
-    assert_matches!(replacement.await, Err(RepositoryError::Archive { problem: Problem::Deleting { .. }, .. }), "the raced save cannot report success");
-    let raced = orders.find(&orders.subject, &selected).await?.ok_or("missing raced archive")?;
-    let request = Uuid::new_v4();
-    assert_matches!(orders.reserve(&raced, request, Extent::Archive).await, Err(RepositoryError::Archive { problem: Problem::Deleting { .. }, .. }), "the raced copy cannot be reserved");
+async fn an_archive_whose_deletion_is_open_displaces_no_other_and_takes_no_new_contents(#[case] rehearsed: &[u128], #[case] abandoned: u64, #[case] displaced: u128) -> Result<(), Box<dyn Error>> {
+    let ((objects, orders), point) = (stored()?, Fault::CrashAfter.at(0));
+    let archives = orders.saved([1, 2, 3]).await?;
+    for archive in archives.iter().filter(|archive| rehearsed.contains(&archive.id.uuid.as_u128())) {
+        prove(&orders, archive).await?;
+    }
+    let abandoned = orders.capture(abandoned);
+    let archive = archives.iter().find(|archive| archive.id.uuid == abandoned.id).ok_or("no such archive")?;
+    let killed = FaultyStore::over(&objects).behind(&point).archives()?;
+    assert_matches!(point.run(killed.remove(&orders.subject, &archive.id)).await, None, "the deletion was announced");
+    let refused = orders.save(abandoned).await;
+    let Err(RepositoryError::Archive { problem: Problem::Deleting { request }, .. }) = refused else { return Err(format!("saving {} again returned {refused:?}", archive.id).into()) };
+    assert_matches!(orders.reserve(archive, Uuid::new_v4(), Extent::Archive).await, Err(RepositoryError::Archive { problem: Problem::Deleting { .. }, .. }), "a restore could lose it");
+    let is_expired = async || Ok::<_, RepositoryError>(orders.expire().await?.expired.iter().any(|archive| archive.id.uuid.as_u128() == displaced));
+    assert!(!is_expired().await?, "archive {displaced} goes while its successor is on its way out");
     orders.release(&orders.subject, request).await?;
-    deleting.resume();
-    removal.await?;
-    let [recovered] = changed.saved([1]).await?;
-    orders.reserve(&recovered, Uuid::new_v4(), Extent::Archive).await?;
-    assert_eq!(orders.refresh(&recovered).await?, recovered, "the reservation protects the replacement");
+    assert!(is_expired().await?, "its successor counts again");
     Ok(())
 }
 
 #[tokio::test]
 async fn a_refused_deletion_is_reported_and_leaves_its_archive_to_a_restore() -> Result<(), Box<dyn Error>> {
-    let (objects, damaged) = (Arc::<InMemory>::default(), Uuid::from_u128(3));
-    let orders = archived(Arc::clone(&objects))?;
-    let [older, _] = orders.saved([1, 2]).await?;
+    let ((objects, orders), damaged) = (stored()?, Uuid::from_u128(3));
+    let [older, latest] = orders.saved([1, 2]).await?;
     objects.put(&orders.key(&orders.subject, damaged).into(), PutPayload::from_static(b"half")).await?;
-    let pruner = FaultyStore { refused: Some((Access::Delete, Path::ROOT)), ..FaultyStore::over(&objects) }.repository();
-    let pruned = prune(&pruner, &orders.subject, Duration::ZERO).await?;
-    assert_matches!(
-        (pruned.expired.as_slice(), pruned.findings.as_slice()),
-        ([], [RepositoryError::Unread(unread), RepositoryError::Overdue { archive, source, .. }])
-            if (unread.id, archive) == (damaged, &ArchiveId::from(&older)) && matches!(**source, RepositoryError::Storage(_))
-    );
-    assert_eq!(pruned.restorable_since, Some(older.captured), "what could not be deleted can still be restored");
+    let pruned = FaultyStore { refused: Some((Access::Delete, Path::ROOT)), ..FaultyStore::over(&objects) }.archives()?.expire().await?;
+    assert_matches!((pruned.expired.as_slice(), pruned.findings.as_slice()), ([], [RepositoryError::Unread(unread), RepositoryError::Storage(_)]) if unread.id.uuid == damaged);
+    assert_eq!(pruned.remaining, [remaining(&latest, Need::Recent), remaining(&older, Need::Overdue)]);
+    assert_eq!(pruned.restorable_since(), Some(older.captured), "what could not be deleted can still be restored");
     orders.reserve(&older, Uuid::new_v4(), Extent::Archive).await?;
     Ok(())
 }
 
-// --- [REHEARSALS]
-
-#[rstest]
-#[case::the_newer_proof_is_removed(2, async |orders: &Archives, [_, newer, _]: &[Archive; 3]| orders.remove(&orders.subject, &newer.id.into()).await)]
-#[case::the_older_copy_is_proven(0, async |orders: &Archives, [older, ..]: &[Archive; 3]| prove(orders, older).await)]
 #[tokio::test]
-async fn a_run_deletes_no_copy_that_becomes_the_last_proven_one_meanwhile(
-    #[case] proven: usize,
-    #[case] rival: impl AsyncFn(&Archives, &[Archive; 3]) -> Result<(), RepositoryError>,
-) -> Result<(), Box<dyn Error>> {
-    Pause::before_each(1, async |pause| {
-        let objects = Arc::<InMemory>::default();
-        let orders = archived(Arc::clone(&objects))?;
-        let archives = orders.saved([1, 2, 3]).await?;
-        for archive in archives.iter().take(proven) {
-            prove(&orders, archive).await?;
-        }
-        let [older, ..] = &archives;
-        let point = Arc::clone(&pause.point);
-        let pruner = through(&objects, &point);
-        let mut run = pin!(prune(&pruner, &orders.subject, Duration::ZERO));
-        let paused = pause.during(&mut run).await;
-        let was_present = orders.find(&orders.subject, &older.id.into()).await?.is_some();
-        let answer = rival(&orders, &archives).await;
-        if let Ok(paused) = paused {
-            paused.resume();
-            assert_matches!(run.await?.findings.as_slice(), [], "{point}");
-        }
-        assert_matches!(
-            (was_present, &answer, kept(&orders).await?.as_slice()),
-            (true, Ok(()), [(3, Need::Recent), (1, Need::Proven)])
-                | (true, Err(RepositoryError::Archive { problem: Problem::Needed(Need::Reserved { .. }), .. }), [(3, Need::Recent), (2, Need::Proven)])
-                | (true, Err(RepositoryError::Archive { problem: Problem::Deleting { .. }, .. }), [(3, Need::Recent)])
-                | (false, Ok(()) | Err(RepositoryError::Archive { problem: Problem::Missing, .. }), [(3, Need::Recent)]),
-            "whether the older copy was still there, what its rival was told and what the next run keeps at {point}"
-        );
-        Ok::<_, RepositoryError>(())
-    })
-    .await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_rehearsal_proves_no_copy_that_a_run_deletes_meanwhile() -> Result<(), Box<dyn Error>> {
-    Pause::before_each(1, async |pause| {
-        let objects = Arc::<InMemory>::default();
-        let orders = archived(Arc::clone(&objects))?;
-        let [former, tested, _] = orders.saved([1, 2, 3]).await?;
-        prove(&orders, &former).await?;
-        let (proof, point) = (proof(&orders, &tested).await?, Arc::clone(&pause.point));
-        let prover = through(&objects, &point);
-        let mut recording = pin!(prover.record_rehearsal(proof));
-        let paused = pause.during(&mut recording).await;
-        let deleted = orders.expire().await?.expired.iter().map(|archive| archive.id.as_u128()).collect::<Vec<_>>();
-        let answer = match paused {
-            Ok(paused) => {
-                paused.resume();
-                recording.await
-            }
-            Err(Unreached { output, .. }) => output,
-        };
-        assert_matches!(
-            (&answer, deleted.as_slice(), kept(&orders).await?.as_slice()),
-            (Ok(()), [1], [(3, Need::Recent), (2, Need::Proven)]) | (Err(RepositoryError::Archive { problem: Problem::Missing, .. }), [2], [(3, Need::Recent), (1, Need::Proven)]),
-            "what the rehearsal of the second archive was told, what the run deleted and what the next one keeps at {point}"
-        );
-        Ok::<_, RepositoryError>(())
-    })
-    .await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_replacement_cannot_displace_the_last_rehearsed_copy() -> Result<(), Box<dyn Error>> {
-    let objects = Arc::<InMemory>::default();
-    let orders = archived(Arc::clone(&objects))?;
-    let changed = Archives { source: file(b"changed")?, ..archived(Arc::clone(&objects))? };
+async fn a_rehearsal_counts_for_the_contents_it_had_and_not_for_a_replacement() -> Result<(), Box<dyn Error>> {
+    let (objects, orders) = stored()?;
     let archives = orders.saved([1, 2, 3]).await?;
     for archive in &archives {
         prove(&orders, archive).await?;
     }
     let [fallback, proven, stale] = archives;
-    let repeated = proof(&orders, &stale).await?;
-    objects.delete(&orders.key(&orders.subject, stale.id).into()).await?;
-    let [replacement, _] = changed.saved([3, 4]).await?;
-    assert_matches!(orders.record_rehearsal(repeated).await, Err(RepositoryError::Archive { id, problem: Problem::Conflict, .. }) if id == stale.id);
+    let (_, repeated) = orders.download(&stale, NamedTempFile::new()?).await?.rehearse(async |_| Ok::<_, RepositoryError>(())).await?;
+    objects.delete(&orders.key(&orders.subject, stale.id.uuid).into()).await?;
+    let orders = orders.of(OTHER)?;
+    let [replacement, _] = orders.saved([3, 4]).await?;
+    assert_matches!(orders.record_rehearsal(repeated).await, Err(RepositoryError::Archive { id, problem: Problem::Conflict, .. }) if id == stale.id.uuid);
     assert_eq!(orders.expire().await?.expired, [replacement, fallback]);
     assert_eq!(orders.refresh(&proven).await?, proven);
     Ok(())
 }
 
-#[tokio::test]
-async fn an_archive_with_an_unfinished_deletion_cannot_displace_the_last_rehearsed_copy() -> Result<(), Box<dyn Error>> {
-    let (objects, point, restore) = (Arc::<InMemory>::default(), Fault::CrashAfter.at(0), Uuid::new_v4());
-    let orders = archived(Arc::clone(&objects))?;
-    let [fallback, abandoned, _] = orders.saved([1, 2, 3]).await?;
-    prove(&orders, &fallback).await?;
-    prove(&orders, &abandoned).await?;
-    assert_matches!(point.run(through(&objects, &point).remove(&orders.subject, &abandoned.id.into())).await, None, "the deletion was announced");
-    let refused = orders.reserve(&abandoned, restore, Extent::Archive).await;
-    let Err(RepositoryError::Archive { problem: Problem::Deleting { request }, .. }) = refused else { return Err(format!("reserving {} returned {refused:?}", abandoned.id).into()) };
-    assert_matches!(orders.expire().await?.expired.as_slice(), []);
-    assert_eq!(orders.refresh(&fallback).await?, fallback);
-    orders.release(&orders.subject, request).await?;
-    orders.reserve(&abandoned, restore, Extent::Archive).await?;
-    assert_eq!(orders.expire().await?.expired, [fallback], "the reserved copy is proven again");
-    Ok(())
-}
-
-#[tokio::test]
-async fn only_a_restore_that_worked_proves_its_archive() -> Result<(), Box<dyn Error>> {
-    let orders = archived(InMemory::new())?;
-    let [proven, broken, latest] = orders.saved([1, 2, 3]).await?;
-    let (rehearsal, proof) = orders.fetch(&proven, NamedTempFile::new()?).await?.rehearse(async |copy| fs_err::read(copy.path())).await?;
-    assert_eq!(rehearsal.checked, b"archive", "what the restore got");
-    orders.record_rehearsal(proof).await?;
-    let refused = orders.fetch(&broken, NamedTempFile::new()?).await?.rehearse(async |_| Err::<(), _>("the server refused it")).await;
-    assert_eq!(refused.map(drop), Err("the server refused it"));
-    let pruned = orders.expire().await?;
-    assert_eq!((pruned.expired, pruned.remaining), (vec![broken], vec![remaining(&latest, Need::Recent), remaining(&proven, Need::Proven)]));
-    Ok(())
-}
-
 // --- [EXPIRY]
-
-#[tokio::test]
-async fn an_archive_with_an_open_deletion_expires_no_other() -> Result<(), Box<dyn Error>> {
-    let (objects, point) = (Arc::<InMemory>::default(), Fault::CrashAfter.at(0));
-    let orders = archived(Arc::clone(&objects))?;
-    let [older, newest] = orders.saved([1, 9]).await?;
-    assert_matches!(point.run(through(&objects, &point).remove(&orders.subject, &newest.id.into())).await, None, "the deletion was announced");
-    assert_matches!(orders.expire().await?.expired.as_slice(), []);
-    assert_eq!(orders.refresh(&older).await?, older);
-    Ok(())
-}
 
 #[rstest]
 #[case::age_counts_from_the_newest_capture(&[(1, Expiry::Scheduled), (2, Expiry::Scheduled), (5, Expiry::Scheduled)], &[], &[None, Some(Need::Recent), Some(Need::Recent)])]
@@ -794,22 +670,20 @@ async fn an_archive_with_an_open_deletion_expires_no_other() -> Result<(), Box<d
 #[case::ends_need_no_schedule(&[(1, Expiry::At(Timestamp::UNIX_EPOCH)), (2, Expiry::At(Timestamp::MAX)), (3, Expiry::Never)], &[], &[None, Some(Need::Until(Timestamp::MAX)), Some(Need::Requested)])]
 #[tokio::test]
 async fn pruning_deletes_what_its_preview_lists(#[case] captures: &[(u64, Expiry)], #[case] receipts: &[(usize, u64)], #[case] needs: &[Option<Need>]) -> Result<(), Box<dyn Error>> {
-    let (objects, damaged) = (Arc::<InMemory>::default(), Uuid::from_u128(100));
-    let orders = archived(Arc::clone(&objects))?;
+    let ((objects, orders), damaged) = (stored()?, Uuid::from_u128(100));
     objects.put(&orders.key(&orders.subject, damaged).into(), PutPayload::from_static(b"half")).await?;
     let saving = stream::iter(iter::zip(0.., captures)).then(async |(id, &(second, expiry))| orders.save(Capture { expiry, id: Uuid::from_u128(id), ..orders.capture(second) }).await);
     let saved = saving.try_collect::<Vec<_>>().await?;
-    let received = receipts.iter().filter_map(|&(index, second)| Some((orders.key(&orders.subject, saved.get(index)?.id).into(), SystemTime::UNIX_EPOCH + Duration::from_secs(second)))).collect();
-    let pruner = FaultyStore { arrivals: Some(Arrivals::new(received)), ..FaultyStore::over(&objects) }.repository();
+    let received = receipts.iter().filter_map(|&(index, second)| Some((orders.key(&orders.subject, saved.get(index)?.id.uuid).into(), SystemTime::UNIX_EPOCH + Duration::from_secs(second)))).collect();
+    let pruner = FaultyStore { arrivals: Some(Arrivals::new(received)), ..FaultyStore::over(&objects) }.archives()?;
     let keep = Duration::from_secs(3);
     let expired = iter::zip(&saved, needs).filter(|(_, need)| need.is_none()).map(|(archive, _)| archive.clone()).collect::<Vec<_>>();
     let mut staying = iter::zip(&saved, needs).filter_map(|(archive, need)| Some(remaining(archive, (*need)?))).collect::<Vec<_>>();
     staying.sort_by_key(|remaining| Reverse(remaining.archive.captured));
 
-    let previews = pruner.preview([&orders.subject], keep).map(|(_, previewed)| previewed).try_collect::<Vec<_>>().await?;
-    for pruned in previews.into_iter().chain([prune(&pruner, &orders.subject, keep).await?]) {
-        assert_eq!((&pruned.expired, &pruned.remaining, pruned.restorable_since), (&expired, &staying, staying.last().map(|remaining| remaining.archive.captured)));
-        assert_matches!(pruned.findings.as_slice(), [RepositoryError::Unread(unread)] if unread.id == damaged);
+    for pruned in [pruner.preview(&orders.subject, keep, async |_| false).await?, prune(&pruner, &orders.subject, keep).await?] {
+        assert_eq!((&pruned.expired, &pruned.remaining, pruned.restorable_since()), (&expired, &staying, staying.last().map(|remaining| remaining.archive.captured)));
+        assert_matches!(pruned.findings.as_slice(), [RepositoryError::Unread(unread)] if unread.id.uuid == damaged);
     }
     let current = pruner.list(Some(&orders.subject), Versions::Current).await?;
     assert_eq!(current.archives, staying.into_iter().map(|remaining| remaining.archive).collect::<Vec<_>>());
@@ -818,31 +692,21 @@ async fn pruning_deletes_what_its_preview_lists(#[case] captures: &[(u64, Expiry
 
 #[tokio::test]
 async fn a_run_names_what_it_did_not_reach_once_it_is_refused() -> Result<(), Box<dyn Error>> {
-    let (orders, request, asked) = (archived(InMemory::new())?, Uuid::from_u128(9), AtomicUsize::new(0));
+    let ((_, orders), request) = (stored()?, Uuid::from_u128(9));
     let [oldest, reserved, next, latest] = orders.saved([1, 2, 3, 4]).await?;
     orders.reserve(&reserved, request, Extent::Archive).await?;
-    let policy = Policy { keep: Duration::ZERO, idle: Duration::MAX };
-    let unbegun = prune_by(&orders, &orders.subject, policy, || false, |_| true).await?;
-    assert_matches!(unbegun.findings.as_slice(), [RepositoryError::Unreached { subject, archives }] if (subject, archives.len()) == (&orders.subject, 0));
-    let pruned = prune_by(&orders, &orders.subject, policy, || asked.fetch_add(1, Ordering::Relaxed) < 2, |_| true).await?;
-    assert_matches!(pruned.findings.as_slice(), [RepositoryError::Unreached { archives, .. }] if *archives == [ArchiveId::from(&oldest)]);
-    assert_eq!((pruned.expired, pruned.restorable_since), (vec![next], Some(oldest.captured)));
-    assert_eq!(pruned.remaining, [remaining(&latest, Need::Recent), remaining(&reserved, Need::Reserved { request })]);
-    assert!(orders.is_reserved(&orders.subject, &ArchiveId::from(&reserved)).await?, "nobody released the request of {}", reserved.id);
+    let stopping = async |admitted, has_ended| {
+        let asked = AtomicUsize::new(0);
+        prune_by(&orders, &orders.subject, Policy { keep: Duration::ZERO, .. }, || asked.fetch_add(1, Ordering::Relaxed) < admitted, |_| has_ended).await
+    };
+    assert_matches!(stopping(0, true).await, Err(RepositoryError::Unreached { subject }) if subject == orders.subject);
+    let unchanged = stopping(1, true).await?;
+    assert_matches!((unchanged.expired.as_slice(), unchanged.findings.as_slice()), ([], [RepositoryError::Unreached { .. }]));
+    assert!(orders.is_reserved(&orders.subject, &reserved.id).await?, "nobody released the request of {}", reserved.id);
+    let pruned = stopping(2, false).await?;
+    assert_matches!(pruned.findings.as_slice(), [RepositoryError::Unreached { .. }]);
+    assert_eq!((pruned.restorable_since(), pruned.expired), (Some(oldest.captured), vec![next]));
+    assert_eq!(pruned.remaining, [remaining(&latest, Need::Recent), remaining(&reserved, Need::Reserved { request }), remaining(&oldest, Need::Overdue)]);
     assert_eq!(orders.list(Some(&orders.subject), Versions::Current).await?.archives, [latest, reserved, oldest]);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_subject_that_cannot_be_listed_holds_up_no_other() -> Result<(), Box<dyn Error>> {
-    let objects = Arc::<InMemory>::default();
-    let mail = Archives { subject: subject("mail"), ..archived(Arc::clone(&objects))? };
-    let [older, _] = mail.saved([1, 2]).await?;
-    let subjects = [subject("orders"), mail.subject.clone()];
-    let [unlisted, _] = subjects.each_ref().map(|subject| Path::from(mail.key(subject, Uuid::nil())).parent());
-    let pruner = FaultyStore { refused: unlisted.map(|folder| (Access::List, folder)), ..FaultyStore::over(&objects) }.repository();
-    let (admit, has_ended) = (async || true, async |_| false);
-    let pruned = pruner.prune(&subjects, Policy { keep: Duration::ZERO, idle: Duration::MAX }, &admit, &has_ended).collect::<Vec<_>>().await;
-    assert_matches!(pruned.as_slice(), [(first, Err(RepositoryError::Storage(_))), (second, Ok(emptied))] if [*first, *second] == subjects.each_ref() && emptied.expired.iter().eq([&older]));
     Ok(())
 }

@@ -5,14 +5,14 @@ use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 use zirbana::app::App;
 use zirbana::app::process::{Lifecycle, Process, Trigger};
-use zirbana::daemon::{Daemon, Supervision};
+use zirbana::daemon::Daemon;
 use zirbana::errors::Subject;
 use zirbana::file::MountPath;
 use zirbana::quantities::{Cpus, Duration, Size};
 use zirbana::reference::{Address, Id, Kind, ProcessReference};
 use zirbana::volume::Volume;
 use zirbana::{app::source::Source, container::Container};
-use zirbana_service_manager::supervision::{Restart, Scope, Start};
+use zirbana_service_manager::supervision::Scope;
 
 use crate::PlanError;
 use crate::candidates::{Assignment, Stage};
@@ -23,8 +23,8 @@ use crate::services::Instance;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resources<On: Stage = ()> {
-    pub containers: Vec<Container<Lifecycle<NonZero<u16>>, On::Program>>,
-    pub daemons: Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, On::Program>>,
+    pub containers: Vec<Container<On::Program>>,
+    pub daemons: Vec<Daemon<Scope, On::Program>>,
     pub instances: Vec<Instance<On::Server>>,
     pub volumes: Vec<Volume<On>>,
 }
@@ -58,7 +58,7 @@ pub struct Run<On = Assignment> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<Duration> = None,
     pub on: On,
-    pub keep: Lifecycle<NonZero<u16>>,
+    pub keep: Lifecycle,
 }
 
 impl<On> Run<On> {
@@ -88,7 +88,7 @@ impl Run<()> {
             trigger: process.run.clone(),
             timeout: process.timeout,
             on: (),
-            keep: process.lifecycle(port),
+            keep: process.lifecycle(),
         }
     }
 }

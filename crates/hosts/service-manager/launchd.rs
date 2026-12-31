@@ -10,8 +10,8 @@ use itertools::{Itertools, iproduct};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::timeout;
-use zirbana_machine::{MachineError, commands::shell, files::Entry};
-use zirbana_terminal::process::{CommandError, ExitStatus, line};
+use zirbana_machine::{MachineError, commands::shell, files::Content};
+use zirbana_terminal::process::{ExitStatus, line};
 
 use crate::errors::ServiceError;
 use crate::manager::ServiceManager;
@@ -39,6 +39,14 @@ struct Job {
     run_at_load: bool,
     user_name: Option<String>,
     working_directory: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PropertyList {
+    #[serde(default, rename = "EnvironmentVariables")]
+    pub(crate) variables: BTreeMap<String, String>,
+    #[serde(flatten)]
+    pub(crate) keys: BTreeMap<String, Value>,
 }
 
 pub(crate) struct Domain<'manager> {
@@ -91,15 +99,17 @@ impl<'manager> Domain<'manager> {
         Ok(lines.lines().filter_map(|line| line.trim().strip_prefix('"')?.strip_suffix("\" => disabled").map(str::to_owned)).collect())
     }
 
-    async fn observed(&self) -> Result<(BTreeMap<String, ProcessState>, BTreeSet<String>), MachineError> {
+    async fn statuses(&self) -> Result<BTreeMap<String, ServiceStatus>, MachineError> {
         let (jobs, disabled) = tokio::join!(self.jobs(), self.disabled());
-        Ok((jobs?, disabled?))
+        let mut statuses = jobs?.into_iter().map(|(name, process)| (name, ServiceStatus { process, ..ServiceStatus::default() })).collect::<BTreeMap<_, _>>();
+        disabled?.into_iter().for_each(|name| statuses.entry(name).or_default().enabled = Some(false));
+        Ok(statuses)
     }
 
     async fn installed(&self, name: &str) -> Result<(PathBuf, Job), ServiceError> {
         let id = ServiceId::new(name.to_owned(), self.scope);
         let paths = [Activation::Automatic, Activation::OnRequest].map(|start| self.manager.unit_path(&id, start));
-        let lists = self.manager.machine.with_privilege(self.scope.into()).contents::<Vec<u8>>(paths.iter().map(PathBuf::as_path)).await?;
+        let lists = self.manager.machine.with_privilege(self.scope.into()).contents::<Vec<u8>>(paths.iter()).await?;
         let (path, bytes) = lists.into_iter().next().ok_or_else(|| io::Error::new(ErrorKind::NotFound, format!("{id} has no property list")))?;
         Ok((path, plist::from_bytes(&bytes).map_err(io::Error::other)?))
     }
@@ -120,18 +130,10 @@ impl Supervisor for Domain<'_> {
         if !is_readable {
             return Ok(BTreeMap::new());
         }
-        let (jobs, disabled) = self.observed().await?;
-        let status = |(name, process)| {
-            let enabled = disabled.contains(&name).then_some(false);
-            (name, ServiceStatus { process, enabled, ..ServiceStatus::default() })
-        };
-        Ok(jobs.into_iter().filter(|(name, _)| name.starts_with(prefix)).map(status).collect())
+        Ok(self.statuses().await?.into_iter().filter(|(name, status)| name.starts_with(prefix) && status.process != ProcessState::NotLoaded).collect())
     }
 
-    async fn observe(&self, name: &str) -> Result<ServiceStatus, ServiceError> {
-        let (mut jobs, disabled) = self.observed().await?;
-        Ok(ServiceStatus { process: jobs.remove(name).unwrap_or_default(), enabled: disabled.contains(name).then_some(false), ..ServiceStatus::default() })
-    }
+    async fn observe(&self, name: &str) -> Result<ServiceStatus, ServiceError> { Ok(self.statuses().await?.remove(name).unwrap_or_default()) }
 
     async fn reload(&self, name: &str, reload: &ServiceReload, within: Duration) -> Result<(), ServiceError> {
         const RELOAD: &str = r#"
@@ -150,15 +152,12 @@ exec { $ARGV[0] } @ARGV or die "$ARGV[0]: $!\n";
         let (_, Job { environment_variables, user_name, working_directory, .. }) = self.installed(name).await?;
         let process = self.observe(name).await?.process;
         let ProcessState::Running { pid } = process else { return Err(ServiceError::ReloadEnded { service: name.to_owned(), process }) };
-        let login = user_name.as_deref().into_iter().flat_map(|user| ["sudo", "-n", "-H", "-u", user, "--"]);
-        let command = login.chain([PERL, "-e", RELOAD, working_directory.as_deref().unwrap_or("/")]).chain(words.iter().map(String::as_str));
+        let command = self.manager.manager.login(user_name.as_deref()).chain([PERL, "-e", RELOAD, working_directory.as_deref().unwrap_or("/")]).chain(words.iter().map(String::as_str));
         let variables = environment_variables.iter().map(|(variable, value)| format!("{variable}={value}\0")).chain([format!("MAINPID={pid}\0")]).collect::<String>();
         let (machine, operation) = (self.manager.machine.with_privilege(self.scope.into()), format!("reload of `{name}`"));
-        let reloading = timeout(within, async { machine.open(command).await?.success(variables.as_bytes()).await });
-        match reloading.await.map_err(|_| MachineError::Timeout { host: machine.host().into_owned(), operation })? {
-            Err(MachineError::Command { host, source }) => Err(MachineError::Command { host, source: CommandError { command: line(words.iter()), ..source } }.into()),
-            answer => Ok(answer.map(drop)?),
-        }
+        let reloading = timeout(within, async { machine.open(command).await?.named(line(words.iter())).success(variables.as_bytes()).await });
+        reloading.await.map_err(|_| MachineError::Timeout { host: machine.host().into_owned(), operation })??;
+        Ok(())
     }
 
     async fn relaunch(&self, name: &str) -> Result<(), ServiceError> {
@@ -223,7 +222,7 @@ fn is_absent(error: &MachineError) -> bool {
 
 // --- [PROPERTY_LISTS]
 
-pub(crate) fn render_job(manager: &ServiceManager, service: &Service) -> Result<BTreeMap<PathBuf, Entry>, ServiceError> {
+pub(crate) fn render_job(manager: &ServiceManager, service: &Service) -> Result<BTreeMap<PathBuf, Content>, ServiceError> {
     const ENTRIES: usize = 1_000;
     const LIMIT: &str = "
 use Time::HiRes qw(alarm);
@@ -311,7 +310,7 @@ unless (`{ /bin/launchctl blame system/$job || /bin/launchctl blame gui/$</$job 
     let mut list = Vec::new();
     plist::to_writer_xml(&mut list, &keys.as_object().into_iter().flatten().filter(|(_, value)| !value.is_null()).collect::<BTreeMap<_, _>>()).map_err(io::Error::other)?;
     let rotation = logs.as_ref().map(serde_json::to_vec).transpose().map_err(io::Error::from)?;
-    Ok(iter::once((manager.unit_path(id, *start), Entry::File(list))).chain(rotation.map(|limits| (manager.state_path(id, "logs"), Entry::File(limits)))).collect())
+    Ok(iter::once((manager.unit_path(id, *start), Content::file(list, 0o600))).chain(rotation.map(|limits| (manager.state_path(id, "logs"), Content::file(limits, 0o644)))).collect())
 }
 
 fn calendar_intervals(Recurrence { years, months, days, from_end, weekdays, hours, minutes, seconds }: Recurrence) -> Option<Vec<[Option<u16>; 5]>> {
@@ -336,12 +335,7 @@ fn calendar_intervals(Recurrence { years, months, days, from_end, weekdays, hour
 
 // --- [DECODING]
 
-pub(crate) fn decode(list: &[u8]) -> io::Result<(BTreeMap<String, String>, BTreeMap<String, Value>)> {
-    let invalid = |source| io::Error::new(ErrorKind::InvalidData, source);
-    let Job { environment_variables, .. } = plist::from_bytes(list).map_err(invalid)?;
-    let keys = plist::from_bytes::<BTreeMap<String, Value>>(list).map_err(invalid)?;
-    Ok((environment_variables, keys.into_iter().filter(|(key, _)| key != "EnvironmentVariables").collect()))
-}
+pub(crate) fn decode(list: &[u8]) -> io::Result<PropertyList> { plist::from_bytes(list).map_err(|source| io::Error::new(ErrorKind::InvalidData, source)) }
 
 pub(crate) fn command_words(bytes: &[u8]) -> Option<BTreeSet<String>> {
     let Job { program, program_arguments, .. } = plist::from_bytes(bytes).ok()?;

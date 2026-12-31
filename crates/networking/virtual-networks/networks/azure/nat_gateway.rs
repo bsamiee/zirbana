@@ -1,15 +1,14 @@
 use core::{future::ready, net::Ipv4Addr, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
-use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{PUBLIC_ADDRESSES, PublicAddress, Reference, ResourceIndex, ResourceType, Subscription};
-use zirbana_accounts::{Condition, Guarantees, Idempotency, Kind, Natives, Observation, Operation, Ownership, ProviderError, Refusal, Submission, azure};
+use zirbana_accounts::azure::{PROVIDER, PUBLIC_ADDRESSES, PublicAddress, Reference, ResourceIndex, ResourceType, Subscription};
+use zirbana_accounts::{Condition, Kind, Natives, Observation, Operation, ProviderError, Refusal, Submission, azure};
 
-use super::{NETWORKS, PROVIDER, attach, attached, observed, owned, parent_resource_id, ready_once, reference, sibling_resource_id};
+use super::{NETWORKS, attach, attached, observed, owned, parent_resource_id, ready_once, reference};
 use crate::networks::named;
 use crate::resources::{Integrity, NatGateway, NatGatewayCapabilities, NatGatewayRequest, Placement, TimeoutSeconds};
 
@@ -44,13 +43,11 @@ impl Gateway {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait]
 impl Kind<Subscription> for NatGateway {
     type Native = azure::Resource<Gateway>;
     type Related = ResourceIndex<PublicAddress>;
 
     const ENDPOINT: ResourceType = NAT_GATEWAYS;
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
 
     fn capabilities() -> NatGatewayCapabilities { NatGatewayCapabilities { attaches_subnets: true, ..NatGatewayCapabilities::default() } }
 
@@ -62,16 +59,13 @@ impl Kind<Subscription> for NatGateway {
         is_supported.ok_or_else(|| PROVIDER.refuse("the NAT gateway", limits))
     }
 
-    fn id(account: &Subscription, _: &NatGatewayRequest<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { sibling_resource_id(account, NAT_GATEWAYS, owner).map(Some) }
-
     async fn related(account: &Subscription, natives: &[azure::Resource<Gateway>]) -> Result<ResourceIndex<PublicAddress>, ProviderError> {
-        let gateways = natives.iter().filter_map(|native| Some((native, native.properties.as_ref()?)));
-        let addresses = gateways.flat_map(|(native, gateway)| gateway.public_ip_addresses.iter().filter_map(|held| held.id.clone()).chain(gateway.own_address(native)));
+        let addresses = natives.iter().flat_map(|native| native.properties.public_ip_addresses.iter().filter_map(|held| held.id.clone()).chain(native.properties.own_address(native)));
         account.related(PUBLIC_ADDRESSES, addresses.collect()).await
     }
 
     fn observe(_: &Subscription, native: azure::Resource<Gateway>, addresses: &ResourceIndex<PublicAddress>) -> Result<Observation<Self>, ProviderError> {
-        let (native, gateway) = native.into_parts()?;
+        let (native, gateway) = native.into_parts();
         let (is_stale, own) = (gateway.is_stale(&native), gateway.own_address(&native));
         let held = gateway.public_ip_addresses.iter().filter_map(|held| held.id.as_deref()).chain(own.as_deref());
         let placements = gateway.subnets.iter().filter_map(|subnet| attached(Some(subnet)));
@@ -81,18 +75,18 @@ impl Kind<Subscription> for NatGateway {
             size: None,
             placements: placements.map(|subnet| Placement { network: parent_resource_id(&subnet), subnet: Some(subnet), default_gateway: false }).collect(),
             uplink: None,
-            addresses: held.filter_map(|id| addresses.properties(id)?.ipv4()).collect(),
+            addresses: held.filter_map(|id| addresses.get(id)?.properties.ipv4()).collect(),
             timeouts: TimeoutSeconds { tcp, ..TimeoutSeconds::default() },
         };
         observed(native, gateway.resource_guid, observation).map(|found| ready_once(!is_stale, found))
     }
 
-    async fn create(account: &Subscription, wanted: NatGatewayRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(account: &Subscription, wanted: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let properties = json!({ "idleTimeoutInMinutes": minutes(wanted.timeouts), "publicIpAddresses": references(account, wanted.addresses).await? });
         account.put::<Self>(&wanted, owner, json!({ "sku": { "name": "Standard" }, "zones": account.zones(), "properties": properties })).await
     }
 
-    async fn apply(account: &Subscription, found: &Observation<Self>, wanted: &NatGatewayRequest<'_>, attempt: Uuid) -> Result<Operation, ProviderError> {
+    async fn apply(account: &Subscription, found: &Observation<Self>, wanted: &Self::Change<'_>, attempt: Uuid) -> Result<Operation, ProviderError> {
         let id = &found.identity.id;
         let added = match (found.observed.integrity, wanted.addresses.is_empty()) {
             (Integrity::Stale, true) => {
@@ -101,7 +95,7 @@ impl Kind<Subscription> for NatGateway {
                 let Some(address) = Natives::<azure::Resource<PublicAddress>>::fetch(account, PUBLIC_ADDRESSES, &own).await? else {
                     let properties = json!({ "publicIPAllocationMethod": "Static", "publicIPAddressVersion": "IPv4" });
                     let body = json!({ "sku": { "name": "Standard" }, "zones": account.zones(), "properties": properties });
-                    return account.place(PUBLIC_ADDRESSES, &own, Some(owner), attempt, body).await.map(Operation::from);
+                    return account.place(PUBLIC_ADDRESSES, &own, owner, body).await.map(Operation::from);
                 };
                 owned(&address, owner)?;
                 vec![reference(&own)]
@@ -112,7 +106,7 @@ impl Kind<Subscription> for NatGateway {
             (Integrity::Intact | Integrity::Ended, _) => Vec::new(),
         };
         let change = |native: &mut azure::Resource<Gateway>| {
-            let gateway = native.properties.get_or_insert_default();
+            let gateway = &mut native.properties;
             gateway.idle_timeout_in_minutes = minutes(wanted.timeouts).or(gateway.idle_timeout_in_minutes);
             gateway.public_ip_addresses.extend(added.iter().cloned());
             Ok(())
@@ -135,7 +129,7 @@ impl Kind<Subscription> for NatGateway {
             return account.discard(PUBLIC_ADDRESSES, bought.path()?, bought.etag.as_deref(), attempt).await;
         }
         let change = |native: &mut azure::Resource<Gateway>| {
-            let gateway = native.properties.get_or_insert_default();
+            let gateway = &mut native.properties;
             (gateway.public_ip_addresses, gateway.public_ip_prefixes) = (Vec::new(), Vec::new());
             Ok(())
         };
@@ -149,6 +143,6 @@ fn minutes(timeouts: TimeoutSeconds) -> Option<NonZero<u32>> { timeouts.tcp.and_
 
 async fn references(account: &Subscription, addresses: &BTreeSet<Ipv4Addr>) -> Result<Vec<Reference>, ProviderError> {
     let listed = stream::iter((!addresses.is_empty()).then(|| account.resources::<PublicAddress>(PUBLIC_ADDRESSES))).flatten();
-    let held = listed.try_filter_map(|native| ready(Ok(native.properties.as_ref().and_then(PublicAddress::ipv4).zip(native.id)))).try_collect::<BTreeMap<_, _>>().await?;
+    let held = listed.try_filter_map(|native| ready(Ok(native.properties.ipv4().zip(native.id)))).try_collect::<BTreeMap<_, _>>().await?;
     addresses.iter().map(|ip| held.get(ip).map(|id| reference(id)).ok_or_else(|| PROVIDER.refuse(ip, Refusal::Absent))).collect()
 }

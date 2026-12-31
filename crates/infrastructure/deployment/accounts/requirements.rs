@@ -34,10 +34,10 @@ pub struct Missing {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn required<'placement>(document: &Document, environment: &Environment, hosted: impl IntoIterator<Item = (&'placement Name, &'placement HostedService)>) -> BTreeSet<(Secret, Subject)> {
-    let state = document.state.iter().flat_map(|store| [Secret::Named(literal!(VariableName, ROOT_KEY)), Secret::from(store)]).map(|secret| (secret, Subject::Backend));
-    let keys = machine_keys(environment).map(|(machine, key)| (key, Subject::from(&machine.id)));
-    chain!(suppliers(document, environment, hosted), keys, kubeconfigs(environment), application(document, Some(environment), |_| true), state).collect()
+pub fn required<'placement>(view: &View<'_>, hosted: impl IntoIterator<Item = (&'placement Name, &'placement HostedService)>) -> BTreeSet<(Secret, Subject)> {
+    let state = view.document.state.iter().flat_map(|store| [Secret::Named(literal!(VariableName, ROOT_KEY)), Secret::from(store)]).map(|secret| (secret, Subject::Backend));
+    let keys = machine_keys(view.environment).map(|(machine, key)| (key, Subject::from(&machine.id)));
+    chain!(suppliers(view, hosted), keys, kubeconfigs(view.environment), application(view, |_| true), state).collect()
 }
 
 pub fn unheld(wanted: impl IntoIterator<Item = (Secret, Subject)>, held: impl Fn(&str) -> bool, allow_ambient: bool) -> Result<(), NEVec<Refusal>> {
@@ -103,15 +103,14 @@ pub(crate) fn kubeconfigs(environment: &Environment) -> impl Iterator<Item = (Se
     environment.clusters.iter().filter(|cluster| cluster.k3s().is_none()).map(|cluster| (Secret::Named(cluster_variable(&cluster.id)), Subject::from(&cluster.id)))
 }
 
-pub(crate) fn suppliers<'placement>(document: &Document, environment: &Environment, hosted: impl IntoIterator<Item = (&'placement Name, &'placement HostedService)>) -> BTreeSet<(Secret, Subject)> {
-    let view = View { document, environment: Some(environment) };
+pub(crate) fn suppliers<'placement>(view: &View<'_>, hosted: impl IntoIterator<Item = (&'placement Name, &'placement HostedService)>) -> BTreeSet<(Secret, Subject)> {
+    let environment = view.environment;
     let machines = environment.machines.iter().map(|machine| (Address::from(&machine.id), machine.capacity.provider_scope()));
     let retired = environment.retire_machines.iter().map(|retired| (Address::from(&retired.machine), retired.capacity.provider_scope()));
     let assets = environment.assets().map(|asset| (asset.address(), environment.asset_site(asset).map(|site| site.scope)));
     let filesystems = environment.shared_filesystems.iter().map(|filesystem| (Address::from(&filesystem.id), filesystem.source.provider_scope()));
     let networks = environment.networks.iter().map(|network| (Address::from(&network.id), network.provider.as_ref().map(Provider::provider_scope)));
-    let (routes, _) = view.addressed_routes();
-    let zones = environment.served_zones(routes.iter().map(|(_, route)| route)).into_iter().chain(dns::adopted(environment).map(|(_, zone, _)| zone));
+    let zones = view.served_zones().into_iter().chain(dns::adopted(environment).map(|(_, zone, _)| zone));
     let zones = zones.map(|zone| (Address::from(zone.id()), zone.provider_scope()));
     let placed = chain!(machines, retired, assets, filesystems, networks, zones).filter_map(|(address, scope)| Some((Secret::of(scope?)?, Subject::from(address))));
     let mesh = view.mesh().and_then(|mesh| Some((Secret::of(mesh.provider_scope()?)?, Subject::Backend)));
@@ -129,7 +128,7 @@ pub(crate) fn suppliers<'placement>(document: &Document, environment: &Environme
 
     let prefixes = view.builders().iter().filter_map(|builder| if let Builder::Buildkit(Buildkit { tls: Some(tls), .. }) = builder { tls.credential.as_ref() } else { None });
     let identities = prefixes.flat_map(identity_variables).filter_map(|name| Some(Secret::Named(name.parse().ok()?))).collect::<Vec<_>>();
-    let built = document.apps.iter().filter(|app| environment.runs(&app.id) && !matches!(app.source, Source::Image(_)));
+    let built = view.apps().filter(|app| !matches!(app.source, Source::Image(_)));
     let builders = built.flat_map(|app| identities.iter().map(move |secret| (secret.clone(), Subject::from(&app.id))));
     chain!(placed, mesh, hosted, tunnels, own, builders).collect()
 }
@@ -138,15 +137,14 @@ pub(crate) fn suppliers<'placement>(document: &Document, environment: &Environme
 
 pub(crate) fn application_names(document: &Document) -> BTreeSet<VariableName> {
     let environments = &document.environments;
-    let received = document.views().flat_map(View::programs).flat_map(|program| program.secrets().map(|(name, _)| name.clone()).collect::<Vec<_>>());
+    let received = document.views().flat_map(|view| view.programs()).flat_map(|program| program.secrets().map(|(name, _)| name.clone()).collect::<Vec<_>>());
     let headers = document.telemetry.iter().chain(environments.iter().filter_map(|named| named.telemetry.as_ref())).flat_map(|telemetry| telemetry.headers.values());
     let alerts = environments.iter().flat_map(|named| &named.receivers).flat_map(AlertReceiver::variables);
     received.chain(headers.chain(alerts).cloned()).collect()
 }
 
-pub(crate) fn application(document: &Document, environment: Option<&Environment>, building: impl Fn(&Name) -> bool) -> BTreeSet<(Secret, Subject)> {
-    let view = View { document, environment };
-    let apps = document.apps.iter().filter(|app| view.runs(app));
+pub(crate) fn application(view: &View<'_>, building: impl Fn(&Name) -> bool) -> BTreeSet<(Secret, Subject)> {
+    let environment = view.environment;
     let programs = view.programs();
     let read = programs.iter().flat_map(|program| {
         let secrets = program.secrets();
@@ -156,12 +154,12 @@ pub(crate) fn application(document: &Document, environment: Option<&Environment>
             ProgramKind::Build(_) | ProgramKind::Command(_) => Vec::new(),
         }
     });
-    let collector = environment.is_some_and(Environment::is_observed).then_some(Subject::Backend);
-    let is_shared = environment.is_some_and(|named| collection::stores(named).next().is_some());
-    let exporters = apps.filter(|app| !is_shared && !matches!(app.source, Source::Files(_))).map(|app| Subject::from(&app.id));
+    let collector = environment.is_observed().then_some(Subject::Backend);
+    let is_shared = collection::stores(environment).next().is_some();
+    let exporters = view.apps().filter(|app| !is_shared && !matches!(app.source, Source::Files(_))).map(|app| Subject::from(&app.id));
     let headers = view.telemetry().into_iter().flat_map(|telemetry| telemetry.headers.values());
     let headers = headers.flat_map(|name| exporters.clone().chain(collector.clone()).map(move |reader| (Secret::Named(name.clone()), reader)));
-    let alerts = environment.into_iter().flat_map(|named| named.alert_receivers().flat_map(AlertReceiver::variables).map(move |name| (Secret::Named(name.clone()), Subject::from(&named.id))));
+    let alerts = environment.alert_receivers().flat_map(AlertReceiver::variables).map(|name| (Secret::Named(name.clone()), Subject::from(&environment.id)));
     read.chain(headers).chain(alerts).collect()
 }
 

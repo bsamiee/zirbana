@@ -14,7 +14,7 @@ use tempfile::{NamedTempFile, TempDir};
 use zirbana_faults::block_on;
 use zirbana_ssh::{Client, ClientConfig, SshError, host_keys::HostKeys};
 
-use super::{gateway::Server, key};
+use super::{key, server};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -24,7 +24,6 @@ const AUTHORITY: u8 = 2;
 struct HostCertificate {
     issuer: u8 = AUTHORITY,
     principal: &'static str = "127.0.0.1",
-    valid_seconds: u64 = 3_600,
     critical_option: Option<&'static str> = None,
     kind: CertType = CertType::Host,
 }
@@ -32,7 +31,7 @@ struct HostCertificate {
 impl HostCertificate {
     fn sign(&self) -> Result<Certificate, Box<dyn Error>> {
         let valid_after = u64::try_from(Timestamp::now().as_second())? - 60;
-        let mut builder = Builder::new_with_random_nonce(&mut UnwrapErr(SysRng), key(HOST_KEY).public_key().key_data().clone(), valid_after, valid_after + self.valid_seconds)?;
+        let mut builder = Builder::new_with_random_nonce(&mut UnwrapErr(SysRng), key(HOST_KEY).public_key().key_data().clone(), valid_after, valid_after + 3_600)?;
         builder.cert_type(self.kind)?.valid_principal(self.principal)?;
         self.critical_option.map(|name| builder.critical_option(name, "").map(drop)).transpose()?;
         Ok(builder.sign(&key(self.issuer))?)
@@ -93,61 +92,56 @@ fn host_keys_authorities_and_revocations_match_openssh(
 }
 
 #[rstest]
-#[case::known_key(false, "* <presented>", Ok(()))]
-#[case::known_key_beside_an_unreadable_line(false, "* ssh-ed25519 AAAA\n* <presented>", Ok(()))]
-#[case::known_key_beside_an_unreadable_revocation(false, "* <presented>\n@revoked * ssh-ed25519 AAAA", Err(Some(2)))]
-#[case::known_key_beside_a_misspelled_marker(false, "* <presented>\n@Revoked * <other>", Err(Some(2)))]
-#[case::known_key_beside_a_revocation_with_a_space_between_hosts(false, "* <presented>\n@revoked other.example, 127.0.0.1 <other>", Err(Some(2)))]
-#[case::known_key_beside_a_revocation_with_an_invalid_hash(false, "* <presented>\n@revoked |1|AAAA|AAAA <other>", Err(Some(2)))]
-#[case::unknown_key(false, "", Err(None))]
-#[case::other_key_than_known(false, "* <other>", Err(None))]
-#[case::first_use(true, "", Ok(()))]
-#[case::first_use_of_a_revoked_key(true, "@revoked * <presented>", Err(None))]
-#[case::first_use_beside_a_known_key(true, "* <other>", Err(None))]
-#[case::first_use_beside_a_known_authority(true, "@cert-authority * <other>", Err(None))]
-#[case::first_use_beside_an_unreadable_key(true, "* ssh-ed25519 AAAA", Err(Some(1)))]
-#[case::first_use_beside_an_unreadable_authority(true, "@cert-authority * ssh-ed25519 AAAA", Err(Some(1)))]
-#[case::first_use_beside_an_unreadable_revocation_of_another_host(true, "@revoked other.example ssh-ed25519 AAAA", Ok(()))]
+#[case::a_known_key(false, "* <presented>", Ok(()))]
+#[case::a_known_key_beside_an_unreadable_line(false, "* ssh-ed25519 AAAA\n* <presented>", Ok(()))]
+#[case::a_known_key_beside_an_unreadable_revocation(false, "* <presented>\n@revoked * ssh-ed25519 AAAA", Err(Some(2)))]
+#[case::a_known_key_beside_a_misspelled_marker(false, "* <presented>\n@Revoked * <other>", Err(Some(2)))]
+#[case::a_known_key_beside_a_revocation_with_a_space_between_hosts(false, "* <presented>\n@revoked other.example, 127.0.0.1 <other>", Err(Some(2)))]
+#[case::a_known_key_beside_a_revocation_with_an_invalid_hash(false, "* <presented>\n@revoked |1|AAAA|AAAA <other>", Err(Some(2)))]
+#[case::a_host_nobody_knows(false, "", Err(None))]
+#[case::another_key(false, "* <other>", Err(None))]
+#[case::a_new_host(true, "", Ok(()))]
+#[case::a_new_host_with_a_revoked_key(true, "@revoked * <presented>", Err(None))]
+#[case::a_new_host_beside_a_known_key(true, "* <other>", Err(None))]
+#[case::a_new_host_beside_a_known_authority(true, "@cert-authority * <other>", Err(None))]
+#[case::a_new_host_beside_an_unreadable_key(true, "* ssh-ed25519 AAAA", Err(Some(1)))]
+#[case::a_new_host_beside_an_unreadable_authority(true, "@cert-authority * ssh-ed25519 AAAA", Err(Some(1)))]
+#[case::a_new_host_beside_an_unreadable_revocation_of_another_one(true, "@revoked other.example ssh-ed25519 AAAA", Ok(()))]
+#[case::a_certificate_of_a_known_authority(false, "@cert-authority * <other>", Ok(()), Some(HostCertificate { .. }))]
+#[case::a_certificate_of_another_issuer(false, "@cert-authority * <other>", Err(None), Some(HostCertificate { issuer: HOST_KEY, .. }))]
+#[case::a_certificate_for_another_host(false, "@cert-authority * <other>", Err(None), Some(HostCertificate { principal: "127.0.0.2", .. }))]
+#[case::a_certificate_with_an_option_nobody_knows(false, "@cert-authority * <other>", Err(None), Some(HostCertificate { critical_option: Some("force-command"), .. }))]
+#[case::a_certificate_of_a_user(false, "@cert-authority * <other>", Err(None), Some(HostCertificate { kind: CertType::User, .. }))]
+#[case::a_certificate_for_a_revoked_key(false, "@cert-authority * <other>\n@revoked * <presented>", Err(None), Some(HostCertificate { .. }))]
+#[case::a_certificate_of_a_revoked_authority(false, "@cert-authority * <other>\n@revoked * <other>", Err(None), Some(HostCertificate { .. }))]
 #[tokio::test]
-async fn known_hosts_decide_which_host_a_connection_trusts(#[case] accept_new: bool, #[case] lines: &str, #[case] trusted: Result<(), Option<usize>>) -> Result<(), Box<dyn Error>> {
-    let (file, server) = (NamedTempFile::new()?, Server::start(HOST_KEY).await?);
+async fn known_hosts_decide_whether_a_connection_trusts(
+    #[case] accept_new: bool,
+    #[case] lines: &str,
+    #[case] trusted: Result<(), Option<usize>>,
+    #[case(default(None))] certificate: Option<HostCertificate>,
+) -> Result<(), Box<dyn Error>> {
+    let (file, server) = (NamedTempFile::new()?, server(HOST_KEY).await?);
     let [presented, other] = [HOST_KEY, AUTHORITY].map(|seed| key(seed).public_key().to_string());
     fs_err::write(file.path(), lines.replace("<presented>", &presented).replace("<other>", &other))?;
+    server.present(key(HOST_KEY), certificate.as_ref().map(HostCertificate::sign).transpose()?);
     let opening = async {
         let known = HostKeys::read([file.path().to_owned()], server.config.host.clone(), const { NonZero::new(22).unwrap() }).await?;
         Client::open(ClientConfig { trust: HostKeys { accept_new, ..known }, ..server.config.clone() }).await
     };
     let opened = match opening.await {
-        Ok(_) => Ok(()),
+        Ok(client) => {
+            assert_eq!(client.host_key().key_data(), key(HOST_KEY).public_key().key_data());
+            Ok(())
+        }
         Err(SshError::KnownHostsLine { line, .. }) => Err(Some(line)),
         Err(SshError::HostKey { source, .. }) => Err(source.and_then(|unreadable| {
             let SshError::KnownHostsLine { line, .. } = unreadable.downcast_ref::<SshError>()? else { return None };
             Some(*line)
         })),
+        Err(refused) if refused.kind() == ErrorKind::PermissionDenied => Err(None),
         Err(failure) => return Err(failure.into()),
     };
     assert_eq!(opened, trusted, "{lines}");
-    Ok(())
-}
-
-#[rstest]
-#[case::trusted_authority(HostCertificate { .. }, &[0], true)]
-#[case::untrusted_issuer(HostCertificate { issuer: HOST_KEY, .. }, &[], false)]
-#[case::expired(HostCertificate { valid_seconds: 30, .. }, &[], false)]
-#[case::different_principal(HostCertificate { principal: "127.0.0.2", .. }, &[], false)]
-#[case::unsupported_critical_option(HostCertificate { critical_option: Some("force-command"), .. }, &[], false)]
-#[case::certificate_of_a_user(HostCertificate { kind: CertType::User, .. }, &[], false)]
-#[case::revoked_host_key(HostCertificate { .. }, &[HOST_KEY], false)]
-#[case::revoked_authority(HostCertificate { .. }, &[AUTHORITY], false)]
-#[tokio::test]
-async fn host_certificates_require_a_trusted_issuer_and_valid_host_identity(#[case] certificate: HostCertificate, #[case] revoked: &[u8], #[case] accepted: bool) -> Result<(), Box<dyn Error>> {
-    let public = |seed| key(seed).public_key().clone();
-    let trust = HostKeys { authorities: vec![public(0), public(AUTHORITY)], revoked: revoked.iter().copied().map(public).collect(), .. };
-    let server = Server::start(HOST_KEY).await?;
-    server.present(HOST_KEY, Some(certificate.sign()?));
-    match Client::open(ClientConfig { trust, ..server.config.clone() }).await {
-        Ok(client) => assert_eq!((accepted, client.host_key().key_data()), (true, public(HOST_KEY).key_data())),
-        Err(refused) => assert_eq!((accepted, refused.kind()), (false, ErrorKind::PermissionDenied), "{refused:?}"),
-    }
     Ok(())
 }

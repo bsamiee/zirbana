@@ -11,15 +11,6 @@ use crate::alerts::format_duration;
 use crate::probes::{CheckResult, FailureKind, ProbeIdentity};
 use crate::storage::{MonitoringStore, RetentionSubject, expire};
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Source {
-    Measured,
-    Returned,
-    Peer,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl MonitoringStore {
@@ -27,7 +18,7 @@ impl MonitoringStore {
         let results = results.into_iter().map(Into::into).collect::<Vec<CheckResult>>();
         let Some(latest) = results.iter().map(|result| result.started).max() else { return Ok(()) };
         let mut transaction = self.begin().await?;
-        save_checks(&mut *transaction, probe, &results, Source::Measured).await?;
+        save_checks(&mut *transaction, probe, probe.location, &results).await?;
         expire(&mut *transaction, latest).await?;
         Ok(transaction.commit().await?)
     }
@@ -61,17 +52,17 @@ pub(crate) async fn results(connection: impl SqliteExecutor<'_>, probe: ProbeIde
     Ok(results.collect())
 }
 
-pub(crate) async fn save_checks(connection: impl SqliteExecutor<'_>, probe: ProbeIdentity<'_>, checks: &[CheckResult], source: Source) -> Result<(), StoreError> {
+pub(crate) async fn save_checks(connection: impl SqliteExecutor<'_>, probe: ProbeIdentity<'_>, measured_at: &str, checks: &[CheckResult]) -> Result<(), StoreError> {
     let save = sqlx::query(
         "
         INSERT OR IGNORE INTO monitoring_probe (subject) VALUES (?1);
         INSERT INTO monitoring_check (probe, started, requests, failed, failure, imported)
         SELECT monitoring_probe.id, value ->> 'started', value ->> 'requests', value ->> 'failed', value ->> 'failure', ?3 FROM monitoring_probe CROSS JOIN json_each(?2) WHERE subject = ?1
-        ON CONFLICT (probe, started) DO UPDATE SET requests = excluded.requests, failed = excluded.failed, failure = excluded.failure, imported = FALSE
-        WHERE NOT excluded.imported AND (imported OR ?4);
+        ON CONFLICT (probe, started) DO UPDATE SET requests = excluded.requests, failed = excluded.failed, failure = excluded.failure, imported = excluded.imported
+        WHERE (NOT excluded.imported, excluded.requests, excluded.failed) > (NOT imported, requests, failed);
         ",
     );
-    save.bind(Json(BTreeMap::from(probe))).bind(Json(checks)).bind(source == Source::Peer).bind(source == Source::Measured).execute(connection).await?;
+    save.bind(Json(BTreeMap::from(probe))).bind(Json(checks)).bind(measured_at != probe.location).execute(connection).await?;
     Ok(())
 }
 

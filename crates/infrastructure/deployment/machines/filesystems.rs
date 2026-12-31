@@ -1,5 +1,4 @@
 use core::num::NonZero;
-use std::collections::BTreeMap;
 
 use itertools::Itertools;
 use zirbana::names::Name;
@@ -13,7 +12,6 @@ use crate::DeploymentError;
 use crate::changes::observation::ResourceObservation;
 use crate::errors::refused;
 use crate::host::each;
-use crate::machines::hosts::Reached;
 use crate::network::connectivity::Connectivity;
 use crate::state::Snapshot;
 use crate::state::work::filesystems::{DiskExport, ExportedDisk, FilesystemMount, MountStage};
@@ -50,7 +48,7 @@ impl Snapshot {
 
     pub(crate) fn mounts_on(&self, on: &Name) -> impl Iterator<Item = &Mount> { self.mounts().filter(move |(_, client, _)| *client == on).map(|(.., mount)| mount) }
 
-    fn mounts(&self) -> impl Iterator<Item = (&Address, &Name, &Mount)> {
+    pub(crate) fn mounts(&self) -> impl Iterator<Item = (&Address, &Name, &Mount)> {
         self.records.iter().filter_map(|(address, record)| {
             let StepKind::Mount(_, on) = StepKind::of(address)? else { return None };
             Some((address, on, &record.outputs_of::<FilesystemMount>()?.mount))
@@ -68,11 +66,11 @@ impl Snapshot {
         let [address, release] = [StepKind::Mount(filesystem.name(), on), StepKind::MountRelease(filesystem.name(), on)].map(Address::from);
         let record = self.record(&address);
         match record.and_then(Record::stage) {
-            Some(MountStage::Stopping(_) | MountStage::Remounting(_)) => false,
+            Some(MountStage::Stopping(_) | MountStage::Mounting(Some(_))) => false,
             Some(MountStage::Starting { .. }) => true,
-            Some(MountStage::Mounting) | None => {
+            Some(MountStage::Mounting(None)) | None => {
                 let is_leaving = record.and_then(Record::open).is_some_and(|open| open.action == Action::Remove);
-                let is_released = self.record(&release).is_some_and(|release| !release.is_vacant());
+                let is_released = !self.is_vacant(&release);
                 self.outputs::<FilesystemMount>(&address).is_some() && !is_leaving && !is_released
             }
         }
@@ -81,8 +79,7 @@ impl Snapshot {
 
 // --- [OBSERVATION]
 
-pub(crate) async fn observe(connectivity: &Connectivity<'_>, machines: &BTreeMap<Name, Reached>, bound: NonZero<usize>) -> Vec<(Address, Result<ResourceObservation, DeploymentError>)> {
-    let host = |name: &Name| machines.get(name).map(|reached| Machine::from(reached.connection.clone()));
+pub(crate) async fn observe(connectivity: &Connectivity<'_>, host: impl Fn(&Name) -> Option<Machine>, bound: NonZero<usize>) -> Vec<(Address, Result<ResourceObservation, DeploymentError>)> {
     let served = connectivity.served_disks().filter_map(|(filesystem, disk)| Some((filesystem, disk, host(disk.on.name())?)));
     let mounted = connectivity.environment.shared_filesystems.iter().flat_map(|filesystem| {
         let clients = connectivity.mounting(&filesystem.id).into_iter();

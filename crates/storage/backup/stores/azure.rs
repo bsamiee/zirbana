@@ -1,11 +1,11 @@
 use core::{fmt, num::NonZero};
-use std::{fs::File, sync::Arc};
+use std::{collections::HashMap, fs::File, sync::Arc};
 
 use async_trait::async_trait;
 use azure_core::{
     credentials::TokenCredential,
     error::{Error, ErrorKind},
-    http::{Body, NoFormat, Response, StatusCode, Url},
+    http::{Body, Etag, NoFormat, Response, StatusCode, Url},
     time::OffsetDateTime,
 };
 use azure_storage_blob::{
@@ -19,13 +19,13 @@ use azure_storage_blob::{
 };
 use futures::TryStreamExt;
 use jiff::Timestamp;
+use zirbana_accounts::azure::PROVIDER;
 use zirbana_accounts::{Provider, ProviderError, Refusal, present};
 
-use super::{Backend, CONCURRENT_PARTS, DELETE, DOWNLOAD, Hold, LIST, Object, ObjectVersion, READ, Store, UPLOAD, Upload, Versions, part_bytes, write_to};
+use super::{Backend, CONCURRENT_PARTS, DELETE, DOWNLOAD, Hold, LIST, Object, ObjectVersion, READ, RECORD, Store, UPLOAD, Upload, Versions, part_bytes, write_to};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const PROVIDER: Provider = Provider::Azure;
 const CURRENT_VERSION: &str = "OperationNotAllowedOnRootBlob";
 const DELETE_UNAUTHORIZED: &str = "delete the archive. In a container that keeps versions its login needs the action `blobs/deleteBlobVersion/action`, which the role `Storage Blob Data Owner` has";
 const LOCK: &str = "lock the archive";
@@ -54,17 +54,18 @@ impl Azure {
         present(self.container.blob_client(key).get_properties(Some(options)).await.map_err(ProviderError::sdk(PROVIDER, READ)))
     }
 
-    async fn delete(&self, key: &str, options: BlobClientDeleteOptions<'_>) -> Result<(), Error> { self.container.blob_client(key).delete(Some(options)).await.map(drop) }
+    async fn delete(&self, key: &str, version: Option<&str>, if_match: Option<Etag>) -> Result<(), Error> {
+        let delete_snapshots = version.is_none().then_some(DeleteSnapshotsOptionType::Include);
+        let options = BlobClientDeleteOptions { version_id: version.map(str::to_owned), if_match, delete_snapshots, ..Default::default() };
+        self.container.blob_client(key).delete(Some(options)).await.map(drop)
+    }
 
-    async fn delete_version(&self, key: &str, version: &str) -> Result<(), Error> { self.delete(key, BlobClientDeleteOptions { version_id: Some(version.to_owned()), ..Default::default() }).await }
-
-    async fn demote(&self, key: &str, version: &str) -> Result<(), ProviderError> {
-        let Some(headers) = self.properties(key, Some(version)).await? else { return Ok(()) };
+    async fn demote(&self, key: &str, version: Option<&str>) -> Result<(), ProviderError> {
+        let Some(headers) = self.properties(key, version).await? else { return Ok(()) };
         let is_held = hold(&headers)?.is_some_and(|hold| hold.is_active(Timestamp::now()));
         (!is_held).ok_or_else(|| PROVIDER.refuse(key, Refusal::State("a retention policy or legal hold keeps it")))?;
         let if_match = headers.etag().map_err(ProviderError::sdk(PROVIDER, READ))?.ok_or_else(|| ProviderError::incomplete(PROVIDER, key))?;
-        let demoting = self.delete(key, BlobClientDeleteOptions { if_match: Some(if_match), delete_snapshots: Some(DeleteSnapshotsOptionType::Include), ..Default::default() });
-        match demoting.await {
+        match self.delete(key, None, Some(if_match)).await {
             Err(replaced) if replaced.http_status() == Some(StatusCode::PreconditionFailed) => Ok(()),
             answer => deleted(answer),
         }
@@ -99,24 +100,24 @@ impl Backend for Azure {
                 Ok(Object {
                     version: headers.version_id().map_err(&failed)?,
                     bytes: headers.content_length().map_err(&failed)?.ok_or_else(|| ProviderError::incomplete(PROVIDER, key))?,
-                    metadata: headers.metadata().map_err(failed)?,
+                    record: headers.metadata().map_err(failed)?.remove(RECORD),
                     hold: hold(&headers)?,
                 })
             })
             .transpose()
     }
 
-    async fn create(&self, key: &str, Upload { file, bytes, content_type, metadata, retain_until }: Upload<'_>) -> Result<Option<String>, ProviderError> {
+    async fn create(&self, key: &str, Upload { file, bytes, content_type, record, retain_until }: Upload<'_>) -> Result<Option<String>, ProviderError> {
         const BLOCK_BYTES: NonZero<u64> = NonZero::new(4 << 20).unwrap();
         const MAX_BLOCKS: NonZero<u64> = NonZero::new(50_000).unwrap();
         const MAX_METADATA_BYTES: usize = 8 << 10;
-        let metadata_bytes = metadata.iter().map(|(name, value)| name.len() + value.len()).sum::<usize>();
-        (metadata_bytes <= MAX_METADATA_BYTES).ok_or_else(|| PROVIDER.refuse(key, Refusal::Invalid("its description does not fit into the 8 KiB of metadata of a blob")))?;
+        let is_admitted = record.as_ref().is_none_or(|record| RECORD.len() + record.len() <= MAX_METADATA_BYTES);
+        is_admitted.ok_or_else(|| PROVIDER.refuse(key, Refusal::Invalid("its description does not fit into the 8 KiB of metadata of a blob")))?;
         let file = fs_err::tokio::File::open(file).await.map_err(ProviderError::sdk(PROVIDER, UPLOAD))?;
         let body = FileStream::builder(file.into_parts().0).build().await.map_err(ProviderError::sdk(PROVIDER, UPLOAD))?;
         let options = BlobClientUploadOptions {
             blob_content_type: Some(content_type.to_owned()),
-            metadata: Some(metadata),
+            metadata: record.map(|record| HashMap::from([(RECORD.to_owned(), record)])),
             immutability_policy_expiry: retain_until.map(date).transpose()?,
             immutability_policy_mode: retain_until.map(|_| ImmutabilityPolicyMode::Locked),
             parallel: Some(CONCURRENT_PARTS),
@@ -131,21 +132,19 @@ impl Backend for Azure {
         let options = BlobClientDownloadOptions { version_id: version.map(str::to_owned), parallel: Some(CONCURRENT_PARTS), ..Default::default() };
         let answer = self.container.blob_client(key).download(Some(options)).await;
         let Some(blob) = present(answer.map_err(ProviderError::sdk(PROVIDER, DOWNLOAD)))? else { return Ok(false) };
-        write_to(file, blob.body.map_err(ProviderError::sdk(PROVIDER, DOWNLOAD)), PROVIDER).await.map(|()| true)
+        write_to(file, blob.body.map_err(ProviderError::sdk(PROVIDER, DOWNLOAD)), PROVIDER).await
     }
 
     async fn remove(&self, key: &str, version: Option<&str>) -> Result<(), ProviderError> {
-        match version {
-            None => deleted(self.delete(key, BlobClientDeleteOptions { delete_snapshots: Some(DeleteSnapshotsOptionType::Include), ..Default::default() }).await),
-            Some("") => Err(PROVIDER.refuse(key, Refusal::Invalid("its version is empty"))),
-            Some(version) => match self.delete_version(key, version).await {
-                Err(refused) if error_code(&refused) == Some(CURRENT_VERSION) => {
-                    self.demote(key, version).await?;
-                    deleted(self.delete_version(key, version).await).map_err(ProviderError::unconfirmed)
-                }
-                answer => deleted(answer),
-            },
-        }
+        (version != Some("")).ok_or_else(|| PROVIDER.refuse(key, Refusal::Invalid("its version is empty")))?;
+        let removed = match self.delete(key, version, None).await {
+            Err(refused) if error_code(&refused) == Some(CURRENT_VERSION) => {
+                self.demote(key, version).await?;
+                deleted(self.delete(key, version, None).await).map_err(ProviderError::unconfirmed)
+            }
+            answer => deleted(answer),
+        };
+        removed.map_err(ProviderError::about(key))
     }
 
     async fn has_object_lock(&self) -> Result<bool, ProviderError> {

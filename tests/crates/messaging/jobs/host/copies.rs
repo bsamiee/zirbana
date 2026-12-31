@@ -2,68 +2,52 @@ use core::{assert_matches, error::Error, time::Duration};
 use std::collections::BTreeMap;
 
 use jiff::Timestamp;
-use sqlx::PgPool;
 use tokio::time::timeout;
 use uuid::Uuid;
-use zirbana_jobs::postgres::schema::{Discarded, History, Schema, StreamStorage};
-use zirbana_jobs::{Cron, ErrorCode, InitialPosition, JobsError, NewJob, Outcome, Pause, PositiveDuration, Postgres, WorkerConfig};
-use zirbana_jobs_tests::postgres::{installed, local, remote, stream};
+use zirbana_jobs::postgres::schema::{Discarded, History};
+use zirbana_jobs::{CancellationReason, Cron, ErrorCode, JobsError, NewJob, Outcome, PositiveDuration, WorkerConfig};
+use zirbana_jobs_tests::postgres::{Jobs, local, remote};
 use zirbana_jobs_tests::work;
-use zirbana_postgres_tests::{Database, SharedServer};
+use zirbana_postgres_tests::SharedServer;
+
+use super::{EVENTS, MAIL, ORDERS, code, events};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const ORDERS: &str = "orders";
-const EVENTS: &str = "events";
-const MAIL: &str = "mail";
 const GROUPS: [&str; 2] = ["audit", "billing"];
 
 struct Original {
-    database: Database,
-    copy: Database,
+    jobs: Jobs,
+    copy: Jobs,
     paid: Uuid,
     open: Uuid,
 }
 
 impl Original {
-    async fn copied(server: &SharedServer) -> Result<Self, Box<dyn Error>> {
-        let schema = Schema::default();
-        let mut database = installed(server, "original", &[local(ORDERS), stream(EVENTS, StreamStorage::default()), remote(MAIL)]).await?;
-        let jobs = Postgres::new(database.pool.clone(), schema.clone());
-        let worker = jobs.queue(ORDERS.to_owned(), WorkerConfig::default());
-        let paid = schema.queue(ORDERS).typed().send(&database.pool, &order("paid")?).await?;
+    async fn copied() -> Result<Self, Box<dyn Error>> {
+        let jobs = Jobs::of(&[local(ORDERS), events(), remote(MAIL)]).await?;
+        let worker = jobs.worker(ORDERS, WorkerConfig::default());
+        let paid = jobs.queue(ORDERS).typed().send(jobs.pool(), &order("paid")?).await?;
         work(&worker).await?.complete(Outcome::Completed).await?;
-        schema.queue(ORDERS).typed().send(&database.pool, &NewJob::new(&"declined")?).await?;
+        jobs.send(ORDERS, "declined").await?;
         work(&worker).await?.complete(Outcome::Failed { reason: None }).await?;
-        schema.queue(ORDERS).typed().send(&database.pool, &NewJob::new(&"unapproved")?).await?;
-        assert_matches!(work(&worker).await?.wait("approved", PositiveDuration::week()).await, Err(Pause::Suspended), "an approval nobody sent");
+        jobs.send(ORDERS, "unapproved").await?;
+        assert_matches!(work(&worker).await?.wait("approved", PositiveDuration::week()).await, Err(JobsError::Revoked { reason: CancellationReason::Suspended, .. }), "an approval nobody sent");
         worker.close().await?;
-        let open = schema.queue(ORDERS).typed().send(&database.pool, &order("open")?).await?;
-        schema.queue(ORDERS).signal(&database.pool, "shipped", &1).await?;
-        schema.queue(MAIL).typed().send(&database.pool, &NewJob::new(&"welcome")?).await?;
-        schema.queue(EVENTS).typed().send(&database.pool, &NewJob::new(&"read")?).await?;
+        let open = jobs.queue(ORDERS).typed().send(jobs.pool(), &order("open")?).await?;
+        jobs.queue(ORDERS).signal(jobs.pool(), "shipped", &1).await?;
+        jobs.send(MAIL, "welcome").await?;
+        jobs.send(EVENTS, "read").await?;
         for group in GROUPS {
-            let reader = jobs.stream(EVENTS.to_owned(), group.to_owned(), InitialPosition::Start, WorkerConfig::default());
+            let reader = jobs.reader(EVENTS, group);
             work(&reader).await?.complete(Outcome::Completed).await?;
             reader.close().await?;
         }
-        for number in 0..2 {
-            schema.queue(EVENTS).typed().send(&database.pool, &NewJob::new(&number)?).await?;
-        }
-        sqlx::query("ANALYZE").execute(&database.pool).await?;
-        database.pool.close().await;
-        database.pool = server.connect(&database.name);
-        let copy = server.reserve("copy");
-        server.administer(format!("CREATE DATABASE {} TEMPLATE {}", copy.name, database.name)).await?;
-        sqlx::query("UPDATE jobs.installation SET clock_read_at = clock_read_at + interval '1 hour'").execute(&copy.pool).await?;
-        Ok(Self { database, copy, paid, open })
-    }
-
-    async fn fork(&self, history: History) -> Result<BTreeMap<String, Discarded>, JobsError> {
-        let mut transaction = self.copy.pool.begin().await?;
-        let discarded = Schema::default().fork(&mut transaction, history).await?;
-        transaction.commit().await?;
-        Ok(discarded)
+        jobs.send_all(EVENTS, 0..2).await?;
+        jobs.execute("ANALYZE").await?;
+        let copy = jobs.copy().await?;
+        copy.execute("UPDATE jobs.installation SET clock_read_at = clock_read_at + interval '1 hour'").await?;
+        Ok(Self { jobs, copy, paid, open })
     }
 }
 
@@ -73,65 +57,58 @@ fn discarded<const QUEUES: usize>(counts: [(&str, [u64; 4]); QUEUES]) -> BTreeMa
     counts.map(|(queue, [jobs, dead_letters, messages, records])| (queue.to_owned(), Discarded { jobs, dead_letters, messages, records })).into()
 }
 
-async fn origin(pool: &PgPool) -> Result<Uuid, sqlx::Error> { sqlx::query_scalar("SELECT origin FROM jobs.installation").fetch_one(pool).await }
+async fn fork(jobs: &Jobs, history: History) -> Result<BTreeMap<String, Discarded>, JobsError> {
+    let mut transaction = jobs.pool().begin().await?;
+    let discarded = jobs.schema().fork(&mut transaction, history).await?;
+    transaction.commit().await?;
+    Ok(discarded)
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn a_forked_copy_repeats_nothing_and_leaves_the_original_its_work() -> Result<(), Box<dyn Error>> {
-    let (server, schema) = (SharedServer::of_this_run()?, Schema::default());
-    let original = Original::copied(&server).await?;
-    assert_eq!(original.fork(History::Keep).await?, discarded([(EVENTS, [0, 0, 0, 2]), (MAIL, [0, 0, 1, 0]), (ORDERS, [2, 1, 0, 0])]));
-    assert_ne!(origin(&original.copy.pool).await?, origin(&original.database.pool).await?, "receivers tell the two apart");
-    let is_passing = sqlx::query_scalar::<_, bool>("SELECT jobs.now() <= clock_timestamp()").fetch_one(&original.copy.pool).await?;
-    assert!(is_passing, "the time of the copy stands still until its server reaches the clock of the original");
-    assert_eq!(schema.queue(ORDERS).typed().send(&original.copy.pool, &order("paid")?).await?, original.paid, "a finished job keeps its key");
-    let reopened = schema.queue(ORDERS).typed().send(&original.copy.pool, &order("open")?).await?;
-    assert_ne!(reopened, original.open, "the key of a job that was left out is free");
-    schema.queue(EVENTS).typed().send(&original.copy.pool, &NewJob::new(&"new")?).await?;
-    let copied = Postgres::new(original.copy.pool.clone(), schema.clone());
-    let orders = copied.queue(ORDERS.to_owned(), WorkerConfig::default());
+    let Original { jobs, copy, paid, open } = Original::copied().await?;
+    assert_eq!(fork(&copy, History::Keep).await?, discarded([(EVENTS, [0, 0, 0, 2]), (MAIL, [0, 0, 1, 0]), (ORDERS, [2, 1, 0, 0])]));
+    assert_ne!(copy.schema().identity(copy.pool()).await?, jobs.schema().identity(jobs.pool()).await?, "receivers tell the two apart");
+    assert!(copy.value::<bool>("SELECT jobs.now() <= clock_timestamp()").await?, "the time of the copy stands still until its server reaches the clock of the original");
+    let send = async |key: &str| copy.queue(ORDERS).typed().send(copy.pool(), &order(key)?).await;
+    assert_eq!(send("paid").await?, paid, "a finished job keeps its key");
+    let reopened = send("open").await?;
+    assert_ne!(reopened, open, "the key of a job that was left out is free");
+    copy.send(EVENTS, "new").await?;
+    let orders = copy.worker(ORDERS, WorkerConfig::default());
     assert_eq!(work(&orders).await?.envelope().lease.id, reopened, "the copy's own job is its only one");
     assert!(timeout(Duration::from_millis(500), orders.poll(1)).await.is_err(), "the copy handed out another job");
     for group in GROUPS {
-        let reader = copied.stream(EVENTS.to_owned(), group.to_owned(), InitialPosition::Start, WorkerConfig::default());
-        assert_eq!(work(&reader).await?.envelope().decode::<&str>()?, "new", "{group} starts behind the original's records");
+        assert_eq!(work(&copy.reader(EVENTS, group)).await?.envelope().decode::<&str>()?, "new", "{group} starts behind the original's records");
     }
-    let originals = Postgres::new(original.database.pool.clone(), schema).queue(ORDERS.to_owned(), WorkerConfig::default());
-    assert_eq!(work(&originals).await?.envelope().lease.id, original.open);
+    assert_eq!(work(&jobs.worker(ORDERS, WorkerConfig::default())).await?.envelope().lease.id, open);
     Ok(())
 }
 
 #[tokio::test]
 async fn a_copy_without_history_keeps_definitions_alone() -> Result<(), Box<dyn Error>> {
-    let (server, schema) = (SharedServer::of_this_run()?, Schema::default());
-    let original = Original::copied(&server).await?;
-    assert_eq!(original.fork(History::Discard).await?, discarded([(EVENTS, [2, 0, 0, 3]), (MAIL, [0, 0, 1, 0]), (ORDERS, [3, 1, 0, 0])]));
-    let left = "SELECT (SELECT count(*) FROM jobs.job) + (SELECT count(*) FROM jobs.workflow_step) + (SELECT count(*) FROM jobs.key_claim) + (SELECT count(*) FROM jobs.signal)
-                     + (SELECT count(*) FROM jobs.outbox) + (SELECT count(*) FROM jobs.stream_record) + (SELECT count(*) FROM jobs.stream_buffer)";
-    assert_eq!(sqlx::query_scalar::<_, i64>(left).fetch_one(&original.copy.pool).await?, 0, "what senders and handlers left");
-    let estimates = "SELECT count(*) > 0 FROM pg_stats WHERE schemaname = 'jobs' AND concat(most_common_vals, histogram_bounds) LIKE '%paid%'";
-    let samples = async |pool: &PgPool| sqlx::query_scalar::<_, bool>(estimates).fetch_one(pool).await;
-    assert_eq!(
-        [samples(&original.database.pool).await?, samples(&original.copy.pool).await?],
-        [true, false],
-        "whether the planner's statistics of the original and of its copy hold the key of an order"
-    );
-    let groups = sqlx::query_scalar::<_, String>("SELECT name FROM jobs.consumer_group ORDER BY name").fetch_all(&original.copy.pool).await?;
-    assert_eq!((schema.queues(&original.copy.pool).await?.len(), groups), (3, GROUPS.map(str::to_owned).to_vec()));
+    const LEFT: &str = "SELECT (SELECT count(*) FROM jobs.job) + (SELECT count(*) FROM jobs.workflow_step) + (SELECT count(*) FROM jobs.key_claim) + (SELECT count(*) FROM jobs.signal)
+        + (SELECT count(*) FROM jobs.outbox) + (SELECT count(*) FROM jobs.stream_record) + (SELECT count(*) FROM jobs.stream_buffer)";
+    const SAMPLED: &str = "SELECT count(*) > 0 FROM pg_stats WHERE schemaname = 'jobs' AND concat(most_common_vals, histogram_bounds) LIKE '%paid%'";
+    let Original { jobs, copy, .. } = Original::copied().await?;
+    assert_eq!(fork(&copy, History::Discard).await?, discarded([(EVENTS, [2, 0, 0, 3]), (MAIL, [0, 0, 1, 0]), (ORDERS, [3, 1, 0, 0])]));
+    assert_eq!(copy.value::<i64>(LEFT).await?, 0, "what senders and handlers left");
+    assert_eq!([jobs.value::<bool>(SAMPLED).await?, copy.value(SAMPLED).await?], [true, false], "whether the planner's statistics of the original and of its copy hold the key of an order");
+    let groups = copy.value::<Vec<String>>("SELECT array_agg(name ORDER BY name) FROM jobs.consumer_group").await?;
+    assert_eq!((copy.schema().queues(copy.pool()).await?.len(), groups), (3, GROUPS.map(str::to_owned).to_vec()));
     Ok(())
 }
 
 #[tokio::test]
 async fn a_copy_sends_no_scheduled_job_until_told_to_and_then_none_of_the_times_it_passed() -> Result<(), Box<dyn Error>> {
-    let (server, schema) = (SharedServer::of_this_run()?, Schema::default());
-    let Database { pool, .. } = &installed(&server, "nightly", &[local(ORDERS)]).await?;
-    let jobs = Postgres::new(pool.clone(), schema.clone());
-    let nightly = || Ok::<_, Box<dyn Error>>(jobs.queue(ORDERS.to_owned(), WorkerConfig { schedules: vec!["0 3 * * *".parse::<Cron>()?.into()], ..WorkerConfig::default() }));
-    let rewind = "WITH passed AS (UPDATE jobs.schedule SET last_scheduled_at = last_scheduled_at - interval '2 days')
-                  UPDATE jobs.installation SET schedules_from = schedules_from - interval '2 days' WHERE schedules_from < 'infinity'";
+    const REWIND: &str = "WITH passed AS (UPDATE jobs.schedule SET last_scheduled_at = last_scheduled_at - interval '2 days')
+        UPDATE jobs.installation SET schedules_from = schedules_from - interval '2 days' WHERE schedules_from < 'infinity'";
+    let jobs = Jobs::of(&[local(ORDERS)]).await?;
+    let (pool, schema) = (jobs.pool(), jobs.schema());
     let sent = async |within: Duration| {
-        let worker = nightly()?;
+        let worker = jobs.worker(ORDERS, WorkerConfig { schedules: vec!["0 3 * * *".parse::<Cron>()?.into()], ..WorkerConfig::default() });
         let due = timeout(within, worker.poll(1)).await.ok().transpose()?.flatten();
         let is_sent = due.is_some();
         if let Some(delivery) = due {
@@ -139,14 +116,12 @@ async fn a_copy_sends_no_scheduled_job_until_told_to_and_then_none_of_the_times_
             delivery.complete(Outcome::Completed).await?;
         }
         worker.close().await?;
-        sqlx::query(rewind).execute(pool).await?;
+        jobs.execute(REWIND).await?;
         Ok::<_, Box<dyn Error>>(is_sent)
     };
     let (long, short) = (Duration::from_secs(60), Duration::from_millis(500));
     assert!(sent(long).await?, "the original sends no job for its last time");
-    let mut transaction = pool.begin().await?;
-    schema.fork(&mut transaction, History::Keep).await?;
-    transaction.commit().await?;
+    fork(&jobs, History::Keep).await?;
     assert_eq!((sent(short).await?, schema.statistics(pool).await?.runs_schedules), (false, false), "jobs of the copy for a time that passed, and whether it says that its schedules run");
     assert_eq!(
         [schema.start_schedules(pool).await?, schema.start_schedules(pool).await?, schema.stop_schedules(pool).await?, schema.start_schedules(pool).await?],
@@ -160,12 +135,11 @@ async fn a_copy_sends_no_scheduled_job_until_told_to_and_then_none_of_the_times_
 
 #[tokio::test]
 async fn a_schema_that_cannot_fork_is_refused_and_a_database_without_one_has_nothing_to_leave_out() -> Result<(), Box<dyn Error>> {
-    let (server, schema) = (SharedServer::of_this_run()?, Schema::default());
-    let database = server.database("forks").await?;
+    let (database, jobs) = (SharedServer::of_this_run()?.database("forks").await?, Jobs::of(&[]).await?);
     let mut transaction = database.pool.begin().await?;
-    assert_eq!(schema.fork(&mut transaction, History::Discard).await?, BTreeMap::new());
-    schema.reconcile(&mut transaction, None).await?;
-    sqlx::query("DROP FUNCTION jobs.fork").execute(&mut *transaction).await?;
-    assert_eq!(schema.fork(&mut transaction, History::Discard).await.err().and_then(|refusal| refusal.code()), Some(ErrorCode::Refused));
-    Ok(transaction.rollback().await?)
+    assert_eq!(jobs.schema().fork(&mut transaction, History::Discard).await?, BTreeMap::new());
+    transaction.rollback().await?;
+    jobs.execute("DROP FUNCTION jobs.fork").await?;
+    assert_eq!(code(fork(&jobs, History::Discard).await), Some(ErrorCode::Refused));
+    Ok(())
 }

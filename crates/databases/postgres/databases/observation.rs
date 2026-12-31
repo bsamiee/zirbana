@@ -7,10 +7,10 @@ use itertools::{Either, Itertools};
 use serde::Deserialize;
 use sqlx::{AssertSqlSafe, FromRow, PgConnection, types::Json};
 
-use super::{Acquisition, DatabaseSpec, Refusal, ServerSpec, Settings, Tenancy, Tenants};
+use super::{Acquisition, Contents, Refusal, ServerSpec, Tenancy, Tenants};
 use crate::extensions::{self, ExtensionChange};
 use crate::ownership::{Claim, unowned};
-use crate::roles::{Client, Role, RoleEntry, RoleRequest, connection_limits::Capacity, privileges::PrivilegeScope};
+use crate::roles::{Client, Role, RoleEntry, RoleRequest, connection_limits::Capacity, privileges::Grantees};
 use crate::schema::{self, versions::Records};
 use crate::server::Server;
 use crate::{errors::PostgresError, installation::OLDEST_MAJOR, installation::RoleNames, replication};
@@ -59,6 +59,7 @@ pub struct Database {
     pub adopted_from: Option<String>,
     pub owners: BTreeMap<String, bool>,
     pub settings_drifted: bool,
+    pub setting_changes: Option<String>,
     pub settings: Option<BTreeMap<String, String>>,
     pub outdated_collation: Option<String>,
     pub schema: SchemaState,
@@ -115,35 +116,31 @@ impl Server<'_> {
         let known_databases = tenancy.databases.keys().copied().collect::<Vec<_>>();
         let requests = known_roles.iter().map(|&name| RoleRequest { name, databases: tenancy.users(name), ..issued.get(name).map_or_default(|login| login.request()) }).collect::<Vec<_>>();
         let reading = self.with_cluster(self.administrator.database, async |connection| Ok(self.catalog(connection, &known_databases, &compared_roles, &requests).await?));
-        let measuring = cfg_select! {
-            feature = "docker" => OptionFuture::from(self.container.map(async |container| container.free_bytes().await)),
-            _ => core::future::ready(None::<Result<Option<u64>, PostgresError>>),
-        };
-        let (cluster, measured) = tokio::join!(reading, measuring);
-        let (mut cluster, free_bytes) = (cluster?, measured.transpose()?.flatten());
+        let (cluster, free_bytes) = tokio::join!(reading, self.free_bytes());
+        let (mut cluster, free_bytes) = (cluster?, free_bytes?);
         let unsupported = || PostgresError::refused("server", format_args!("runs PostgreSQL {}, where {OLDEST_MAJOR} is the oldest version it can have", cluster.major));
         (cluster.major >= i32::from(OLDEST_MAJOR.get())).ok_or_else(unsupported)?;
 
-        let foreign = spec.selected().filter(|database| cluster.is_foreign(database.name, database.roles, database.acquisition)).map(|database| database.name).collect::<BTreeSet<_>>();
-        let lent = spec.clients.iter().flat_map(Client::logins).map(|login| login.database);
-        let accessible = spec.selected().map(|database| database.name).chain(lent).filter(|name| !foreign.contains(name)).collect::<BTreeSet<_>>();
-        let is_adoptable = |database: &DatabaseSpec<'_>| cluster.databases.get(database.name).is_some_and(|entry| entry.claim != Claim::Another);
-        let adopting = spec.selected().filter(|database| database.acquisition == Acquisition::Adopt && is_adoptable(database));
-        let adopted = adopting.flat_map(|database| database.roles.iter()).filter(|role| *role != self.administrator.user).collect::<BTreeSet<_>>();
-        let ours = known_roles.iter().copied().filter(|role| cluster.roles.get(*role).is_some_and(|entry| entry.is_ours(adopted.contains(role)))).collect::<BTreeSet<_>>();
+        let present = spec.databases.iter().filter_map(|database| Some((database, cluster.claim(database.name, database.roles)?)));
+        let foreign = present.clone().filter(|(database, claim)| match database.acquisition {
+            Acquisition::Create(_) => *claim != Claim::Own,
+            Acquisition::Adopt(_) => *claim == Claim::Another,
+            Acquisition::Contents(_) | Acquisition::Read | Acquisition::Retain { .. } => false,
+        });
+        let foreign = foreign.map(|(database, _)| database.name).collect::<BTreeSet<_>>();
+        let adopting = present.filter(|(database, _)| matches!(database.acquisition, Acquisition::Adopt(_)) && !foreign.contains(database.name));
+        let adopted = adopting.flat_map(|(database, _)| database.roles.iter()).filter(|role| *role != self.administrator.user).collect::<BTreeSet<_>>();
+        let ours = known_roles.iter().copied().filter(|role| cluster.roles.get(*role).is_some_and(|entry| entry.is_ours(role, &adopted))).collect::<BTreeSet<_>>();
         let inspecting = stream::iter(&cluster.databases).map(async |(name, entry)| {
-            let tenants = tenancy.databases.get(name.as_str()).filter(|_| accessible.contains(name.as_str()));
-            let inspected = OptionFuture::from(tenants.map(|tenants| self.observe_database(tenants, &cluster, &ours, (name, entry)))).await;
-            let (database, failure) = match inspected {
-                Some(Ok(observed)) => observed,
-                Some(Err(failure)) => (entry.clone(), Some(failure)),
-                None => (entry.clone(), None),
-            };
-            ((name.clone(), database), failure.map(|failure| (Subject::Database(name.clone()), failure)))
+            let tenants = tenancy.databases.get(name.as_str()).filter(|tenants| tenants.is_used() && !foreign.contains(name.as_str()));
+            let inspected = OptionFuture::from(tenants.map(|tenants| self.observe_database(name, tenants, &cluster, entry, &ours))).await.transpose();
+            let (database, failure) = inspected.map_or_else(|failure| (None, Some((Subject::Database(name.clone()), failure))), |database| (database, None));
+            ((name.clone(), database.unwrap_or_else(|| entry.clone())), failure)
         });
         let (databases, uninspected): (BTreeMap<String, Database>, Vec<_>) = inspecting.buffer_unordered(self.concurrency.get()).collect::<Vec<_>>().await.into_iter().unzip();
 
-        let extended = spec.databases.iter().filter(|database| database.is_managed() && accessible.contains(database.name) && !database.extensions.is_empty()).collect::<Vec<_>>();
+        let declared = tenancy.databases.iter().filter_map(|(&name, tenants)| Some((name, tenants.manager?.contents()?)));
+        let extended = declared.filter(|(name, contents)| !contents.extensions.is_empty() && !foreign.contains(name)).collect::<Vec<_>>();
         let (extension_changes, unresolved): (_, Vec<_>) = self.extension_changes(&extended, &databases).await?.into_iter().partition_map(|(database, changes)| match changes {
             Ok(changes) => Either::Left((database, changes)),
             Err(failure) => Either::Right((Subject::Database(database), failure)),
@@ -153,7 +150,7 @@ impl Server<'_> {
             let (login, databases) = (issued.get(name.as_str()), tenancy.users(&name));
             let password = login.map(|login| login.password).or_else(|| spec.credentials.get(name.as_str()).copied());
             let own = login.filter(|login| login.principal.group().is_none()).map(|login| login.database);
-            match self.observe_role(&name, entry, password, ours.contains(name.as_str())).await {
+            match self.observe_role(&name, entry, password, &adopted).await {
                 Ok(role) => Ok((name, role)),
                 Err(failure) => Err(attributed(&name, failure, &databases.into_iter().chain(own).collect())),
             }
@@ -178,14 +175,15 @@ impl Server<'_> {
 
     // --- [DATABASES]
 
-    async fn extension_changes(&self, extended: &[&DatabaseSpec<'_>], live: &BTreeMap<String, Database>) -> Result<BTreeMap<String, Result<Vec<ExtensionChange>, PostgresError>>, PostgresError> {
+    async fn extension_changes(&self, extended: &[(&str, &Contents<'_>)], live: &BTreeMap<String, Database>) -> Result<BTreeMap<String, Result<Vec<ExtensionChange>, PostgresError>>, PostgresError> {
         let initial = (!self.hosting.is_superuser()).then_some(const { &BTreeMap::new() });
         let installed = |database: &str| live.get(database).map(|observed| &observed.extensions).or(initial);
-        let template = extended.iter().any(|database| installed(database.name).is_none()).then_some("template1");
-        let library_paths = |database: &&&DatabaseSpec<'_>| extensions::PATHS.into_iter().filter_map(|path| Some((path.to_owned(), database.setting(path)?.clone()))).collect::<BTreeMap<_, _>>();
+        let template = extended.iter().any(|(database, _)| installed(database).is_none()).then_some("template1");
+        let library_paths =
+            |(_, contents): &&(&str, &Contents<'_>)| extensions::PATHS.into_iter().filter_map(|path| Some((path.to_owned(), contents.setting(path)?.clone()))).collect::<BTreeMap<_, _>>();
         let resolving = stream::iter(extended.iter().into_group_map_by(library_paths)).then(async |(library_paths, sharing)| {
-            let requested = sharing.iter().map(|database| (database.name, database.extensions)).collect();
-            let installed = sharing.iter().filter_map(|database| Some((database.name, installed(database.name)?))).collect();
+            let requested = sharing.iter().map(|(database, contents)| (*database, contents.extensions)).collect();
+            let installed = sharing.iter().filter_map(|(database, _)| Some((*database, installed(database)?))).collect();
             let resolved = self.with_cluster(template.unwrap_or(self.administrator.database), async |connection| {
                 extensions::select_paths(connection, &library_paths).await?;
                 Ok(extensions::resolve(connection, &requested, &installed).await?)
@@ -214,45 +212,36 @@ impl Server<'_> {
 
     fn reserved(&self) -> Vec<&str> { [self.reserved_schemas, &schema::SCHEMAS].concat() }
 
-    async fn observe_database(
-        &self,
-        tenants: &Tenants<'_>,
-        cluster: &ClusterCatalog,
-        ours: &BTreeSet<&str>,
-        (name, entry): (&str, &Database),
-    ) -> Result<(Database, Option<PostgresError>), PostgresError> {
-        let Tenants { manager, readers, guests, .. } = tenants;
+    async fn observe_database(&self, name: &str, tenants: &Tenants<'_>, cluster: &ClusterCatalog, entry: &Database, ours: &BTreeSet<&str>) -> Result<Database, PostgresError> {
+        let manager = tenants.manager;
+        let owner = manager.filter(|database| database.owned().is_some());
+        let is_visited = manager.is_some() && owner.is_none();
         let inspecting = self.with_cluster(name, async |connection| {
-            let runtime = manager.map_or_else(Vec::new, |database| database.roles.runtime().to_vec());
+            let runtime = owner.map_or_else(Vec::new, |database| database.roles.runtime().to_vec());
             let query = sqlx::query_scalar::<_, Json<Database>>(include_str!("observation.sql")).bind(runtime).bind(self.reserved());
             let Json(live) = query.fetch_one(&mut *connection).await?;
-            let lacks_wal_positions = self.hosting.is_superuser() && schema::installation::is_current(&mut *connection, &replication::SCHEMA).await? != Some(true);
+            let lacks_wal_positions = self.hosting.is_superuser() && replication::SCHEMA.is_current(&mut *connection).await? != Some(true);
 
-            let owned = manager.map(|database| (database.roles, PrivilegeScope::Managed));
-            let access = readers.iter().map(|roles| (*roles, PrivilegeScope::Access));
-            let lent = guests.iter().map(|roles| (*roles, PrivilegeScope::of_group(entry, roles)));
             let mut granted_writers = BTreeSet::new();
-            for (roles, scope) in owned.into_iter().chain(access).chain(lent).unique_by(|(roles, _)| roles.writer.as_str()) {
+            for (roles, scope) in tenants.sharing(Some(entry)) {
                 let exist = roles.runtime().iter().all(|role| cluster.roles.contains_key(*role));
-                let groups = roles.groups().into_iter().filter(|group| ours.contains(group)).collect::<Vec<_>>();
-                if exist && self.pending_privileges(&mut *connection, roles, &groups, scope).await?.is_empty() {
+                let grantees = Grantees { roles, groups: roles.groups().into_iter().filter(|group| ours.contains(group)).collect(), scope };
+                if exist && self.pending_privileges(&mut *connection, &grantees).await?.is_empty() {
                     granted_writers.insert(roles.writer.clone());
                 }
             }
 
-            let declared = manager.map(|database| Settings { declared: database.settings, undeclared: database.undeclared_settings });
-            let drift = OptionFuture::from(declared.map(|settings| settings.changes(connection, name))).await.transpose();
-            let (is_drifted, unusable) = drift.map_or_else(|failure| (false, Some(failure.with_session_context(self.administrator.user, name))), |changes| (changes.flatten().is_some(), None));
-
-            let Records { versions, .. } = Records::read(connection).await?;
-            let is_owned = manager.is_some_and(|database| database.roles.owner == entry.owner) && cluster.owns_role(&entry.owner);
+            let setting_changes = OptionFuture::from(manager.and_then(|database| Some(database.contents()?.configuration().changes(connection, name)))).await.transpose()?.flatten();
+            let Records { versions, .. } = Records::read(connection).await.or_else(|failure| is_visited.then(Records::default).ok_or(failure))?;
+            let is_owned = owner.is_some_and(|database| database.roles.owner == entry.owner) && cluster.owns_role(&entry.owner);
             let schema = match live.schema {
                 _ if !versions.is_empty() => SchemaState::Applied(versions.into_keys().collect()),
                 SchemaState::Unmanaged if is_owned => SchemaState::Pending,
                 unversioned => unversioned,
             };
             let Database { owner, claim, adopted_from, .. } = entry.clone();
-            Ok((Database { owner, claim, adopted_from, settings_drifted: is_drifted || entry.settings_drifted, schema, granted_writers, lacks_wal_positions, ..live }, unusable))
+            let settings_drifted = setting_changes.is_some() || !is_visited && entry.settings_drifted;
+            Ok(Database { owner, claim, adopted_from, settings_drifted, setting_changes, schema, granted_writers, lacks_wal_positions, ..live })
         });
         inspecting.await
     }
@@ -266,12 +255,10 @@ impl ClusterCatalog {
 
     pub(crate) fn owns_role(&self, role: &str) -> bool { self.roles.get(role).is_some_and(|entry| entry.claim == Claim::Own) }
 
-    pub(super) fn is_foreign(&self, database: &str, roles: &RoleNames, acquisition: Acquisition) -> bool {
-        self.databases.get(database).is_some_and(|entry| match (entry.claim, acquisition) {
-            (Claim::Own, _) | (_, Acquisition::Read | Acquisition::Retain { .. }) | (Claim::Nobody, Acquisition::Adopt) => false,
-            (Claim::Another, Acquisition::Create | Acquisition::Adopt) => true,
-            (Claim::Nobody, Acquisition::Create) => !(self.owns_role(&entry.owner) && roles.iter().any(|role| role == entry.owner)),
-        })
+    pub(super) fn claim(&self, database: &str, roles: &RoleNames) -> Option<Claim> {
+        let Database { claim, owner, .. } = self.databases.get(database)?;
+        let is_unmarked = *claim == Claim::Nobody && self.owns_role(owner) && roles.iter().any(|role| role == owner);
+        Some(if is_unmarked { Claim::Own } else { *claim })
     }
 }
 

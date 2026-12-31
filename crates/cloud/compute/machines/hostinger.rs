@@ -9,15 +9,14 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::hostinger::{Client, Subscription};
-use zirbana_accounts::{
-    Condition, Guarantees, Idempotency, Kind, Location, Lookup, Natives, Observation, Operation, Owner, Ownership, Progress, Provider, ProviderError, Refusal, Scope, Submission, http::omit_nulls,
-};
+use zirbana_accounts::hostinger::{Client, PROVIDER, Subscription};
+use zirbana_accounts::{Condition, Guarantees, Kind, Location, Lookup, Natives, Observation, Operation, Owner, Ownership, Progress, Provider, ProviderError, Refusal, Scope, Submission};
 
 use self::orders::{Order, Purchased, Setup};
 use self::plans::{Plan, plans};
 use super::{Change, DiskRetention, Lifecycle, Machine, MachineDisk, Power, PowerState, Request};
 use crate::hardware::Hardware;
+use crate::offers::Catalog;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -25,8 +24,6 @@ mod orders;
 pub(crate) mod plans;
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-pub(crate) const PROVIDER: Provider = Provider::Hostinger;
 
 const SERVERS: [&str; 3] = ["vps", "v1", "virtual-machines"];
 
@@ -131,7 +128,7 @@ pub struct Plans(Option<Result<Arc<[Plan]>, ProviderError>>);
 #[serde(rename_all = "kebab-case")]
 enum Receipt {
     Action { machine: String, action: NonZero<u64>, hostname: Option<String> },
-    Delivery { order: Option<Order>, machine: Option<NonZero<u64>>, setup: Setup },
+    Delivery { order: Option<Order>, machine: Option<String>, setup: Setup },
     Upgrade { order: Order, machine: String, from: Option<String> },
     Ending { machine: String, subscription: String },
 }
@@ -202,9 +199,9 @@ impl Account {
 
     async fn act(&self, server: &Observation<Machine>, method: Method, action: &str, body: Value) -> Result<Operation, ProviderError> {
         let machine = &server.identity.id;
-        match self.client.write::<Action>(method, path(machine, action), &omit_nulls(body)).await {
+        match self.client.write::<Action>(method, path(machine, action), &body).await {
             Ok(Action { id, .. }) => Ok(Receipt::Action { machine: machine.clone(), action: id, hostname: server.name.clone() }.into()),
-            Err(error) if error.status().is_some_and(|status| status.is_client_error()) => {
+            Err(error) if error.is_rejected() => {
                 let ongoing = self.client.get::<OngoingAction>(path(machine, "ongoing-action"), &[]).await;
                 let holder = match ongoing {
                     Ok(OngoingAction { data: Some(RunningAction { name }), .. }) => format!("VPS {machine}, on which the action {name} runs"),
@@ -254,16 +251,16 @@ impl Scope for Account {
                 let Some(Action { state, .. }) = self.client.find(path(&machine, &format!("actions/{action}"))).await? else { return Ok(Progress::Expired) };
                 match state.as_str() {
                     "success" if hostname.is_none() => Ok(Progress::Finished),
-                    "success" => self.advance(self.server(&machine).await?, hostname.as_deref(), None).await,
+                    "success" => self.advance(self.server(&machine).await?, hostname.as_deref()).await,
                     "error" | "cancelled" => Ok(Progress::Failed { reason: format!("action {action} on VPS {machine} ended with {state}") }),
                     "created" | "delayed" | "sent" | "started" => Ok(Progress::Pending { after: None }),
                     _ => Ok(Progress::unrecognized(PROVIDER, format_args!("action {action} on VPS {machine}"), state)),
                 }
             }
-            Receipt::Delivery { order, machine, setup } => self.deliver(order.as_ref(), machine, &setup).await,
+            Receipt::Delivery { order, machine, setup } => self.deliver(order.as_ref(), machine.as_deref(), &setup).await,
             Receipt::Upgrade { order, machine, from } => match self.server(&machine).await? {
                 Some(server) if server.plan == from => Ok(order.payment(&format!("VPS {machine} keeps its plan until then"))),
-                server => self.advance(server, None, None).await,
+                server => self.advance(server, None).await,
             },
             Receipt::Ending { machine, subscription } => Ok(match self.server(&machine).await?.map(|server| server.state.power()) {
                 None | Some(PowerState::Deleted) => Progress::Finished,
@@ -276,29 +273,24 @@ impl Scope for Account {
     }
 }
 
-#[async_trait]
 impl Natives<VirtualMachine> for Account {
-    type Endpoint = ();
-
     fn rows(&self, (): (), _: Option<Lookup<'_>>) -> BoxStream<'_, Result<VirtualMachine, ProviderError>> { self.client.rows(SERVERS, []) }
 
     async fn fetch(&self, (): (), id: &str) -> Result<Option<VirtualMachine>, ProviderError> { self.server(id).await }
 
     async fn erase<T: Sync>(&self, (): (), machine: &Observation<T>, _: Uuid) -> Result<Operation, ProviderError> {
         let Some(server) = self.server(&machine.identity.id).await? else { return Ok(Operation::default()) };
-        self.end_renewal(server.subscription()?, Some(&machine.identity)).await
+        self.end_renewal(server.subscription()?, Some(&machine.identity.id)).await
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait]
 impl Kind<Account> for Machine {
     type Native = VirtualMachine;
     type Related = Plans;
 
-    const ENDPOINT: () = ();
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::None };
+    fn guarantees() -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, .. } }
 
     async fn related(account: &Account, _: &[VirtualMachine]) -> Result<Plans, ProviderError> { Ok(Plans(Some(plans(&account.client).await))) }
 
@@ -323,27 +315,26 @@ impl Kind<Account> for Machine {
         Ok(Observation { name: server.hostname, location, ..Observation::new(id.clone(), id, owner, condition, machine) })
     }
 
-    fn check(account: &Account, request: &Request<'_>) -> Result<(), ProviderError> { Setup::new(account, request, Owner::NOBODY).and(request.size.name(PROVIDER)).map(drop) }
+    fn check(account: &Account, request: &Request<'_>) -> Result<(), ProviderError> { Setup::new(account, request, Owner::NOBODY).and(request.order.size.name(PROVIDER)).map(drop) }
 
-    async fn create(account: &Account, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(account: &Account, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let (launch, setup) = (request.launch::<Launch>(PROVIDER)?, Setup::new(account, &request, owner)?);
-        account.quote(request.size.name(PROVIDER)?, &launch.price).await?;
-        let body = omit_nulls(json!({ "item_id": launch.price, "setup": setup, "payment_method_id": launch.payment_method }));
+        account.offer(request.order, Timestamp::now()).await?;
+        let body = json!({ "item_id": launch.price, "setup": setup, "payment_method_id": launch.payment_method });
         let (order, machine) = match account.client.write(Method::POST, SERVERS, &body).await? {
-            Purchased::Ordered { order, virtual_machine } => (order, virtual_machine.map(|assigned| assigned.id)),
+            Purchased::Ordered { order, virtual_machine } => (order, virtual_machine.map(|assigned| assigned.id.to_string())),
             Purchased::Paying(order) => (order, None),
         };
-        Ok(Submission { id: machine.map(|id| id.to_string()), operation: Receipt::Delivery { order: Some(order.accepted()?), machine, setup }.into() })
+        Ok(Submission { id: machine.clone(), operation: Receipt::Delivery { order: Some(order.accepted()?), machine, setup }.into() })
     }
 
-    async fn apply(account: &Account, machine: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
+    async fn apply(account: &Account, machine: &Observation<Self>, change: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
         let action = match change {
-            Change::Power(Power::On) => Ok("start"),
-            Change::Power(Power::Off | Power::Cut) => Ok("stop"),
-            Change::Resize(_) => Err("a larger plan is bought and none is smaller. Estimate the upgrade of its subscription, then order it"),
-            Change::Retain(_) => Err("a VPS's disk goes with it"),
+            Change::Power(Power::On) => "start",
+            Change::Power(Power::Off | Power::Cut) => "stop",
+            Change::Resize(_) | Change::Retain(_) =>
+                return Err(PROVIDER.refuse(&machine.identity.id, Refusal::Unsupported("a larger plan is an upgrade of its subscription, and its disk goes with it"))),
         };
-        let action = action.map_err(|reason| PROVIDER.refuse(&machine.identity.id, Refusal::Unsupported(reason)))?;
         account.act(machine, Method::POST, action, json!({})).await
     }
 }
@@ -352,4 +343,4 @@ fn path<'path>(machine: &'path str, rest: &'path str) -> impl Iterator<Item = &'
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use self::orders::{Launch, UpgradeEstimate};
+pub use self::orders::{Launch, Upgrade, UpgradeEstimate};

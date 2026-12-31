@@ -106,10 +106,16 @@ impl Credential {
     }
 }
 
+impl PartialEq for Credential {
+    fn eq(&self, other: &Self) -> bool { self.basic() == other.basic() }
+}
+
+impl Eq for Credential {}
+
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum CredentialError {
-    #[error("the credential for registry `{host}` cannot be read from `{}` or Docker's `config.json`. Correct its entry or the helper it names, or run `docker login {host}`", AuthConfig::VARIABLE)]
+    #[error("the credential for registry `{host}` cannot be read from `{}` or Docker's `config.json`. Correct its entry or the helper it names", AuthConfig::VARIABLE)]
     DockerConfig { host: Host, source: Arc<io::Error> },
     #[error("no credential for registry `{host}` could be obtained")]
     Provider { host: Host, source: Arc<io::Error> },
@@ -164,15 +170,12 @@ impl Credentials for AuthConfig {
     fn find<'lookup>(&'lookup self, host: &'lookup Host) -> BoxFuture<'lookup, Result<Option<Credential>, CredentialError>> {
         const HELPER_TIMEOUT: Duration = Duration::from_mins(2);
         async move {
-            match (self.hosts.get(host), &self.document, &self.file) {
-                (Some(credential), ..) => Ok(Some(credential.clone())),
-                (None, None, None) => Ok(None),
-                (None, document, file) => {
-                    let (config, registry) = (Self { document: document.clone(), file: file.clone(), ..Self::default() }, host.clone());
-                    let read = async { timeout(HELPER_TIMEOUT, task::spawn_blocking(move || config.read(&registry))).await?? }.await;
-                    read.map_err(|source: io::Error| CredentialError::DockerConfig { host: host.clone(), source: Arc::new(source) })
-                }
+            if let Some(credential) = self.hosts.get(host) {
+                return Ok(Some(credential.clone()));
             }
+            let (config, registry) = (self.clone(), host.clone());
+            let read = async { timeout(HELPER_TIMEOUT, task::spawn_blocking(move || config.read(&registry))).await?? }.await;
+            read.map_err(|source: io::Error| CredentialError::DockerConfig { host: host.clone(), source: Arc::new(source) })
         }
         .boxed()
     }

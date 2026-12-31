@@ -191,6 +191,7 @@ impl From<&Probe> for v1::Probe {
 
 #[derive(Clone, derive_more::Debug)]
 pub struct Workload {
+    pub name: String,
     pub template: PodTemplateSpec,
     #[debug(skip)]
     pub secrets: Vec<Secret>,
@@ -204,7 +205,7 @@ impl Workload {
 }
 
 impl Program {
-    pub(crate) const CONTAINER: &str = "program";
+    pub const CONTAINER: &str = "program";
     pub(crate) const FILES: &str = "files";
     const GPU: &str = "nvidia.com/gpu";
 
@@ -223,7 +224,7 @@ impl Program {
             (None, None) => self.min_ready,
             _ => Duration::ZERO,
         };
-        Workload { template, secrets: [variables, files, login].into_iter().flatten().collect(), listener: self.listener, ready_within: self.ready_within, min_ready }
+        Workload { name: name.to_owned(), template, secrets: [variables, files, login].into_iter().flatten().collect(), listener: self.listener, ready_within: self.ready_within, min_ready }
     }
 
     fn pod(&self, [variables, files, login]: [Option<String>; 3]) -> PodSpec {
@@ -332,9 +333,12 @@ pub(crate) fn seconds(duration: Duration) -> i32 { i32::try_from(duration.as_mil
 
 fn among(architectures: Vec<String>) -> Affinity {
     let requirement = NodeSelectorRequirement { key: "kubernetes.io/arch".to_owned(), operator: "In".to_owned(), values: Some(architectures) };
-    let terms = vec![NodeSelectorTerm { match_expressions: Some(vec![requirement]), match_fields: None }];
-    let nodes = NodeAffinity { required_during_scheduling_ignored_during_execution: Some(NodeSelector { node_selector_terms: terms }), ..NodeAffinity::default() };
-    Affinity { node_affinity: Some(nodes), ..Affinity::default() }
+    required(NodeSelectorTerm { match_expressions: Some(vec![requirement]), match_fields: None })
+}
+
+pub(crate) fn required(nodes: NodeSelectorTerm) -> Affinity {
+    let selector = NodeSelector { node_selector_terms: vec![nodes] };
+    Affinity { node_affinity: Some(NodeAffinity { required_during_scheduling_ignored_during_execution: Some(selector), ..NodeAffinity::default() }), ..Affinity::default() }
 }
 
 // --- [REQUIREMENTS]

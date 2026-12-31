@@ -1,91 +1,123 @@
-use core::{any::Any, future::ready, time::Duration};
-use std::collections::BTreeMap;
+use core::future::{poll_fn, ready};
+use core::{any::Any, pin::pin, task::Poll, time::Duration};
 
 use futures::{StreamExt, TryStreamExt, stream};
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
+use nix::{libc, sys::time::TimeValLike, time::ClockId};
 use object_store::UpdateVersion;
+use tokio::sync::{OnceCell, watch};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
-use tokio::{sync::watch, task::JoinSet};
 use uuid::Uuid;
 
 use crate::errors::StateFailure;
-use crate::head::{Active, Head};
-use crate::object::Object;
+use crate::head::Head;
+use crate::object::{Object, Written};
 use crate::partition::{MAX_CONCURRENT_REQUESTS, Partition};
 use crate::scope::Scope;
-use crate::store::write_confirmed;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+// --- [TERMS]
+
 #[derive(Debug, Clone, Copy)]
-struct Term {
-    renewed: Instant,
+struct Moment {
+    awake: Instant,
+    asleep: Duration,
+}
+
+impl Moment {
+    fn now() -> Self {
+        const CLOCKS: [ClockId; 2] = cfg_select! {
+            target_os = "macos" => [ClockId::from_raw(libc::CLOCK_MONOTONIC_RAW), ClockId::from_raw(libc::CLOCK_UPTIME_RAW)],
+            _ => [ClockId::from_raw(libc::CLOCK_BOOTTIME), ClockId::from_raw(libc::CLOCK_MONOTONIC)],
+        };
+        let asleep = CLOCKS.try_map(ClockId::now).map_or_default(|[since_boot, awake]| Duration::from_millis((since_boot - awake).num_milliseconds().max(0).unsigned_abs()));
+        Self { awake: Instant::now(), asleep }
+    }
+
+    fn elapsed(self) -> Duration {
+        let now = Self::now();
+        now.awake.duration_since(self.awake) + now.asleep.saturating_sub(self.asleep)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Term {
+    began: Moment,
     lasts: Duration,
-    is_open: bool,
 }
 
 impl Term {
-    fn remaining(self) -> Option<Duration> { self.lasts.checked_sub(self.renewed.elapsed()).filter(|left| !left.is_zero()) }
-}
+    pub(crate) fn new(lasts: Duration) -> Self { Self { began: Moment::now(), lasts } }
 
-#[derive(Debug, Clone)]
-struct Renewed {
-    version: Option<UpdateVersion>,
-    since: Instant,
+    fn remaining(self) -> Option<Duration> { left(self.lasts, self.began.elapsed()) }
+
+    pub(crate) async fn during<T>(self, work: impl Future<Output = T>) -> Option<T> {
+        let mut work = pin!(work);
+        let working = poll_fn(|context| match self.remaining() {
+            Some(_) => work.as_mut().poll(context).map(Some),
+            None => Poll::Ready(None),
+        });
+        timeout(self.remaining()?, working).await.ok().flatten()
+    }
 }
 
 // --- [FENCES]
+
+#[derive(Debug, Clone, Copy)]
+struct Validity {
+    term: Term,
+    is_open: bool,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct Fence {
     pub partition: Partition,
     pub claim: Uuid,
-    term: watch::Sender<Option<Term>>,
+    validity: watch::Sender<Option<Validity>>,
 }
 
 impl Fence {
-    fn term(&self) -> Option<Term> { self.term.borrow().filter(|term| term.remaining().is_some()) }
+    pub(crate) fn require_open(&self) -> Result<(), StateFailure> {
+        self.validity.borrow().filter(|validity| validity.is_open).and_then(|validity| validity.term.remaining()).map(drop).ok_or_else(|| self.partition.ended())
+    }
 
-    pub(crate) fn require_open(&self) -> Result<(), StateFailure> { self.term().is_some_and(|term| term.is_open).ok_or_else(|| self.partition.ended()) }
-
-    pub(crate) fn require_live(&self) -> Result<(), StateFailure> { self.term().map(drop).ok_or_else(|| self.partition.ended()) }
+    pub(crate) fn held(&self, head: Option<Head>) -> Result<Head, StateFailure> { head.filter(|head| head.claim(self.claim).is_some()).ok_or_else(|| self.lost()) }
 
     pub(crate) fn lost(&self) -> StateFailure {
         self.end();
         self.partition.ended()
     }
 
-    pub(crate) fn held(&self, head: Option<&Head>) -> Result<Head<Active>, StateFailure> { head.and_then(|head| head.claimed_by(self.claim)).ok_or_else(|| self.lost()) }
-
     pub(crate) async fn confirm(&self) -> Result<(), StateFailure> {
         self.require_open()?;
-        self.held(self.partition.read_head().await?.as_ref())?;
+        self.held(self.partition.read_head().await?)?;
         self.require_open()
     }
 
     pub(crate) async fn pass(&self) -> Result<(), StateFailure> {
-        let patience = self.term().map_or_default(|term| term.lasts / 6);
         let confirming = async {
-            match timeout(patience, self.confirm()).await {
+            match timeout(self.partition.lease / 6, self.confirm()).await {
                 Ok(Err(StateFailure::Store(_))) | Err(_) => Ok(()),
                 Ok(confirmed) => confirmed,
             }
         };
-        let mut term = self.term.subscribe();
+        let mut validity = self.validity.subscribe();
         tokio::select! {
             biased;
-            _ = term.wait_for(|term| !term.is_some_and(|term| term.is_open)) => (),
+            _ = validity.wait_for(|validity| !validity.is_some_and(|validity| validity.is_open)) => (),
             confirmed = confirming => confirmed?,
         }
         self.require_open()
     }
 
     pub(crate) async fn expiring(&self, margin: Duration) -> Duration {
-        let mut term = self.term.subscribe();
+        let mut validity = self.validity.subscribe();
         loop {
-            let left = term.borrow_and_update().filter(|term| term.is_open).and_then(Term::remaining).unwrap_or_default();
+            let left = validity.borrow_and_update().filter(|validity| validity.is_open).and_then(|validity| validity.term.remaining()).unwrap_or_default();
             match left.checked_sub(margin).filter(|early| !early.is_zero()) {
-                Some(early) => drop(timeout(early, term.changed()).await),
+                Some(early) => drop(timeout(early, validity.changed()).await),
                 None => break left,
             }
         }
@@ -93,17 +125,19 @@ impl Fence {
 
     // --- [TRANSITIONS]
 
-    pub(crate) fn open(&self) { self.term.send_modify(|term| term.iter_mut().for_each(|term| term.is_open = true)); }
+    pub(crate) fn open(&self) { self.validity.send_modify(|validity| validity.iter_mut().for_each(|validity| validity.is_open = true)); }
 
-    pub(crate) fn close(&self) { self.term.send_modify(|term| term.iter_mut().for_each(|term| term.is_open = false)); }
+    pub(crate) fn close(&self) { self.validity.send_modify(|validity| validity.iter_mut().for_each(|validity| validity.is_open = false)); }
 
-    pub(crate) fn end(&self) { self.term.send_replace(None); }
+    pub(crate) fn end(&self) { self.validity.send_replace(None); }
 
     // --- [RENEWAL]
 
+    fn remaining(&self) -> Option<Duration> { self.validity.borrow().and_then(|validity| validity.term.remaining()) }
+
     async fn uphold(self, mut version: Option<UpdateVersion>) {
         let lasts = self.partition.lease;
-        while self.term().is_some() {
+        while self.remaining().is_some() {
             sleep(lasts / 3).await;
             if let Some(current) = version {
                 version = self.renew(&current).await;
@@ -117,29 +151,24 @@ impl Fence {
     }
 
     async fn renew(&self, version: &UpdateVersion) -> Option<UpdateVersion> {
-        let (lease, asked) = (self.partition.lease_of(self.claim), Instant::now());
-        let renewal = Object::encode(self.partition.lease).ok()?;
+        let (lease, lasts) = (self.partition.lease_of(self.claim), self.partition.lease);
+        let (term, renewal) = (Term::new(lasts), Written::new(&lasts));
         loop {
-            let patience = self.term()?.remaining()?.min(self.partition.lease / 6);
-            match timeout(patience, write_confirmed(&*self.partition.store, lease.path(), Some(version), &renewal)).await {
-                Ok(Ok(written)) => break written.filter(|_| self.extend(asked)),
-                Ok(Err(_)) | Err(_) => sleep(self.partition.lease / 6).await,
+            let patience = self.remaining()?.min(lasts / 6);
+            match timeout(patience, lease.write(Some(version), &renewal)).await {
+                Ok(Ok(written)) =>
+                    break written
+                        .filter(|_| self.validity.send_if_modified(|validity| validity.as_mut().filter(|validity| validity.term.remaining().is_some()).map(|validity| validity.term = term).is_some())),
+                Ok(Err(_)) | Err(_) => sleep(lasts / 6).await,
             }
         }
-    }
-
-    fn extend(&self, renewed: Instant) -> bool {
-        self.term.send_if_modified(|term| {
-            let live = term.as_mut().filter(|term| term.remaining().is_some());
-            live.map(|term| term.renewed = renewed).is_some()
-        })
     }
 }
 
 #[derive(Debug, derive_more::Deref)]
 pub(crate) struct LeaseGuard {
     #[deref]
-    pub fence: Fence,
+    fence: Fence,
     _lock: Option<Box<dyn Any + Send + Sync>>,
     _upkeep: JoinSet<()>,
 }
@@ -152,62 +181,69 @@ impl LeaseGuard {
     pub(crate) async fn discard(&self) { drop(self.partition.store.remove(self.partition.lease_of(self.claim).path()).await); }
 }
 
+// --- [CLOCKS]
+
+#[derive(Debug)]
+pub(crate) struct Clock {
+    pub partition: Partition,
+    shown: OnceCell<(Timestamp, Moment)>,
+}
+
+impl Clock {
+    async fn now(&self) -> Result<Timestamp, StateFailure> {
+        let (shown, at) = self.shown.get_or_try_init(async || Ok::<_, StateFailure>((self.partition.time().await?, Moment::now()))).await?;
+        Ok(*shown + at.elapsed())
+    }
+
+    pub(crate) async fn is_abandoned(&self, lease: &Object<Duration>) -> Result<bool, StateFailure> {
+        if let Some(locks) = self.partition.store.locks() {
+            return Ok(!locks.is_locked(lease.path()).await?);
+        }
+        let now = self.now().await?;
+        Ok(lease.read().await?.is_none_or(|(stored, lasts)| left(lasts, since(stored.modified, now)).is_none()))
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub(crate) fn left(lasts: Duration, elapsed: Duration) -> Option<Duration> { lasts.checked_sub(elapsed).filter(|left| !left.is_zero()) }
+
+pub(crate) fn since(earlier: Timestamp, now: Timestamp) -> Duration { now.duration_since(earlier).try_into().unwrap_or_default() }
+
 impl Partition {
-    pub async fn time(&self) -> Result<Timestamp, StateFailure> { Ok(self.store.time(&self.checkpoint(Uuid::new_v4())).await?) }
+    pub async fn time(&self) -> Result<Timestamp, StateFailure> {
+        if let Some(now) = self.store.time().await? {
+            return Ok(now);
+        }
+        let trial = self.lease_of(Uuid::new_v4());
+        trial.write(None, &Written::new(&self.lease)).await?;
+        let (written, removed) = (trial.read().await, self.store.remove(trial.path()).await);
+        let now = written?.map(|(stored, _)| stored.modified).ok_or_else(|| self.altered(trial.path()))?;
+        Ok(removed.map(|()| now)?)
+    }
+
+    pub(crate) fn clock(&self) -> Clock { Clock { partition: self.clone(), shown: OnceCell::new() } }
 
     pub async fn abandoned(&self, scope: &Scope) -> Result<(), StateFailure> {
-        let (scope, mut renewals) = (scope.clone().unwritten(), BTreeMap::new());
+        let (scope, clock) = (scope.clone().unwritten(), self.clock());
         loop {
             let head = self.read_head().await?;
-            let writers = head.iter().flat_map(Head::claims).filter(|record| !record.ended && scope.conflict(&record.scope).is_some());
-            let observing = stream::iter(writers).map(async |record| Ok::<_, StateFailure>(self.renewed(record.id, renewals.get(&record.id)).await?.map(|renewed| (record.id, renewed))));
-            let observed = observing.buffer_unordered(MAX_CONCURRENT_REQUESTS).try_filter_map(|renewed| ready(Ok(renewed))).try_collect::<BTreeMap<_, _>>().await?;
-            if observed.is_empty() {
+            let judging = stream::iter(head.iter().flat_map(|head| head.rivals(&scope))).map(async |(writer, _)| clock.is_abandoned(&self.lease_of(writer.id)).await);
+            if judging.buffer_unordered(MAX_CONCURRENT_REQUESTS).try_all(ready).await? {
                 break Ok(());
             }
-            renewals = observed;
             sleep(self.lease / 30).await;
         }
     }
 
-    async fn renewed(&self, claim: Uuid, known: Option<&Renewed>) -> Result<Option<Renewed>, StateFailure> {
-        let (lease, now) = (self.lease_of(claim), Instant::now());
-        if let Some(locks) = self.store.locks() {
-            return Ok(locks.is_locked(lease.path()).await?.then_some(Renewed { version: None, since: now }));
-        }
-        Ok(lease.read().await?.and_then(|(stored, lasts)| {
-            let since = known.filter(|known| known.version.as_ref() == Some(&stored.version)).map_or(now, |known| known.since);
-            (since.elapsed() < lasts).then_some(Renewed { version: Some(stored.version), since })
-        }))
-    }
-
     pub(crate) async fn acquire_lease(&self, claim: Uuid) -> Result<LeaseGuard, StateFailure> {
-        let (lease, renewed) = (self.lease_of(claim), Instant::now());
-        let (lasts, lock, version) = match self.store.locks() {
-            Some(locks) => (Duration::MAX, Some(locks.lock(lease.path()).await?), None),
-            None => {
-                let written = write_confirmed(&*self.store, lease.path(), None, &Object::encode(self.lease)?).await?;
-                (self.lease, None, Some(written.ok_or_else(|| self.ended())?))
-            }
+        let (lease, held) = (self.lease_of(claim), Term::new(self.lease));
+        let (term, lock, version) = match self.store.locks() {
+            Some(locks) => (Term { lasts: Duration::MAX, ..held }, Some(locks.lock(lease.path()).await?), None),
+            None => (held, None, Some(lease.write(None, &Written::new(&self.lease)).await?.ok_or_else(|| self.ended())?)),
         };
-        let fence = Fence { partition: self.clone(), claim, term: watch::Sender::new(Some(Term { renewed, lasts, is_open: false })) };
+        let fence = Fence { partition: self.clone(), claim, validity: watch::Sender::new(Some(Validity { term, is_open: false })) };
         let upkeep = JoinSet::from_iter([fence.clone().uphold(version)]);
         Ok(LeaseGuard { fence, _lock: lock, _upkeep: upkeep })
     }
-
-    pub(crate) async fn is_abandoned(&self, rival: Uuid, fence: Option<&Fence>) -> Result<bool, StateFailure> {
-        let theirs = self.lease_of(rival);
-        if let Some(locks) = self.store.locks() {
-            return Ok(!locks.is_locked(theirs.path()).await?);
-        }
-        let now = match fence {
-            Some(fence) => fence.partition.lease_of(fence.claim).read().await?.ok_or_else(|| self.ended())?.0.modified,
-            None => self.time().await?,
-        };
-        Ok(theirs.read().await?.is_none_or(|(stored, lasts)| has_passed(stored.modified, lasts, now)))
-    }
 }
-
-pub(crate) fn has_passed(since: Timestamp, lasts: Duration, now: Timestamp) -> bool { now.duration_since(since) > SignedDuration::try_from(lasts).unwrap_or(SignedDuration::MAX) }

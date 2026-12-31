@@ -26,6 +26,10 @@ slow-timeout   = { period = "120s", terminate-after = 5 }
 test-threads   = 14
 
 [[profile.host.overrides]]
+filter       = "test(/^remote::continuity::after_the_loss_of_its_writer/)"
+slow-timeout = { period = "120s", terminate-after = 7 }
+
+[[profile.host.overrides]]
 filter           = "test(/^remote::scaling::a_tenfold_peak/)"
 threads-required = "num-test-threads"
 

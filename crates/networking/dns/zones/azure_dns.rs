@@ -9,10 +9,8 @@ use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{Reference, Resource, ResourceType, Revision, Subscription};
-use zirbana_accounts::{
-    Condition, Discovery, Guarantees, Idempotency, Kind, Lookup, Mutations, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Scope, Submission, Supplier,
-};
+use zirbana_accounts::azure::{PROVIDER, Reference, Resource, ResourceType, Revision, Subscription};
+use zirbana_accounts::{Condition, Discovery, Kind, Lookup, Mutations, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Scope, Submission, Supplier};
 
 use super::{Content, Record, Visibility, Zone, ZoneProvider, apex, bare_name, check_unused, create_once, list_record_sets, own_zone};
 use crate::capabilities::{Capabilities, Capacity, TtlLimits, Unsupported};
@@ -22,8 +20,6 @@ use crate::records::presentation::{PresentationFormat, decode, encode};
 use crate::records::{RecordKey, RecordSet, relative_name};
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-const PROVIDER: Provider = Provider::Azure;
 
 const ZONES: ResourceType = ResourceType { namespace: "Microsoft.Network", name: "dnsZones", version: "2023-07-01-preview" };
 
@@ -90,18 +86,16 @@ impl RecordProperties {
 
 // --- [ZONES]
 
-#[async_trait]
 impl Kind<Subscription> for Zone {
     type Native = Resource<ZoneProperties>;
 
     const ENDPOINT: ResourceType = ZONES;
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
 
     fn capabilities() -> Capabilities { CAPABILITIES }
 
     fn observe(account: &Subscription, native: Resource<ZoneProperties>, (): &()) -> Result<Observation<Self>, ProviderError> {
         let id = native.path()?.to_ascii_lowercase();
-        let (name, properties) = native.name.as_deref().zip(native.properties.as_ref()).ok_or_else(|| native.incomplete())?;
+        let (name, properties) = (native.name.as_deref().ok_or_else(|| native.incomplete())?, &native.properties);
         let visibility = match properties.zone_type.as_deref() {
             None | Some("Public") => Some(Visibility::Public),
             Some("Private") => Some(Visibility::Private),
@@ -113,9 +107,9 @@ impl Kind<Subscription> for Zone {
 
     fn id(_: &Subscription, domain: &&str, _: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(bare_name(&apex(PROVIDER, domain)?))) }
 
-    async fn find_order(account: &Subscription, domain: &&str, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { own_zone(account, domain, owner).await }
+    async fn find_order(account: &Subscription, domain: &Self::Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { own_zone(account, domain, owner).await }
 
-    async fn create(account: &Subscription, domain: &str, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(account: &Subscription, domain: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let body = json!({ "location": "global", "properties": { "zoneType": "Public" } });
         create_once(account, domain, owner, async |_| account.put::<Self>(&domain, owner, body).await).await
     }
@@ -136,8 +130,7 @@ impl ZoneProvider for Subscription {
 
     async fn capacity(&self, zone: &Observation<Zone>) -> Result<Capacity, DnsError> {
         let id = &zone.identity.id;
-        let native = <Zone as Kind<Self>>::fetch(self, id).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
-        let properties = native.properties.ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
+        let properties = <Zone as Kind<Self>>::fetch(self, id).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?.properties;
         Ok(Capacity {
             capabilities: Capabilities { values: properties.max_number_of_records_per_record_set, ..CAPABILITIES },
             limit: properties.max_number_of_record_sets,
@@ -155,18 +148,18 @@ impl ZoneProvider for Subscription {
             RecordType::CNAME => key.name != apex,
             RecordType::NS if key.name.is_wildcard() => false,
             RecordType::SOA => key.kind == kind,
-            kind => [kind, RecordType::CNAME].contains(&key.kind),
+            kind => key.concerns(&RecordKey { name: key.name.clone(), kind }),
         };
         let kinds = |key| iter::chain(TYPES, &[RecordType::SOA]).copied().filter(move |kind| answers(*kind, key));
         let sets = keys.map(|keys| keys.iter().flat_map(|key| kinds(key).map(|kind| set_url(self, id, &apex, &key.name, kind))).collect::<Result<BTreeSet<_>, _>>());
-        let whole = self.client.rows::<Resource<RecordProperties>>(self.below(ZONES, id, &["all"], ZONES.version)?);
+        let whole = self.client.rows::<Resource<RecordProperties>>(self.below(ZONES, id, &["all"])?);
         let read = async |set: Url| self.client.resource::<RecordProperties>(&set).await.map(Vec::from_iter);
         let rows = list_record_sets(self.limits(), sets.transpose()?, 100, whole, read).await?;
         let observe = |row: Resource<RecordProperties>| {
             let kind = row.kind.as_deref().and_then(|kind| kind.rsplit('/').next());
             let (name, kind) = row.name.as_deref().zip(kind).ok_or_else(|| row.incomplete())?;
             let key = RecordKey::from_provider(&apex, name, kind, PresentationFormat::ZONE)?;
-            let properties = row.properties.unwrap_or_default();
+            let properties = row.properties;
             let owner = Owner::among(properties.metadata.iter().flatten());
             let content = properties.content(&key);
             let record = Record { key, ttl: properties.ttl, content, native: json!(properties) };
@@ -198,9 +191,7 @@ impl ZoneProvider for Subscription {
 
 // --- [REQUESTS]
 
-fn set_url(account: &Subscription, zone: &str, apex: &Name, name: &Name, kind: RecordType) -> Result<Url, ProviderError> {
-    account.below(ZONES, zone, &[kind.into(), &relative_name(name, apex)], ZONES.version)
-}
+fn set_url(account: &Subscription, zone: &str, apex: &Name, name: &Name, kind: RecordType) -> Result<Url, ProviderError> { account.below(ZONES, zone, &[kind.into(), &relative_name(name, apex)]) }
 
 fn body(set: &RecordSet, current: Option<&Observation<Record>>, owner: Option<Uuid>) -> Result<Value, DnsError> {
     let (key, (property, names)) = (set.key(), layout(set.key())?);

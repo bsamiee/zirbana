@@ -11,14 +11,14 @@ use itertools::{Either, Itertools};
 use jiff::{SignedDuration, Timestamp};
 use uuid::Uuid;
 use zirbana_accounts::google::compute_engine::{Native, identified, last, resource_path};
-use zirbana_accounts::google::{Mutation, Project};
+use zirbana_accounts::google::{Mutation, PROVIDER, Project};
 use zirbana_accounts::{
     Condition, Discovery, Guarantees, Idempotency, Kind, Location, Lookup, Mutations, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Resource, Scope, Submission, Supplier,
     SyncStatus, uncontended,
 };
 
-use super::{PROVIDER, discover_by_network, insert, linked, list_in_network, mark, remove};
-use crate::networks::{NAME, check_unused, named, part_name};
+use super::{discover_by_network, insert, linked, list_in_network, mark, remove};
+use crate::networks::{check_unused, named, part_name};
 use crate::resources::{IpForwarding, IpForwardingRequest, Machine, NextHop, Route, RouteChange, RouteTable, RouteTableRequest};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -32,14 +32,10 @@ impl Supplier<RouteTable> for Project {
     fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name } }
 
     fn list(&self) -> Discovery<'_, RouteTable> {
-        discover_by_network(
-            self,
-            |native: &model::Route| native.network.as_deref(),
-            |network, natives| {
-                let owners = natives.iter().map(|native| mark(native.description.as_deref())).unique();
-                owners.map(|owner| table(network, natives, owner, Timestamp::now())).collect()
-            },
-        )
+        discover_by_network(self, |network, natives: Vec<model::Route>| {
+            let owners = natives.iter().map(|native| mark(native.description.as_deref())).unique();
+            owners.map(|owner| table(network, &natives, owner, Timestamp::now())).collect()
+        })
     }
 
     async fn find_order(&self, wanted: &RouteTableRequest<'_>, owner: Uuid) -> Result<Option<Observation<RouteTable>>, ProviderError> {
@@ -122,12 +118,10 @@ fn next_hop(native: &model::Route) -> Option<NextHop> {
     address.or_else(|| links.into_iter().find_map(|(link, hop)| link.as_deref().map(|link| hop(resource_path(link).to_owned()))))
 }
 
-#[async_trait]
 impl Kind<Project> for IpForwarding {
     type Native = Instance;
 
-    const ENDPOINT: &'static str = NAME;
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name };
+    fn guarantees() -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name } }
 
     fn rows<'scope>(project: &'scope Project, _: Option<Lookup<'_>>) -> BoxStream<'scope, Result<Instance, ProviderError>> { Instance::list(project, Some("canIpForward = true".to_owned())) }
 
@@ -140,18 +134,18 @@ impl Kind<Project> for IpForwarding {
         native.observation((native.status == Some(Status::Running)).into(), Self { network, enabled: native.can_ip_forward == Some(true), marked: false, next_hops })
     }
 
-    async fn find_order(project: &Project, wanted: &IpForwardingRequest<'_>, _: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn find_order(project: &Project, wanted: &Self::Request<'_>, _: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
         match member(project, wanted.machine, wanted.subnet).await {
             Err(error) if error.refusal() == Some(Refusal::Absent) => Ok(None),
             native => Self::observe(project, native?.observed, &()).map(Some),
         }
     }
 
-    async fn create(project: &Project, IpForwardingRequest { machine, subnet, .. }: IpForwardingRequest<'_>, _: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(project: &Project, IpForwardingRequest { machine, subnet, .. }: Self::Request<'_>, _: Uuid) -> Result<Submission, ProviderError> {
         member(project, machine, subnet).await.map(|_| Submission::new(&machine.identity.id, ()))
     }
 
-    async fn apply(project: &Project, found: &Observation<Self>, _: &IpForwardingRequest<'_>, _: Uuid) -> Result<Operation, ProviderError> { forward(project, found, true).await }
+    async fn apply(project: &Project, found: &Observation<Self>, _: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> { forward(project, found, true).await }
 
     async fn check_removal(project: &Project, found: &Observation<Self>) -> Result<(), ProviderError> { check_unused(project, found).await }
 
@@ -173,7 +167,7 @@ async fn assign(project: &Project, machine: &Machine, subnet: &str, tag: &str) -
         Some(call) => call.submit(project).await,
         None => Ok(Operation::default()),
     };
-    uncontended(project.limits(), |error| error.status().is_some_and(|status| status.as_u16() == 412), send).await
+    uncontended(project.limits(), zirbana_accounts::Status::Changed, send).await
 }
 
 async fn tagging(project: &Project, machine: &Machine, subnet: &str, tag: &str) -> Result<Option<SetTagsRequest>, ProviderError> {

@@ -1,6 +1,7 @@
 use core::ops::ControlFlow;
 
-use futures::future::{join, join_all, join3, join4};
+use futures::FutureExt;
+use futures::future::{join, join3};
 use itertools::{Either, Itertools};
 use k8s_openapi::api::core::v1::{self, PersistentVolumeClaim, Pod, Service, ServiceAccount};
 use kube::ResourceExt;
@@ -10,7 +11,7 @@ use tokio::time::Instant;
 
 use crate::client::{Namespace, Owner};
 use crate::errors::{KubernetesError, ObjectName};
-use crate::objects::Object;
+use crate::objects::{Object, each};
 use crate::proposal::Finding;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -34,9 +35,13 @@ impl Namespace {
     pub async fn propose(&self) -> Result<Vec<Finding>, KubernetesError> {
         let named = |name: &str| ListParams::default().fields(&format!("metadata.name={name}"));
         let (own, account) = (named(&self.name), named(ACCOUNT));
-        let answers =
-            join4(self.rehearse(self.object()), self.rehearse_watch::<v1::Namespace>(&own), self.rehearse_watch::<ServiceAccount>(&account), self.rehearse_end::<v1::Namespace>(&self.name)).await;
-        <[_; 4]>::from(answers).into_iter().flatten().map(Finding::of).collect()
+        let lifecycle = [
+            self.rehearse(self.object()).boxed(),
+            self.rehearse_watch::<v1::Namespace>(&own).boxed(),
+            self.rehearse_watch::<ServiceAccount>(&account).boxed(),
+            self.rehearse_end::<v1::Namespace>(&self.name).boxed(),
+        ];
+        Finding::all(lifecycle).await
     }
 
     pub async fn create(&self, deadline: Instant) -> Result<(), KubernetesError> {
@@ -51,10 +56,8 @@ impl Namespace {
     pub async fn terminate(&self, deadline: Instant) -> Result<(), KubernetesError> {
         let (others, claims) = join(self.others(), self.contents::<PersistentVolumeClaim>()).await;
         let (others, (claims, _)) = (others?, claims?);
-        NEVec::try_from_vec(others).map_or(Ok(()), |objects| Err(KubernetesError::Shared { namespace: self.name.clone(), objects }))?;
-        NEVec::try_from_vec(claims).map_or(Ok(()), |claims| Err(KubernetesError::Retained { namespace: self.name.clone(), claims }))?;
-        let released = join_all(self.tasks().await?.into_iter().map(|(task, _)| task.remove())).await;
-        released.into_iter().collect::<Result<(), _>>()?;
+        NEVec::try_from_vec([others, claims].concat()).map_or(Ok(()), |objects| Err(KubernetesError::Occupied { namespace: self.name.clone(), objects }))?;
+        each(self.tasks().await?, |(task, _)| task.remove()).await?;
         self.remove::<v1::Namespace>(&self.name).await?;
         self.vacated(&self.name, deadline, remainder).await
     }

@@ -2,7 +2,7 @@ use core::{fmt::Display, num::NonZero, str::FromStr};
 use std::collections::BTreeMap;
 use std::env;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use gix::ObjectId;
 use secrecy::{ExposeSecret, SecretString};
@@ -169,13 +169,6 @@ impl Context {
     pub async fn set_output(&self, name: &str, value: &str) -> Result<(), GitHubError> { append("GITHUB_OUTPUT", assignment(name, value)).await }
 
     pub async fn export(&self, name: &str, value: &str) -> Result<(), GitHubError> { append("GITHUB_ENV", assignment(name, value)).await }
-
-    pub async fn export_secret(&self, name: &str, secret: &SecretString) -> Result<(), GitHubError> {
-        Self::mask(secret)?;
-        self.export(name, secret.expose_secret()).await
-    }
-
-    pub async fn add_path(&self, folder: &Path) -> Result<(), GitHubError> { append("GITHUB_PATH", folder.display()).await }
 
     pub async fn summarize(&self, markdown: &str) -> Result<(), GitHubError> { append("GITHUB_STEP_SUMMARY", markdown.trim_end()).await }
 

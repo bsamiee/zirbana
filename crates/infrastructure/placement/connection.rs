@@ -41,16 +41,8 @@ pub struct Serving<'record> {
 
 impl Serving<'_> {
     pub fn values(&self, server: &Name, (login, object): (&str, &str), authorities: &str, properties: impl IntoIterator<Item = Property>) -> Result<BTreeMap<Property, SecretString>, PlanError> {
-        let connection = ServiceConnection {
-            server: Segment::Instance(server.clone()).into(),
-            serving: Some(self),
-            login,
-            object,
-            message: None,
-            app: None,
-            authority: authority(authorities, server),
-            is_named_by_supplier: true,
-        };
+        let connection =
+            ServiceConnection { server: Segment::Instance(server.clone()).into(), serving: Some(self), login, object, authority: authority(authorities, server), is_named_by_supplier: true };
         properties.into_iter().filter_map(|property| connection.value(property).transpose().map(|value| Ok((property, value?)))).collect()
     }
 
@@ -73,22 +65,22 @@ impl Servers<'_> {
     }
 
     pub fn value<P: ServicePlacement>(&self, app: &App, binding: &Binding<'_, P>, property: Property) -> Result<Option<SecretString>, PlanError> {
-        match binding {
-            Binding::Process(process) => Ok(self.workload(&(*process).into(), property)?.map(SecretString::from)),
-            Binding::Service(ServiceBinding { instance, share, message, login, .. }) => {
+        match (binding, property) {
+            (Binding::Process(process), _) => Ok(self.workload(&(*process).into(), property)?.map(SecretString::from)),
+            (Binding::Service(ServiceBinding { message: Some(message), .. }), Property::Name) => Ok(Some(message.native_name.as_str().into())),
+            (Binding::Service(_), Property::App) => Ok(Some(app.id.name().to_string().into())),
+            (Binding::Service(ServiceBinding { instance, share, login, .. }), _) => {
                 let connection = ServiceConnection {
                     server: instance.address(),
                     serving: self.services.get(&instance.name),
                     login,
                     object: share.object(),
-                    message: message.map(|message| message.native_name.as_str()),
-                    app: Some(app.id.name()),
                     authority: self.file(&instance.name),
                     is_named_by_supplier: instance.hosting.provider().is_some(),
                 };
                 connection.value(property)
             }
-            Binding::Endpoint(_) | Binding::Granted(_) => Ok(None),
+            (Binding::Endpoint(_) | Binding::Granted(_), _) => Ok(None),
         }
     }
 

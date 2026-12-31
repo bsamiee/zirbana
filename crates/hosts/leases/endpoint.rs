@@ -5,7 +5,7 @@ use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
 use futures::StreamExt;
-use futures::stream::{self, FuturesUnordered};
+use futures::stream::FuturesUnordered;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use tokio::net::unix::pipe;
 use tokio::net::{UnixListener, UnixStream};
@@ -16,7 +16,6 @@ use tokio_util::sync::CancellationToken;
 use zirbana_filesystem::existing;
 use zirbana_filesystem::locks::{Access, Lock, LockFile};
 
-use crate::pool::Drain;
 use crate::server::{self, Broker};
 use crate::{Client, LeaseError};
 
@@ -129,6 +128,7 @@ pub struct Reclaimed {
 }
 
 #[derive(Debug)]
+#[must_use = "another server can start once this is dropped"]
 pub struct Claim {
     endpoint: Endpoint,
     _server: Lock,
@@ -154,7 +154,7 @@ pub struct Listener {
 }
 
 impl Listener {
-    pub async fn serve<B: Broker>(self, broker: &B, idle: Duration, shutdown: impl Future<Output = ()>) -> Stopped<'_, B> {
+    pub async fn serve<B: Broker>(self, broker: &B, idle: Duration, shutdown: impl Future<Output = ()>) -> Claim {
         let Self { socket, claim } = self;
         let accepted = UnixListenerStream::new(socket).filter_map(async |accepted| match accepted {
             Ok(stream) => Some(stream),
@@ -191,20 +191,8 @@ impl Listener {
             () = connections.collect::<()>() => (),
             Some(never) = expiring.next() => never,
         }
-        Stopped { broker, _claim: claim }
+        claim
     }
-}
-
-#[derive(derive_more::Debug)]
-#[must_use = "what the pools of the broker have open stays open until `drain`"]
-pub struct Stopped<'broker, B> {
-    #[debug(skip)]
-    broker: &'broker B,
-    _claim: Claim,
-}
-
-impl<B: Broker> Stopped<'_, B> {
-    pub async fn drain(&self) -> Vec<B::Error> { stream::iter(self.broker.pools()).then(Drain::drain).map(stream::iter).flatten().collect().await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

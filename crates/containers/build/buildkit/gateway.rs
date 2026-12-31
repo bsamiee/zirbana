@@ -9,8 +9,6 @@ use prost::Message;
 use tonic::metadata::{Ascii, MetadataValue, errors::InvalidMetadataValue};
 use tonic::{Request, Response, Status, transport::Channel};
 
-use super::cache::Entry;
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -19,7 +17,7 @@ pub(super) struct Gateway {
     pub(super) build: MetadataValue<Ascii>,
     pub(super) session: String,
     pub(super) native: Option<Platform>,
-    pub(super) cache: Vec<Entry> = Vec::new(),
+    pub(super) cache: Vec<frontend::CacheOptionsEntry> = Vec::new(),
     pub(super) epoch: Option<&'static str> = None,
     pub(super) syntaxes: BTreeMap<String, String> = BTreeMap::new(),
 }

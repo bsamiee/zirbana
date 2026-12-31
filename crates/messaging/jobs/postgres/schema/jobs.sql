@@ -20,7 +20,8 @@ declare
     holder uuid;
 begin
     if named.stream then
-        insert into jobs.stream_buffer (id, stream, key, payload, headers, sent_at) values (enqueue.id, named.name, enqueue.key, enqueue.message, enqueue.headers, enqueue.sent_at)
+        insert into jobs.stream_buffer (id, stream, key, payload, headers, sent_at, buffered_at)
+            select enqueue.id, named.name, enqueue.key, enqueue.message, enqueue.headers, enqueue.sent_at, jobs.now()
             on conflict do nothing;
         return enqueue.id;
     end if;
@@ -126,7 +127,7 @@ begin
         update jobs.job j set outcome = e.outcome, finished_at = clock_timestamp(), has_pending_effects = exists (select from jobs.pending_effects(j.id)),
                               failure = case when is_withdrawn then j.failure else e.reason end, settled = case when is_withdrawn then j.settled else j.delivery end, delivery = null, suspended = false
             from unnest(finish.ids, finish.outcomes, finish.reasons) e (id, outcome, reason)
-            where j.id = e.id and j.id = any(finish.ids) and j.finished_at is null and jobs.hold_order(j.queue, j.stream_group, j.ordering_key)
+            where j.id = e.id and j.id = any(finish.ids) and j.outcome is null and jobs.hold_order(j.queue, j.stream_group, j.ordering_key)
             returning j.id, j.queue, j.stream_group, j.stream_position, j.ordering_key, j.key, j.key_retention
     ), released as (
         merge into jobs.key_claim c using (select * from ended e where e.key is not null order by e.queue, e.key) e on (c.queue, c.key, c.job) = (e.queue, e.key, e.id)
@@ -148,8 +149,8 @@ create or replace function jobs.grant_lease(leased jobs.job) returns jobs.lease_
            case when leased.deadline is not null then greatest(jobs.microseconds(leased.deadline - jobs.now()), 0) end, leased.headers::jsonb, leased.message, leased.stream_position
 $$;
 
-create or replace function jobs.lease(name text, deliveries uuid[], attempts int, lease interval, version text, group_name text default '', from_start boolean default null,
-                                      at_position bigint default null, process text default null, release text default null)
+create or replace function jobs.lease(name text, deliveries uuid[], attempts int, lease interval, version text, group_name text default '', initial_position text default null,
+                                      process text default null, release text default null)
     returns setof jobs.lease_grant
     language plpgsql set lock_timeout = '1s' set plan_cache_mode = force_generic_plan set enable_seqscan = off set enable_hashjoin = off set enable_mergejoin = off as $$
 declare
@@ -165,9 +166,9 @@ begin
     if not pg_try_advisory_xact_lock_shared(jobs.lock_id('lease', lease.name)) then
         return;
     end if;
-    named := jobs.stored_queue(lease.name, lease.from_start is not null or lease.group_name <> '');
+    named := jobs.stored_queue(lease.name, lease.initial_position is not null or lease.group_name <> '');
     consumer := jobs.find_consumer(named.name, lease.group_name, lease.version, lease.process, lease.release);
-    perform jobs.feed_group(named.name, lease.group_name, consumer, slots, lease.from_start, lease.at_position) where lease.from_start is not null and jobs.takes_new(consumer);
+    perform jobs.feed_group(named.name, lease.group_name, consumer, slots, lease.initial_position) where lease.initial_position is not null and jobs.takes_new(consumer);
     loop
         observed := jobs.now();
         select array_agg(c.id order by c.turn) filter (where c.cause is null and jobs.fits(c.turn, c.bytes)), array_agg(c.id) filter (where c.cause is not null), array_agg(c.cause) filter (where c.cause is not null)
@@ -277,8 +278,8 @@ end $$;
 
 create or replace function jobs.cancel(queue text, id uuid) returns boolean language sql as $$
     select jobs.open_queue(cancel.queue);
-    select jobs.hold_order(j.queue, j.stream_group, j.ordering_key, true) from jobs.job j where j.queue = cancel.queue and j.id = cancel.id and j.finished_at is null;
-    select jobs.finish(array(select j.id from jobs.job j where j.queue = cancel.queue and j.id = cancel.id and j.finished_at is null for update), '{cancelled}', null, true) is not null
+    select jobs.hold_order(j.queue, j.stream_group, j.ordering_key, true) from jobs.job j where j.queue = cancel.queue and j.id = cancel.id and j.outcome is null;
+    select jobs.finish(array(select j.id from jobs.job j where j.queue = cancel.queue and j.id = cancel.id and j.outcome is null for update), '{cancelled}', null, true) is not null
 $$;
 
 create or replace function jobs.replay(queue text, id uuid, finished_at timestamptz) returns text language plpgsql as $$
@@ -300,7 +301,7 @@ begin
     perform jobs.prepare_write();
     update jobs.job j set attempt = 0, visible_at = jobs.now(), deadline = jobs.now() + j.deadline_after, finished_at = null, outcome = null, failure = null,
                           has_pending_effects = default, dead_letter_released_at = null, settled = null where j.id = letter.id;
-    update jobs.job n set visible_at = 'infinity' where n.finished_at is null and n.delivery is null and n.id = (
+    update jobs.job n set visible_at = 'infinity' where n.outcome is null and n.delivery is null and n.id = (
         select f.id from jobs.job f where f.queue = named.name and f.stream_group = letter.stream_group and f.ordering_key = letter.ordering_key and f.finished_at is null
             and f.stream_position > letter.stream_position order by f.stream_position limit 1);
     update jobs.consumer_group g set unfinished_from = letter.stream_position

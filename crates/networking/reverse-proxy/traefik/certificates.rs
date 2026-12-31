@@ -29,21 +29,20 @@ pub enum CertificateName<'name> {
 }
 
 impl CertificateName<'_> {
-    fn file(self) -> String {
+    pub(super) fn file(self) -> String {
         match self {
             Self::Default => "certificate".to_owned(),
             Self::Named(name) => format!("{name}.certificate"),
         }
     }
 
-    fn document(self, certificate: &Certificate) -> File {
+    pub(super) fn document(self, certificate: &Certificate) -> File {
         let pair = json!({ "certFile": certificate.chain, "keyFile": certificate.key.expose_secret() });
         let (name, tls) = match self {
             Self::Default => (None, json!({ "stores": { "default": { "defaultCertificate": pair } } })),
             Self::Named(name) => (Some(name.to_owned()), json!({ "certificates": [pair] })),
         };
-        let marker = Marker::Certificate { name, fingerprint: certificate.fingerprint(), chain: hex::encode(Sha256::digest(&certificate.chain)) };
-        File::new(&self.file(), marker, json!({ "tls": tls }))
+        File::new(&self.file(), &Marker::Certificate { name, fingerprint: certificate.fingerprint() }, [("tls", tls)])
     }
 }
 
@@ -80,7 +79,7 @@ impl ServedCertificate {
 
 #[derive(Debug)]
 pub struct Certificates {
-    pub(super) loaded: LoadedConfiguration,
+    loaded: LoadedConfiguration,
     served: Vec<ServedCertificate>,
 }
 
@@ -98,12 +97,10 @@ impl Certificates {
     fn valid(&self, host: &Domain) -> Option<ServedCertificate> { self.served(host).filter(|certificate| certificate.is_valid(Timestamp::now())).cloned() }
 
     pub fn installed(&self) -> impl Iterator<Item = (CertificateName<'_>, Option<&ServedCertificate>)> {
-        self.loaded.files.values().filter_map(|marker| match marker {
-            Marker::Certificate { name, fingerprint, .. } => {
-                let served = self.served.iter().find(|certificate| certificate.fingerprint == *fingerprint);
-                Some((name.as_deref().map_or(CertificateName::Default, CertificateName::Named), served))
-            }
-            Marker::Routes(_) | Marker::Order { .. } | Marker::Unreadable => None,
+        self.loaded.markers().filter_map(|marker| {
+            let Marker::Certificate { name, fingerprint } = marker else { return None };
+            let served = self.served.iter().find(|certificate| certificate.fingerprint == *fingerprint);
+            Some((name.as_deref().map_or(CertificateName::Default, CertificateName::Named), served))
         })
     }
 
@@ -113,7 +110,7 @@ impl Certificates {
 
     pub fn ordered(&self) -> impl Iterator<Item = SubjectName> {
         let issued = self.served.iter().filter(|certificate| self.names(certificate).next().is_none()).flat_map(ServedCertificate::names);
-        let awaited = self.loaded.files.values().filter_map(|marker| if let Marker::Order { host, .. } = marker { Some(host.clone().into()) } else { None });
+        let awaited = self.loaded.markers().filter_map(|marker| if let Marker::Order(host) = marker { Some(host.clone().into()) } else { None });
         issued.filter_map(|name| name.parse::<SubjectName>().ok()).chain(awaited)
     }
 
@@ -175,14 +172,6 @@ impl From<&Certificate> for OrderedCertificate {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [FILES]
-
-impl Startup<'_> {
-    pub fn files(&self) -> BTreeMap<String, SecretSlice<u8>> {
-        self.certificates.iter().map(|&(name, certificate)| (format!("{}/{}.yml", self.directory, name.file()), name.document(certificate).contents)).collect()
-    }
-}
-
 impl<H: Host> Proxy<H> {
     // --- [OBSERVATION]
 
@@ -216,6 +205,41 @@ impl<H: Host> Proxy<H> {
         Err(RouteError::Unloaded { files, reasons: refused.into_values().chain(shadowed).collect() })
     }
 
+    pub async fn move_certificates(&self, to_files: &[(CertificateName<'_>, &Certificate)], to_resolver: &[(CertificateName<'_>, &Certificate)], within: Duration) -> Result<(), RouteError> {
+        let (current, now) = (self.certificates().await?, Timestamp::now());
+        let joining = to_resolver.iter().map(|(_, certificate)| *certificate).filter(|certificate| certificate.validity.contains(&now)).collect::<Vec<_>>();
+        let names = joining.iter().flat_map(|certificate| &certificate.names).collect::<BTreeSet<_>>();
+        let is_filed = |name: &SubjectName| to_files.iter().any(|(_, certificate)| certificate.answers_for(name));
+        let contested = names.iter().filter(|name| is_filed(name)).map(|name| (*name).clone()).collect::<BTreeSet<_>>();
+        contested.is_empty().ok_or(RouteError::Overlapping { names: contested })?;
+        names.iter().try_for_each(|name| require_provable(name))?;
+        (names.is_empty() || current.loaded.orders_certificates()).ok_or(RouteError::ResolverAbsent)?;
+
+        let files = Startup { directory: &self.directory, entry_points: &[], certificates: to_files, .. }.files();
+        self.reassign(&current.ordered().filter(is_filed).collect(), &joining, files, within).await?;
+        let (current, left) = (self.certificates().await?, to_resolver.iter().map(|(name, _)| *name).collect::<BTreeSet<_>>());
+        self.install_certificates(current.changes(to_files.iter().copied(), |name| left.contains(&name)), within).await
+    }
+
+    pub async fn forget_certificates(&self, names: &BTreeSet<SubjectName>, within: Duration) -> Result<(), RouteError> { self.reassign(names, &[], BTreeMap::new(), within).await }
+
+    async fn reassign(&self, leaving: &BTreeSet<SubjectName>, joining: &[&Certificate], files: BTreeMap<String, SecretSlice<u8>>, within: Duration) -> Result<(), RouteError> {
+        self.cancel_orders(leaving.iter().filter_map(|name| if let SubjectName::Dns(host) = name { Some(host) } else { None })).await?;
+        let account = self.account().await?;
+        let mut resolvers = account.map(|account| decode::<BTreeMap<String, Account>>(account.expose_secret())).transpose()?.unwrap_or_default();
+        let Account { certificates, contents } = resolvers.remove(Resolver::NAME).unwrap_or_default();
+        let (left, kept): (Vec<_>, Vec<_>) = certificates.into_iter().flatten().partition(|certificate| !certificate.domain.names().is_disjoint(leaving));
+        let held = kept.iter().map(|certificate| certificate.domain.names()).collect::<BTreeSet<_>>();
+        let joined = joining.iter().filter(|certificate| !held.contains(&certificate.names)).map(|certificate| OrderedCertificate::from(*certificate)).collect::<Vec<_>>();
+        if left.is_empty() && joined.is_empty() {
+            return Ok(());
+        }
+        resolvers.extend([(Resolver::NAME.to_owned(), Account { certificates: Some(kept.into_iter().chain(joined).collect()), contents })]);
+        let account = json!(resolvers).to_string().into_bytes().into();
+        self.host.restart_with(&files.into_iter().chain([(self.account_path(), account)]).collect()).await?;
+        self.answering(within).await.map(drop)
+    }
+
     // --- [ORDERS]
 
     pub async fn account(&self) -> Result<Option<SecretSlice<u8>>, RouteError> {
@@ -223,26 +247,9 @@ impl<H: Host> Proxy<H> {
         Ok(account.filter(|account| !account.expose_secret().trim_ascii().is_empty()))
     }
 
-    pub async fn discard_ordered(&self, names: &BTreeSet<SubjectName>) -> Result<(), RouteError> {
-        match self.reassigned(names, &[]).await? {
-            Some(account) => self.host.write(&BTreeMap::from([(self.account_path(), Some(account))])).await,
-            None => Ok(()),
-        }
-    }
+    pub async fn import_account(&self, account: &SecretSlice<u8>) -> Result<(), RouteError> { self.host.restart_with(&BTreeMap::from([(self.account_path(), account.clone())])).await }
 
-    pub(super) async fn reassigned(&self, leaving: &BTreeSet<SubjectName>, joining: &[&Certificate]) -> Result<Option<SecretSlice<u8>>, RouteError> {
-        let account = self.account().await?;
-        let mut resolvers = account.map(|account| decode::<BTreeMap<String, Account>>(account.expose_secret())).transpose()?.unwrap_or_default();
-        let Account { certificates, contents } = resolvers.remove(Resolver::NAME).unwrap_or_default();
-        let (left, kept): (Vec<_>, Vec<_>) = certificates.into_iter().flatten().partition(|certificate| !certificate.domain.names().is_disjoint(leaving));
-        let held = kept.iter().map(|certificate| certificate.domain.names()).collect::<BTreeSet<_>>();
-        let joined = joining.iter().filter(|certificate| !held.contains(&certificate.names)).map(|certificate| OrderedCertificate::from(*certificate)).collect::<Vec<_>>();
-        let is_changed = !(left.is_empty() && joined.is_empty());
-        resolvers.extend([(Resolver::NAME.to_owned(), Account { certificates: Some(kept.into_iter().chain(joined).collect()), contents })]);
-        Ok(is_changed.then(|| json!(resolvers).to_string().into_bytes().into()))
-    }
-
-    pub(super) fn account_path(&self) -> String { format!("{}/{}", self.directory, Resolver::STORAGE) }
+    fn account_path(&self) -> String { format!("{}/{}", self.directory, Resolver::STORAGE) }
 
     pub async fn certify(&self, host: &Domain, within: Duration) -> Result<ServedCertificate, RouteError> {
         let certificates = self.certificates().await?;
@@ -258,7 +265,7 @@ impl<H: Host> Proxy<H> {
 
     pub async fn cancel_order(&self, host: &Domain) -> Result<(), RouteError> { self.cancel_orders([host]).await }
 
-    pub(super) async fn cancel_orders<'hosts>(&self, hosts: impl IntoIterator<Item = &'hosts Domain>) -> Result<(), RouteError> {
+    async fn cancel_orders<'hosts>(&self, hosts: impl IntoIterator<Item = &'hosts Domain>) -> Result<(), RouteError> {
         let files = hosts.into_iter().map(|host| (self.path(&order_file(host)), None)).collect::<BTreeMap<_, _>>();
         if files.is_empty() { Ok(()) } else { self.host.write(&files).await }
     }
@@ -273,7 +280,7 @@ impl<H: Host> Proxy<H> {
         let routing = |at: Option<Timestamp>| {
             let ordering = at.map(|at| (format!("{answer}/{}", at.as_nanosecond()), &ordering));
             let routers = iter::once((answer.clone(), &answering)).chain(ordering).collect::<BTreeMap<_, _>>();
-            BTreeMap::from([(file.clone(), Some(File::new(&file, Marker::Order { host: host.clone(), at }, json!({ "http": { "routers": routers } }))))])
+            BTreeMap::from([(file.clone(), Some(File::new(&file, &Marker::Order(host.clone()), [("http", json!({ "routers": routers }))])))])
         };
         let (orders, answers) = (routing(Some(Timestamp::now())), routing(None));
 
@@ -297,7 +304,7 @@ impl<H: Host> Proxy<H> {
     }
 }
 
-pub(super) fn require_provable(name: &SubjectName) -> Result<(), RouteError> {
+fn require_provable(name: &SubjectName) -> Result<(), RouteError> {
     let is_provable = matches!(name, SubjectName::Dns(host) if !AsRef::<str>::as_ref(host).starts_with("*."));
     is_provable.ok_or_else(|| RouteError::Uncertified { host: name.to_string(), reasons: vec!["nobody can prove a wildcard or an address over HTTP".to_owned()] })
 }

@@ -9,12 +9,12 @@ use core::time::Duration;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::LazyLock;
 
 use jiff::Timestamp;
 use nonempty_collections::nev;
-use opentelemetry_proto::tonic::metrics::v1::{metric::Data, number_data_point::Value};
+use opentelemetry_proto::tonic::metrics::v1::{Gauge, Sum, metric::Data, number_data_point::Value};
 use redis::{ConnectionAddr, IntoConnectionInfo};
 use rstest::rstest;
 use secrecy::SecretString;
@@ -67,6 +67,15 @@ async fn copied(replies: &str, timeout: Option<Duration>, transfer: impl AsyncFn
     tokio::select! {
         Err(source) = serving => Err(ValkeyError::Snapshot { source }),
         outcome = copying => outcome,
+    }
+}
+
+fn reason(failure: ValkeyError) -> String {
+    match failure {
+        ValkeyError::Login { user, .. } => user,
+        ValkeyError::Command { command, .. } => command.to_owned(),
+        ValkeyError::Snapshot { source } => source.kind().to_string(),
+        other => other.to_string(),
     }
 }
 
@@ -128,8 +137,8 @@ async fn a_server_that_falls_silent_is_given_up_at_the_deadline_of_its_caller() 
     let (greeted, server) = tokio::join!(greeting, Server::over(client, bootstrap(), Some(LIMIT)));
     greeted?;
     let reader = Grant { scope: Scope::Namespace { name: "books", access: Access::Read }, passwords: nev![bootstrap().password] };
-    let outcome = server?.reconcile(&Changes { users: [("reader", Some(reader))].into(), .. }).await.map_err(Vec::from);
-    assert_matches!(outcome.as_ref().map_err(Vec::as_slice), Err([ValkeyError::Command { command: "COMMAND", subject: None, source }]) if source.is_timeout());
+    let outcome = server?.reconcile(&Changes { users: [("reader", Some(reader))].into(), .. }).await;
+    assert_matches!(outcome, Err(ValkeyError::Command { command: "COMMAND", subject: None, source }) if source.is_timeout());
     Ok(())
 }
 
@@ -143,73 +152,28 @@ fn an_option_the_configuration_writes_itself_cannot_be_written_twice() -> Result
 }
 
 #[rstest]
-#[case::exchange(
-    &[("appendonlydir/keys", "former"), ("dump.rdb", "saved"), ("restore-1/incoming", "copy"), ("restore-1/former/.made", "")],
-    &[("appendonly.aof", "copy"), ("loading-1", ""), ("restore-1/former/appendonlydir/keys", "former"), ("restore-1/former/dump.rdb", "saved"), ("restore-1/former/.made", "")]
+#[case::of_its_first_start(&[], "appendonlydir", &[("datasets", "appendonlydir\n")])]
+#[case::that_another_server_saved(&[("dump.rdb", "saved")], "appendonlydir", &[("appendonly.aof", "saved"), ("datasets", "appendonlydir\n")])]
+#[case::that_another_server_logged(
+    &[("appendonly.aof", "logged"), ("dump.rdb", "saved")], "appendonlydir",
+    &[("appendonly.aof", "logged"), ("datasets", "appendonlydir\n"), ("dump.rdb", "saved")]
 )]
-#[case::exchange_behind_a_copy_that_never_loaded(
-    &[("appendonlydir/keys", "first"), ("loading-1", ""), ("restore-1/former/appendonlydir/keys", "former"), ("restore-2/incoming", "second"), ("restore-2/former/.made", "")],
-    &[
-        ("appendonly.aof", "second"), ("loading-2", ""), ("restore-1/former/appendonlydir/keys", "former"), ("restore-2/former/appendonlydir/keys", "first"),
-        ("restore-2/former/loading-1", ""), ("restore-2/former/.made", ""),
-    ]
+#[case::that_replaces_another(
+    &[("appendonlydir/keys", "former"), ("datasets", "restore-1 appendonlydir\n\n"), ("dump.rdb", "saved")], "restore-1",
+    &[("appendonlydir/keys", "former"), ("datasets", "restore-1 appendonlydir\n\n"), ("dump.rdb", "saved")]
 )]
-#[case::return_of_the_former_data(
-    &[("appendonlydir/keys", "copy"), ("loading-1", ""), ("restore-1/former/appendonlydir/keys", "former"), ("restore-1/former/dump.rdb", "saved"), ("restore-1/undo", "")],
-    &[("appendonlydir/keys", "former"), ("dump.rdb", "saved"), ("restore-1.next/incoming", ""), ("restore-1.next/undo", "")]
-)]
-#[case::return_of_data_an_exchange_had_begun_to_move(
-    &[("dump.rdb", "saved"), ("restore-1/former/appendonlydir/keys", "former"), ("restore-1/incoming", "copy"), ("restore-1/undo", "")],
-    &[("appendonlydir/keys", "former"), ("dump.rdb", "saved"), ("restore-1.next/incoming", "copy"), ("restore-1.next/undo", "")]
-)]
-#[case::return_of_a_copy_that_never_loaded(
-    &[("appendonly.aof", "second"), ("loading-2", ""), ("restore-2/former/appendonlydir/keys", "first"), ("restore-2/former/loading-1", ""), ("restore-2/undo", "")],
-    &[("appendonlydir/keys", "first"), ("loading-1", ""), ("restore-2.next/incoming", ""), ("restore-2.next/undo", "")]
-)]
-#[case::return_of_the_data_below_a_copy_that_was_undone(
-    &[("appendonlydir/keys", "first"), ("loading-1", ""), ("restore-1/former/appendonlydir/keys", "former"), ("restore-1/undo", ""), ("restore-2.next/incoming", ""), ("restore-2.next/undo", "")],
-    &[("appendonlydir/keys", "former"), ("restore-1.next/incoming", ""), ("restore-1.next/undo", ""), ("restore-2.next/incoming", ""), ("restore-2.next/undo", "")]
-)]
-#[case::return_ahead_of_another_exchange(
-    &[
-        ("appendonlydir/keys", "second"), ("loading-2", ""), ("restore-2/former/appendonlydir/keys", "former"), ("restore-2/undo", ""),
-        ("restore-1/incoming", "first"), ("restore-1/former/.made", ""),
-    ],
-    &[
-        ("appendonly.aof", "first"), ("loading-1", ""), ("restore-1/former/appendonlydir/keys", "former"), ("restore-1/former/.made", ""),
-        ("restore-2.next/incoming", ""), ("restore-2.next/undo", ""),
-    ]
-)]
-fn data_ends_whole_in_its_place_wherever_a_start_is_cut(#[case] before: &[(&str, &str)], #[case] after: &[(&str, &str)]) -> Result<(), Box<dyn Error>> {
-    const NOT_FOUND: Option<i32> = Some(127);
-    const STEPS: &str = r#"step() {
-    count=$((${count:-0} + 1))
-    [ "$count" -ne "$CUT" ] || kill -KILL $$
-    command "$@"
-}
-mv() { step mv "$@"; }
-rm() { step rm "$@"; }
-chown() { :; }
-"#;
+fn a_server_loads_the_dataset(#[case] before: &[(&str, &str)], #[case] dataset: &str, #[case] after: &[(&str, &str)]) -> Result<(), Box<dyn Error>> {
     let command = container(BTreeMap::new())?.body.0.cmd.unwrap_or_default();
-    let script = command.get(2).ok_or("the container has no start script")?;
-    let expected = after.iter().map(|&(file, content)| (file.to_owned(), content.to_owned())).collect::<BTreeMap<_, _>>();
-    let most = 2 * before.len() + 2;
-    let interrupted = |cut: usize| {
-        let trial = TempDir::new()?;
-        let [data, seeds, users] = ["data", "seeds", "users"].map(|name| trial.path().join(name));
-        plant(&data, before)?;
-        fs_err::write(&seeds, "user default on ~* &* +@all\n")?;
-        let start = |cut: usize| {
-            let mut shell = Command::new("sh");
-            shell.args(["-ec", &format!("{STEPS}{script}"), "sh"]).args([&data, &seeds]).arg("").arg(&users).arg("valkey-server");
-            shell.env("CUT", cut.to_string()).stderr(Stdio::null()).status().map(|status| status.code())
-        };
-        let code = start(cut)?;
-        assert_eq!((start(most)?, planted(&data)?), (NOT_FOUND, expected.clone()), "start cut at its move {cut}");
-        Ok::<_, io::Error>(code)
-    };
-    assert_matches!((1..most).map(interrupted).find(|code| !matches!(code, Ok(None))), Some(Ok(NOT_FOUND)), "the first start that no cut reached");
+    let script = command.get(2).ok_or("the container has no start script")?.replace("exec docker-entrypoint.sh", "echo");
+    let trial = TempDir::new()?;
+    let [data, login, users] = ["data", "login", "users"].map(|name| trial.path().join(name));
+    fs_err::create_dir(&data)?;
+    plant(&data, before)?;
+    fs_err::write(&login, "default\nzirbana-trial\nuser default on ~* &* +@all\n")?;
+    let mut shell = Command::new("sh");
+    let started = shell.args(["-ec", &format!("chown() {{ :; }}\n{script}"), "sh"]).args([&data, &login]).arg("yes").arg(&users).arg("valkey-server").output()?;
+    let expected = after.iter().map(|&(file, content)| (file.to_owned(), content.to_owned())).collect();
+    assert_eq!((String::from_utf8(started.stdout)?, planted(&data)?), (format!("valkey-server --appenddirname {dataset}\n"), expected));
     Ok(())
 }
 
@@ -227,32 +191,35 @@ fn a_report_of_a_server_becomes_counts_health_and_counters_since_its_start(#[cas
     assert_eq!((sample.time, sample.keys(), sample.max_memory()), ("2025-12-29T09:20:00Z".parse()?, 13, Some(1 << 20)));
     assert_eq!(sample.databases.values().map(|database| database.hashes_with_expiring_fields).collect::<Vec<_>>(), [0, 1]);
 
-    let points = |name: &str| match sample.metrics().find(|metric| metric.name == name)?.data? {
-        Data::Gauge(gauge) => Some(gauge.data_points),
-        Data::Sum(sum) => Some(sum.data_points),
+    let read = |name: &str| match sample.metrics().find(|metric| metric.name == name)?.data? {
+        Data::Gauge(Gauge { data_points }) | Data::Sum(Sum { data_points, .. }) => data_points.into_iter().next().map(|point| (point.value, point.start_time_unix_nano)),
         Data::Histogram(_) | Data::ExponentialHistogram(_) | Data::Summary(_) => None,
     };
-    let read = |name: &str| points(name).into_iter().flatten().map(|point| (point.value, point.start_time_unix_nano)).collect::<Vec<_>>();
-    assert_eq!(read("redis.keys.evicted"), [(Some(Value::AsInt(7)), 1_766_999_940_000_000_000)], "a counter names the start of its server");
-    assert_eq!(["redis.replication.primary_link_up", "redis.aof.last_write_ok"].map(read), [0, 1].map(|state| vec![(Some(Value::AsInt(state)), 0)]));
+    assert_eq!(read("redis.keys.evicted"), Some((Some(Value::AsInt(7)), 1_766_999_940_000_000_000)), "a counter names the start of its server");
+    assert_eq!(["redis.replication.primary_link_up", "redis.aof.last_write_ok"].map(read), [0, 1].map(|state| Some((Some(Value::AsInt(state)), 0))));
     Ok(())
 }
 
 // --- [COPIES]
 
 #[rstest]
-#[case::by_length("$9\r\nREDIS0011", Some("REDIS0011"))]
-#[case::by_marker_after_pings("\n\n$EOF:0123456789abcdef0123456789abcdef01234567\r\nREDIS00110123456789abcdef0123456789abcdef01234567", Some("REDIS0011"))]
-#[case::by_marker_with_bytes_behind_it("$EOF:0123456789abcdef0123456789abcdef01234567\r\nREDIS00110123456789abcdef0123456789abcdef01234567*1\r\n$4\r\nPING\r\n", Some("REDIS0011"))]
-#[case::cut_before_its_length("$9\r\nREDIS", None)]
-#[case::cut_within_its_marker("$EOF:0123456789abcdef0123456789abcdef01234567\r\nREDIS00110123456789abcdef", None)]
+#[case::by_length("$9\r\nREDIS0011", Ok("REDIS0011"))]
+#[case::by_marker_after_pings("\n\n$EOF:0123456789abcdef0123456789abcdef01234567\r\nREDIS00110123456789abcdef0123456789abcdef01234567", Ok("REDIS0011"))]
+#[case::by_marker_with_bytes_behind_it("$EOF:0123456789abcdef0123456789abcdef01234567\r\nREDIS00110123456789abcdef0123456789abcdef01234567*1\r\n$4\r\nPING\r\n", Ok("REDIS0011"))]
+#[case::cut_before_its_length("$9\r\nREDIS", Err("unexpected end of file"))]
+#[case::cut_within_its_marker("$EOF:0123456789abcdef0123456789abcdef01234567\r\nREDIS00110123456789abcdef", Err("unexpected end of file"))]
+#[case::refused_by_its_dataset("-NOPERM User replica has no permissions to run the 'sync' command\r\n", Err("SYNC"))]
+#[case::refused_by_its_clock("", Err("TIME"), "+OK\r\n-NOPERM User replica has no permissions to run the 'time' command\r\n+OK\r\n")]
+#[case::refused_by_its_password("", Err(ADMINISTRATOR), "-WRONGPASS invalid username-password pair\r\n-NOAUTH Authentication required.\r\n-NOAUTH Authentication required.\r\n")]
 #[tokio::test]
-async fn a_copy_is_whole_or_fails(#[case] transfer: &str, #[case] dataset: Option<&str>) -> Result<(), Box<dyn Error>> {
-    let outcome = copied(&format!("{CLOCK}-ERR Unrecognized REPLCONF option: version\r\n"), None, async |server| server.write_all(transfer.as_bytes()).await).await;
-    match dataset {
-        Some(dataset) => assert_eq!(outcome?, ("2025-12-29T09:20:00.00025Z".parse::<Timestamp>()?, dataset.as_bytes().to_vec())),
-        None => assert_matches!(outcome, Err(ValkeyError::Snapshot { source }) if source.kind() == io::ErrorKind::UnexpectedEof),
-    }
+async fn a_copy_is_whole_or_names_what_refused_or_ended_it(
+    #[case] transfer: &str,
+    #[case] expected: Result<&str, &str>,
+    #[case(default(&format!("{CLOCK}-ERR Unrecognized REPLCONF option: version\r\n")))] replies: &str,
+) -> Result<(), Box<dyn Error>> {
+    let outcome = copied(replies, None, async |server| server.write_all(transfer.as_bytes()).await).await.map_err(reason);
+    let captured = "2025-12-29T09:20:00.00025Z".parse::<Timestamp>()?;
+    assert_eq!(outcome, expected.map(|dataset| (captured, dataset.as_bytes().to_vec())).map_err(str::to_owned));
     Ok(())
 }
 
@@ -269,21 +236,5 @@ async fn a_copy_waits_for_a_server_that_pings_and_ends_once_it_falls_silent() ->
     };
     let outcome = copied(&format!("{CLOCK}+OK\r\n"), Some(LIMIT), pinging).await;
     assert_matches!(outcome, Err(ValkeyError::Snapshot { source }) if source.kind() == io::ErrorKind::TimedOut);
-    Ok(())
-}
-
-#[rstest]
-#[case::password("-WRONGPASS invalid username-password pair\r\n-NOAUTH Authentication required.\r\n-NOAUTH Authentication required.\r\n", None)]
-#[case::clock("+OK\r\n-NOPERM User replica has no permissions to run the 'time' command\r\n+OK\r\n", Some("TIME"))]
-#[case::dataset(&format!("{CLOCK}+OK\r\n"), Some("SYNC"))]
-#[tokio::test]
-async fn a_refused_copy_names_the_command_of_the_refusal(#[case] replies: &str, #[case] refused: Option<&str>) -> Result<(), Box<dyn Error>> {
-    let refusal = b"-NOPERM User replica has no permissions to run the 'sync' command\r\n";
-    let named = match copied(replies, None, async |server| server.write_all(refusal).await).await {
-        Err(ValkeyError::Login { user, .. }) if user == ADMINISTRATOR => None,
-        Err(ValkeyError::Command { command, .. }) => Some(command),
-        outcome => return Err(format!("{outcome:?}").into()),
-    };
-    assert_eq!(named, refused);
     Ok(())
 }

@@ -10,7 +10,7 @@ use rustls_pki_types::{ServerName, UnixTime};
 use secrecy::SecretSlice;
 use serde_json::{Value, json};
 use webpki::{ALL_VERIFICATION_ALGS, EndEntityCert, KeyUsage, anchor_from_trusted_cert};
-use zirbana_reverse_proxy::traefik::{Administration, Certificate, CertificateName, Domain, HealthRequest, Host, Proxy, RouteError};
+use zirbana_reverse_proxy::traefik::{Certificate, CertificateName, Domain, HealthRequest, Host, Proxy, RouteError};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -24,6 +24,8 @@ impl Host for Listing {
     async fn read(&self, _: &str) -> Result<Option<Vec<u8>>, RouteError> { Ok(None) }
 
     async fn write(&self, _: &BTreeMap<String, Option<SecretSlice<u8>>>) -> Result<(), RouteError> { Ok(()) }
+
+    async fn restart_with(&self, _: &BTreeMap<String, SecretSlice<u8>>) -> Result<(), RouteError> { Ok(()) }
 
     async fn get(&self, url: &str) -> Result<Vec<u8>, RouteError> { Ok(if url.contains("/api/certificates") { &self.certificates } else { &self.configuration }.clone()) }
 
@@ -60,8 +62,8 @@ impl Leaf<'_> {
 }
 
 fn filed(name: &str, fingerprint: &str) -> Value {
-    let marker = json!({ "certificate": { "name": name, "fingerprint": fingerprint, "chain": "chain" } });
-    json!({ "loadBalancer": { "servers": [{ "address": marker.to_string() }] } })
+    let marker = json!({ "certificate": { "name": name, "fingerprint": fingerprint } });
+    json!({ "loadBalancer": { "servers": [{ "address": marker.to_string() }, { "address": "0".repeat(64) }] } })
 }
 
 fn holding<'text>(leaves: impl IntoIterator<Item = (&'text str, Leaf<'text>)>, configuration: &Value) -> Result<Proxy<Listing>, Box<dyn Error>> {
@@ -70,7 +72,7 @@ fn holding<'text>(leaves: impl IntoIterator<Item = (&'text str, Leaf<'text>)>, c
         json!({ "name": name, "commonName": leaf.common_name, "sans": leaf.sans, "notBefore": from, "notAfter": until })
     });
     let host = Listing { certificates: serde_json::to_vec(&rows.collect::<Value>())?, configuration: serde_json::to_vec(configuration)? };
-    Ok(Proxy { host, administration: Administration { .. }, directory: "/routes".to_owned() })
+    Ok(Proxy { host, directory: "/routes".to_owned(), .. })
 }
 
 async fn valid<'text>(leaves: impl IntoIterator<Item = (&'text str, Leaf<'text>)>, hosts: &[&str], now: Timestamp) -> Result<BTreeMap<String, String>, Box<dyn Error>> {

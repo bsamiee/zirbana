@@ -32,26 +32,43 @@ impl ManagedRule {
 
 // --- [LIFECYCLE]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Expiration {
-    pub(super) days: Option<NonZero<u16>>,
-    pub(super) replaced_days: Option<NonZero<u16>>,
-    pub(super) unfinished_days: Option<NonZero<u16>>,
+    pub(super) days: Option<NonZero<i32>>,
+    pub(super) replaced_days: Option<NonZero<i32>>,
+    pub(super) unfinished_days: Option<NonZero<i32>>,
+}
+
+impl From<&LifecycleRule> for Expiration {
+    fn from(rule: &LifecycleRule) -> Self {
+        Self {
+            days: rule.expiration().and_then(LifecycleExpiration::days).and_then(NonZero::new),
+            replaced_days: rule.noncurrent_version_expiration().and_then(NoncurrentVersionExpiration::noncurrent_days).and_then(NonZero::new),
+            unfinished_days: rule.abort_incomplete_multipart_upload().and_then(AbortIncompleteMultipartUpload::days_after_initiation).and_then(NonZero::new),
+        }
+    }
 }
 
 impl Expiration {
-    pub(super) const RELEASED_DAYS: NonZero<u16> = NonZero::new(1).unwrap();
+    pub(super) const RELEASED_DAYS: NonZero<i32> = NonZero::new(1).unwrap();
 
     pub(super) const fn is_for_objects(self) -> bool { self.days.is_some() || self.replaced_days.is_some() }
 
-    pub(super) fn native(self) -> Option<[Option<NonZero<i32>>; 3]> {
-        let days = [self.days, self.replaced_days, self.unfinished_days];
-        days.iter().any(Option::is_some).then(|| days.map(|days| days.map(NonZero::from)))
+    pub(super) fn is_release(self) -> bool { self.replaced_days == Some(Self::RELEASED_DAYS) && self.days != Some(Self::RELEASED_DAYS) }
+
+    pub(super) fn stated(self) -> Option<Self> { (self != Self::default()).then_some(self) }
+
+    pub(super) fn rule(self, id: Option<&str>, prefix: &str) -> Result<LifecycleRule, BuildError> {
+        let rule = LifecycleRule::builder().set_id(id.map(str::to_owned)).status(ExpirationStatus::Enabled).filter(LifecycleRuleFilter::builder().prefix(prefix).build());
+        rule.set_expiration(self.days.map(|days| LifecycleExpiration::builder().days(days.get()).build()))
+            .set_noncurrent_version_expiration(self.replaced_days.map(|days| NoncurrentVersionExpiration::builder().noncurrent_days(days.get()).build()))
+            .set_abort_incomplete_multipart_upload(self.unfinished_days.map(|days| AbortIncompleteMultipartUpload::builder().days_after_initiation(days.get()).build()))
+            .build()
     }
 
     pub(super) fn merge(self, current: &Lifecycle) -> Result<Option<Lifecycle>, Refusal> {
         let unfinished_days = self.unfinished_days.filter(|days| self.is_for_objects() || !current.ends_uploads_within(*days));
-        let desired = Self { unfinished_days, ..self }.native().map(|days| lifecycle_rule(Some(ManagedRule::Expiration.id()), "", days)).transpose().map_err(|_| UNREPRESENTABLE)?;
+        let desired = Self { unfinished_days, ..self }.stated().map(|expiration| expiration.rule(Some(ManagedRule::Expiration.id()), "")).transpose().map_err(|_| UNREPRESENTABLE)?;
         let merged = replace_managed(&current.rules, |rule| ManagedRule::Expiration.names(rule.id()), desired, is_same_expiration);
         Ok(merged.map(|rules| Lifecycle { rules, smallest_transition: current.smallest_transition.clone() }))
     }
@@ -64,22 +81,11 @@ pub(crate) struct Lifecycle {
 }
 
 impl Lifecycle {
-    fn managed(&self) -> Option<&LifecycleRule> { self.rules.iter().find(|rule| ManagedRule::Expiration.names(rule.id())) }
+    pub(super) fn managed(&self) -> Option<Expiration> { self.rules.iter().find(|rule| ManagedRule::Expiration.names(rule.id())).map(Expiration::from) }
 
-    pub(super) fn is_for_objects(&self) -> bool { self.managed().is_some_and(|rule| rule.expiration().is_some() || rule.noncurrent_version_expiration().is_some()) }
-
-    pub(super) fn unfinished_days(&self) -> Option<i32> { self.managed()?.abort_incomplete_multipart_upload()?.days_after_initiation() }
-
-    fn ends_uploads_within(&self, days: NonZero<u16>) -> bool {
-        let others = self.rules.iter().filter(|rule| rule.status() == &ExpirationStatus::Enabled && !ManagedRule::Expiration.names(rule.id()) && rule.filter().is_some_and(covers_bucket));
-        let mut ends = others.filter_map(|rule| rule.abort_incomplete_multipart_upload()?.days_after_initiation());
-        ends.any(|end| end <= i32::from(days.get()))
-    }
-
-    pub(super) fn is_released(&self) -> bool {
-        let released = Some(NonZero::<i32>::from(Expiration::RELEASED_DAYS).get());
-        let replaced_days = |rule: &LifecycleRule| rule.noncurrent_version_expiration()?.noncurrent_days();
-        self.rules.iter().any(|rule| ManagedRule::Expiration.names(rule.id()) && replaced_days(rule) == released && rule.expiration().and_then(LifecycleExpiration::days) != released)
+    fn ends_uploads_within(&self, days: NonZero<i32>) -> bool {
+        let covering = |rule: &&LifecycleRule| rule.status() == &ExpirationStatus::Enabled && !ManagedRule::Expiration.names(rule.id()) && rule.filter().is_some_and(covers_bucket);
+        self.rules.iter().filter(covering).filter_map(|rule| Expiration::from(rule).unfinished_days).any(|end| end <= days)
     }
 
     pub(super) fn expiration_days(&self) -> (BTreeSet<u32>, BTreeSet<&'static str>) {
@@ -110,14 +116,6 @@ pub(super) fn replace_managed<T: Clone>(current: &[T], is_owned: impl Fn(&T) -> 
 }
 
 // --- [LIFECYCLE]
-
-pub(super) fn lifecycle_rule(id: Option<&str>, prefix: &str, [days, replaced, abandoned]: [Option<NonZero<i32>>; 3]) -> Result<LifecycleRule, BuildError> {
-    let rule = LifecycleRule::builder().set_id(id.map(str::to_owned)).status(ExpirationStatus::Enabled).filter(LifecycleRuleFilter::builder().prefix(prefix).build());
-    rule.set_expiration(days.map(|days| LifecycleExpiration::builder().days(days.get()).build()))
-        .set_noncurrent_version_expiration(replaced.map(|replaced| NoncurrentVersionExpiration::builder().noncurrent_days(replaced.get()).build()))
-        .set_abort_incomplete_multipart_upload(abandoned.map(|abandoned| AbortIncompleteMultipartUpload::builder().days_after_initiation(abandoned.get()).build()))
-        .build()
-}
 
 fn is_same_expiration(actual: &LifecycleRule, expected: &LifecycleRule) -> bool {
     let mut comparable = expected.clone();

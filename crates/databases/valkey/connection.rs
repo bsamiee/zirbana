@@ -39,10 +39,6 @@ pub struct Login<'login> {
     pub password: &'login SecretString,
 }
 
-impl<'login> From<(&'login str, &'login SecretString)> for Login<'login> {
-    fn from((user, password): (&'login str, &'login SecretString)) -> Self { Self { user, password } }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Tls {
     Disabled,

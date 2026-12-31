@@ -3,7 +3,7 @@
 from typing import Literal, NotRequired, TypedDict
 
 
-PROTOCOL = "ded0a36d"
+PROTOCOL = "efdb8d33"
 
 
 type JsonValue = bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
@@ -113,7 +113,7 @@ class ResponseAnswer(TypedDict, closed=True):
     answer: ResponseAnswerFields
 
 
-type Response = ResponseWork | ResponseAnswer | ResponseRefused | ResponseCancel | ResponseRevoke | Literal["shutdown"]
+type Response = Literal["shutdown"] | ResponseWork | ResponseAnswer | ResponseRefused | ResponseCancel | ResponseRevoke
 
 
 
@@ -158,7 +158,7 @@ class RequestCall(TypedDict, closed=True):
     call: RequestCallFields
 
 
-type Request = RequestCall | RequestEnd | RequestComplete | Literal["shutdown"]
+type Request = Literal["shutdown"] | RequestCall | RequestEnd | RequestComplete
 
 
 
@@ -229,7 +229,7 @@ class OperationEffect(TypedDict, closed=True):
     effect: OperationEffectFields
 
 
-type Operation = OperationStep | OperationEffect | OperationSleep | OperationWait | Literal["completion"]
+type Operation = Literal["completion"] | OperationStep | OperationEffect | OperationSleep | OperationWait
 
 
 type MissedTimes = Literal["newest", "all", "skip"]
@@ -256,7 +256,7 @@ type InitialPosition = InitialPositionAt | InitialPositionName
 
 
 _Group = TypedDict("_Group", {
-    "from": NotRequired[InitialPosition],
+    "from": NotRequired["InitialPosition"],
 })
 
 
@@ -282,7 +282,7 @@ class Envelope(TypedDict):
     position: NotRequired[int | None]
 
 
-type CancellationReason = Literal["timeout", "expired", "shutdown", "lost", "suspended"]
+type CancellationReason = Literal["shutdown", "timeout", "expired", "lost", "suspended"]
 
 
 
@@ -326,4 +326,4 @@ type ActionName = Literal["prepare", "read"]
 type Action = ActionOpen | ActionRecord | ActionName
 
 
-__all__ = ()
+__all__ = []

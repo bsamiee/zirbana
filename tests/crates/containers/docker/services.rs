@@ -40,7 +40,7 @@ impl Service {
     pub fn moto() -> io::Result<Self> { Self::start("moto", 5000, &[], &[], "/") }
 
     pub fn pebble(resolver: &str, configuration: &str, options: &[&str]) -> io::Result<Self> {
-        let settings = ["--env=PEBBLE_VA_NOSLEEP=1", "--env=PEBBLE_AUTHZREUSE=0"];
+        let settings = ["--env=PEBBLE_VA_NOSLEEP=1", "--env=PEBBLE_AUTHZREUSE=0", "--env=PEBBLE_WFE_NONCEREJECT=5"];
         Self::start("pebble", 14_000, &[&settings[..], options].concat(), &["-strict", "-config", configuration, "-dnsserver", resolver], "/dir")
     }
 

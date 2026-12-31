@@ -20,12 +20,13 @@
 - Give each operation the state it requires. Consume a handle when the operation ends its lifetime
 - Keep an unknown wire value when a provider can add cases, as `Software::Other(String)` of `managed-databases` does
 - State a default once, as `field: T = value` (`default_field_values`). `#[record]` gives it to the decoder and the schema of a declaration too
+- Declare what stands for an object with `#[record(managed)]`, which adds its `origin` and `options`
 
 ## [03]-[DISPATCH_AND_BORROWING]
 
 [`ZoneClient`](../../crates/networking/dns/zones.rs) can hold an `Arc<dyn ZoneProvider>` chosen at runtime. The provider's `#[async_trait]` methods return boxed `Send` futures that can borrow the client and request. To spawn one with `tokio::spawn`, move owned inputs into the task and await the call there. The task and its output must both be `Send + 'static`.
 
-[`Operation::perform`](../../crates/infrastructure/deployment/requests.rs) is a plain `async fn` without a promise of `Send`. A caller awaits it locally while its `Reply` borrows the writer. The associated type `Report<'answer>` lets an operation [lend its reports](../rust/Rust.md#041-lent_items). Most answer once and implement `Unary`, whose `answer` returns the report, so one without a reply does not compile. [Futures](../rust/Rust.md#051-bounds) has the bounds for callbacks and for `Send`.
+[`Operation::perform`](../../crates/infrastructure/deployment/requests.rs) is a plain `async fn` without a promise of `Send`. A caller awaits it locally while its `Reply` borrows the writer. The associated type `Report<'answer>` lets an operation [lend its reports](../rust/Rust.md#041-lent_items). Most answer once, with the report their call returns, and the row that declares them sends it. [Futures](../rust/Rust.md#051-bounds) has the bounds for callbacks and for `Send`.
 
 - Keep static dispatch when the caller knows the implementation. Box a future for type erasure, recursion or a measured size problem
 - Keep only type-dependent work generic. Share the concrete work across instantiations

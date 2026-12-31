@@ -2,7 +2,6 @@
 
 mod decoding;
 pub mod packages;
-pub mod samples;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 

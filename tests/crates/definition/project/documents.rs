@@ -8,9 +8,9 @@ use zirbana::diagnostics::SourceMap;
 use zirbana::errors::{Pointer, Segment};
 use zirbana::project::{Document, Version};
 use zirbana_project_tests::decode;
-use zirbana_project_tests::samples::{documents, is_entry};
 
 use crate::places::Places;
+use crate::samples::{documents, is_entry};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 

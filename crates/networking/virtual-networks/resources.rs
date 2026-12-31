@@ -1,4 +1,4 @@
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use core::net::{IpAddr, Ipv4Addr};
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,10 +11,6 @@ use crate::topology::NetworkSpec;
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod packet_filter;
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub(crate) const INTERNET: [IpNet; 2] = [IpNet::new_assert(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0), IpNet::new_assert(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -53,6 +49,8 @@ pub struct NetworkCapabilities {
     pub exempts_next_hops: bool = false,
     pub admits: Reach = Reach::Peers,
     pub firewall: FirewallEffects = FirewallEffects { .. },
+    pub egress: Egress = Egress { .. },
+    pub separates_parts: bool = false,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +81,13 @@ pub enum ExplicitRoutes {
 pub struct FirewallEffects {
     pub denies_unlisted: bool = false,
     pub ends_connections: bool = true,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Egress {
+    pub needs_exit: bool = true,
+    pub reaches_subnets: bool = true,
+    pub takes_public_addresses: bool = false,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,13 +124,12 @@ impl Network {
             NetworkRanges::Single => !self.prefixes.is_empty(),
             NetworkRanges::OfSubnets => self.prefixes.iter().all(is_assigned),
         };
-        let differences =
-            [(!is_kept || !is_ranged).then(|| Difference::new("prefixes", prefixes, &self.prefixes)), (ipv6 && !self.prefixes.iter().any(is_assigned)).then(|| Difference::new("ipv6", true, false))];
-        Comparison {
-            refusal: (!is_kept).then_some(Refusal::Unsupported("its address ranges can grow and not shrink")),
-            differences: differences.into_iter().flatten().collect(),
-            ..Comparison::default()
-        }
+        let shrinks = (!is_kept).then_some(Refusal::Unsupported("its address ranges can grow and not shrink"));
+        let rows = [
+            (!is_kept || !is_ranged).then(|| (Difference::new("prefixes", prefixes, &self.prefixes), shrinks)),
+            (ipv6 && !self.prefixes.iter().any(is_assigned)).then(|| (Difference::new("ipv6", true, false), None)),
+        ];
+        compared(false, rows)
     }
 }
 
@@ -182,24 +186,19 @@ impl zirbana_accounts::Resource for Subnet {
     const KIND: &'static str = "subnet";
 
     fn compare(found: &Observation<Self>, wanted: &SubnetRequest<'_>, SubnetCapabilities { withdraws_ipv6 }: SubnetCapabilities) -> Comparison {
-        let held = [&found.location.region, &found.location.zone, &found.observed.location];
-        let is_numbered = found.observed.ipv6 == wanted.ipv6 || wanted.ipv6.is_none() && (wanted.keeps_ipv6 || wanted.prefix.addr().is_ipv6());
-        let has_no_range = wanted.ipv6.is_some() && !found.observed.prefixes.iter().any(|range| range.addr().is_ipv6());
-        let is_fixed = !is_numbered && found.observed.ipv6.is_some() && !withdraws_ipv6;
+        let Self { prefixes, ipv6, location, .. } = &found.observed;
+        let held = [&found.location.region, &found.location.zone, location];
+        let is_numbered = *ipv6 == wanted.ipv6 || wanted.ipv6.is_none() && (wanted.keeps_ipv6 || wanted.prefix.addr().is_ipv6());
+        let has_range = wanted.ipv6.is_none() || prefixes.iter().any(|range| range.addr().is_ipv6());
         let is_placed = wanted.location.is_none_or(|place| held.iter().all(|location| location.is_none()) || held.into_iter().flatten().any(|location| location == place));
-        let is_ranged = found.observed.prefixes.contains(&wanted.prefix);
-        let refusals = [
-            (!is_ranged).then_some("its address range cannot change"),
-            (!is_placed).then_some("it is in another zone or region, which cannot change"),
-            is_fixed.then_some("the provider neither withdraws its IPv6 range nor changes who reaches it"),
+        let is_fixed = ipv6.is_some() && !withdraws_ipv6;
+        let rows = [
+            (!prefixes.contains(&wanted.prefix)).then(|| (Difference::new("prefixes", [wanted.prefix], prefixes), Some(Refusal::Unsupported("its address range cannot change")))),
+            (!is_placed).then(|| (Difference::new("location", wanted.location, held), Some(Refusal::Unsupported("it is in another zone or region, which cannot change")))),
+            (!is_numbered && !has_range).then(|| (Difference::new("ipv6Range", true, false), None)),
+            (!is_numbered).then(|| (Difference::new("ipv6", wanted.ipv6, ipv6), is_fixed.then_some(Refusal::Unsupported("the provider neither withdraws its IPv6 range nor changes who reaches it")))),
         ];
-        let differences = [
-            (!is_ranged).then(|| Difference::new("prefixes", [wanted.prefix], &found.observed.prefixes)),
-            (!is_placed).then(|| Difference::new("location", wanted.location, held)),
-            (!is_numbered && has_no_range).then(|| Difference::new("ipv6Range", true, false)),
-            (!is_numbered).then(|| Difference::new("ipv6", wanted.ipv6, found.observed.ipv6)),
-        ];
-        Comparison { refusal: refusals.into_iter().flatten().next().map(Refusal::Unsupported), is_changing: !found.is_ready(), differences: differences.into_iter().flatten().collect() }
+        compared(!found.is_ready(), rows)
     }
 
     fn removal(found: &Observation<Self>) -> SyncStatus { removal(&found.condition, found.observed.default) }
@@ -229,8 +228,8 @@ impl zirbana_accounts::Resource for Peering {
 
     fn compare(found: &Observation<Self>, wanted: &PeeringRequest<'_>, (): ()) -> Comparison {
         let (integrity, is_opened) = (found.observed.integrity, found.condition == Condition::Pending && !wanted.accepts);
-        let differences = (integrity != Integrity::Intact).then(|| Difference::new("integrity", Integrity::Intact, integrity));
-        Comparison { is_changing: integrity == Integrity::Intact && !found.is_ready() && !is_opened, differences: Vec::from_iter(differences), ..Comparison::default() }
+        let broken = (integrity != Integrity::Intact).then(|| (Difference::new("integrity", Integrity::Intact, integrity), None));
+        compared(broken.is_none() && !found.is_ready() && !is_opened, [broken])
     }
 
     fn removal(found: &Observation<Self>) -> SyncStatus { removal(&found.condition, found.observed.integrity == Integrity::Ended) }
@@ -294,24 +293,21 @@ impl zirbana_accounts::Resource for NatGateway {
         let (is_active, is_left) = (found.is_ready(), held.integrity == Integrity::Stale);
         let is_around = |place: &Placement| place.network == wanted.network && place.subnet.as_deref().is_none_or(|subnet| subnet == wanted.subnet);
         let needs_subnet = !held.placements.iter().any(is_around);
-        let may_attach = held.placements.is_empty() && (!is_active || capabilities.attaches_subnets);
-        let is_addressed = if capabilities.replaces_addresses { wanted.addresses.is_empty() || *wanted.addresses == held.addresses } else { wanted.addresses.is_subset(&held.addresses) };
-        let is_other = !is_left && needs_subnet && !may_attach || is_active && !capabilities.replaces_addresses && !is_addressed;
+        let is_taken = !is_left && needs_subnet && (!held.placements.is_empty() || is_active && !capabilities.attaches_subnets);
         let is_elsewhere = !is_left && found.condition != Condition::Leaving && !held.placements.is_empty() && held.uplink.as_deref() != wanted.uplink;
-        let refusals = [
-            is_other.then_some(Refusal::State("the NAT gateway belongs to another subnet or fixed address")),
-            is_elsewhere.then_some(Refusal::Unsupported("a NAT gateway stays in the subnet it was made in. Remove it before you order one with another uplink")),
+        let is_addressed = if capabilities.replaces_addresses { wanted.addresses.is_empty() || *wanted.addresses == held.addresses } else { wanted.addresses.is_subset(&held.addresses) };
+        let is_fixed = is_active && !capabilities.replaces_addresses;
+        let subnets = || held.placements.iter().filter_map(|place| place.subnet.as_deref()).collect::<Vec<_>>();
+        let rows = [
+            is_left.then(|| (Difference::new("integrity", Integrity::Intact, held.integrity), None)),
+            (is_left && wanted.addresses.is_empty() && held.addresses.is_empty()).then(|| (Difference::new("publicAddress", true, false), None)),
+            (is_taken || needs_subnet && is_active).then(|| (Difference::new("subnets", [wanted.subnet], subnets()), is_taken.then_some(Refusal::State("the NAT gateway belongs to another subnet")))),
+            is_elsewhere.then(|| (Difference::new("uplink", wanted.uplink, &held.uplink), Some(Refusal::Unsupported("a gateway never moves. Remove it before you order one with another uplink")))),
+            (!is_addressed).then(|| (Difference::new("addresses", wanted.addresses, &held.addresses), is_fixed.then_some(Refusal::State("the NAT gateway belongs to another fixed address")))),
+            wanted.size.filter(|size| held.size != Some(*size)).map(|size| (Difference::new("size", size, held.size), None)),
+            (wanted.timeouts.or(held.timeouts) != held.timeouts).then(|| (Difference::new("timeouts", wanted.timeouts, held.timeouts), None)),
         ];
-        let differences = [
-            is_left.then(|| Difference::new("integrity", Integrity::Intact, held.integrity)),
-            (is_left && wanted.addresses.is_empty() && held.addresses.is_empty()).then(|| Difference::new("publicAddress", true, false)),
-            (needs_subnet && is_active).then(|| Difference::new("subnets", [wanted.subnet], held.placements.iter().filter_map(|place| place.subnet.as_deref()).collect::<Vec<_>>())),
-            is_elsewhere.then(|| Difference::new("uplink", wanted.uplink, &held.uplink)),
-            (!is_addressed).then(|| Difference::new("addresses", wanted.addresses, &held.addresses)),
-            wanted.size.filter(|size| held.size != Some(*size)).map(|size| Difference::new("size", size, held.size)),
-            (wanted.timeouts.or(held.timeouts) != held.timeouts).then(|| Difference::new("timeouts", wanted.timeouts, held.timeouts)),
-        ];
-        Comparison { refusal: refusals.into_iter().flatten().next(), is_changing: !is_active && !is_left, differences: differences.into_iter().flatten().collect() }
+        compared(!is_active && !is_left, rows)
     }
 
     fn removal(found: &Observation<Self>) -> SyncStatus { removal(&found.condition, found.observed.integrity == Integrity::Ended) }
@@ -320,22 +316,18 @@ impl zirbana_accounts::Resource for NatGateway {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Placement {
-    #[serde(alias = "vpc_uuid")]
     pub network: String,
-    #[serde(default, alias = "subnet_uuid")]
+    #[serde(default)]
     pub subnet: Option<String>,
-    #[serde(default, alias = "default_gateway")]
+    #[serde(default)]
     pub default_gateway: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct TimeoutSeconds {
-    #[serde(alias = "tcp_timeout_seconds")]
     pub tcp: Option<NonZero<u32>> = None,
-    #[serde(alias = "udp_timeout_seconds")]
     pub udp: Option<NonZero<u32>> = None,
-    #[serde(alias = "icmp_timeout_seconds")]
     pub icmp: Option<NonZero<u32>> = None,
 }
 
@@ -383,11 +375,11 @@ impl zirbana_accounts::Resource for RouteTable {
     fn compare(found: &Observation<Self>, request: &RouteTableRequest<'_>, (): ()) -> Comparison {
         let table = &found.observed;
         let desired = || request.routes.iter().filter_map(|(destination, next_hop)| Some((destination, next_hop.as_ref()?))).collect::<Vec<_>>();
-        let differences = [
-            (!table.subnets.contains(request.subnet)).then(|| Difference::new("subnets", [request.subnet], &table.subnets)),
-            table.changes(request).next().map(|_| Difference::new("routes", desired(), &table.routes)),
+        let rows = [
+            (!table.subnets.contains(request.subnet)).then(|| (Difference::new("subnets", [request.subnet], &table.subnets), None)),
+            table.changes(request).next().map(|_| (Difference::new("routes", desired(), &table.routes), None)),
         ];
-        Comparison { is_changing: !found.is_ready(), differences: differences.into_iter().flatten().collect(), ..Comparison::default() }
+        compared(!found.is_ready(), rows)
     }
 }
 
@@ -467,15 +459,19 @@ impl zirbana_accounts::Resource for IpForwarding {
     const KIND: &'static str = "IP forwarding";
 
     fn compare(found: &Observation<Self>, wanted: &IpForwardingRequest<'_>, (): ()) -> Comparison {
-        let refusal = (!found.observed.enabled && wanted.machine.owner.is_none()).then_some(Refusal::Foreign);
-        let differences = (!found.observed.enabled).then(|| Difference::new("enabled", true, false));
-        Comparison { refusal, is_changing: !found.is_ready(), differences: Vec::from_iter(differences) }
+        let borrowed = wanted.machine.owner.is_none().then_some(Refusal::Foreign);
+        compared(!found.is_ready(), [(!found.observed.enabled).then(|| (Difference::new("enabled", true, false), borrowed))])
     }
 
     fn removal(found: &Observation<Self>) -> SyncStatus { removal(&found.condition, !found.observed.enabled && !found.observed.marked) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn compared(is_changing: bool, rows: impl IntoIterator<Item = Option<(Difference, Option<Refusal>)>>) -> Comparison {
+    let (differences, refusals): (Vec<_>, Vec<_>) = rows.into_iter().flatten().unzip();
+    Comparison { refusal: refusals.into_iter().flatten().next(), is_changing, differences }
+}
 
 const fn removal(condition: &Condition, is_over: bool) -> SyncStatus {
     match condition {
@@ -485,8 +481,7 @@ const fn removal(condition: &Condition, is_over: bool) -> SyncStatus {
     }
 }
 
-pub(crate) fn overlap(left: &IpNet, right: &IpNet) -> bool { left.contains(right) || right.contains(left) }
-
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use packet_filter::{Firewall, FirewallRequest, IngressRule, InternetAccess, NativeRule, Ports, Protocol, Verdict};
+pub use packet_filter::{Firewall, FirewallRequest, InternetAccess, NativeRule, Verdict};
+pub use zirbana_reachability::rules::{IngressRule, Ports, Protocol};

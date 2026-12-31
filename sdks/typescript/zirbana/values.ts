@@ -89,7 +89,13 @@ interface Outputs {
     readonly fields: Rows<Encoding>;
 }
 
-type Child = Readonly<Record<'kind' | 'implied' | 'field' | 'row' | 'builder', string>>;
+interface Children {
+    readonly field: string;
+    readonly kind: string;
+    readonly implied: string;
+    readonly row: string;
+    readonly outputs?: Outputs;
+}
 
 interface Declaration {
     readonly kind: string;
@@ -98,6 +104,7 @@ interface Declaration {
     readonly reference?: string | undefined;
     readonly address?: string | undefined;
     readonly isRecorded?: boolean | undefined;
+    readonly children?: string | undefined;
     readonly rows?: ReadonlyMap<string | undefined, unknown>;
     readonly outputs?: Outputs | undefined;
     readonly output?: { readonly field: string; readonly producer?: unknown };
@@ -106,14 +113,7 @@ interface Declaration {
     readonly call?: Error;
 }
 
-interface Conversion {
-    readonly children: Child & { readonly outputs?: Outputs };
-    readonly linked: { readonly tag: string; readonly shape: string; readonly child: Child };
-    readonly recorded: { readonly tag: string; readonly kind: string };
-    readonly sole: Child;
-    readonly copied: { readonly tag: string; readonly dropped: ReadonlyArray<string> };
-    readonly tree: string;
-}
+type Conversion = 'sole' | 'tree' | { readonly linked: string } | { readonly copied: { readonly tag: string; readonly dropped: ReadonlyArray<string> } };
 
 interface Call {
     readonly builder: string;
@@ -126,7 +126,8 @@ interface Call {
     readonly isValue?: boolean;
     readonly constants?: Rows<string>;
     readonly declarations?: Rows<string | readonly [string]>;
-    readonly converted?: Rows<Partial<Conversion>>;
+    readonly converted?: Rows<Conversion>;
+    readonly children?: Children;
     readonly outputs?: Outputs;
     readonly rows?: Rows<{ readonly field: string; readonly kind: string }>;
 }
@@ -176,16 +177,16 @@ const createHandle = (mark: Declaration, members: Rows<unknown> = {}): object =>
     return Object.assign(handle, Object.fromEntries(outputs));
 };
 
-const createChild = (record: unknown, key: string | number, { kind, row, outputs }: Conversion['children'], parent: string | undefined): object => {
+const createChild = (record: unknown, key: string | number, { kind, row, outputs }: Children, parent: string | undefined): object => {
     const address = `${parent}/${kind}:${key}`;
     return createHandle({ kind: row, name: address, record, reference: address, address, outputs });
 };
 
-const selectChild = (value: unknown, { builder, field }: Child): unknown => {
-    const parent = declared(value);
-    if (parent?.kind !== builder) return value;
-    const [only, ...others] = Object.entries((value as Rows<object>)[field] ?? {});
-    if (others.length > 0) throw new TypeError(`${parent.name} has several ${field}. Choose ${choice(Object.keys((value as Rows<object>)[field] ?? {}))}`);
+const selectSole = (value: unknown): unknown => {
+    const { name, children } = declared(value) ?? {};
+    if (children === undefined) return value;
+    const [only, ...others] = Object.entries((value as Rows<Rows<object>>)[children] ?? {});
+    if (others.length > 0) throw new TypeError(`${name} has several ${children}. Choose ${choice(Object.keys((value as Rows<Rows<object>>)[children] ?? {}))}`);
     return only?.[1];
 };
 
@@ -197,19 +198,21 @@ const selectRow = (holder: object, value: unknown): object => {
     return createHandle({ ...mark, reference: mark.reference ?? address, address });
 };
 
-const convertField = (value: unknown, { children, linked, recorded, sole, copied, tree }: Partial<Conversion>, parent: string | undefined): unknown => {
+const linkRow = (row: unknown, tag: string): unknown => {
+    const target = selectSole(row);
+    const mark = declared(target);
+    return mark?.address !== undefined && (mark.isRecorded || mark.call === undefined) ? { [tag]: target } : target;
+};
+
+const convertField = (value: unknown, conversion: Conversion | undefined): unknown => {
+    if (conversion === undefined) return value;
+    if (conversion === 'sole') return selectSole(value);
+    if (conversion === 'tree') return createHandle({ kind: 'data', name: 'data', data: { content: value } });
+    if ('linked' in conversion) return mapped(value, (row) => linkRow(row, conversion.linked));
+    const { tag, dropped } = conversion.copied;
     const content = recordOf(value);
-    const source = copied && isRecord(content) ? content[copied.tag] : undefined;
-    return sole ? selectChild(value, sole)
-    : children ? mapped(value, (options, key) => (isRecord(options) ? createChild(options, key, children, parent) : options))
-    : linked ? mapped(value, (row) => {
-        const target = selectChild(row, linked.child);
-        return declared(target)?.kind === linked.child.row ? { [linked.tag]: target } : target;
-    })
-    : recorded ? mapped(value, (row) => (declared(row)?.kind === recorded.kind ? { [recorded.tag]: row } : row))
-    : copied && isRecord(source) ? Object.fromEntries(Object.entries(source).filter(([key]) => !copied.dropped.includes(key)))
-    : tree === undefined ? value
-    : createHandle({ kind: 'data', name: 'data', data: { content: value } });
+    const source = isRecord(content) ? content[tag] : undefined;
+    return isRecord(source) ? Object.fromEntries(Object.entries(source).filter(([key]) => !dropped.includes(key))) : value;
 };
 
 const collectDeclarations = (builder: string, declarations: Rows<string | readonly [string]>, given: ReadonlyArray<unknown>) => {
@@ -228,7 +231,7 @@ const collectDeclarations = (builder: string, declarations: Rows<string | readon
 };
 
 const build = (call: Call, stated: ReadonlyArray<unknown>): unknown => {
-    const { builder, kind, tag, leading, identity, shared, isValue, constants, declarations, outputs, rows: held = {}, converted: changes = {}, arguments: positional = [] } = call;
+    const { builder, kind, tag, leading, identity, shared, isValue, constants, declarations, outputs, children, rows: held = {}, converted = {}, arguments: positional = [] } = call;
     const names = leading === undefined || isRecord(stated[0]) ? positional : [leading];
     const options = stated.slice(names.length);
     const { rows, fields } = declarations === undefined ? { rows: [], fields: Object.entries(options[0] ?? {}) } : collectDeclarations(builder, declarations, options);
@@ -237,13 +240,11 @@ const build = (call: Call, stated: ReadonlyArray<unknown>): unknown => {
     const address = ([field, prefix]: readonly [string, string | null]): string | undefined => (typeof given[field] === 'string' ? [prefix ?? [], given[field]].flat().join(':') : undefined);
     const id = identity && address(identity);
     if (identity && id === undefined) throw new TypeError(`${builder}() takes its ${identity[1] === null ? 'address' : 'name'} as text, and was given ${shown(given[identity[0]])}`);
-    const record = mapped({ ...given, ...identity && { [identity[0]]: id } }, (value, field) => convertField(value, changes[field] ?? {}, id)) as Rows<unknown>;
-    const parts = Object.entries(changes).map(([field, { children, linked }]) => [children?.row ?? linked?.shape, record[field] ?? {}] as const);
-    const entries = Object.values(held).map(({ field, kind: row }) => [row, record[field] ?? {}] as const);
-    const children = Object.entries(changes).flatMap(([field, { children: child }]) => {
-        const handles = record[field];
-        return child ? [[field, isRecord(handles) && Object.keys(handles).length > 0 ? handles : { [child.implied]: createChild(undefined, child.implied, child, id) }] as const] : [];
-    });
+    const childrenOf = (nested: unknown, child: Children): unknown => mapped(nested, (row, key) => (isRecord(row) ? createChild(row, key, child, id) : row));
+    const record = mapped({ ...given, ...identity && { [identity[0]]: id } }, (value, field) => (field === children?.field ? childrenOf(value, children) : convertField(value, converted[field]))) as Rows<unknown>;
+    const entries = [...children ? [{ field: children.field, kind: children.row }] : [], ...Object.values(held)].map(({ field, kind: row }) => [row, record[field] ?? {}] as const);
+    const handles = children && record[children.field];
+    const addressable = children && { [children.field]: isRecord(handles) && Object.keys(handles).length > 0 ? handles : { [children.implied]: createChild(undefined, children.implied, children, id) } };
     const reference = tag === undefined ? id : shared && address(shared);
     const handle = createHandle({
         kind,
@@ -252,11 +253,12 @@ const build = (call: Call, stated: ReadonlyArray<unknown>): unknown => {
         reference,
         address: tag === undefined ? id : undefined,
         isRecorded: identity?.[1] === null,
-        rows: new Map<string | undefined, unknown>([...rows, ...parts, ...entries]),
+        children: children?.field,
+        rows: new Map<string | undefined, unknown>([...rows, ...entries]),
         outputs,
         isValue,
         call: new Error(builder),
-    }, Object.fromEntries(children));
+    }, addressable);
     return Object.assign(handle, Object.fromEntries(Object.keys(held).map((word) => [word, (value: unknown) => selectRow(handle, value)])));
 };
 

@@ -1,5 +1,4 @@
 use secrecy::{ExposeSecret, SecretString};
-use zirbana::names::Name;
 use zirbana::reference::Address;
 use zirbana::resource::connection::Property;
 use zirbana_postgres::connection::{Access, Pool};
@@ -19,8 +18,6 @@ pub(super) struct ServiceConnection<'record> {
     pub serving: Option<&'record Serving<'record>>,
     pub login: &'record str,
     pub object: &'record str,
-    pub message: Option<&'record str>,
-    pub app: Option<&'record Name>,
     pub authority: String,
     pub is_named_by_supplier: bool,
 }
@@ -34,14 +31,8 @@ impl<'record> ServiceConnection<'record> {
 
     fn credential(&self, login: &str) -> Option<Credential<'record>> { self.serving?.credentials.get(login).copied() }
 
-    fn user<'login>(&self, login: &'login str) -> Result<&'login str, PlanError>
-    where 'record: 'login {
-        let recorded = if let Some(Credential::Login { user, .. }) = self.credential(login) { Some(user) } else { None };
-        self.issued(recorded.or_else(|| (!self.is_named_by_supplier).then_some(login)), IssuedValue::Login)
-    }
-
-    fn password(&self, login: &str) -> Result<&'record SecretString, PlanError> {
-        self.issued(if let Some(Credential::Login { password, .. }) = self.credential(login) { Some(password) } else { None }, IssuedValue::Login)
+    fn login(&self, login: &str) -> Result<(&'record str, &'record SecretString), PlanError> {
+        self.issued(if let Some(Credential::Login { user, password }) = self.credential(login) { Some((user, password)) } else { None }, IssuedValue::Login)
     }
 
     fn key(&self) -> Result<[&'record SecretString; 2], PlanError> {
@@ -51,19 +42,24 @@ impl<'record> ServiceConnection<'record> {
     // --- [PROPERTIES]
 
     fn url(&self, login: &str, access: Access) -> Result<Option<String>, PlanError> {
-        let (endpoint, password) = PlanError::both(self.endpoint(), self.password(login))?;
-        let (user, routed) = (self.user(login)?, access.name(self.object));
+        let (endpoint, (user, password)) = match (self.endpoint(), self.login(login)) {
+            (Ok(endpoint), Ok(login)) => (endpoint, login),
+            (Err(_), Err(_)) => return Err(PlanError::Unissued { producer: self.server.clone(), values: [IssuedValue::Endpoint, IssuedValue::Login].into() }),
+            (Err(error), Ok(_)) | (Ok(_), Err(error)) => return Err(error),
+        };
+        let named = access.name(self.object);
         let url = match endpoint {
             Endpoint::Database(endpoint) => {
                 let direct = zirbana_postgres::Connection { host: &endpoint.host, port: endpoint.port, tls: &endpoint.tls, user, password, database: self.object, .. };
                 let selected = match (&endpoint.pool, access) {
-                    (Some(Pool::Routed), _) => Some(zirbana_postgres::Connection { database: &routed, ..direct }),
+                    (Some(Pool::Routed), _) => Some(zirbana_postgres::Connection { database: &named, ..direct }),
+                    (Some(pool @ Pool::Shared { .. }), Access::Transaction | Access::Reading) => pool.connection(zirbana_postgres::Connection { database: &named, ..direct }, login),
                     (Some(pool), Access::Transaction) => pool.connection(direct, login),
                     (Some(_), Access::Session | Access::Reading) | (None, _) => Some(direct),
                 };
                 self.issued(selected, IssuedValue::Endpoint)?.url(&self.authority).map(Some)
             }
-            Endpoint::KeyValue(endpoint) => endpoint.url((user, password).into()).map(Some),
+            Endpoint::KeyValue(endpoint) => endpoint.url(zirbana_valkey::Login { user, password }).map(Some),
             Endpoint::Bucket(_) => Ok(None),
         };
         url.map(|url| url.map(String::from)).map_err(|source| PlanError::unconnected(self.server.clone().into(), UnconnectedReason::Url(source)))
@@ -80,8 +76,9 @@ impl<'record> ServiceConnection<'record> {
             Property::Region => bucket()?.map(|endpoint| endpoint.region.clone()),
             Property::ForcePathStyle => bucket()?.map(|endpoint| (!endpoint.virtual_hosted).to_string()),
             Property::RequestChecksumCalculation => bucket()?.map(|endpoint| endpoint.checksums.to_string()),
-            Property::User => Some(self.user(self.login)?.to_owned()),
-            Property::Password => Some(self.password(self.login)?.expose_secret().to_owned()),
+            Property::User if !self.is_named_by_supplier && self.credential(self.login).is_none() => Some(self.login.to_owned()),
+            Property::User => Some(self.login(self.login)?.0.to_owned()),
+            Property::Password => Some(self.login(self.login)?.1.expose_secret().to_owned()),
             Property::AccessKeyId => self.key().map(|[id, _]| Some(id.expose_secret().to_owned()))?,
             Property::SecretAccessKey => self.key().map(|[_, secret]| Some(secret.expose_secret().to_owned()))?,
             Property::Url => self.url(self.login, Access::Session)?,
@@ -90,9 +87,9 @@ impl<'record> ServiceConnection<'record> {
             Property::Database | Property::Bucket => Some(self.object.to_owned()),
             Property::Prefix => Some(key_prefix(self.login)),
             Property::Store => Some(ServiceEngine::Postgres.to_string()),
-            Property::Name => self.message.map(str::to_owned),
-            Property::App => self.app.map(ToString::to_string),
-            Property::Issuer
+            Property::Name
+            | Property::App
+            | Property::Issuer
             | Property::DiscoveryUrl
             | Property::JwksUrl
             | Property::Audience

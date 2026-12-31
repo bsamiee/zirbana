@@ -8,6 +8,8 @@ use rustix::fs::{Mode, OFlags, RawDir, open};
 use rustix::io::{Errno, read};
 use rustix::process::{Pid, Signal, getpid, getppid, set_child_subreaper, set_parent_process_death_signal};
 
+use super::Observed;
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [DESCENDANTS]
@@ -39,11 +41,12 @@ pub(super) fn count(mut is_counted: impl FnMut(Pid) -> bool) -> usize {
     iter::from_fn(|| entries.next()?.ok().map(|entry| entry.file_name().to_str().ok()?.parse().ok().and_then(Pid::from_raw))).flatten().filter(|&process| is_counted(process)).count()
 }
 
-pub(super) fn parent(process: Pid, _: RawFd) -> Option<Pid> {
+pub(super) fn observe(process: Pid, _: RawFd) -> Option<Observed> {
     let (mut path, mut stat) = ([0; 1 << 5], [0; 1 << 7]);
     write!(path.as_mut_slice(), "/proc/{process}/stat").ok()?;
     let path = path.split(|&byte| byte == 0).next()?;
     let length = read(open(path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).ok()?, &mut stat).ok()?;
-    let mut fields = str::from_utf8(stat.get(..length)?.rsplit(|&byte| byte == b')').next()?).ok()?.split_ascii_whitespace();
-    fields.next().filter(|state| *state != "Z").and(fields.next())?.parse().ok().and_then(Pid::from_raw)
+    let [state, parent, group] = str::from_utf8(stat.get(..length)?.rsplit(|&byte| byte == b')').next()?).ok()?.split_ascii_whitespace().next_chunk().ok()?;
+    let id = |field: &str| field.parse::<u32>().ok().map(|id| Pid::from_raw(id.cast_signed()));
+    Some(Observed { parent: id(parent)?, group: id(group)?, is_ended: state == "Z" })
 }

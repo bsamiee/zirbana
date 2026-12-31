@@ -96,7 +96,7 @@ select jsonb_build_object(
                           case datlocprovider when 'b' then 'builtin' when 'i' then 'icu' else 'libc' end, datcollate, datctype, case when $1 then -1 else datconnlimit end),
                           case datlocprovider when 'b' then ' BUILTIN_LOCALE ' when 'i' then ' ICU_LOCALE ' end || quote_literal(datlocale), ' ICU_RULES ' || quote_literal(daticurules)), '%', '%%')) from target),
     'comment', (select shobj_description(oid, 'pg_database') from target),
-    'schemas', array(select oid::bigint from schemas),
+    'entries', array(select format('2615 %s SCHEMA ', oid) from schemas),
     'prepare', array(select statement from prepared where step > 2 order by step, statement),
     'extensions', (select coalesce(jsonb_agg(jsonb_build_object('name', name, 'version', version, 'create', statement,
         'requires', array(select extname from requirements r join pg_extension x on x.oid = r.required where r.extension = e.oid order by 1),

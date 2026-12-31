@@ -1,20 +1,20 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use itertools::Itertools;
 use serde_json::{Map, Value, json};
 use strum::VariantArray;
 use zirbana::app::App;
 use zirbana::app::source::Source;
-use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::names::{Key, Name, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::ProcessReference;
-use zirbana::resource::connection::{Capability, Encoding, Interface, Property};
+use zirbana::resource::connection::{Attributes, Capability, Encoding, Interface, Property};
 
 use crate::descriptions::Calls;
 use crate::messages::Messages;
 use crate::queries::Query;
-use crate::reader::Inputs;
+use crate::reader::{Inputs, Language, Reader};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -48,23 +48,10 @@ impl Audience {
         }
     }
 
-    pub(crate) fn fields(self, interface: Interface) -> impl Iterator<Item = Field> {
-        let is_postgres = interface.kind().server() == ServiceKind::Resource(ResourceKind::Postgres);
-        let fields = interface.properties().iter().map(move |&property| Field {
-            property,
-            encoding: interface.encoding(property),
-            description: interface.describe(property),
-            is_database_url: is_postgres && matches!(property, Property::Url | Property::PoolUrl | Property::ReadUrl),
-        });
-        fields.filter(move |field| self == Self::Server || field.encoding.is_public())
+    pub(crate) fn fields(self, interface: Interface) -> impl Iterator<Item = (Property, Attributes)> {
+        let fields = interface.properties().iter().map(move |&property| (property, interface.attributes(property)));
+        fields.filter(move |(_, attributes)| self == Self::Server || attributes.encoding.is_public())
     }
-}
-
-pub(crate) struct Field {
-    pub(crate) property: Property,
-    pub(crate) encoding: Encoding,
-    pub(crate) description: Option<&'static str>,
-    pub(crate) is_database_url: bool,
 }
 
 // --- [ENTRIES]
@@ -122,22 +109,23 @@ pub(crate) struct Client<'app> {
 pub(crate) struct Access<'app> {
     pub(crate) app: &'app Name,
     pub(crate) audience: Audience,
+    pub(crate) language: Language,
     pub(crate) library: Library,
     pub(crate) entries: Vec<Entry<'app>>,
     pub(crate) fixtures: Option<Fixtures<'app>>,
     pub(crate) messages: Messages,
-    pub(crate) queries: &'app [Query<'app>],
-    pub(crate) clients: Vec<Client<'app>>,
+    pub(crate) queries: Option<&'app [Query<'app>]>,
+    pub(crate) clients: Option<Vec<Client<'app>>>,
     pub(crate) features: &'app BTreeSet<String>,
 }
 
 impl<'app> Access<'app> {
-    pub(crate) fn new(document: &Document, app: &'app App, Inputs { queries, interfaces, stubs }: Inputs<'app>, library: Library, copies_fixtures: bool, features: &'app BTreeSet<String>) -> Self {
+    pub(crate) fn new(document: &Document, app: &'app App, Inputs { queries, interfaces, stubs }: Inputs<'app>, reader: &'app Reader) -> Self {
         let (audience, library) = match app.source {
             Source::Files(_) => (Audience::Browser, Library::Embedded),
-            Source::Base(_) | Source::Image(_) | Source::Dockerfile(_) => (Audience::Server, library),
+            Source::Base(_) | Source::Image(_) | Source::Dockerfile(_) => (Audience::Server, reader.library),
         };
-        let is_leased = audience == Audience::Server && (copies_fixtures || library == Library::Referenced);
+        let is_leased = audience == Audience::Server && (reader.language.layout().copies_fixtures || library == Library::Referenced);
         let messages = Messages::from(app);
         let connections = app.connections().map(|(key, connection)| {
             let (interface, request) = (connection.interface, connection.request);
@@ -163,7 +151,9 @@ impl<'app> Access<'app> {
             let stubs = stubs.iter().find(|(described, _)| described == process).map_or(&[][..], |(_, files)| files.as_slice());
             Some(Client { key, process, calls: &interface.calls, stubs })
         });
-        Self { app: app.id.name(), audience, library, entries, fixtures, messages, queries, clients: clients.collect(), features }
+        let clients = Some(clients.collect_vec()).filter(|clients| !clients.is_empty());
+        let queries = Some(queries).filter(|queries| !queries.is_empty());
+        Self { app: app.id.name(), audience, language: reader.language, library, entries, fixtures, messages, queries, clients, features: &reader.features }
     }
 
     pub(crate) fn interfaces(&self) -> BTreeSet<Interface> {
@@ -187,7 +177,7 @@ impl<'app> Access<'app> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn local_services(document: &Document) -> String {
-    let services = [("selfHosted", json!(document.local.self_hosted)), ("postgres", json!(document.local.postgres))];
+    let services = [("selfHosted", json!(document.local.environment.self_hosted)), ("postgres", json!(document.local.environment.postgres))];
     let declared = services.into_iter().filter(|(_, services)| services != &json!([]) && services != &json!({})).map(|(name, services)| (name.to_owned(), services));
     Value::Object(declared.collect::<Map<_, _>>()).to_string()
 }

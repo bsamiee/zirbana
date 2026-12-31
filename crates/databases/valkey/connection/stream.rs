@@ -25,7 +25,12 @@ impl Tls {
         let trusting = match self {
             Self::Disabled => return Ok(None),
             Self::Platform => versions()?.with_platform_verifier().map_err(io::Error::other)?,
-            Self::Authority(bundle) => versions()?.with_root_certificates(authorities(bundle)?),
+            Self::Authority(bundle) => {
+                let mut roots = RootCertStore::empty();
+                CertificateDer::pem_slice_iter(bundle.as_bytes()).try_for_each(|certificate| roots.add(certificate.map_err(io::Error::other)?).map_err(io::Error::other))?;
+                (!roots.is_empty()).ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "the certificate authority holds no certificate in PEM"))?;
+                versions()?.with_root_certificates(roots)
+            }
             Self::Unverified => return Err(io::Error::new(ErrorKind::InvalidData, "no authority is known that could verify the certificate of this server. State it as `Tls::Authority`")),
         };
         Ok(Some(TlsConnector::from(Arc::new(trusting.with_no_client_auth()))))
@@ -51,12 +56,4 @@ impl Endpoint {
             Some(connector) => Ok(Box::pin(connector.connect(ServerName::try_from(host).map_err(io::Error::other)?, socket).await?)),
         }
     }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn authorities(bundle: &str) -> io::Result<RootCertStore> {
-    let mut roots = RootCertStore::empty();
-    CertificateDer::pem_slice_iter(bundle.as_bytes()).try_for_each(|certificate| roots.add(certificate.map_err(io::Error::other)?).map_err(io::Error::other))?;
-    (!roots.is_empty()).then_some(roots).ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "the certificate authority holds no certificate in PEM"))
 }

@@ -1,9 +1,5 @@
-#[cfg(any(feature = "export", feature = "prometheus"))]
-use core::net::IpAddr;
 use core::num::NonZero;
 
-#[cfg(any(feature = "export", feature = "prometheus"))]
-use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -51,6 +47,6 @@ impl Protocol {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[cfg(any(feature = "export", feature = "prometheus"))]
-pub(crate) fn is_loopback(endpoint: &Url) -> bool {
-    endpoint.host_str().is_some_and(|host| host == "localhost" || host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|address| address.is_loopback()))
+pub(crate) fn is_loopback(endpoint: &reqwest::Url) -> bool {
+    endpoint.host_str().is_some_and(|host| host == "localhost" || host.trim_matches(['[', ']']).parse::<core::net::IpAddr>().is_ok_and(|address| address.is_loopback()))
 }

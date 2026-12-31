@@ -2,12 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use ipnet::IpNet;
 use itertools::Itertools;
 
 use crate::commands::detached;
 use crate::errors::MachineError;
-use crate::files::{Content, Entry};
+use crate::files::Content;
 use crate::machine::Machine;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -29,17 +28,12 @@ impl Observation<'_> {
         self.others.iter().filter_map(move |(file, settings)| Some((file.as_path(), settings.get(&path)?)))
     }
 
+    pub(crate) fn is_set_by_owner(&self, key: &str) -> bool { self.profile.as_deref().is_some_and(|profile| assigned(profile).contains_key(&kernel_path(key))) }
+
     pub fn is_kept(&self, key: &str, desired: &str) -> bool { self.stated(key).any(|(_, value)| *value == normalized(desired)) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub const fn forwarding_key(prefix: IpNet) -> &'static str {
-    match prefix {
-        IpNet::V4(_) => "net.ipv4.ip_forward",
-        IpNet::V6(_) => "net.ipv6.conf.all.forwarding",
-    }
-}
 
 fn kernel_path(key: &str) -> String {
     let swapped = |character| match character {
@@ -72,13 +66,10 @@ fn assigned(profile: &[u8]) -> BTreeMap<String, String> {
 
 pub async fn observe<'keys>(machine: &Machine, owner: &str, keys: impl IntoIterator<Item = &'keys str>) -> Result<Observation<'keys>, MachineError> {
     let (root, paths) = (machine.root(), keys.into_iter().map(|key| (key, kernel_path(key))).collect::<Vec<_>>());
-    let own = profile_path(owner);
-    let read = paths.iter().map(|(_, path)| Path::new(path)).chain([own.as_path()]);
-    let (values, entries) = tokio::join!(root.contents::<Vec<u8>>(read), root.read_folders([Path::new(PROFILES)], ""));
-    let mut values = values?;
-    let profile = values.remove(&own);
-    let files = entries?.into_iter().filter_map(|(path, entry)| if let Entry::File(text) = entry { Some((path, text)) } else { None });
-    let others = files.filter(|(path, _)| is_profile(path) && *path != own).map(|(path, text)| (path, assigned(&text))).collect();
+    let (values, nodes) = tokio::join!(root.contents::<Vec<u8>>(paths.iter().map(|(_, path)| path)), root.nodes::<Vec<u8>>([PROFILES], Some("")));
+    let (values, mut nodes, own) = (values?, nodes?, profile_path(owner));
+    let profile = nodes.remove(&own).map(|node| root.content(&own, node)).transpose()?.flatten();
+    let others = nodes.into_iter().filter(|(path, _)| is_profile(path)).filter_map(|(path, node)| Some((path, assigned(&node.into_file().ok()??.content)))).collect();
     let live = paths.iter().filter_map(|(key, path)| Some((*key, normalized(&String::from_utf8_lossy(values.get(Path::new(path))?)))));
     Ok(Observation { live: live.collect(), profile, others })
 }

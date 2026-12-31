@@ -1,3 +1,5 @@
+use core::num::NonZero;
+
 use derive_more::Deref;
 use iso_currency::Currency;
 use jiff::Timestamp;
@@ -12,6 +14,7 @@ use crate::provider::Provider;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
+pub const PROVIDER: Provider = Provider::Hostinger;
 const SUBSCRIPTIONS: [&str; 3] = ["billing", "v1", "subscriptions"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -24,7 +27,7 @@ impl From<http::Client> for Client {
 }
 
 impl Client {
-    pub fn connect(token: &str) -> Result<Self, ProviderError> { http::Client::hosted(Provider::Hostinger, "https://developers.hostinger.com/api/")?.authorized("Bearer", token).map(Self::from) }
+    pub fn connect(token: &str) -> Result<Self, ProviderError> { http::Client::hosted(PROVIDER, "https://developers.hostinger.com/api/")?.authorized("Bearer", token).map(Self::from) }
 
     pub async fn subscriptions(&self) -> Result<Vec<Subscription>, ProviderError> { self.get(SUBSCRIPTIONS, &[]).await }
 
@@ -49,12 +52,12 @@ fn open(answer: Response) -> Result<Response, ProviderError> {
     }
     #[derive(Deserialize)]
     struct Pagination {
-        per_page: u64,
+        per_page: NonZero<u64>,
         total: u64,
     }
     let answer = answer.accepted()?;
     let Ok(Page { data, meta: Pagination { per_page, total } }) = answer.decode() else { return Ok(answer) };
-    let next = (answer.call.page().saturating_mul(per_page) < total).then(|| answer.call.next_page());
+    let next = answer.call.next_page(total.div_ceil(per_page.get()));
     Ok(Response { body: answer.body.slice_ref(data.get().as_bytes()), next, total: Some(total), ..answer })
 }
 

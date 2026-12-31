@@ -242,6 +242,8 @@ By default, the engine changes nothing in a database there. It leaves out the de
 
 That is `schema: 'read'`, the default.
 
+Whoever runs that server also decides its connections, its disk and which standby answers a read. `limits` and `maxStaleness` of the request have no effect there under either `schema`, and `plan` names the ones you declared with the `owner` who can set them.
+
 With `schema: 'reconcile'`, `plan`, `apply` and `up` bring the declared `structure`, `extensions` and `settings` to that database:
 
 ```ts
@@ -348,7 +350,7 @@ Uses decide what happens to an object and its logins:
 - When the server moves, or [`rotate`](security.md#042-service_credentials) names the object, a next login stands beside the present one
 - Present logins then end once no app holds them
 
-Apps, containers and machines in use that leave the definition stay through `apply`, a rollback and `destroy --workloads`, with their public route and all they run on. Each of these commands names who uses them. An app or container goes with the first `apply`, or repair by a controller, after its users let go. After `destroy --workloads` no controller does that, so repeat the command.
+Apps, containers and machines in use that leave the definition stay through `apply`, a rollback and `destroy --workloads`, with their public route, its certificate and all they run on. Each of these commands names who uses them. An app or container goes with the first `apply`, or repair by a controller, after its users let go. After `destroy --workloads` no controller does that, so repeat the command.
 
 Apps and containers that stay only for their users still hold data, logins and machines, and no app or container that is leaving too. So a pair ends with one `apply` or repair by a controller after the other.
 
@@ -366,7 +368,7 @@ After that, the definition can still offer the object. No `apply` issues a login
 - Take the consumer out of `to` and apply. A later grant to it starts anew
 - Run the command with `--withdraw --apply`. The next `apply` or repair opens the path and issues a login at the terms the definition has now
 
-`access` is `read` by default. With `write`, the login changes rows, keys or objects and creates no tables. As with [`existing`](#031-databases_and_buckets), declared `structure`, `extensions` and `settings` do not apply, and queues and streams need a database of this backend. `poolUrl` leads to the PgBouncer beside the server, which [all logins share](security.md#051-other_backends), or to a pool where a supplier has one. Each release that a rollback can return to counts as a use while its app runs. A development computer takes no granted object. Bind an [endpoint](#033-endpoints) there.
+`access` is `read` by default. With `write`, the login changes rows, keys or objects and creates no tables. As with [`existing`](#031-databases_and_buckets), declared `structure`, `extensions`, `settings`, `limits.tempFiles` and `limits.unusedSpace` do not apply, and queues and streams need a database of this backend. The environment that lends the database also decides its `maxStaleness`. `poolUrl` leads to the PgBouncer beside the server, which [all logins share](security.md#051-other_backends), or to a pool where a supplier has one. Each release that a rollback can return to counts as a use while its app runs. A development computer takes no granted object. Bind an [endpoint](#033-endpoints) there.
 
 ## [04]-[REFERENCES]
 
@@ -428,7 +430,7 @@ Each value is text, a secret, a port, a whole number or a boolean. Joins, `json`
 - `base64` accepts line breaks and missing padding
 - Files and secrets of a Dockerfile receive the decoded bytes. Variables, joins and documents need UTF-8 text
 
-Compilation refuses a field of a container, machine or route that nobody declares. For a named environment, `plan` refuses values of apps and containers that do not run there, a `publicUrl` without exactly one public route, and a known secret that does not decode as Base64. It records a fingerprint of what each program receives, so a changed secret restarts its readers.
+Compilation refuses a field of a container, machine or route that nobody declares. For a named environment, `plan` refuses values of apps and containers that do not run there, a `publicUrl` without exactly one public route that has a name of its own, and a known secret that does not decode as Base64. It records a fingerprint of what each program receives, so a changed secret restarts its readers.
 
 `plan` lists each setting, variable and file of a program after overrides, with its type, the objects and secrets that supply it, and its state. In JSON, `inputs` holds them by the address of the program, app or request.
 
@@ -492,9 +494,11 @@ Run [`state move`](../../cli/README.md#047-teammate_needs_access) before changin
 
 Move reports list `completed` and `remaining` entries for environments, previews and the preview index. An interrupted environment goes on in its former store until its whole content is copied. From then on, both stores refuse it until the move is repeated. After a partial move, keep the old definition and repeat the operation until `remaining` is empty. Then set `state` to the destination and reinstall [controllers](releases.md#041-controllers) for that shared store. After a move to local files, remove `state`.
 
-Records that programs revise without a claim, such as heartbeats and the events of a run, can change until their own turn comes, also after their environment has left. More than one command can work on the same move, for example when the first one seems to hang and somebody repeats it. Before each write at the destination, a command therefore reads the old record again and proves that this move still stands (`Place::carry` in [`tree.rs`](../../crates/infrastructure/state/tree.rs)). Without that second look, the slower command could put an earlier value over a later one, or bring a removed one back.
+Records that programs revise without a claim, such as heartbeats and the events of a run, can change until their own turn comes, also after their environment has left. More than one command can work on the same move, for example when the first one seems to hang and somebody repeats it. Before each write at the destination, a command therefore reads the old record again and proves that this move still stands (`Move::carry` in [`tree.rs`](../../crates/infrastructure/state/tree.rs)). Without that second look, the slower command could put an earlier value over a later one, or bring a removed one back.
 
 Removed records leave the store. Stores delete an object whatever it holds by then, so the program first marks the record as going and then has half a [lease](releases.md#041-controllers) to delete it (`Partition::erase`). Others wait for that, or take the record over once the lease has passed. A move compares both places after the environment has left, and clears copies of what was removed since an earlier attempt.
+
+Clearing the former place works in the same way. Each record there says that it moved, and the program that wrote this has half a lease to delete what else is left. An environment that moves back sooner waits for the end of that lease, so nothing that returned is deleted by a program that fell asleep.
 
 ## [06]-[APP_ACCESS]
 
@@ -618,8 +622,8 @@ export const cancel = async (id: string, signal: AbortSignal): Promise<string> =
 | :-----: | :--------- | :-------------------------------- | :-------------------------------------- |
 |  [01]   | TypeScript | `zirbana/clients/orders.ts`       | `ordersClient()`                        |
 |  [02]   | Python     | `app_resources/clients/orders.py` | `OrdersClient()`, `AsyncOrdersClient()` |
-|  [03]   | C#         | `zirbana/OrdersApi.g.cs`          | `new OrdersClient(connection)`          |
-|  [04]   | Rust       | `resources/clients/orders.rs`     | `orders::Client::new(&process)`         |
+|  [03]   | C#         | `zirbana/OrdersApi.g.cs`          | `new OrdersClient()`                    |
+|  [04]   | Rust       | `resources/clients/orders.rs`     | `orders::Client::from_environment()`    |
 
 JavaScript apps import the TypeScript file.
 
@@ -637,6 +641,7 @@ These rules hold in every language:
 - `OrderInput` takes what the description lists
 - Documented failures have a type by operation and status. Any other answer is a failure with status, headers and body, redirects included
 - Documented statuses decide, also where there is only one
+- Operations that a client lacks stand in its documentation, with the reason
 - JSON that states another content type, or comes without a body, is an answer nobody documented
 - Whole numbers stay exact beyond 2^53
 - Text is sent as UTF-8, also where the description states another charset
@@ -681,10 +686,9 @@ In C#, each failure that the description states is a case of a record for the op
 
 ```csharp
 using Zirbana;
-using Zirbana.ShopApp;
 using Zirbana.ShopApp.OrdersApi;
 
-using OrdersClient orders = new(Resources.Orders.Read());
+using OrdersClient orders = new();
 try
 {
     await orders.CancelOrderAsync(id, cancellationToken: stop);
@@ -711,7 +715,7 @@ pub async fn cancel(orders: &Client, id: &str) -> Result<String, Box<dyn std::er
 }
 ```
 
-`Client::new(&resources::ORDERS.read()?)?` opens such a client. A test reads `ORDERS` from the `variables` of the app it leased. For gRPC, `clients::grpc::endpoint` turns the process into an [endpoint of `tonic`](https://docs.rs/tonic/latest/tonic/transport/channel/struct.Endpoint.html). The engine generates that code itself, for one release of `tonic` and `prost`. [Rust clients](../../crates/definition/configuration/README.md#072-rust_clients) list what an operation takes and returns.
+`Client::from_environment()?` opens such a client. A test passes `Client::new` the process that it reads from the `variables` of the app it leased. For gRPC, `StockClient::new(clients::stock::connect()?)` does the same, and `clients::grpc::endpoint` turns any process into an [endpoint of `tonic`](https://docs.rs/tonic/latest/tonic/transport/channel/struct.Endpoint.html). The engine generates that code itself, for one release of `tonic` and `prost`. [Rust clients](../../crates/definition/configuration/README.md#072-rust_clients) list what an operation takes and returns.
 
 ## [07]-[NOT_BUILT]
 

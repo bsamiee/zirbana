@@ -2,7 +2,7 @@ use core::future::ready;
 use core::iter;
 use core::num::NonZero;
 use core::pin::pin;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use futures::TryStreamExt;
@@ -17,14 +17,12 @@ use zirbana::reference::{Address, ComputeTarget, Origin, Segment};
 use zirbana_accounts::{ObjectReference, Observation, Refusal, Supplier};
 use zirbana_jobs::postgres::schema::Schema;
 use zirbana_managed_databases::DatabaseService;
-use zirbana_managed_databases::servers::{self, AdministratorSource, Capacity, Engine, Login, Point, Route, Server, Source, SourceChange};
-use zirbana_placement::catalog::Generated;
+use zirbana_managed_databases::servers::{self, AdministratorSource, Capacity, Engine, Login, Point, Route, Server, Setting, Source, SourceChange};
 use zirbana_placement::placement::Placement;
-use zirbana_placement::services::{Hosting, Instance, ShareKind};
+use zirbana_placement::services::{Hosting, Instance};
 use zirbana_postgres::connection::Tls;
 use zirbana_postgres::installation::ADMINISTRATOR;
 use zirbana_provisioning::graph::{DataEffect, Interruption};
-use zirbana_provisioning::record::Record;
 
 use super::admission::{Firewall, consumers};
 use super::sessions::{HostedClient, tls};
@@ -32,7 +30,7 @@ use super::{capacity, find, managed, origin};
 use crate::DeploymentError;
 use crate::changes::comparison::{Field, Reading};
 use crate::changes::observation::ResourceObservation;
-use crate::errors::{refused, unsupported_by};
+use crate::errors::refused;
 use crate::network::connectivity::Connectivity;
 use crate::operator::{Context, Operator};
 use crate::plan::{Original, notes};
@@ -83,13 +81,14 @@ impl Change {
         let origin = &configuration.origin;
         let service = configuration.service(&operator.accounts).await?;
         let servers: &dyn Supplier<Server> = &*service;
-        let has_password = state.services.instances.get(name).is_some_and(|instance| instance.secrets.contains_key(&Generated::Password));
-        (servers.capabilities().administrator != AdministratorSource::Caller || origin.id().is_none() || has_password)
-            .ok_or_else(|| unsupported_by(name, "its supplier tells nobody the password of its administrator, so the engine signs in to servers it ordered alone. Leave out `existing` or `adopt`"))?;
+        let has_password = state.services.instances.get(name).is_some_and(|instance| instance.administrator.is_some());
+        (servers.capabilities().administrator != AdministratorSource::Caller || origin.id().is_none() || has_password).ok_or_else(|| {
+            DeploymentError::refused(name, "its supplier tells nobody the password of its administrator, so the engine signs in to servers it ordered alone. Leave out `existing` or `adopt`")
+        })?;
 
         // --- [OBJECT]
 
-        let is_unfinished = state.record(&address).and_then(Record::open).is_some();
+        let is_unfinished = state.open(&address).is_some();
         let object = state.acquired(&address, origin, Some(servers.provider()))?;
         let server = match (&object, origin.id()) {
             (Some(object), _) => servers.recorded(object).await?,
@@ -108,20 +107,21 @@ impl Change {
 
         let recorded = state.outputs::<HostedServer>(&address).map(|outputs| &outputs.details);
         let (size, sources) = (capacity(&configuration.provider), firewall.as_ref().and_then(Firewall::settled).map(SourceChange::Replace));
+        let change = servers::Change { capacity: Some(&size), sources, .. };
         let compared = server.as_ref().map(|server| {
-            let lacks = |change: servers::Change<'_>| !servers.compare(server, &change).differences.is_empty();
+            let lacking = change.lacking(Some(&server.observed)).into_iter().filter_map(|setting| match setting {
+                Setting::Sources(_) => Some(Part::Sources),
+                Setting::Capacity(_) => Some(Part::Capacity),
+                Setting::ExpiresAt(_) | Setting::Administrator(_) => None,
+            });
             let is_listed = recorded.is_none_or(|recorded| firewall.as_ref().is_none_or(|firewall| firewall.machines == recorded.machines));
             let is_moved = recorded.map(|recorded| recorded.endpoint.as_ref()).is_some_and(|recorded| {
                 let is_trusted = recorded.zip(trust.as_ref()).is_none_or(|(recorded, trust)| recorded.tls == *trust);
                 !is_trusted || recorded.map(PublicEndpoint::socket) != socket(server)
             });
-            let parts = [
-                (Part::Sources, lacks(servers::Change { sources, .. }) || firewall.is_some() && sources.is_none() || !is_listed),
-                (Part::Capacity, lacks(servers::Change { capacity: Some(&size), .. })),
-                (Part::Endpoint, is_moved),
-            ];
-            let refusal = servers.compare(server, &servers::Change { capacity: Some(&size), sources, .. }).refusal;
-            (parts.into_iter().filter_map(|(part, differs)| differs.then_some(part)).collect(), refusal)
+            let is_unsettled = firewall.is_some() && sources.is_none() || !is_listed;
+            let differs = lacking.chain(is_unsettled.then_some(Part::Sources)).chain(is_moved.then_some(Part::Endpoint)).collect();
+            (differs, servers.compare(server, &change).refusal)
         });
         let (differs, refusal) = compared.unwrap_or_default();
         Ok(Self { configuration, object, server, firewall, trust, differs, refusal, is_unfinished })
@@ -149,7 +149,7 @@ impl Change {
         }
     }
 
-    fn fields(&self, state: &Snapshot) -> BTreeMap<Option<String>, Vec<Field>> {
+    fn fields(&self, state: &Snapshot) -> Vec<Field> {
         let (address, object, server) = (&self.address(), self.object.as_ref(), self.server.as_ref());
         let recorded = state.work_of::<HostedServer>(address);
         let details = state.outputs::<HostedServer>(address).map(|outputs| &outputs.details);
@@ -172,7 +172,7 @@ impl Change {
             Field::compared("endpoint.authority", [Reading::Unknown, former_authority, authority]),
             Field::of("identity", (), object.map(|object| &object.identity), server.map(|server| &server.identity)),
         ];
-        BTreeMap::from([(None, fields.into_iter().flatten().collect())])
+        fields.into_iter().flatten().collect()
     }
 
     // --- [REVIEW]
@@ -220,7 +220,7 @@ fn fingerprint(tls: &Tls) -> Option<String> { tls.authority().map(|certificates|
 impl HostedServer {
     fn declared(operator: &Operator<'_>, placement: &Placement, instance: &Instance<Hosting>, state: &Snapshot, branch: Option<ServerBranch>) -> Result<Self, DeploymentError> {
         let (name, backend, environment) = (instance.name(), &operator.document.backend, operator.environment);
-        let refuse = |reason: &str| unsupported_by(name, reason);
+        let refuse = |reason: &str| DeploymentError::refused(name, reason);
         let (provider, origin) = (managed(instance).ok_or_else(|| refuse("names no managed PostgreSQL"))?, origin(environment, instance));
         let resource = format!("db-{}", hex::encode(&Sha256::digest(format!("{backend}/{}/{name}", environment.id.name()).as_bytes()).0[..12]));
         let provider = branch.as_ref().map_or_else(|| provider.clone(), |branch| branch.serving(provider));
@@ -249,7 +249,8 @@ impl HostedServer {
 
     pub(super) fn request<'order>(
         &'order self,
-        (capacity, version): &'order (Capacity, String),
+        capacity: &'order Capacity,
+        version: &'order str,
         administrator: Option<&'order Login>,
         sources: Option<&'order BTreeSet<Source>>,
     ) -> servers::Request<'order> {
@@ -260,9 +261,9 @@ impl HostedServer {
 
     async fn review_order(&self, servers: &dyn Supplier<Server>, operator: &Operator<'_>, instance: &Instance<Hosting>, firewall: Option<&Firewall>) -> Result<(), DeploymentError> {
         let administrator = (servers.capabilities().administrator == AdministratorSource::Caller).then(|| Login { user: ADMINISTRATOR.to_owned(), password: SecretString::default() });
-        let (terms, unsettled) = ((capacity(&self.provider), self.major.to_string()), BTreeSet::from([Source::EVERYONE]));
+        let (size, version, unsettled) = (capacity(&self.provider), self.major.to_string(), BTreeSet::from([Source::EVERYONE]));
         let sources = firewall.map(|firewall| firewall.settled().unwrap_or(&unsettled));
-        servers.check(&self.request(&terms, administrator.as_ref(), sources))?;
+        servers.review(&self.request(&size, &version, administrator.as_ref(), sources))?;
         let address = instance.address().child(Segment::Runtime);
         let mut namesakes = pin!(servers.discover().try_filter(|server| ready(server.name.as_ref() == Some(&self.resource))));
         if let Some(Observation { identity, .. }) = namesakes.try_next().await? {
@@ -274,7 +275,7 @@ impl HostedServer {
             let reason = format!("cannot be ordered. {supplier} already has a server named `{resource}` with the ID `{}`, and no record says who ordered it. {remedy}", identity.id);
             return Err(refused(&address, reason));
         }
-        let needed = instance.shares.iter().filter_map(|share| if let ShareKind::Database { extensions, .. } = &share.kind { Some((share, extensions)) } else { None });
+        let needed = instance.shares.iter().filter_map(|share| Some((share, &share.kind.try_as_database_ref()?.extensions)));
         let needed = needed.flat_map(|(share, extensions)| extensions.iter().map(move |extension| (&share.owner, extension.name()))).collect_vec();
         let offer = OptionFuture::from(needed.first().map(async |_| operator.accounts.database_offer(&self.provider, Some(self.major), Timestamp::now()).await)).await.transpose()?.flatten();
         let listed = offer.and_then(|offer| offer.extensions);
@@ -282,7 +283,7 @@ impl HostedServer {
         let reason = listed.as_ref().map_or("publishes no list of its extensions", |_| "does not list it");
         missing.map_or(Ok(()), |(owner, extension)| {
             let needed = format!("{owner} needs PostgreSQL {} with `{extension}`, and {} {reason}", self.major, servers.provider());
-            Err(unsupported_by(instance.name(), format!("{needed}. Order the server without it first, and declare it once the server runs and tells what it has")))
+            Err(DeploymentError::refused(instance.name(), format!("{needed}. Order the server without it first, and declare it once the server runs and tells what it has")))
         })
     }
 }
@@ -296,7 +297,7 @@ impl ArchiveServer {
 impl ServerCopy {
     pub(crate) async fn open<'run>(&self, context: &Context<'run>, service: Arc<dyn DatabaseService>, copy: &ObjectReference) -> Result<HostedClient<'run>, DeploymentError> {
         let Self { resource, instance, offering, major, copy: order, .. } = self.clone();
-        let client = order.open(service, copy).await?.ok_or_else(|| unsupported_by(&instance, format!("its copy {} is gone at the supplier", copy.identity.id)))?;
+        let client = order.open(service, copy).await?.ok_or_else(|| DeploymentError::refused(&instance, format!("its copy {} is gone at the supplier", copy.identity.id)))?;
         let configuration = HostedServer { instance, resource, provider: offering, major, consumers: BTreeSet::new(), origin: Origin::Create, branch: None };
         Ok(HostedClient { run: context.run, configuration, client })
     }

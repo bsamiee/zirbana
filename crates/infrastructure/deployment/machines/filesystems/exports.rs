@@ -3,16 +3,15 @@ use core::mem::discriminant;
 use core::net::IpAddr;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
 
 use futures::{StreamExt, TryStreamExt, stream};
-use itertools::{Either, Itertools};
+use itertools::Itertools;
 use nonempty_collections::NEBTreeSet;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zirbana::declaration::Lookup;
 use zirbana::environment::Environment;
-use zirbana::filesystem::SharedFilesystem;
+use zirbana::filesystem::{Server, SharedFilesystem};
 use zirbana::machine::Machine;
 use zirbana::machine::assets::Disk;
 use zirbana::names::Name;
@@ -25,25 +24,24 @@ use zirbana_provisioning::execution::Step;
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::outputs::Outputs;
 use zirbana_ssh::Client;
-use zirbana_state::StateFailure;
 use zirbana_volumes::handshake::{self, Identity};
-use zirbana_volumes::server::{self, Access, Exclusion, Exports, State};
-use zirbana_volumes::{Host, Network, mounts};
+use zirbana_volumes::mounts;
+use zirbana_volumes::server::{self, Access, Exports, State};
 
 use super::Export;
-use crate::DeploymentError;
 use crate::changes::comparison::Field;
 use crate::changes::observation::ResourceObservation;
 use crate::errors::refused;
-use crate::machines::configuration::Rules;
 use crate::machines::hosts::Facts;
 use crate::network::connectivity::Connectivity;
 use crate::operator::{Claimed, Operator};
 use crate::state::Snapshot;
-use crate::state::availability::{Evidence, Vacancy};
-use crate::state::work::filesystems::{DiskExport, ExportedDisk, FilesystemMount, FilesystemServer, Security, TlsIdentity, Unexport};
+use crate::state::availability::Evidence;
+use crate::state::work::filesystems::{DiskExport, ExportedDisk, FilesystemMount, Security, TlsIdentity, Unexport};
 use crate::state::work::steps::{StepKind, operation_timeout};
-use crate::state::work::{self, Infrastructure, Work};
+use crate::state::work::storage::MountedDisk;
+use crate::state::work::{Infrastructure, Work};
+use crate::{DeploymentError, FailureClass};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -59,29 +57,20 @@ struct Served {
 impl Served {
     fn new(connectivity: &Connectivity<'_>, filesystem: &SharedFilesystem, disk: &Disk) -> Result<Self, DeploymentError> {
         let (state, address) = (connectivity.state, Address::from(&filesystem.id));
-        let (_, mount) = state.disk_mount(&(&disk.id).into(), disk.on.name())?;
+        let (_, MountedDisk { mount, .. }) = state.mounted_disk(&(&disk.id).into(), Some(disk.on.name()))?;
         let owner = mount.source.try_as_device_ref().map(|filesystem| filesystem.uuid).ok_or_else(|| refused(&address, format!("needs {}, whose filesystem is on no disk", disk.id)))?;
-        let (security, identity) = match connectivity.security(&disk.on) {
-            Security::Mesh => (server::Security::Plain(Network::Mesh), None),
-            Security::Mutual => {
-                let identity = identity(state, &disk.on)?;
-                let presented = TlsIdentity::from(&identity);
-                (server::Security::Mutual(identity), Some(presented))
-            }
-        };
+        let identity = (connectivity.security(&disk.on) == Security::Mutual).then(|| identity(state, &disk.on)).transpose()?;
         let addresses = connectivity.mounting(&filesystem.id).into_iter().filter_map(|client| {
             let reported = Some(connectivity.client_addresses(&filesystem.id, &client)).filter(|addresses| !addresses.is_empty());
             let addresses = reported.or_else(|| state.export(&address)?.disk.addresses.get(&client).cloned())?;
             Some((client, addresses))
         });
         let addresses = addresses.collect::<BTreeMap<_, _>>();
-        let admitted = addresses.iter().flat_map(|(client, addresses)| {
-            let host = connectivity.mount_path(&filesystem.id, client).map_or_else(|_| Host::Domain(disk.on.name().to_string()), |path| path.host);
-            addresses.iter().map(move |address| (*address, server::Client { host: host.clone(), access: Access { write: true, root: true } }))
-        });
+        let admitted = addresses.values().flatten().map(|address| (*address, Access { write: true, root: true }));
         let directory = mount.path.join(SHARED);
-        let exports = Exports { directories: [(directory.clone(), admitted.collect())].into(), security };
-        Ok(Self { exports, disk: ExportedDisk { owner, directory, addresses, identity } })
+        let presented = identity.as_ref().map(TlsIdentity::from);
+        let exports = Exports { directories: [(directory.clone(), admitted.collect())].into(), identity };
+        Ok(Self { exports, disk: ExportedDisk { owner, directory, addresses, identity: presented } })
     }
 }
 
@@ -129,8 +118,7 @@ pub(crate) fn changes(connectivity: &Connectivity<'_>) -> Vec<Desired<Infrastruc
         });
         iter::once(export).chain(former).collect_vec()
     });
-    let is_declared = |address: &Address| environment.shared_filesystems.iter().any(|filesystem| Address::from(&filesystem.id) == *address);
-    let left = state.exports().filter(|export| !is_declared(export.address)).map(|export| Desired::withdrawn(export.address.clone()));
+    let left = state.exports().filter(|export| environment.shared_filesystems.find(export.address).is_none()).map(|export| Desired::withdrawn(export.address.clone()));
     served.chain(left).collect()
 }
 
@@ -138,10 +126,10 @@ impl Operator<'_> {
     pub(crate) fn replaced_sources(&self, state: &Snapshot) -> impl Iterator<Item = (Address, String)> {
         let environment = self.environment;
         environment.shared_filesystems.iter().filter_map(move |filesystem| {
-            let (address, declared) = (Address::from(&filesystem.id), FilesystemServer::from(environment.filesystem_server(&filesystem.id)?));
+            let (address, declared) = (Address::from(&filesystem.id), environment.filesystem_server(&filesystem.id)?);
             let own = match state.work(&address) {
-                Some(Work::Export(export)) => Some(FilesystemServer::Machine(export.on.clone())),
-                Some(Work::HostedFilesystem(_)) => Some(FilesystemServer::Supplier),
+                Some(Work::Export(export)) => Some(Server::Machine(export.on.clone())),
+                Some(Work::HostedFilesystem(_)) => Some(Server::Supplier),
                 _ => None,
             };
             let mounts = state.records.iter().filter(|(mount, _)| address.contains(mount)).filter_map(|(mount, _)| Some(state.work_of::<FilesystemMount>(mount)?.server.clone()));
@@ -157,18 +145,15 @@ impl Operator<'_> {
 pub(super) async fn observe(connectivity: &Connectivity<'_>, filesystem: &SharedFilesystem, disk: &Disk, machine: &zirbana_machine::Machine) -> Result<ResourceObservation, DeploymentError> {
     let (state, address) = (connectivity.state, Address::from(&filesystem.id));
     let Some(Export { work: export, disk: exported, .. }) = state.export(&address).filter(|export| export.work.on == disk.on) else { return unserved(connectivity, disk, machine).await };
-    let Served { exports, disk: served } = Served::new(connectivity, filesystem, disk)?;
+    let Served { disk: served, .. } = Served::new(connectivity, filesystem, disk)?;
     let observed = server::observe(machine, exported.owner).await?;
-    let is_admitting = served.addresses == exported.addresses && observed.as_ref().is_none_or(|observed| observed.admits(&exports));
     let known = |disk: &ExportedDisk| disk.addresses.values().flatten().copied().collect::<BTreeSet<_>>();
     let clients = observed.as_ref().map(|observed| observed.directories.values().flat_map(BTreeMap::keys).copied().collect::<BTreeSet<_>>());
-    let is_needless = |exclusion: &Exclusion| excluded(state, &filesystem.id, exported.owner, exclusion).is_none();
-    let has_needless = observed.iter().flat_map(|observed| &observed.exclusions).any(is_needless);
-    let running = observed.as_ref().map(|observed| observed.state);
+    let shut_out = shut_out(state, &filesystem.id);
+    let has_needless = observed.iter().flat_map(|observed| observed.exclusions.keys()).any(|client| !shut_out.contains_key(client.as_str()));
     let fields = [
-        Field::of("running", true, true, running.is_some_and(|state| state != State::Stopped)),
-        Field::of("files", true, true, running != Some(State::Changed)),
-        Field::of("clients", known(&served), known(exported), clients).filter(|_| !is_admitting),
+        Field::of("server", State::Current, State::Current, observed.as_ref().map_or(State::Stopped, |observed| observed.state)),
+        Field::of("clients", known(&served), known(exported), clients),
         Field::of("exclusions", false, false, has_needless),
     ];
     let moved = (export.disk != disk.id)
@@ -180,8 +165,7 @@ pub(super) async fn observe(connectivity: &Connectivity<'_>, filesystem: &Shared
 }
 
 async fn unserved(connectivity: &Connectivity<'_>, disk: &Disk, machine: &zirbana_machine::Machine) -> Result<ResourceObservation, DeploymentError> {
-    let empty = Exports { directories: BTreeMap::new(), security: server::Security::Plain(Network::Mesh) };
-    let found = server::obstacles(machine, Uuid::nil(), &empty).await?;
+    let found = server::obstacles(machine, []).await?;
     let encryption = match connectivity.security(&disk.on) {
         Security::Mesh => Vec::new(),
         Security::Mutual => handshake::obstacles(machine).await?,
@@ -208,7 +192,7 @@ impl Claimed<'_> {
         let (own, others): (Vec<_>, Vec<_>) = connectivity.served_disks().filter(|(_, disk)| disk.on == machine.id).partition(|(filesystem, _)| Address::from(&filesystem.id) == *address);
         let &(filesystem, disk) = own.first().ok_or_else(|| refused(address, "is served by no disk of this machine"))?;
         let own = Served::new(connectivity, filesystem, disk)?;
-        step.bounded(self.rule_host(connectivity, machine, (client, facts), Change::Open)).await??;
+        step.bounded(self.rule_host(machine, &host, Change::Open, &connectivity.host_policy(machine, facts))).await??;
 
         let beside = others.into_iter().filter_map(|(filesystem, disk)| Served::new(connectivity, filesystem, disk).ok()).collect_vec();
         let serving = stream::iter(iter::once(&own).chain(&beside)).then(async |served| server::observe(&host, served.disk.owner).await).try_any(async |observed| observed.is_some());
@@ -229,19 +213,10 @@ impl Claimed<'_> {
         Ok(Outputs::of::<DiskExport>(own.disk))
     }
 
-    async fn lift_exclusions(
-        &self,
-        host: &zirbana_machine::Machine,
-        filesystem: &Id<{ Kind::SharedFilesystem }>,
-        owner: Uuid,
-    ) -> Result<Vec<(Id<{ Kind::Machine }>, NEBTreeSet<IpAddr>)>, DeploymentError> {
-        let exclusions = server::observe(host, owner).await?.map_or_default(|observed| observed.exclusions);
+    async fn lift_exclusions(&self, host: &zirbana_machine::Machine, filesystem: &Id<{ Kind::SharedFilesystem }>, owner: Uuid) -> Result<BTreeMap<String, NEBTreeSet<IpAddr>>, DeploymentError> {
         let state = self.claim.current().await?;
-        let (staying, needless): (Vec<_>, Vec<_>) = exclusions
-            .iter()
-            .partition_map(|exclusion| excluded(&state, filesystem, owner, exclusion).map_or(Either::Right(exclusion), |machine| Either::Left((machine.clone(), exclusion.clients().clone()))));
-        stream::iter(needless).map(Ok).try_for_each(async |exclusion| Ok::<_, DeploymentError>(exclusion.lift(host).await?)).await?;
-        Ok(staying)
+        let shut_out = shut_out(&state, filesystem);
+        Ok(server::lift(host, owner, |client| !shut_out.contains_key(client)).await?)
     }
 }
 
@@ -257,8 +232,7 @@ impl Operator<'_> {
             None => *export.address == step.change.address,
         };
         if let Some(host) = host {
-            step.admit().await?;
-            step.bounded(withdraw(host, state.exports().filter(is_leaving), step.remaining()?)).await??;
+            step.perform(withdraw(host, state.exports().filter(is_leaving), step.remaining()?)).await??;
         }
         Ok(Outputs::default())
     }
@@ -274,7 +248,7 @@ impl Operator<'_> {
             mounts::release(&host, mounted, within).await?;
             withdraw(&host, served, within).await
         };
-        releasing.await.unwrap_or_else(|failure| tracing::warn!(machine = %machine.id, error = %Report::new(failure), "its mounts and exports end with its shutdown"));
+        releasing.await.unwrap_or_else(|failure| tracing::warn!(machine = %machine.id, error = %failure, "its mounts and exports end with its shutdown"));
     }
 }
 
@@ -296,7 +270,7 @@ impl Snapshot {
     }
 
     pub(crate) fn mounted_elsewhere(&self, machine: &Name, is_leaving: impl Fn(&Name) -> bool) -> Option<String> {
-        let staying = clients(self, machine).filter(|(_, on)| *on != machine && !self.is_lost(on) && !is_leaving(on)).into_group_map();
+        let staying = clients(self, machine).filter(|(_, on)| *on != machine && !self.target(*on).is_lost() && !is_leaving(on)).into_group_map();
         let (filesystem, clients) = staying.into_iter().min()?;
         Some(format!("it serves {filesystem}, which {} still mounts. Move its disk to another machine first", clients.iter().format(", ")))
     }
@@ -305,32 +279,32 @@ impl Snapshot {
 // --- [ADMISSION]
 
 impl Claimed<'_> {
-    pub(super) async fn admit_client(&self, connectivity: &Connectivity<'_>, filesystem: &Id<{ Kind::SharedFilesystem }>, client: &Id<{ Kind::Machine }>) -> Result<Vacancy, DeploymentError> {
+    pub(super) async fn admit_client(&self, connectivity: &Connectivity<'_>, filesystem: &Id<{ Kind::SharedFilesystem }>, client: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
         let (state, address) = (self.claim.current().await?, Address::from(filesystem));
         let connectivity = connectivity.with_state(&state);
         let export = state.export(&address).ok_or_else(|| refused(&address, "is not exported yet. A whole `apply` does it"))?;
         let asked = connectivity.client_addresses(filesystem, client);
         if is_excluded(&state, filesystem, client.name()) {
-            return Ok(Vacancy::Waiting { reason: format!("what {client} ran on {filesystem} has to end there first") });
+            return Err(DeploymentError::waiting(format_args!("what {client} ran on {filesystem} has to end there first")));
         }
-        let fenced = state.condition(client.name()).into_iter().flat_map(|condition| condition.fences.keys()).filter_map(|writer| state.volumes.named_at(writer));
-        let was_fenced = fenced.filter_map(|(_, volume)| volume.shared()).any(|(mounted, _)| mounted == filesystem);
-        let is_shutting_out = state.hosts.keys().any(|machine| machine != client && is_shut_out(&state, filesystem, machine.name()));
-        if !asked.is_empty() && !was_fenced && !is_shutting_out && export.disk.addresses.get(client).is_some_and(|admitted| asked.is_subset(admitted)) {
-            return Ok(Vacancy::Ready);
-        }
-        let server = self.require(&export.work.on)?;
-        let connection = self.open(server, (&*state).into()).await?;
-        let (runtime, host) = (Address::from(StepKind::Runtime(server.id.name())), connection.into());
-        let published = Policy { published: connectivity.published(&server.id), host: None };
+        let mut fenced = state.condition(client.name()).fences.keys().filter_map(|writer| state.volumes.at(writer));
+        let was_fenced = fenced.any(|volume| volume.shared_filesystem() == Some(filesystem));
+        let is_shutting_out = shut_out(&state, filesystem).values().any(|machine| *machine != client);
+        let is_admitted = !asked.is_empty() && !was_fenced && !is_shutting_out && export.disk.addresses.get(client).is_some_and(|admitted| asked.is_subset(admitted));
+        let server = self.require::<Machine>(&export.work.on)?;
         let admitting = async {
-            self.briefly([&runtime], format_args!("open {} for {client}", server.id), async |claimed| claimed.rule(Rules::Host, server, &host, Change::Open, &published).await).await?;
-            self.briefly([&address], format_args!("let {client} mount {filesystem}"), async |claimed| claimed.extend(&connectivity, filesystem, client, &host).await).await
+            if is_admitted {
+                return self.settle_connections(server.id.name()).await;
+            }
+            let (runtime, host) = (Address::from(StepKind::Runtime(server.id.name())), self.open(server, (&*state).into()).await?.into());
+            let published = Policy { published: connectivity.published(&server.id), host: None };
+            self.briefly([&runtime], async |claimed| claimed.rule_host(server, &host, Change::Open, &published).await).await?;
+            self.briefly([&address], async |claimed| claimed.extend(&connectivity, filesystem, client, &host).await).await
         };
         match admitting.await {
-            Err(DeploymentError::Store(StateFailure::Held { holder, .. })) => Ok(Vacancy::Waiting { reason: format!("{holder} works on {filesystem}") }),
-            Err(failure) => Err(failure),
-            Ok(()) => Ok(Vacancy::Ready),
+            Err(error) if let Some(holder) = error.holder() => Err(DeploymentError::waiting(format_args!("{holder} works on {filesystem}"))),
+            Err(error) if matches!(error.class(), FailureClass::Unavailable | FailureClass::Retry) => Err(DeploymentError::waiting(error)),
+            admitted => admitted,
         }
     }
 
@@ -347,19 +321,15 @@ impl Claimed<'_> {
         let admitted = addresses.get(client).ok_or_else(|| refused(&address, format!("has no private path from {client}")))?;
         self.claim.admit().await?;
         server::reconcile(host, [(owner, Some(&exports))], operation_timeout(&address)).await?;
-        let staying = self.lift_exclusions(host, filesystem, owner).await?;
-        let closed = staying.iter().filter(|(machine, _)| machine != client).find_map(|(machine, closed)| Some((machine, admitted.iter().find(|address| closed.contains(*address))?)));
+        let (staying, shut_out) = (self.lift_exclusions(host, filesystem, owner).await?, shut_out(connectivity.state, filesystem));
+        let others = staying.iter().filter_map(|(key, closed)| Some((*shut_out.get(key.as_str())?, closed))).filter(|(machine, _)| *machine != client);
+        let closed = others.into_iter().find_map(|(machine, closed)| Some((machine, admitted.iter().find(|address| closed.contains(*address))?)));
         let closed = closed.map(|(machine, closed)| {
             let fence = format!("`zirbana machine fence {} {machine}`", self.name());
             format!("stays closed to {closed}, which {machine} had before {client}, until {machine} is off. {fence} switches it off. State `--off` if it is off already")
         });
         closed.map_or(Ok(()), |reason| Err(refused(&address, reason)))?;
-        let recording = self.claim.record(&address, |record| {
-            if let Some(work::Outputs::Export(exported)) = record.outputs_mut().map(|outputs| &mut outputs.values) {
-                exported.addresses = addresses;
-            }
-        });
-        Ok(recording.await?)
+        Ok(self.claim.record(&address, |record| record.revise_outputs::<DiskExport>(|exported| ExportedDisk { addresses, ..exported })).await?)
     }
 }
 
@@ -389,23 +359,21 @@ impl Operator<'_> {
         let Export { work: export, disk, .. } = state.export(&address).ok_or_else(|| refused(&address, "is served by no machine of this environment, so nobody can shut a single one out"))?;
         let clients =
             disk.addresses.get(machine).cloned().and_then(NEBTreeSet::try_from_set).ok_or_else(|| refused(&address, format!("has no recorded address of {machine} that it could shut out")))?;
-        let request = state.hosts.get(machine).map(|key| request(disk.owner, key)).ok_or_else(|| refused(&address, format!("knows no host key of {machine}")))?;
+        let key = state.hosts.get(machine).ok_or_else(|| refused(&address, format!("knows no host key of {machine}")))?;
         let host = self.open(self.require(&export.on)?, state.into()).await?.into();
-        server::exclude(&host, request, &disk.directory, &clients, within).await.map(drop)?;
+        server::exclude(&host, disk.owner, key, &clients, within).await?;
         Ok(Evidence::Excluded { filesystem: filesystem.clone() })
     }
 }
 
 fn is_excluded(state: &Snapshot, filesystem: &Id<{ Kind::SharedFilesystem }>, machine: &Name) -> bool {
-    let fences = state.condition(machine).into_iter().flat_map(|condition| condition.fences.values());
-    fences.map(|fenced| &fenced.evidence).any(|evidence| matches!(evidence, Evidence::Excluded { filesystem: of } if of == filesystem))
+    state.condition(machine).fences.values().any(|fenced| matches!(&fenced.evidence, Evidence::Excluded { filesystem: of } if of == filesystem))
 }
 
-fn is_shut_out(state: &Snapshot, filesystem: &Id<{ Kind::SharedFilesystem }>, machine: &Name) -> bool { (is_excluded(state, filesystem, machine) || state.is_lost(machine)) && !state.is_off(machine) }
-
-fn excluded<'state>(state: &'state Snapshot, filesystem: &Id<{ Kind::SharedFilesystem }>, owner: Uuid, exclusion: &Exclusion) -> Option<&'state Id<{ Kind::Machine }>> {
-    let machine = state.hosts.iter().find(|(_, key)| request(owner, key) == exclusion.request()).map(|(machine, _)| machine);
-    machine.filter(|machine| is_shut_out(state, filesystem, machine.name()))
+fn shut_out<'state>(state: &'state Snapshot, filesystem: &Id<{ Kind::SharedFilesystem }>) -> BTreeMap<&'state str, &'state Id<{ Kind::Machine }>> {
+    let closed = state.hosts.iter().filter(|(machine, _)| {
+        let target = state.target(machine.name());
+        (is_excluded(state, filesystem, machine.name()) || target.is_lost()) && !target.is_proven_off
+    });
+    closed.map(|(machine, key)| (key.as_str(), machine)).collect()
 }
-
-fn request(owner: Uuid, host_key: &str) -> Uuid { Uuid::new_v5(&owner, host_key.as_bytes()) }

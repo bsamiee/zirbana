@@ -1,68 +1,67 @@
-use bollard::models::{ContainerUpdateBody, NetworkConnectRequest, NetworkDisconnectRequest};
+use std::collections::HashMap;
+
+use bollard::models::{ContainerUpdateBody, EndpointSettings, HostConfig, NetworkConnectRequest, NetworkDisconnectRequest, NetworkingConfig, RestartPolicy, RestartPolicyNameEnum};
 use rstest::rstest;
-use serde_json::{Value, json};
 use zirbana_docker::ContainerSpec;
 
-use super::{Outcome, echoing, project, settled, with_settings};
+use super::{Outcome, Shop, on, words};
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn limits(host: &HostConfig) -> ([i64; 3], RestartPolicyNameEnum, i64) {
+    let RestartPolicy { name, maximum_retry_count } = host.restart_policy.clone().unwrap_or_default();
+    let resources = [host.memory, host.nano_cpus, host.pids_limit.filter(|&limit| limit > 0)].map(Option::unwrap_or_default);
+    (resources, name.filter(|&name| name != RestartPolicyNameEnum::EMPTY).unwrap_or(RestartPolicyNameEnum::NO), maximum_retry_count.unwrap_or_default())
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::cmd("Cmd", false, json!([["-v"], ["-n", "-v"]]))]
-#[case::entrypoint("Entrypoint", false, json!([["sh"], [""]]))]
-#[case::env("Env", false, json!([["A=1"], ["A=2", "B="], ["PATH=/bin"]]))]
-#[case::exposed_ports("ExposedPorts", false, json!([{ "81/tcp": {} }, { "81/tcp": {}, "82/udp": {} }]))]
-#[case::healthcheck("Healthcheck", false, json!([{ "Test": ["CMD", "true"] }, { "Test": ["CMD", "true"], "Interval": 5_000_000_000_i64 }, { "Test": ["NONE"] }]))]
-#[case::hostname("Hostname", false, json!(["one", "two", null]))]
-#[case::labels("Labels", false, json!([{ "team": "one" }, { "team": "" }]))]
-#[case::working_dir("WorkingDir", false, json!(["/tmp", "/srv/"]))]
-#[case::cap_add("HostConfig.CapAdd", false, json!([["NET_ADMIN"], ["CAP_SYS_PTRACE", "NET_ADMIN"]]))]
-#[case::devices("HostConfig.Devices", false, json!([[{ "PathOnHost": "/dev/null", "PathInContainer": "/dev/none", "CgroupPermissions": "rwm" }]]))]
-#[case::init("HostConfig.Init", false, json!([true]))]
-#[case::log_config("HostConfig.LogConfig", false, json!([{ "Type": "local", "Config": { "max-size": "1m" } }, { "Type": "none", "Config": {} }]))]
-#[case::mounts("HostConfig.Mounts", false, json!([[{ "Type": "tmpfs", "Target": "/scratch", "TmpfsOptions": { "SizeBytes": 1_048_576 } }]]))]
-#[case::network_mode("HostConfig.NetworkMode", false, json!(["none", "host"]))]
-#[case::port_bindings("HostConfig.PortBindings", false, json!([{ "80/tcp": [{ "HostIp": "127.0.0.1", "HostPort": "" }] }, { "80/tcp": [{ "HostIp": "", "HostPort": "49160" }] }]))]
-#[case::privileged("HostConfig.Privileged", false, json!([true]))]
-#[case::shm_size("HostConfig.ShmSize", false, json!([1_048_576]))]
-#[case::ulimits("HostConfig.Ulimits", false, json!([[{ "Name": "nofile", "Soft": 1024, "Hard": 2048 }]]))]
-#[case::cpuset_cpus("HostConfig.CpusetCpus", true, json!(["0"]))]
-#[case::memory("HostConfig.Memory", true, json!([67_108_864, 134_217_728, 33_554_432]))]
-#[case::nano_cpus("HostConfig.NanoCpus", true, json!([500_000_000, 1_500_000_000]))]
-#[case::pids_limit("HostConfig.PidsLimit", true, json!([64, 128, null]))]
-#[case::restart_policy("HostConfig.RestartPolicy", true, json!([{ "Name": "always" }, { "Name": "on-failure", "MaximumRetryCount": 3 }, { "Name": "no" }]))]
+#[case::memory([67_108_864, 134_217_728, 33_554_432].map(|memory| HostConfig { memory: Some(memory), ..HostConfig::default() }).into())]
+#[case::processors([500_000_000, 1_500_000_000].map(|nano_cpus| HostConfig { nano_cpus: Some(nano_cpus), ..HostConfig::default() }).into())]
+#[case::processes([Some(64), Some(128), None].map(|pids_limit| HostConfig { pids_limit, ..HostConfig::default() }).into())]
+#[case::restarts(
+    [(RestartPolicyNameEnum::ALWAYS, None), (RestartPolicyNameEnum::ON_FAILURE, Some(3)), (RestartPolicyNameEnum::NO, None)]
+        .map(|(name, maximum_retry_count)| HostConfig { restart_policy: Some(RestartPolicy { name: Some(name), maximum_retry_count }), ..HostConfig::default() })
+        .into()
+)]
 #[tokio::test]
-async fn a_setting_converges_after_one_replacement_or_one_change_in_place(#[case] field: &str, #[case] in_place: bool, #[case] values: Value) -> Outcome<()> {
-    let engine = project("comparison")?;
-    let plain = with_settings(ContainerSpec { started: false, ..echoing(&engine.project, "web") }, json!({ "Cmd": ["-l"] }))?;
-    let mut held = engine.install(&plain).await?;
-    for value in values.as_array().into_iter().flatten() {
-        let fields = field.rsplit('.').fold(value.clone(), |inner, name| json!({ name: inner }));
-        let next = settled(&engine, &with_settings(plain.clone(), fields)?).await.map_err(|failure| format!("{value}: {failure}"))?;
-        assert_eq!(next == held, in_place, "{value} turns {held} into {next}");
-        held = next;
+async fn a_container_takes_each_other_limit_in_place(#[case] stated: Vec<HostConfig>) -> Outcome<()> {
+    let shop = Shop::open("comparison")?;
+    let limited = |host: HostConfig| ContainerSpec { started: false, ..on(shop.echoing("web"), host) };
+    let id = shop.install(&limited(HostConfig::default())).await?;
+    for host in stated {
+        let want = limits(&host);
+        assert_eq!(shop.settled(&limited(host)).await?, id, "{want:?}");
+        assert_eq!(shop.container(&id).await?.and_then(|held| held.inspection.host_config).as_ref().map(limits), Some(want), "the limits Docker holds");
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn a_running_container_gets_its_limits_and_endpoints_back_and_takes_others_in_place() -> Outcome<()> {
-    let engine = project("comparison")?;
-    let network = engine.project.network().name;
-    let limited = with_settings(echoing(&engine.project, "web"), json!({ "HostConfig": { "PidsLimit": 64 } }))?;
-    let joined = |endpoint: &Value| with_settings(limited.clone(), json!({ "NetworkingConfig": { "EndpointsConfig": { (network.as_str()): endpoint } } }));
-    let alias = json!({ "Aliases": ["web"] });
-    let id = engine.install(&joined(&alias)?).await?;
-    engine.stop(&id).await?;
-    engine.api().update_container(&id, ContainerUpdateBody { pids_limit: Some(8), ..ContainerUpdateBody::default() }).await?;
-    assert_eq!(settled(&engine, &joined(&alias)?).await?, id, "a stopped container starts again under its own limit");
+async fn a_container_gets_its_limit_and_endpoint_back_and_takes_another_endpoint_in_place() -> Outcome<()> {
+    let shop = Shop::open("comparison")?;
+    let network = shop.project.network().name;
+    let limited = on(shop.echoing("web"), HostConfig { pids_limit: Some(64), ..HostConfig::default() });
+    let joined = |endpoint: &EndpointSettings| {
+        let mut web = limited.clone();
+        web.body.networking_config = Some(NetworkingConfig { endpoints_config: Some(HashMap::from([(network.clone(), endpoint.clone())])) });
+        web
+    };
+    let alias = EndpointSettings { aliases: Some(words(["web"])), ..EndpointSettings::default() };
+    let id = shop.install(&joined(&alias)).await?;
+    shop.stop(&id).await?;
+    shop.api().update_container(&id, ContainerUpdateBody { pids_limit: Some(8), ..ContainerUpdateBody::default() }).await?;
+    assert_eq!(shop.settled(&joined(&alias)).await?, id, "a stopped container starts again");
+    assert_eq!(shop.container(&id).await?.and_then(|held| held.inspection.host_config?.pids_limit), Some(64), "its own limit");
 
-    engine.api().disconnect_network(&network, NetworkDisconnectRequest { container: id.clone(), force: None }).await?;
-    engine.api().connect_network(&network, NetworkConnectRequest { container: id.clone(), endpoint_config: None }).await?;
-    let named = json!({ "Aliases": ["web", "shop"], "GwPriority": 5, "DriverOpts": { "com.docker.network.endpoint.ifname": "shop0" } });
-    for endpoint in [alias.clone(), named, alias, json!({})] {
-        assert_eq!(settled(&engine, &joined(&endpoint)?).await?, id, "{endpoint}");
+    shop.api().disconnect_network(&network, NetworkDisconnectRequest { container: id.clone(), force: None }).await?;
+    shop.api().connect_network(&network, NetworkConnectRequest { container: id.clone(), endpoint_config: None }).await?;
+    let interface = Some(HashMap::from([("com.docker.network.endpoint.ifname".to_owned(), "shop0".to_owned())]));
+    let named = EndpointSettings { aliases: Some(words(["web", "shop"])), gw_priority: Some(5), driver_opts: interface, ..EndpointSettings::default() };
+    for endpoint in [alias.clone(), named, alias, EndpointSettings::default()] {
+        assert_eq!(shop.settled(&joined(&endpoint)).await?, id, "{endpoint:?}");
     }
-    assert_ne!(settled(&engine, &limited).await?, id, "a container that no longer declares its network");
+    assert_ne!(shop.settled(&limited).await?, id, "a container that no longer declares its network");
     Ok(())
 }

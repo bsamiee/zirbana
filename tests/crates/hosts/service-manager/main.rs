@@ -1,4 +1,4 @@
-#![feature(default_field_values, deref_patterns)]
+#![feature(default_field_values)]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -9,4 +9,3 @@ mod logs;
 mod plan;
 mod readiness;
 mod schedule;
-mod status;

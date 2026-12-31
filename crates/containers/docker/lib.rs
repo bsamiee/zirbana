@@ -1,4 +1,4 @@
-#![feature(default_field_values, error_reporter, nonpoison_mutex, normalize_lexically, sync_nonpoison)]
+#![feature(default_field_values, error_reporter, nonpoison_mutex, sync_nonpoison)]
 #![recursion_limit = "256"]
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -9,12 +9,14 @@ pub mod devices;
 mod errors;
 pub mod expiry;
 pub mod images;
+pub mod installation;
 pub mod networks;
-pub mod output;
+mod output;
 mod ownership;
 pub mod ports;
 pub mod progress;
 pub mod projects;
+pub mod registries;
 #[cfg(feature = "relay")]
 pub mod relay;
 pub mod statistics;

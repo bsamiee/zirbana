@@ -57,8 +57,6 @@ pub enum ServiceError {
     NotRestored { service: ServiceId, source: Box<Self> },
     #[error("the files of {service} changed since its supervisor read them. Reload the supervisor first")]
     Outdated { service: ServiceId },
-    #[error("another change of {service} is unfinished")]
-    Unfinished { service: ServiceId },
     #[error(transparent)]
     Machine(#[from] MachineError),
 }
@@ -71,7 +69,7 @@ impl ServiceError {
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Machine(source) => source.kind(),
-            Self::Outdated { .. } | Self::Unfinished { .. } => ErrorKind::ResourceBusy,
+            Self::Outdated { .. } => ErrorKind::ResourceBusy,
             Self::Unsupported { .. } => ErrorKind::Unsupported,
             Self::ForeignFile { .. } => ErrorKind::AlreadyExists,
             Self::ContestedFile { .. } | Self::DependencyCycle { .. } | Self::Duplicate { .. } | Self::Overridden { .. } | Self::Unowned { .. } => ErrorKind::InvalidInput,
@@ -103,8 +101,7 @@ impl ServiceError {
             | Self::DependencyCycle { .. }
             | Self::Duplicate { .. }
             | Self::FailedDependencies { .. }
-            | Self::Outdated { .. }
-            | Self::Unfinished { .. } => false,
+            | Self::Outdated { .. } => false,
         }
     }
 }
@@ -122,13 +119,4 @@ fn ending(process: ProcessState) -> impl fmt::Display {
     })
 }
 
-fn io_error(error: &zbus::Error) -> Option<&io::Error> {
-    match error {
-        zbus::Error::InputOutput(source) => Some(source),
-        _ => None,
-    }
-}
-
-fn causes(error: &zbus::Error) -> impl fmt::Display {
-    iter::successors(io_error(error).and_then(Error::source), |&cause| cause.source()).format_with("", |cause, write| write(&format_args!(": {cause}")))
-}
+fn causes(error: &zbus::Error) -> impl fmt::Display { iter::successors(error.source(), |&cause| cause.source()).skip(1).format_with("", |cause, write| write(&format_args!(": {cause}"))) }

@@ -21,12 +21,8 @@ pub enum Expected {
     Status(#[serde_as(as = "TryFromInto<u16>")] StatusCode),
 }
 
-impl From<StatusCode> for Expected {
-    fn from(status: StatusCode) -> Self { if status.is_client_error() { Self::Status(status) } else { Self::Success } }
-}
-
 impl Expected {
-    fn accepts(self, status: StatusCode) -> bool {
+    pub(super) fn accepts(self, status: StatusCode) -> bool {
         match self {
             Self::Success => status.is_success() || status.is_redirection(),
             Self::Answer => Self::Success.accepts(status) || (status.is_client_error() && !matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS)),
@@ -34,11 +30,12 @@ impl Expected {
         }
     }
 
-    pub(super) const fn status(self) -> Option<u16> {
-        match self {
-            Self::Success | Self::Answer => None,
-            Self::Status(status) => Some(status.as_u16()),
-        }
+    pub(super) fn held(self, answer: StatusCode) -> Option<Self> {
+        self.accepts(answer).then_some(match self {
+            Self::Answer if answer.is_client_error() => Self::Status(answer),
+            Self::Answer | Self::Success => Self::Success,
+            Self::Status(_) => self,
+        })
     }
 }
 
@@ -65,18 +62,12 @@ impl Probe {
             Check::Grpc { .. } | Check::Connection => Expected::Success,
         }
     }
-
-    pub(super) fn expecting(&self, learned: Expected) -> Self {
-        match &self.check {
-            Check::Http { path, expected: Expected::Answer } => Self { check: Check::Http { path: path.clone(), expected: learned }, ..self.clone() },
-            Check::Http { .. } | Check::Grpc { .. } | Check::Connection => self.clone(),
-        }
-    }
 }
 
 // --- [REQUESTS]
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HealthRequest {
     pub hostname: Option<String>,
     pub endpoint: Endpoint,
@@ -95,10 +86,6 @@ impl fmt::Display for HealthRequest {
     }
 }
 
-impl HealthRequest {
-    pub(super) fn accepted(&self, answer: &Result<StatusCode, String>) -> Option<StatusCode> { answer.as_ref().ok().copied().filter(|status| self.probe.expected().accepts(*status)) }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<H: Host> Proxy<H> {
@@ -114,7 +101,7 @@ impl<H: Host> Proxy<H> {
     pub(super) async fn wait_healthy(&self, routes: &[&Routes], within: Duration) -> Result<(), RouteError> {
         let observe = async || {
             let loaded = self.loaded().await?;
-            let named = routes.iter().flat_map(|routes| routes.iter()).flat_map(|(name, route)| route.backends().filter_map(move |backend| Some((name, route.request(backend)?))));
+            let named = routes.iter().flat_map(|routes| routes.iter()).flat_map(|(name, route)| route.requests().map(move |request| (name, request)));
             let reported = named.filter_map(|(name, request)| {
                 let status = loaded.status(name, &request.endpoint);
                 (status != Some("UP")).then(|| (request, Err(format!("Traefik reports it as {}", status.unwrap_or("not loaded")))))
@@ -124,7 +111,7 @@ impl<H: Host> Proxy<H> {
                 return Ok(reported);
             }
             let answers = self.ask(routes.iter().flat_map(|routes| routes.requests())).await?;
-            Ok::<_, RouteError>(answers.into_iter().filter(|(request, answer)| request.accepted(answer).is_none()).collect())
+            Ok::<_, RouteError>(answers.into_iter().filter(|(request, answer)| routes.iter().any(|routes| !routes.accepts(request, answer))).collect())
         };
         let unready = poll_until(within, observe, BTreeMap::is_empty).await?;
         unready.is_empty().ok_or(RouteError::Unready(unready))

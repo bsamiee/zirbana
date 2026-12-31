@@ -5,18 +5,14 @@ use croner::parser::{CronParser, FixedTimeRule, Seconds, Year};
 use jiff::fmt::temporal::{DateTimeParser, DateTimePrinter};
 use jiff::{SignedDuration, Span, SpanRelativeTo, Timestamp, tz::TimeZone};
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "runtime")]
-use serde::{Deserializer, de::Error};
-#[cfg(feature = "runtime")]
-use serde_with::DeserializeAs;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [DURATIONS]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(with = "String"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(with = "String", inline, extend("format" = "microseconds"))]
 #[serde(try_from = "Span")]
 pub struct PositiveDuration(#[serde(serialize_with = "jiff::fmt::serde::unsigned_duration::required::serialize")] Duration);
 
@@ -45,26 +41,9 @@ impl TryFrom<Span> for PositiveDuration {
 #[error("`{0:#}` is not a span of time above zero in whole microseconds, up to a thousand years and with no month or year")]
 pub struct DurationError(pub Span);
 
-#[cfg(feature = "bindings")]
-#[derive(schemars::JsonSchema)]
-#[schemars(inline, extend("format" = "microseconds", "pattern" = "^[0-9]+us$"))]
-#[expect(dead_code, reason = "Stands for a duration in the schema of the worker protocol")]
-pub(crate) struct Microseconds(String);
-
-#[cfg(feature = "runtime")]
-pub(crate) struct NonnegativeDuration;
-
-#[cfg(feature = "runtime")]
-impl<'de> DeserializeAs<'de, Duration> for NonnegativeDuration {
-    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
-        duration_with_fixed_days(Span::deserialize(deserializer)?).map(|length| length.max(SignedDuration::ZERO).unsigned_abs()).map_err(D::Error::custom)
-    }
-}
-
 // --- [CRON]
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Schedule {
     pub cron: Cron,
@@ -78,8 +57,7 @@ impl From<Cron> for Schedule {
     fn from(cron: Cron) -> Self { Self { cron, .. } }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum MissedTimes {
     #[default]
@@ -88,23 +66,13 @@ pub enum MissedTimes {
     Skip,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display, SerializeDisplay, DeserializeFromStr)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(with = "String"))]
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display, SerializeDisplay, DeserializeFromStr, schemars::JsonSchema)]
+#[schemars(with = "String")]
 #[display("{text}")]
 pub struct Cron {
     expression: Box<croner::Cron>,
     zone: TimeZone,
     text: String,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, derive_more::Display, derive_more::FromStr)]
-#[display(rename_all = "kebab-case")]
-#[from_str(rename_all = "kebab-case")]
-pub enum DstRule {
-    #[default]
-    SingleValue,
-    NoWildcard,
-    All,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -119,20 +87,16 @@ pub enum ScheduleError {
 }
 
 impl Cron {
-    pub fn new(expression: &str, zone: TimeZone, dst: DstRule) -> Result<Self, ScheduleError> {
+    pub fn new(expression: &str, zone: TimeZone, rule: FixedTimeRule) -> Result<Self, ScheduleError> {
         let refused = |source| ScheduleError::Expression { expression: expression.to_owned(), source };
-        let dst_rule = match dst {
-            DstRule::SingleValue => FixedTimeRule::SingleValue,
-            DstRule::NoWildcard => FixedTimeRule::NoWildcard,
-            DstRule::All => FixedTimeRule::All,
-        };
-        let parsed = CronParser::builder().seconds(Seconds::Disallowed).year(Year::Disallowed).fixed_time_rule(dst_rule).build().parse(expression).map_err(refused)?;
+        let parsed = CronParser::builder().seconds(Seconds::Disallowed).year(Year::Disallowed).fixed_time_rule(rule).build().parse(expression).map_err(refused)?;
         parsed.find_next_occurrence(&Timestamp::now().to_zoned_datetime(zone.clone()), false).map_err(refused)?;
         let name = DateTimePrinter::new().time_zone_to_string(&zone).map_err(|source| ScheduleError::TimeZone { name: format!("{zone:?}"), source })?;
-        let text = match (name.as_str(), dst) {
-            ("UTC", DstRule::SingleValue) => parsed.to_string(),
-            (name, DstRule::SingleValue) => format!("{parsed} [{name}]"),
-            (name, dst) => format!("{parsed} [{name}] {dst}"),
+        let text = match (name.as_str(), rule) {
+            ("UTC", FixedTimeRule::SingleValue) => parsed.to_string(),
+            (name, FixedTimeRule::SingleValue) => format!("{parsed} [{name}]"),
+            (name, FixedTimeRule::NoWildcard) => format!("{parsed} [{name}] no-wildcard"),
+            (name, FixedTimeRule::All) => format!("{parsed} [{name}] all"),
         };
         Ok(Self { expression: Box::new(parsed), zone, text })
     }
@@ -166,20 +130,16 @@ impl FromStr for Cron {
             "UTC" => TimeZone::UTC,
             name => DateTimeParser::new().parse_time_zone(name).map_err(|source| ScheduleError::TimeZone { name: name.to_owned(), source })?,
         };
-        let dst = match rule.trim() {
-            "" => DstRule::default(),
-            rule => rule.parse().map_err(|_unknown| ScheduleError::DaylightSaving(rule.to_owned()))?,
+        let rule = match rule.trim() {
+            "" | "single-value" => FixedTimeRule::SingleValue,
+            "no-wildcard" => FixedTimeRule::NoWildcard,
+            "all" => FixedTimeRule::All,
+            unknown => return Err(ScheduleError::DaylightSaving(unknown.to_owned())),
         };
-        Self::new(expression, zone, dst)
+        Self::new(expression, zone, rule)
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[cfg(feature = "runtime")]
-pub(crate) fn truncate_interval(length: Duration) -> Duration {
-    let length = length.min(PositiveDuration::MAX.get());
-    Duration::new(length.as_secs(), length.subsec_micros() * 1_000)
-}
-
-fn duration_with_fixed_days(span: Span) -> Result<SignedDuration, jiff::Error> { span.to_duration(SpanRelativeTo::days_are_24_hours()) }
+pub(crate) fn duration_with_fixed_days(span: Span) -> Result<SignedDuration, jiff::Error> { span.to_duration(SpanRelativeTo::days_are_24_hours()) }

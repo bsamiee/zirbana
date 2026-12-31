@@ -1,25 +1,27 @@
-use core::fmt::{self, Display};
+use core::fmt;
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::{path::PathBuf, process::ExitCode, sync::LazyLock};
 
-use clap::{ArgMatches, Args, FromArgMatches, Parser, Subcommand, ValueEnum, ValueHint, error::ErrorKind};
+use clap::{Arg, ArgAction, ArgMatches, Args, FromArgMatches, Parser, Subcommand, ValueEnum, ValueHint, error::ErrorKind};
 use clap_verbosity_flag::{Verbosity, WarnLevel};
 use futures::future::LocalBoxFuture;
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
-use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::OnceCell;
+use tracing_subscriber::filter::EnvFilter;
 use zirbana::quantities::Duration;
 use zirbana_deployment::definition::Language;
-use zirbana_deployment::requests::{Invocation, Kind, Operation, OperationResult, Surface, Visitor, each};
-use zirbana_deployment::{DeploymentError, FailureClass};
+use zirbana_deployment::requests::{Invocation, Kind, Operation, OperationResult, Visitor, each};
+use zirbana_deployment::{DeploymentError, FailureClass, during};
 use zirbana_terminal::process::ignore_closed;
 
-use crate::errors::CliError;
-use crate::output::Output;
 use crate::service::ServiceCommand;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const JSON: &str = "shared.json";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -90,17 +92,15 @@ impl Command {
     }
 }
 
-pub(crate) struct RegisteredCommand(Box<dyn FnOnce(&ProjectOptions, &Output) -> Result<ExitCode, CliError>>);
+pub(crate) struct RegisteredCommand(pub(crate) Box<dyn FnOnce(&ProjectOptions, EnvFilter) -> Result<ExitCode, DeploymentError>>);
 
 impl RegisteredCommand {
-    pub(crate) fn execute(self, project: &ProjectOptions, output: &Output) -> Result<ExitCode, CliError> { (self.0)(project, output) }
-
     pub(crate) async fn invoke(project: &ProjectOptions, id: &str) -> OperationResult<Value> {
         let invoked = match REGISTRATIONS.0.iter().find(|registration| registration.id == id) {
             Some(registration) => (registration.invoke)(project).await,
-            None => Err(DeploymentError::reported(FailureClass::Refused, format!("no operation `{id}`")).into()),
+            None => Err(DeploymentError::reported(FailureClass::Refused, format!("no operation `{id}`"))),
         };
-        invoked.unwrap_or_else(|error| Invocation::from(DeploymentError::from(error)).result)
+        invoked.unwrap_or_else(|error| Invocation::from(error).result)
     }
 }
 
@@ -128,10 +128,9 @@ impl FromArgMatches for RegisteredCommand {
 struct Registration {
     name: &'static str,
     id: &'static str,
-    about: &'static str,
     arguments: fn(clap::Command) -> clap::Command,
     parse: fn(&ArgMatches) -> Result<RegisteredCommand, clap::Error>,
-    invoke: fn(&ProjectOptions) -> LocalBoxFuture<'_, Result<OperationResult<Value>, CliError>>,
+    invoke: fn(&ProjectOptions) -> LocalBoxFuture<'_, Result<OperationResult<Value>, DeploymentError>>,
 }
 
 struct Registrations(Vec<Registration>);
@@ -141,17 +140,13 @@ impl Visitor for Registrations {
         self.0.push(Registration {
             name: O::NAME,
             id: O::ID,
-            about: O::ABOUT,
-            arguments: |command| match O::KIND {
-                Kind::Process => O::augment_args(command),
-                Kind::Single | Kind::List | Kind::Watch { .. } => OutputFormat::augment_args(O::augment_args(command)),
+            arguments: |command| {
+                let json = || Arg::new(JSON).long("json").global(true).action(ArgAction::SetTrue).help("Print each result as compact JSON");
+                O::augment_args(command.about(O::ABOUT)).args((O::KIND != Kind::Process).then(json))
             },
             parse: |matches| {
-                let format = match O::KIND {
-                    Kind::Process => OutputFormat::default(),
-                    Kind::Single | Kind::List | Kind::Watch { .. } => OutputFormat::from_arg_matches(matches)?,
-                };
-                O::from_arg_matches(matches).map(|operation| RegisteredCommand(Box::new(move |project, output| project.perform(operation, output, format))))
+                let is_json = matches!(matches.try_get_one::<bool>(JSON), Ok(Some(true)));
+                O::from_arg_matches(matches).map(|operation| RegisteredCommand(Box::new(move |project, filter| project.perform(operation, is_json, filter))))
             },
             invoke: |project| Box::pin(project.invoke::<O>()),
         });
@@ -167,18 +162,6 @@ pub(crate) enum ProgressFormat {
     None,
 }
 
-#[derive(Debug, Clone, Copy, Default, Args)]
-pub(crate) struct OutputFormat {
-    #[arg(id = "shared.json", long = "json", global = true, help = "Print each result as compact JSON")]
-    pub(crate) json: bool,
-}
-
-impl Surface for OutputFormat {
-    fn report(&mut self, report: &(impl Serialize + Display)) -> Result<(), DeploymentError> {
-        if self.json { print_result(format_args!("{}\n", serde_json::to_string(report)?)) } else { print_result(format_args!("{report}")) }
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn subcommands<'held>(registered: impl IntoIterator<Item = (&'static str, &'held Registration)>) -> Vec<clap::Command> {
@@ -192,7 +175,7 @@ fn subcommands<'held>(registered: impl IntoIterator<Item = (&'static str, &'held
             let (own, nested): (Vec<_>, Vec<_>) = held.into_iter().partition_map(|(_, rest, registration)| rest.map_or(Either::Left(registration), |rest| Either::Right((rest, registration))));
             let (command, nested) = (clap::Command::new(word), subcommands(nested));
             match own.as_slice() {
-                [registration, ..] => (registration.arguments)(command.about(registration.about)).subcommands(nested),
+                [registration, ..] => (registration.arguments)(command).subcommands(nested),
                 [] => command.about(nested.iter().map(clap::Command::get_name).join(", ")).subcommand_required(true).arg_required_else_help(true).subcommands(nested),
             }
         })
@@ -201,7 +184,7 @@ fn subcommands<'held>(registered: impl IntoIterator<Item = (&'static str, &'held
 
 pub(crate) fn print_result(result: fmt::Arguments<'_>) -> Result<(), DeploymentError> {
     let mut out = io::stdout().lock();
-    ignore_closed(out.write_fmt(result).and_then(|()| out.flush())).map_err(|source| DeploymentError::from(source).during("print the result"))
+    ignore_closed(out.write_fmt(result).and_then(|()| out.flush())).map_err(during("print the result"))
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------

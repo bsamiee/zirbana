@@ -25,7 +25,7 @@ bollard.workspace = true
 bollard-buildkit-proto.workspace = true
 bytes.workspace = true
 cargo-lock.workspace = true
-cargo_metadata.workspace = true
+cargo_toml.workspace = true
 derive_more = { workspace = true, features = ["debug", "from_str"] }
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["std"] }
@@ -42,15 +42,13 @@ notify = { workspace = true, features = ["tokio"] }
 nutype.workspace = true
 oci-spec = { workspace = true, features = ["distribution"] }
 parse-dockerfile.workspace = true
-petgraph.workspace = true
 prost.workspace = true
-quick-xml.workspace = true
 regex.workspace = true
 regex-automata.workspace = true
+roxmltree.workspace = true
 rpds.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 secrecy.workspace = true
-semver.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
 serde_jcs.workspace = true

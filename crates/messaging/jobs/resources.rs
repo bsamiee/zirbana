@@ -32,18 +32,6 @@ pub trait Subscriber {
     fn subscribe(&self, worker: &str, from: InitialPosition, config: WorkerConfig) -> impl Future<Output = Result<Worker, JobsError>> + Send;
 }
 
-pub trait Decoder {
-    type Message;
-
-    fn decode(&self, delivery: &Steps) -> Result<Self::Message, JobsError>;
-}
-
-impl<C, M: Message + DeserializeOwned> Decoder for Channel<C, M> {
-    type Message = M;
-
-    fn decode(&self, delivery: &Steps) -> Result<M, JobsError> { Ok(delivery.envelope().decode()?) }
-}
-
 impl<C: Sender<M> + Sync, M: Message> Sender<M> for Channel<C, M> {
     type Kind = C::Kind;
 
@@ -66,6 +54,10 @@ impl<C: Subscriber + Sync, M: Message> Subscriber for Channel<C, M> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Steps {
+    pub fn message<C, M: Message + DeserializeOwned>(&self, _channel: &Channel<C, M>) -> Result<M, JobsError> { Ok(self.envelope().decode()?) }
+}
 
 macro_rules! senders {
     ($($connection:ty: $select:ident, $kind:ty);+) => {$(

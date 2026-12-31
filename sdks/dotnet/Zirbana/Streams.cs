@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -27,6 +28,8 @@ public readonly record struct InitialPosition
         ArgumentOutOfRangeException.ThrowIfNegative(position);
         return new(false, position);
     }
+
+    public override string ToString() => Position?.ToString(CultureInfo.InvariantCulture) ?? (IsEnd ? "end" : "start");
 }
 
 // --- [ITEMS]
@@ -89,7 +92,7 @@ internal sealed partial class StreamJson : JsonSerializerContext;
 internal readonly record struct StreamSource(string Name, Secret ConnectionString, Secret PoolConnectionString)
 {
     internal Task<string> SelectCursorAsync(InitialPosition from, CancellationToken cancellationToken) =>
-        ScalarQuery.SelectAsync<string>(PoolConnectionString, "SELECT jobs.stream_cursor($1, $2, $3::bigint)", [Name, from == InitialPosition.Start, from.Position], cancellationToken);
+        ScalarQuery.SelectAsync<string>(PoolConnectionString, "SELECT jobs.stream_cursor($1, $2)", [Name, from.ToString()], cancellationToken);
 
     internal async Task<StreamAnswer> SelectRecordsAsync(string cursor, CancellationToken cancellationToken)
     {

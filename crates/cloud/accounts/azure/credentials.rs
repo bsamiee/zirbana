@@ -15,7 +15,7 @@ use azure_identity::{
 use super::PROVIDER;
 use crate::errors::ProviderError;
 use crate::github::Identity;
-use crate::http::{Cache, Grant, Issuer};
+use crate::http::{Cache, Grant};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -61,17 +61,7 @@ impl Credential<'_> {
         Ok(match self {
             Self::AccessToken(token) => Arc::new(IssuedToken(token.to_owned().into())),
             Self::ClientSecret { tenant, client, secret } => ClientSecretCredential::new(tenant, client.to_owned(), secret.to_owned().into(), Some(ClientSecretCredentialOptions { client_options }))?,
-            Self::WorkloadIdentity { tenant, client, token_file } => {
-                let [tenant_id, client_id] = [tenant, client].map(|id| Some(id.to_owned()));
-                let credential_options = ClientAssertionCredentialOptions { client_options };
-                WorkloadIdentityCredential::new(Some(WorkloadIdentityCredentialOptions {
-                    credential_options,
-                    tenant_id,
-                    client_id,
-                    token_file_path: Some(token_file.to_owned()),
-                    ..Default::default()
-                }))?
-            }
+            Self::WorkloadIdentity { tenant, client, token_file } => workload_identity([Some(tenant), Some(client)], token_file, client_options)?,
             Self::GitHub { tenant, client, audience, identity } => {
                 let assertion = GitHubAssertion { identity: identity.clone(), audience: audience.filter(|value| !value.trim().is_empty()).unwrap_or("api://AzureADTokenExchange").to_owned() };
                 ClientAssertionCredential::new(tenant.to_owned(), client.to_owned(), assertion, Some(ClientAssertionCredentialOptions { client_options }))?
@@ -85,30 +75,13 @@ impl Credential<'_> {
                 let is_tried = |name: &str| selected.is_empty() || ["prod", name].iter().any(|kind| selected.eq_ignore_ascii_case(kind));
                 match ["AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET", "AZURE_FEDERATED_TOKEN_FILE"].map(variable).each_ref().map(Option::as_deref) {
                     [Some(tenant), Some(client), Some(secret), _] if is_tried("environmentcredential") => Credential::ClientSecret { tenant, client, secret }.connect(client_options)?,
-                    [.., Some(_)] if is_tried("workloadidentitycredential") => {
-                        let credential_options = ClientAssertionCredentialOptions { client_options };
-                        WorkloadIdentityCredential::new(Some(WorkloadIdentityCredentialOptions { credential_options, ..Default::default() }))?
-                    }
+                    [tenant, client, _, Some(token_file)] if is_tried("workloadidentitycredential") => workload_identity([tenant, client], Path::new(token_file), client_options)?,
                     [_, client, ..] if is_tried("managedidentitycredential") && (!selected.is_empty() || variable("IDENTITY_ENDPOINT").is_some()) =>
                         Credential::ManagedIdentity { client }.connect(client_options)?,
                     _ => Arc::new(DeveloperTools { tools: DeveloperToolsCredential::new(None)?, issued: Cache::default() }),
                 }
             }
         })
-    }
-}
-
-#[derive(Debug)]
-pub(super) struct Login {
-    pub(super) credential: Arc<dyn TokenCredential>,
-    pub(super) scope: String,
-}
-
-#[async_trait]
-impl Issuer for Login {
-    async fn issue(&self) -> Result<Grant, ProviderError> {
-        let issued = self.credential.get_token(&[&self.scope], None).await.map_err(ProviderError::sdk(PROVIDER, "issue an access token"))?;
-        Grant::new(PROVIDER, "Bearer", issued.token.secret(), Some((issued.expires_on - OffsetDateTime::now_utc()).try_into().unwrap_or_default()))
     }
 }
 
@@ -149,5 +122,15 @@ impl TokenCredential for DeveloperTools {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) async fn sign_in(credential: Arc<dyn TokenCredential>, scope: String) -> Result<Grant, ProviderError> {
+    let issued = credential.get_token(&[&scope], None).await.map_err(ProviderError::sdk(PROVIDER, "issue an access token"))?;
+    Grant::new(PROVIDER, "Bearer", issued.token.secret(), Some((issued.expires_on - OffsetDateTime::now_utc()).try_into().unwrap_or_default()))
+}
+
+fn workload_identity(names: [Option<&str>; 2], token_file: &Path, client_options: ClientOptions) -> azure_core::Result<Arc<WorkloadIdentityCredential>> {
+    let ([tenant_id, client_id], credential_options) = (names.map(|name| name.map(str::to_owned)), ClientAssertionCredentialOptions { client_options });
+    WorkloadIdentityCredential::new(Some(WorkloadIdentityCredentialOptions { credential_options, tenant_id, client_id, token_file_path: Some(token_file.to_owned()), ..Default::default() }))
+}
 
 fn variable(name: &str) -> Option<String> { env::var(name).ok().filter(|value| !value.trim().is_empty()) }

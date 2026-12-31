@@ -9,7 +9,6 @@ use zirbana::provider::DatabaseUrl;
 use zirbana::reference::{Rewrite, Rewriter};
 use zirbana::values::Expression;
 use zirbana_accounts::ProviderError;
-use zirbana_backup::Unread;
 use zirbana_docker::DockerError;
 use zirbana_machine::MachineError;
 use zirbana_placement::PlanError;
@@ -50,7 +49,7 @@ macro_rules! printed_as_errors {
     ($($error:ty),+ $(,)?) => { $(impl Printable for $error {})+ };
 }
 
-printed_as_errors! { AccountError, DeliveryError, DeploymentError, DockerError, MachineError, PlanError, PostgresError, ProviderError, ScrapeError, Unread, ValkeyError }
+printed_as_errors! { AccountError, DeliveryError, DeploymentError, DockerError, MachineError, PlanError, PostgresError, ProviderError, ScrapeError, ValkeyError }
 
 #[derive(derive_more::Debug, Default)]
 #[debug("Kept")]
@@ -65,6 +64,8 @@ impl Printable for DeclaredMesh {}
 impl Printable for HostSettings {}
 
 impl Printable for Observed {}
+
+impl Printable for zirbana_service_manager::Observation {}
 
 // --- [DISCLOSURE]
 

@@ -1,5 +1,5 @@
 #![feature(array_try_map, default_field_values, deref_patterns, exit_status_error)]
-#![cfg_attr(target_os = "linux", feature(nonpoison_mutex, once_cell_try, sync_nonpoison))]
+#![cfg_attr(target_os = "linux", feature(nonpoison_mutex, sync_nonpoison))]
 
 // --- [MODULES] -------------------------------------------------------------------------
 

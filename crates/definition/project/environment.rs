@@ -1,6 +1,7 @@
 use core::{iter, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
+use ipnet::IpNet;
 use itertools::Itertools;
 use strum::VariantArray;
 use zirbana_rollouts::autoscaling;
@@ -12,12 +13,12 @@ use crate::builds::Builds;
 use crate::cluster::Cluster;
 use crate::container::Container;
 use crate::daemon::Daemon;
-use crate::declaration::{Declaration, Lookup};
-use crate::errors::{InvalidValue, Site, grouped};
+use crate::declaration::{Declaration, Identifies, Lookup};
+use crate::errors::{InvalidValue, Site};
 use crate::filesystem::{self, SharedFilesystem};
 use crate::grant::Grant;
 use crate::hosting::{HostedService, Instance, Place, Replicas, SelfHostedService, Workload};
-use crate::machine::assets::{Asset, AssetSite, Disk, DiskSnapshot, Image, ReservedAddress};
+use crate::machine::assets::{Asset, AssetReferences, AssetSite, Disk, DiskSnapshot, Image, ReservedAddress};
 use crate::machine::upkeep::{AutomaticRecovery, Maintenance, Recovery};
 use crate::machine::{Machine, MachinePool, MachineReference, Reach, Retirement};
 use crate::monitoring::{DefaultAlert, Indicator, Monitoring, Objective};
@@ -26,9 +27,9 @@ use crate::network::{Mesh, Subnet, Vpc};
 use crate::overrides::Override;
 use crate::provider::{DnsZone, ProviderName, ProviderScope, google};
 use crate::quantities::Duration;
-use crate::reference::{Address, Id, Kind, Origin, ProcessReference, Segment};
+use crate::reference::{Address, Id, Kind, LOCAL, Origin, ProcessReference, Segment};
 use crate::registry::ImageRepository;
-use crate::route::{Acme, Addressed, Challenge, Edge, Ingress, Issuance, Route, Target, Unprovable, Visibility};
+use crate::route::{Addressed, Challenge, Edge, Ingress, Issuance, Route, Target, Unprovable, Visibility};
 use crate::schema::{builder, record};
 use crate::secrets::Sources;
 use crate::telemetry::{Alert, AlertReceiver, Collection, Scrape, Telemetry};
@@ -67,7 +68,7 @@ pub struct Environment {
     pub recovery: Recovery = Recovery::Automatic(AutomaticRecovery { .. }),
     #[schemars(description = "SSH source CIDRs for host and provider firewalls. A network with its own operators uses those instead.")]
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub operators: Vec<ipnet::IpNet> = Vec::new(),
+    pub operators: Vec<IpNet> = Vec::new(),
     #[schemars(description = "Disks owned independently of any machine.")]
     pub disks: Vec<Disk> = Vec::new(),
     #[schemars(description = "Filesystems that several machines of this environment mount over NFS.")]
@@ -136,6 +137,8 @@ pub struct Environment {
 }
 
 impl Environment {
+    pub fn is_local(&self) -> bool { self.id.name().as_ref() == LOCAL }
+
     pub fn alert_receivers(&self) -> impl Iterator<Item = &AlertReceiver> { self.receivers.iter().rev().unique_by(|receiver| &receiver.name) }
 
     pub fn default_alerts(&self) -> BTreeSet<DefaultAlert> {
@@ -158,18 +161,8 @@ impl Environment {
     }
 
     pub(crate) fn with_pool_members(self) -> Self {
-        let members = self.machine_pools.iter().flat_map(MachinePool::members).collect_vec();
-        let networks = self.networks.into_iter().map(|network| {
-            let subnets = network.subnets.into_iter().map(|subnet| {
-                let is_joining = |member: &Machine| matches!(subnet.machines.iter().filter(|reference| reference.includes(member)).collect_vec().as_slice(), [MachineReference::Pool(_)]);
-                let joined = members.iter().filter(|member| is_joining(member)).map(|member| MachineReference::from(member.id.clone())).collect_vec();
-                Subnet { machines: subnet.machines.into_iter().chain(joined).collect(), ..subnet }
-            });
-            Vpc { subnets: subnets.collect(), ..network }
-        });
-        let networks = networks.collect();
-        let machines = self.machines.into_iter().filter(Machine::is_permanent).chain(members).collect();
-        Self { machines, networks, ..self }
+        let machines = self.machines.into_iter().filter(Machine::is_permanent).chain(self.machine_pools.iter().flat_map(MachinePool::members)).collect();
+        Self { machines, ..self }
     }
 
     pub fn assets(&self) -> impl Iterator<Item = Asset<'_>> {
@@ -181,9 +174,10 @@ impl Environment {
 
     pub fn asset_site<'environment>(&'environment self, asset: Asset<'environment>) -> Option<AssetSite<'environment>> {
         let holder = if asset.machine().is_some() { asset } else { self.asset(&asset.dependency()?)? };
-        let machine = self.machines.find(holder.machine()?)?;
+        let AssetReferences { on, credential, placement, .. } = holder.references();
+        let machine = self.machines.find(on?.1)?;
         let scope = machine.capacity.provider_scope()?;
-        Some(AssetSite { holder, machine, scope: ProviderScope { credential: holder.references().credential.or(scope.credential), placement: holder.placement().or(scope.placement), ..scope } })
+        Some(AssetSite { holder, machine, scope: ProviderScope { credential: credential.or(scope.credential), placement: placement.or(scope.placement), ..scope } })
     }
 
     pub fn zones(&self) -> impl Iterator<Item = (Site, &DnsZone)> {
@@ -203,15 +197,15 @@ impl Environment {
             })
         });
         let routes = root.rows("routes", &self.routes).flat_map(|(at, route)| {
-            let tunnel = route.edge.as_ref().zip(self.route_zone(route)).map(|(Edge::Tunnel(tunnel), zone)| {
-                let at = at.keys(&["edge", "cloudflare.tunnel"]);
+            let tunnel = route.edge.as_ref().zip(self.route_zone(route)).map(|(edge @ Edge::Tunnel(tunnel), zone)| {
+                let at = at.key("edge").case(edge);
                 Declaration::new(Address::from(zone.id()).child(Segment::Tunnel), at).managed(&tunnel.origin, &tunnel.options)
             });
             let hostname = self.hostname(route).ok().flatten();
             iter::chain(hostname.map(|hostname| Declaration::new(Segment::Route(hostname).into(), at).managed(&Origin::Create, &route.options)), tunnel)
         });
         let zones = self.zones().map(|(at, zone)| {
-            let (declaration, (origin, options)) = (Declaration::new(Address::from(zone.id()), at.key(zone.tag())), zone.managed().unzip());
+            let (declaration, (origin, options)) = (Declaration::new(Address::from(zone.id()), at.case(zone)), zone.managed().unzip());
             Declaration { options: options.unwrap_or(declaration.options), origin: origin.unwrap_or(declaration.origin), ..declaration }
         });
         subnets.chain(routes).chain(zones)
@@ -231,20 +225,19 @@ impl Environment {
     }
 
     pub(crate) fn rules(&self, workload: &Workload) -> impl Iterator<Item = &Place> {
-        let app = workload.declared().and_then(|address| ProcessReference::try_from(address).ok()).map(|process| Workload::from(&process.app));
-        iter::chain([workload.clone()], app).filter_map(|workload| self.place.iter().find(|rule| rule.workload == workload))
+        let within = iter::successors(Some(workload.clone()), |inner| Some(inner.declared()?.parent()?.into()));
+        within.filter_map(|workload| self.place.iter().find(|rule| rule.workload == workload))
     }
 
     pub fn rule(&self, workload: &Workload) -> Option<&Place> { self.rules(workload).next() }
 
     // --- [STORAGE]
 
-    pub fn filesystem_server(&self, id: &Id<{ Kind::SharedFilesystem }>) -> Option<filesystem::Server<'_>> {
-        let source = &self.shared_filesystems.find(id)?.source;
-        Some(match source {
-            filesystem::Source::Nfs { disk } => filesystem::Server::Machine(&self.disks.find(disk)?.on),
-            filesystem::Source::NfsExport { location } => filesystem::Server::External(location),
-            filesystem::Source::AwsEfs(_) | filesystem::Source::AzureFiles(_) | filesystem::Source::GoogleFilestore(_) => filesystem::Server::Supplier(source.provider_scope()?),
+    pub fn filesystem_server(&self, id: &(impl Identifies<SharedFilesystem> + ?Sized)) -> Option<filesystem::Server> {
+        Some(match &self.shared_filesystems.find(id)?.source {
+            filesystem::Source::Nfs { disk } => filesystem::Server::Machine(self.disks.find(disk)?.on.clone()),
+            filesystem::Source::NfsExport { location } => filesystem::Server::External(location.clone()),
+            filesystem::Source::AwsEfs(_) | filesystem::Source::AzureFiles(_) | filesystem::Source::GoogleFilestore(_) => filesystem::Server::Supplier,
         })
     }
 
@@ -258,40 +251,35 @@ impl Environment {
 
     // --- [NETWORKS]
 
-    pub fn subnets_for<'environment>(&'environment self, machine: &Id<{ Kind::Machine }>) -> impl Iterator<Item = (&'environment Vpc, &'environment Subnet)> {
-        self.networks.iter().flat_map(move |network| network.subnets.iter().filter(move |subnet| subnet.contains(machine)).map(move |subnet| (network, subnet)))
+    pub fn subnets_for<'environment>(&'environment self, machine: &Machine) -> impl Iterator<Item = (&'environment Vpc, &'environment Subnet)> + use<'environment> {
+        let subnets = self.networks.iter().flat_map(|network| network.subnets.iter().map(move |subnet| (network, subnet)));
+        let is_listed = |reference: &MachineReference| subnets.clone().any(|(_, subnet)| subnet.machines.contains(reference));
+        let own_name_first = machine.references().find(is_listed);
+        subnets.filter(move |(_, subnet)| own_name_first.as_ref().is_some_and(|reference| subnet.machines.contains(reference)))
     }
 
-    pub fn members<'environment>(&'environment self, network: &'environment Vpc) -> impl Iterator<Item = &'environment Machine> {
-        self.machines.iter().filter(move |machine| network.contains(&machine.id))
+    pub fn members<'environment>(&'environment self, network: &'environment Vpc, range: Option<IpNet>) -> impl Iterator<Item = &'environment Machine> {
+        let is_within = move |(of, subnet): (&Vpc, &Subnet)| of.id == network.id && range.is_none_or(|range| range == subnet.cidr);
+        self.machines.iter().filter(move |machine| self.subnets_for(machine).any(is_within))
     }
 
-    pub fn operator_ranges<'environment>(&'environment self, network: Option<&'environment Vpc>) -> &'environment [ipnet::IpNet] {
-        network.map(|network| network.operators.as_slice()).filter(|ranges| !ranges.is_empty()).unwrap_or(&self.operators)
+    pub fn operator_ranges<'environment>(&'environment self, network: &'environment Vpc) -> &'environment [IpNet] {
+        Some(network.operators.as_slice()).filter(|ranges| !ranges.is_empty()).unwrap_or(&self.operators)
+    }
+
+    pub fn ssh_sources<'environment>(&'environment self, machine: &Machine) -> impl Iterator<Item = &'environment IpNet> + use<'environment> {
+        let mut joined = self.subnets_for(machine).map(|(network, _)| self.operator_ranges(network)).peekable();
+        let own = joined.peek().is_none().then_some(self.operators.as_slice());
+        joined.chain(own).flatten()
     }
 
     fn guarded<'environment>(&'environment self, network: &'environment Vpc) -> impl Iterator<Item = &'environment Machine> {
-        self.members(network).filter(|machine| machine.capacity.security_groups().is_empty())
+        self.members(network, None).filter(|machine| machine.capacity.security_groups().is_empty())
     }
 
     pub fn ingress_ports(&self, network: &Vpc, ingress: Option<&Ingress>) -> impl Iterator<Item = u16> + Clone + use<> {
         let entered = ingress.filter(|ingress| self.guarded(network).any(|machine| ingress.machines().contains(&machine.id)));
         entered.map(Ingress::ports).into_iter().flatten()
-    }
-
-    pub fn reserved_ports<'route>(&self, routes: impl IntoIterator<Item = &'route Addressed>) -> impl Iterator<Item = ((Id<{ Kind::Machine }>, NonZero<u16>), Site)> {
-        let entrance = Site::from(&self.id).key("ingress");
-        let entered = self.public_ingress(routes).into_iter().flat_map(|ingress| ingress.machines().cloned().cartesian_product(ingress.ports().filter_map(NonZero::new)));
-        let logins = self.machines.iter().filter_map(|machine| {
-            let at = Site::from(machine.declaration());
-            let (login, source) = match machine.reach() {
-                Reach::Direct(_, login) => (login, at.keys(&["capacity", "ssh", "port"])),
-                Reach::Created(login) | Reach::Found(login) => (login, at.keys(&["connection", "port"])),
-                Reach::Priced => return None,
-            };
-            Some(((machine.id.clone(), login.port), source))
-        });
-        entered.map(move |claim| (claim, entrance.clone())).chain(logins)
     }
 
     pub fn public_ssh<'environment>(&'environment self, network: &'environment Vpc) -> impl Iterator<Item = (&'environment Machine, NonZero<u16>)> {
@@ -314,43 +302,33 @@ impl Environment {
         [wildcard, &labelled, zone.id().domain().as_ref()].into_iter().filter(|part| !part.is_empty()).join(".").parse().map(Some)
     }
 
-    pub fn served_zones<'definition>(&'definition self, routes: impl IntoIterator<Item = &'definition Addressed>) -> BTreeSet<&'definition DnsZone> {
-        let answering = grouped::<_, _, BTreeSet<_>>(routes.into_iter().map(|routed| (routed.zone.id(), [routed.is_published()])));
-        self.zones().map(|(_, zone)| zone).filter(|zone| answering.get(zone.id()).is_none_or(|published| published.contains(&true))).collect()
-    }
-
-    pub fn public_ingress<'route>(&self, routes: impl IntoIterator<Item = &'route Addressed>) -> Option<&Ingress> {
-        self.ingress.as_ref().filter(|_| routes.into_iter().any(|routed| routed.route.is_direct()))
-    }
-
     // --- [CERTIFICATES]
 
-    pub fn certificates<'definition>(&'definition self, routes: impl IntoIterator<Item = &'definition Addressed>) -> BTreeMap<&'definition Hostname, Result<Issuance<'definition>, Unprovable>> {
-        let public_first = routes.into_iter().sorted_by_key(|routed| routed.claim());
-        public_first.filter_map(|routed| Some((&routed.hostname, self.issuance(routed)?))).unique_by(|&(hostname, _)| hostname).collect()
-    }
-
-    fn issuance<'definition>(&'definition self, Addressed { hostname, zone, route }: &'definition Addressed) -> Option<Result<Issuance<'definition>, Unprovable>> {
+    pub(crate) fn issuance<'definition>(&'definition self, Addressed { hostname, zone, route }: &'definition Addressed) -> Option<Result<Issuance<'definition>, Unprovable>> {
         let Ingress { entrances, certificates, .. } = self.ingress.as_ref().filter(|ingress| !ingress.is_clustered())?;
         let Route { target: Target::Declared(_), edge: None, visibility, .. } = route else { return None };
-        let own = Some(zone).filter(|zone| zone.managed().is_some());
-        let over_http = |account| match (entrances.len().get(), hostname.wildcard_domain()) {
-            (1, None) => Ok(Issuance::Http(account)),
-            (1, Some(_)) => Err(Unprovable::Wildcard),
-            _ => Err(Unprovable::Entrances),
-        };
-        let over_dns = |account| {
-            let delegated = self.challenge_zone().or(self.zone.as_ref()).filter(|zone| zone.managed().is_some());
-            own.or(delegated).map(|zone| Issuance::Dns(account, zone)).ok_or(Unprovable::Zone)
-        };
-        let is_beside_wildcard = own.is_some() && self.routes.iter().any(|route| route.is_direct() && route.is_wildcard());
+        let own = zone.managed().map(|_| zone);
         Some(match (visibility, certificates) {
             (Visibility::Public, None) => return None,
-            (Visibility::Public, Some(account @ Acme { challenge: None, .. })) if !is_beside_wildcard => over_http(account).or_else(|_| over_dns(account)),
-            (Visibility::Public, Some(account @ Acme { challenge: Some(Challenge::Http), .. })) => over_http(account),
-            (Visibility::Public, Some(account @ Acme { challenge: None | Some(Challenge::Dns | Challenge::Zone(_)), .. })) => over_dns(account),
-            (Visibility::Private, None | Some(Acme { challenge: Some(Challenge::Http), .. })) => Ok(Issuance::Private),
-            (Visibility::Private, Some(account)) => Ok(own.map_or(Issuance::Private, |zone| Issuance::Dns(account, zone))),
+            (Visibility::Public, Some(account)) => {
+                let over_http = match (entrances.len().get(), hostname.wildcard_domain()) {
+                    (1, None) => Ok(Issuance::Http(account)),
+                    (1, Some(_)) => Err(Unprovable::Wildcard),
+                    _ => Err(Unprovable::Entrances),
+                };
+                let delegated = self.challenge_zone().or(self.zone.as_ref()).filter(|zone| zone.managed().is_some());
+                let over_dns = own.or(delegated).map(|zone| Issuance::Dns(account, zone)).ok_or(Unprovable::Zone);
+                let is_beside_wildcard = own.is_some() && self.routes.iter().any(|route| route.is_direct() && route.is_wildcard());
+                match account.challenge {
+                    Some(Challenge::Http) => over_http,
+                    None if !is_beside_wildcard => over_http.or(over_dns),
+                    None | Some(Challenge::Dns | Challenge::Zone(_)) => over_dns,
+                }
+            }
+            (Visibility::Private, account) => {
+                let account = account.as_ref().filter(|account| account.challenge != Some(Challenge::Http));
+                Ok(account.zip(own).map_or(Issuance::Private, |(account, zone)| Issuance::Dns(account, zone)))
+            }
         })
     }
 

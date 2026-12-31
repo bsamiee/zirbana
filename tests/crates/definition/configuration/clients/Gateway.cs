@@ -1,3 +1,4 @@
+global using Task = System.Threading.Tasks.Task;
 using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text;

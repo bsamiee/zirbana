@@ -1,18 +1,18 @@
-use async_trait::async_trait;
-use futures::{StreamExt, TryStreamExt, future::OptionFuture};
+use futures::{StreamExt, TryStreamExt};
 use jiff::Timestamp;
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::digitalocean::{Endpoint, Team, marks, owner_tag};
-use zirbana_accounts::{Condition, Guarantees, Idempotency, Kind, Location, Lookup, Mutations, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Scope, Submission, http::omit_nulls};
+use zirbana_accounts::digitalocean::{Endpoint, PROVIDER, Team, marks, owner_tag};
+use zirbana_accounts::{Condition, Guarantees, Idempotency, Kind, Location, Lookup, Mutations, Observation, Operation, Owner, ProviderError, Refusal, Scope, Submission};
 
-use super::{Change, Disk, Image, Request, Snapshot, bytes, check_stopped};
-use crate::attachments::{self, Attachment, GuestDevice};
+use super::{Capabilities, Change, Disk, Image, ImageRequest, Snapshot, bytes};
+use crate::attachments::Change::{Attach, Detach};
+use crate::attachments::{Attachment, GuestDevice};
 use crate::hardware::DiskKind;
 use crate::machines::Machine;
-use crate::machines::digitalocean::{PROVIDER, RegionSlug, droplet_id};
+use crate::machines::digitalocean::{RegionSlug, droplet_id};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -62,12 +62,14 @@ impl SnapshotResource {
 
 // --- [DISKS]
 
-#[async_trait]
 impl Kind<Team> for Disk {
     type Native = Volume;
 
-    const ENDPOINT: Endpoint = Endpoint { collection: |_| "volumes", listings: &[("volumes", &[])], tagged_as: Some("volume") };
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
+    const ENDPOINT: Endpoint = Endpoint { collections: &["volumes"], tagged_as: Some("volume"), .. };
+
+    fn guarantees() -> Guarantees { Guarantees { idempotency: Idempotency::Name, .. } }
+
+    fn capabilities() -> Capabilities { Capabilities { sells_rates: false, .. } }
 
     fn observe(_: &Team, volume: Volume, (): &()) -> Result<Observation<Self>, ProviderError> {
         let device = GuestDevice { links: vec![format!("/dev/disk/by-id/scsi-0DO_Volume_{}", volume.name).into()], .. };
@@ -79,51 +81,38 @@ impl Kind<Team> for Disk {
         Ok(Observation { name: Some(volume.name), location, ..Observation::new(volume.id.clone(), volume.id, owner, Condition::Ready, observed) })
     }
 
-    fn check(_: &Team, request: &Request<'_>) -> Result<(), ProviderError> {
-        (!request.kind.is_some_and(DiskKind::has_rates)).ok_or_else(|| PROVIDER.refuse("the volume", Refusal::Unsupported("its performance class fixes its IOPS and throughput")))
+    async fn find_order(team: &Team, request: &Self::Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
+        Ok(ordered(team, owner).await?.filter(|disk| disk.observed.bytes >= Some(request.bytes.get())))
     }
 
-    async fn find_order(team: &Team, request: &Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
-        Ok(ordered(team, owner).await?.filter(|disk| !is_smaller(disk.observed.bytes, request)))
-    }
-
-    async fn create(team: &Team, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let size = PROVIDER.gibibytes::<u64>(request.bytes)?;
-        let snapshot = request.source(team).await?;
-        let copy = OptionFuture::from(snapshot.as_ref().map(|_| ordered(team, owner))).await.transpose()?.flatten();
-        let (id, current) = match copy {
-            Some(copy) => (copy.identity.id, copy.observed.bytes),
+    async fn create(team: &Team, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let disk = match ordered(team, owner).await? {
+            Some(copy) => copy,
             None => {
                 let body = json!({
                     "name": Owner::name("volume", owner),
                     "region": team.region()?,
                     "tags": [owner_tag(owner)],
-                    "size_gigabytes": size,
+                    "size_gigabytes": PROVIDER.gibibytes::<u64>(request.bytes)?,
                     "performance_class": request.kind.map(|kind| &kind.name),
-                    "snapshot_id": snapshot.map(|snapshot| snapshot.id),
+                    "snapshot_id": request.snapshot.map(|snapshot| &snapshot.identity.id),
                 });
-                let Volume { id, size_gigabytes, .. } = team.client.write::<Volume>(Method::POST, ["volumes"], &omit_nulls(body)).await?;
-                (id, bytes(Some(size_gigabytes)))
+                Self::observe(team, team.client.write(Method::POST, ["volumes"], &body).await?, &()).map_err(ProviderError::unconfirmed)?
             }
         };
-        let growth = is_smaller(current, &request).then(|| team.act::<Self>(&id, json!({ "type": "resize", "size_gigabytes": size })));
+        let change = Change::Grow(request.bytes);
+        let growth = (disk.observed.bytes < Some(request.bytes.get())).then(|| Self::apply(team, &disk, &change, owner));
         let operation = Mutations::new().then(growth).await.map_err(ProviderError::unconfirmed)?;
-        Ok(Submission::new(id, operation))
+        Ok(Submission::new(&disk.identity.id, operation))
     }
 
-    async fn apply(team: &Team, disk: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
-        use attachments::Change::{Attach, Detach, Release};
+    async fn apply(team: &Team, disk: &Observation<Self>, change: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
         let id = &disk.identity.id;
         let body = match change {
             Change::Grow(bytes) => json!({ "type": "resize", "size_gigabytes": PROVIDER.gibibytes::<u64>(*bytes)? }),
             Change::Attachment(Attach { to, .. }) if to.interface.is_some() => return Err(PROVIDER.refuse(id, Refusal::Unsupported("DigitalOcean names the volume's device"))),
-            Change::Attachment(change) => {
-                let step = match change {
-                    Attach { .. } => "attach",
-                    Detach(_) | Release(_) => "detach",
-                };
-                json!({ "type": step, "droplet_id": droplet_id(&change.place().machine)? })
-            }
+            Change::Attachment(Attach { to, .. }) => json!({ "type": "attach", "droplet_id": droplet_id(&to.machine.identity.id)? }),
+            Change::Attachment(Detach { from, .. }) => json!({ "type": "detach", "droplet_id": droplet_id(&from.machine)? }),
         };
         team.act::<Self>(id, body).await
     }
@@ -134,43 +123,35 @@ async fn ordered(team: &Team, owner: Uuid) -> Result<Option<Observation<Disk>>, 
     Lookup::Owner(owner).select(PROVIDER, named.and_then(async |native| Disk::observe(team, native, &())).boxed()).await
 }
 
-fn is_smaller(current: Option<u64>, request: &Request<'_>) -> bool { current.is_some_and(|current| current < request.bytes.get()) }
-
 // --- [SNAPSHOTS]
 
-#[async_trait]
 impl Kind<Team> for Snapshot {
     type Native = SnapshotResource;
 
-    const ENDPOINT: Endpoint = Endpoint { collection: |_| "snapshots", listings: &[("snapshots", &[("resource_type", "volume")])], tagged_as: Some("volume_snapshot") };
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::None };
+    const ENDPOINT: Endpoint = Endpoint { collections: &["snapshots"], queries: &[&[("resource_type", "volume")]], tagged_as: Some("volume_snapshot"), .. };
 
     fn observe(team: &Team, native: SnapshotResource, (): &()) -> Result<Observation<Self>, ProviderError> {
         let observed = Self { bytes: bytes(native.min_disk_size), source: native.resource_id.clone(), created_at: native.created_at, .. };
         native.observation(team, ResourceType::Volume, observed)
     }
 
-    async fn create(team: &Team, disk: &Observation<Disk>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(team: &Team, disk: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         team.post(&["volumes", &disk.identity.id, "snapshots"], json!({ "name": Owner::name("volume", owner), "tags": [owner_tag(owner)] })).await
     }
 }
 
 // --- [IMAGES]
 
-#[async_trait]
 impl Kind<Team> for Image {
     type Native = SnapshotResource;
 
-    const ENDPOINT: Endpoint = Endpoint { collection: |_| "snapshots", listings: &[("snapshots", &[("resource_type", "droplet")])], tagged_as: Some("image") };
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::None };
+    const ENDPOINT: Endpoint = Endpoint { collections: &["snapshots"], queries: &[&[("resource_type", "droplet")]], tagged_as: Some("image"), .. };
 
     fn observe(team: &Team, native: SnapshotResource, (): &()) -> Result<Observation<Self>, ProviderError> {
         native.observation(team, ResourceType::Droplet, Self { architecture: None, minimum_disk_bytes: bytes(native.min_disk_size), created_at: native.created_at })
     }
 
-    fn check(_: &Team, machine: &&Observation<Machine>) -> Result<(), ProviderError> { check_stopped(machine, PROVIDER) }
-
-    async fn create(team: &Team, machine: &Observation<Machine>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(team: &Team, ImageRequest { machine, .. }: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let operation = team.act::<Machine>(&machine.identity.id, json!({ "type": "snapshot", "name": Owner::name("image", owner) })).await?;
         Ok(Submission { id: None, operation })
     }

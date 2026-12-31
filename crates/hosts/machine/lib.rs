@@ -4,10 +4,10 @@
 
 pub mod cloud_init;
 pub mod commands;
-pub mod docker;
 mod errors;
 pub mod facts;
 pub mod files;
+pub mod forwarding;
 mod locks;
 mod machine;
 pub mod packages;

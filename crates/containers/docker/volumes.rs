@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::path::Path;
 
@@ -9,10 +9,8 @@ use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret, SecretSlice};
 use serde::Serialize;
 use tokio::io::{AsyncSeekExt, AsyncWrite, AsyncWriteExt};
-use zirbana_terminal::process::line;
 
 use crate::client::{Docker, ProjectClient, filters, warn};
-use crate::containers::exec::Limits;
 use crate::containers::files::{FileUpdate, Upload};
 use crate::containers::{Container, specification::ContainerSpec, summary_id, temporary};
 use crate::errors::{DockerError, allow_missing};
@@ -55,22 +53,17 @@ pub(crate) fn stated(project: &Project, spec: &ContainerSpec) -> impl Iterator<I
 }
 
 pub(crate) fn difference(request: &VolumeCreateRequest, volume: &Volume) -> Option<ConflictReason> {
-    let driver = request.driver.as_deref().filter(|driver| !driver.is_empty());
-    let options = request.driver_opts.iter().flatten().filter(|(option, value)| volume.options.get(*option) == Some(*value)).count();
-    let stated = request.driver_opts.as_ref().map_or(0, HashMap::len);
-    let differs = driver.is_some_and(|driver| driver != volume.driver).then_some("Driver");
+    let (driver, stated) = (request.driver.as_ref().filter(|driver| !driver.is_empty()), request.driver_opts.iter().flatten().collect::<BTreeMap<_, _>>());
+    let held = volume.options.iter().filter(|(option, _)| volume.driver == LOCAL_DRIVER || stated.contains_key(option)).collect::<BTreeMap<_, _>>();
     let is_compared = driver.is_some() || request.driver_opts.is_some();
-    let changed = (is_compared && (options != stated || volume.driver == LOCAL_DRIVER && volume.options.len() != stated)).then_some("Options");
-    NEVec::try_from_vec([differs, changed].into_iter().flatten().map(str::to_owned).collect()).map(ConflictReason::Settings)
+    let differing = [(driver.is_some_and(|driver| *driver != volume.driver), "Driver"), (is_compared && held != stated, "Options")];
+    NEVec::try_from_vec(differing.into_iter().filter(|(differs, _)| *differs).map(|(_, setting)| setting.to_owned()).collect()).map(ConflictReason::Settings)
 }
 
 // --- [LIFECYCLE]
 
 impl temporary::Container {
-    async fn find_volume_entries(&self, action: &[&str]) -> Result<Vec<u8>, DockerError> {
-        let command = || ["find", MOUNT, "-mindepth", "1", "-maxdepth", "1"].into_iter().chain(action.iter().copied());
-        self.run(command().map(str::to_owned).collect(), Limits { .. }).await?.success(line(command())).map_err(DockerError::exited(self.id()))
-    }
+    async fn find_volume_entries(&self, action: &[&str]) -> Result<Vec<u8>, DockerError> { self.commands().exec(["find", MOUNT, "-mindepth", "1", "-maxdepth", "1"].iter().chain(action)).await }
 }
 
 impl Docker {
@@ -138,12 +131,7 @@ impl ProjectClient {
 
     pub async fn volume_bytes(&self, volume: &Volume, subpath: Option<&str>) -> Result<u64, DockerError> {
         const KIBIBYTE: u64 = 1 << 10;
-        let command = ["du", "-s", "-k", MOUNT];
-        let measured = self.with_volume(volume, subpath, true, async |helper| {
-            let answer = helper.run(command.map(str::to_owned).into(), Limits { .. }).await?;
-            answer.success(line(command)).map_err(DockerError::exited(helper.id()))
-        });
-        let measured = measured.await?;
+        let measured = self.with_volume(volume, subpath, true, async |helper| helper.commands().exec(["du", "-s", "-k", MOUNT]).await).await?;
         let blocks = String::from_utf8_lossy(&measured).split_ascii_whitespace().next().unwrap_or_default().parse::<u64>();
         blocks.map(|blocks| blocks.saturating_mul(KIBIBYTE)).map_err(|source| DockerError::malformed(format!("size of volume `{}`", volume.name), source))
     }
@@ -151,7 +139,7 @@ impl ProjectClient {
     pub async fn read_volume_file(&self, name: &str, subpath: Option<&str>, path: &str) -> Result<Option<SecretSlice<u8>>, DockerError> {
         self.with_volume(&self.required_volume(name).await?, subpath, true, async |helper| {
             let path = format!("{MOUNT}/{path}");
-            self.read_file(helper.id(), &path, Limits { .. }).await.map(|contents| contents.map(Into::into))
+            self.read_file(helper.id(), &path).await.map(|contents| contents.map(Into::into))
         })
         .await
     }
@@ -159,7 +147,7 @@ impl ProjectClient {
     pub async fn write_volume_file(&self, name: &str, subpath: Option<&str>, path: &str, bytes: SecretSlice<u8>) -> Result<(), DockerError> {
         self.with_volume(&self.required_volume(name).await?, subpath, false, async |helper| {
             let path = format!("{MOUNT}/{path}");
-            let held = self.read_file(helper.id(), &path, Limits { .. }).await?;
+            let held = self.read_file(helper.id(), &path).await?;
             match held {
                 Some(held) if held.as_slice() == bytes.expose_secret() => Ok(()),
                 _ => self.update_files(helper.id(), &FileUpdate { uploads: vec![Upload { path, bytes, .. }], .. }).await,

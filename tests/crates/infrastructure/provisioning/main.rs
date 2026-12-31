@@ -1,22 +1,17 @@
-#![feature(default_field_values, error_reporter, nonpoison_mutex, sync_nonpoison)]
+#![feature(default_field_values, nonpoison_mutex, sync_nonpoison)]
 
-use core::{fmt::Display, marker::PhantomData};
+use core::{fmt::Display, marker::PhantomData, num::NonZero};
 use std::collections::BTreeSet;
 
 use proptest::prelude::{Strategy, any};
 use proptest::sample::Index;
 use proptest::{bool::weighted, collection::vec};
 use serde::{Deserialize, Serialize};
-use zirbana_accounts::ProviderError;
-use zirbana_provisioning::errors::{ChangeError, Failure, StepError};
-use zirbana_provisioning::graph::{Action, Change, Invalid, Reason};
+use tokio_util::sync::CancellationToken;
+use zirbana_provisioning::execution::{Ledger, Run};
+use zirbana_provisioning::graph::{Action, Change, Reason};
 use zirbana_provisioning::outputs::{self, Secret};
-use zirbana_provisioning::record::Record;
 use zirbana_provisioning::resources::{Recordable, Resources};
-use zirbana_state::{Claim, Scope, StateFailure};
-use zirbana_state_tests::{Memory, holder, over};
-
-use crate::servers::Server;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -25,10 +20,10 @@ mod execution;
 mod graph;
 mod history;
 mod orders;
-mod origins;
 mod procedures;
 mod recovery;
 mod servers;
+mod site;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -38,7 +33,6 @@ struct TestResources<Address, Work, Receipt = (), Outputs = ()>(PhantomData<(Add
 impl<Address: Display + Ord + Recordable, Work: Recordable, Receipt: Recordable, Outputs: Default + Recordable> Resources for TestResources<Address, Work, Receipt, Outputs> {
     type Address = Address;
     type Work = Work;
-    type Observed = Server;
     type Receipt = Receipt;
     type Outputs = Outputs;
     type Secrets = Option<Secret>;
@@ -61,40 +55,18 @@ enum Object {
     Zone,
 }
 
-#[derive(Debug, thiserror::Error)]
-enum TestError {
-    #[error(transparent)]
-    Change(#[from] ChangeError<String>),
-    #[error(transparent)]
-    Supplier(#[from] Failure<String, ProviderError>),
-    #[error(transparent)]
-    Json(#[from] serde_json::Error),
-    #[error(transparent)]
-    State(#[from] StateFailure),
-    #[error(transparent)]
-    Graph(#[from] Invalid<String>),
-    #[error("fixture failed")]
-    Fixture,
-    #[error("the undo failed too: {cleanup}")]
-    Unrestored { source: Box<Self>, cleanup: Box<Self> },
-}
-
-impl StepError<String> for TestError {
-    fn with_cleanup(self, cleanup: Self) -> Self { Self::Unrestored { source: Box::new(self), cleanup: Box::new(cleanup) } }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Work {
+    seconds: u64 = 1,
+    is_failing: bool = false,
+    is_idle: bool = false,
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-struct Work {
-    seconds: u64,
-    is_failing: bool,
-    is_idle: bool,
-}
-
 fn change<R: Resources>(address: R::Address, action: Action, work: R::Work) -> Change<R> { Change { address, action, reason: Reason::Requested, work, .. } }
 
-async fn claim_state<R: Resources>() -> Result<Claim<R::Address, Record<R>>, StateFailure> { over(Memory::default()).claim(Scope::everything(), &holder("ann")).await }
+fn run<R: Resources, E>(records: Option<&dyn Ledger<R>>) -> Run<'_, R, E> { Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records, .. } }
 
 const fn account(address: usize) -> usize { address % 2 }
 

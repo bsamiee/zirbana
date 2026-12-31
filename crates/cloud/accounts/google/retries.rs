@@ -5,10 +5,9 @@ use google_cloud_gax::error::Error;
 use google_cloud_gax::retry_policy::{Aip194Strict, LimitedElapsedTime, RetryPolicy, RetryPolicyExt};
 use google_cloud_gax::retry_throttler::{AdaptiveThrottler, RetryThrottler};
 use google_cloud_gax::{retry_result::RetryResult, retry_state::RetryState, throttle_result::ThrottleResult};
-use reqwest::StatusCode;
 
 use super::{PROVIDER, status};
-use crate::errors::{ProviderError, causes, is_unconnected};
+use crate::errors::{ProviderError, Status, causes, is_unconnected};
 use crate::http::{REPEATS, reachability, record_reachable, record_unreachable};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -17,9 +16,7 @@ use crate::http::{REPEATS, reachability, record_reachable, record_unreachable};
 struct RetryThrottling;
 
 impl RetryPolicy for RetryThrottling {
-    fn on_error(&self, state: &RetryState, error: Error) -> RetryResult {
-        if status(&error) == Some(StatusCode::TOO_MANY_REQUESTS) { RetryResult::Continue(error) } else { Aip194Strict.on_error(state, error) }
-    }
+    fn on_error(&self, state: &RetryState, error: Error) -> RetryResult { if status(&error) == Some(Status::Throttled) { RetryResult::Continue(error) } else { Aip194Strict.on_error(state, error) } }
 }
 
 #[derive(Debug)]

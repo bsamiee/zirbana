@@ -1,15 +1,15 @@
 use core::mem::DropGuard;
-use std::sync::Arc;
+use std::{io::ErrorKind, sync::Arc};
 
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::value::to_raw_value;
 use sqlx::{Connection, PgConnection, types::Json};
 use tokio::time::timeout;
-use zirbana_postgres::errors::Cause;
+use zirbana_postgres::errors::kind;
 
-use super::{Postgres, REQUEST_LIMIT, RESPONSE_LIMIT, with_request_timeout, with_timeout};
+use super::{Postgres, REQUEST_LIMIT, RESPONSE_LIMIT, consumer::Consumer, with_request_timeout, with_timeout};
 use crate::errors::{JobsError, StepError};
-use crate::job::Lease;
+use crate::job::{CancellationReason, Lease};
 use crate::operation::{Action, Answer, Operation, Reservation};
 use crate::worker::delivery::{Delivery, LeaseGuard, Steps};
 
@@ -49,13 +49,13 @@ impl Delivery<'_> {
             }
         };
         let completed = completing.await;
-        call.end(completed).inspect(|()| self.guard.mark_completed())
+        call.end(completed)
     }
 }
 
 impl LeaseGuard {
     async fn transaction<E>(&self, apply: impl AsyncFnOnce(&Postgres, &mut PgConnection) -> Result<bool, StepError<E>>) -> Result<Result<(), sqlx::Error>, StepError<E>> {
-        let postgres = self.link.postgres.as_ref().ok_or(JobsError::UnsupportedOperation { operation: "join a transaction" })?;
+        let Consumer { postgres, .. } = self.link.store.downcast_ref::<Consumer>().ok_or(JobsError::UnsupportedOperation { operation: "join a transaction" })?;
         let Lease { id, delivery, .. } = self.envelope.lease;
         let mut connection = DropGuard::new(with_request_timeout(postgres.pool().acquire()).await?, |connection| drop(connection.detach()));
         let mut transaction = with_request_timeout(connection.begin()).await?;
@@ -79,8 +79,9 @@ impl LeaseGuard {
 fn confirmed(lease: &Lease, committed: Result<(), sqlx::Error>, stored: Result<Answer, JobsError>) -> Result<Answer, JobsError> {
     match (committed, stored) {
         (_, Ok(answer @ Answer::Recorded(_))) => Ok(answer),
-        (Ok(()), stored) => stored.and_then(|_unrecorded| Err(lease.lost())),
-        (Err(cause), Err(_)) if cause.as_database_error().is_none() || Cause::from(&cause) == Cause::Unreachable => Err(JobsError::CommitUnknown { cause: Arc::new(cause) }),
+        (Ok(()), stored) => stored.and_then(|_unrecorded| Err(lease.revoked(CancellationReason::Lost))),
+        (Err(cause), Err(_)) if cause.as_database_error().is_none() || matches!(kind(&cause), ErrorKind::HostUnreachable | ErrorKind::StorageFull) =>
+            Err(JobsError::CommitUnknown { cause: Arc::new(cause) }),
         (Err(cause), _) => Err(cause.into()),
     }
 }

@@ -4,8 +4,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::{Identity, Location, Lookup, ObjectReference, Observation, Provider, ProviderError, Resource, Supplier, hostinger};
 use zirbana_accounts_tests::{Internet, Objects, Outcome, accounts};
-use zirbana_compute::Compute;
-use zirbana_compute::machines::{self, BootDisk, Launch, Machine, NetworkAttachment, Size};
+use zirbana_compute::machines::{self, Launch, Machine, MachineOrder, Size};
+use zirbana_compute::{Compute, LoginKey};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -17,7 +17,7 @@ pub(crate) const WEB: &str = "/subscriptions/prod/resourcegroups/shop/providers/
 
 pub(crate) async fn account(provider: Provider, internet: &Internet) -> Outcome<Box<dyn Compute>> {
     let account: Box<dyn Compute> = match provider {
-        Provider::Aws => Box::new(accounts::aws(internet, "eu-central-1").await),
+        Provider::Aws => Box::new(Box::pin(accounts::aws(internet, "eu-central-1")).await),
         Provider::Azure => Box::new(azure()?),
         Provider::Digitalocean => Box::new(accounts::digitalocean(Some("fra1"))?),
         Provider::Google => Box::new(google()?),
@@ -39,30 +39,11 @@ pub(crate) fn owned<T: Resource>(found: &Observation<T>) -> ObjectReference { Ob
 pub(crate) async fn found<T: Resource>(supplier: &dyn Supplier<T>, id: &str) -> Outcome<Observation<T>> { supplier.read(Lookup::Id(id)).await?.ok_or_else(|| format!("{id} is gone").into()) }
 
 pub(crate) fn stock_azure(objects: &mut Objects, id: &str, properties: &Value) {
-    let (collection, name) = id.rsplit_once('/').unwrap_or_default();
-    let resource = json!({ "id": id, "name": name, "location": "westeurope", "etag": "1", "tags": { "owning-request": OWNER }, "properties": properties });
-    objects.stock(collection.rsplit('/').next().unwrap_or_default(), id.trim_start_matches('/'), &resource);
+    objects.stock(id, &json!({ "location": "westeurope", "tags": { "owning-request": OWNER }, "properties": properties }));
 }
 
-pub(crate) struct OwnedRequest {
-    pub(crate) size: Size,
-    pub(crate) launch: Box<dyn Launch>,
-    pub(crate) network: Option<NetworkAttachment>,
-}
+pub(crate) fn order(size: &str, launch: impl Launch) -> MachineOrder { MachineOrder { size: Size::Named(size.to_owned()), launch: Some(Box::new(launch)), .. } }
 
-impl OwnedRequest {
-    pub(crate) fn new(size: &str, launch: impl Launch) -> Self { Self { size: Size::Named(size.to_owned()), launch: Box::new(launch), network: None } }
-
-    pub(crate) fn request(&self) -> machines::Request<'_> {
-        machines::Request {
-            name: "web",
-            size: &self.size,
-            boot: BootDisk::default(),
-            network: self.network.as_ref(),
-            user: "deploy",
-            public_key: "ssh-ed25519 AAAA web",
-            port: NonZero::new(2222),
-            launch: self.launch.as_ref(),
-        }
-    }
+pub(crate) const fn request(order: &MachineOrder) -> machines::Request<'_> {
+    machines::Request { name: "web", order, login: LoginKey { user: "deploy", public: "ssh-ed25519 AAAA web" }, port: NonZero::new(2222) }
 }

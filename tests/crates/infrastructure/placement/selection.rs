@@ -8,7 +8,7 @@ use proptest::{property_test, sample::Index};
 use rstest::rstest;
 use zirbana::errors::grouped;
 use zirbana::reference::{Address, Kind};
-use zirbana_declarations::{Backend, Process, ProcessRun, ResourceKind, Unnamed, VolumeAccess};
+use zirbana_declarations::{Backend, ContainerRun, Process, ProcessRun, ResourceKind, Schedule, Unnamed, VolumeAccess};
 use zirbana_declarations::{app, aws, backend, bucket, cache, container, daemon, instance, local, node, postgres, queue, receive, shared_filesystem, volume};
 use zirbana_placement::candidates::Assignment;
 use zirbana_placement::dependencies::Relation;
@@ -82,11 +82,12 @@ fn a_change_supplies_what_it_needs_and_leaves_all_others_in_place(#[strategy = b
     let apps = fleet.document.apps.iter().map(|app| Address::from(&app.id)).collect_vec();
     let running = iter::zip(&apps, running).filter(|(_, runs)| *runs).map(|(app, _)| app.clone()).collect::<BTreeSet<_>>();
     let fleet = standing(fleet, running.clone())?;
-    let (chosen, evidence) = (chosen.get(&apps), &fleet.evidence);
+    let chosen = chosen.get(&apps);
     let placement = fleet.applied(chosen.clone())?;
     let unlisted = running.iter().fold(fleet.clone(), Fleet::unlisted).applied(chosen.clone())?;
     prop_assert_eq!(&unlisted.selection, &placement.selection, "without a list of what the running apps own");
-    let stood = |address: &Address| evidence.present.contains(address) || evidence.running.keys().any(|workload| address.contains(workload));
+    let before = fleet.evidence.workloads.iter().filter_map(|(workload, known)| Some((workload.clone(), known.running.clone()?))).collect::<BTreeMap<_, _>>();
+    let stood = |address: &Address| before.iter().any(|(workload, on)| if on.0.is_empty() { workload == address } else { address.contains(workload) });
     prop_assert_eq!(&placement.refused, &BTreeMap::new());
 
     let needed = placement.dependencies.links().iter().filter(|link| placement.selection.includes(&link.from) && !matches!(link.relation, Relation::RunsOn | Relation::Serves));
@@ -96,8 +97,9 @@ fn a_change_supplies_what_it_needs_and_leaves_all_others_in_place(#[strategy = b
     let restarted = placement.selection.0.keys().filter(|address| address.kind() == Kind::Process && placement.selection.includes(address) && stood(address) && !chosen.contains(address));
     prop_assert_eq!(restarted.collect_vec(), Vec::<&Address>::new(), "for {}\n{}", chosen, placement.selection);
 
-    let placed = grouped::<_, _, Assignment>(placement.allocations().map(|held| (held.workload.clone(), [(held.machine.clone(), held.copies)])));
-    let [left, before] = [placed, evidence.running.clone()].map(|mut workloads| {
+    let placed = grouped::<_, _, Assignment>(placement.allocations.iter().map(|held| (held.workload.clone(), [(held.machine.clone(), held.copies)])));
+    let before = before.into_iter().filter(|(_, on)| on.copies() > 0).collect();
+    let [left, before] = [placed, before].map(|mut workloads| {
         workloads.retain(|workload, _| !placement.selection.includes(workload));
         workloads
     });
@@ -118,7 +120,7 @@ fn a_removal_takes(#[case] chosen: &[&str], #[case] want: Result<&[&str], &str>)
     let fleet = standing(sharing()?, addresses(&["app:api", "app:blog", "app:shop"])?)?;
     let removed = match fleet.changed(Change { chosen: NEBTreeSet::try_from_set(addresses(chosen)?), removed: true }) {
         Err(PlanError::Conflicts(conflicts)) => Err(conflicts.into_iter().filter_map(|conflict| if let PlacementConflict::Stranded(link) = conflict { Some(link.from) } else { None }).collect()),
-        removed => Ok(removed?.allocations().map(|held| held.workload.clone()).collect()),
+        removed => Ok(removed?.allocations.into_iter().map(|held| held.workload).collect()),
     };
     let want = match want {
         Ok(left) => Ok(addresses(left)?),
@@ -134,7 +136,7 @@ fn an_app_leaves_the_shared_filesystem_of_its_volume_behind() -> Result<(), Fail
     let files = volume("files").storage(&media).access(VolumeAccess::shared());
     let shop = program("shop", Process::new().mounts("/media", &files));
     let fleet = Fleet::new(&studio(production(["web"]).shared_filesystems(&media).volumes(files)).apps(&shop))?;
-    let dependencies = Intent::named(fleet.view(), &NativeNames::default()).map_err(PlanError::Refused)?.dependencies;
+    let dependencies = Intent::named(&fleet.view(), &NativeNames::default()).map_err(PlanError::Refused)?.dependencies;
     let selection = dependencies.select(&Change { chosen: NEBTreeSet::try_from_set(addresses(&["app:shop"])?), removed: true }, &fleet.evidence)?;
     let [shop, media] = [shop.address(), media.address()].try_map(|address| address.parse::<Address>())?;
     assert_eq!([shop, media].map(|address| selection.role(&address)), [Some(Role::Included), None], "{selection}");
@@ -205,5 +207,17 @@ fn a_command_names_what_every_process_of_its_app_reads() -> Result<(), Failure> 
     let dependencies = on_this_computer(&backend("studio").apps([shop, blog]).local(local().containers(search)))?.dependencies;
     let named = ["app:shop", "app:shop/process:web"].try_map(|program| program.parse::<Address>().map(|program| dependencies.references(&program).cloned().collect::<BTreeSet<_>>()))?;
     assert_eq!(named, [addresses(&["container:search"])?, addresses(&["app:blog/process:web", "container:search"])?]);
+    Ok(())
+}
+
+#[test]
+fn an_intent_names_what_runs_on_a_schedule_or_on_request() -> Result<(), Failure> {
+    let nightly = || Schedule::new("0 2 * * *");
+    let shop = app("shop", node("shop")).processes("web", Process::new()).processes("migrate", Process::new().run(ProcessRun::release()));
+    let shop = shop.processes("export", Process::new().run(ProcessRun::manual())).processes("report", Process::new().run(ProcessRun::schedule(nightly())));
+    let containers = [container("batch", "busybox:1.37.0").run(ContainerRun::Manual), container("search", "busybox:1.37.0")];
+    let here = local().containers(containers).daemons([daemon("agent", "agent"), daemon("sync", "sync").schedule(nightly())]);
+    let intent = on_this_computer(&backend("studio").local(here).apps(shop))?;
+    assert_eq!(intent.deferred().collect::<BTreeSet<_>>(), addresses(&["app:shop/process:export", "app:shop/process:report", "container:batch", "daemon:sync"])?);
     Ok(())
 }

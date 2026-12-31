@@ -3,6 +3,7 @@ create type jobs.lease_status as enum ('applied', 'busy', 'lost', 'diverged');
 create type jobs.operation_kind as enum ('step', 'effect', 'sleep', 'wait');
 create type jobs.conflict_resolution as enum ('requeue', 'discard');
 create type jobs.history as enum ('keep', 'discard');
+create type jobs.stage as enum ('sending', 'reserved', 'frozen', 'closing', 'serving', 'arrived');
 create type jobs.lease_grant as (id uuid, delivery uuid, attempt int, enqueued timestamptz, deadline timestamptz, remaining bigint, headers jsonb, payload json, "position" bigint);
 create type jobs.route_answer as enum ('served', 'moved', 'missing', 'foreign');
 create type jobs.route as (queue text, route uuid, receiver uuid, is_stream boolean, answer jobs.route_answer, destination text, retention interval, recoverable_since timestamptz, accepted bigint, pruned bigint);
@@ -24,22 +25,24 @@ create table jobs.queue (
     name                     text primary key,
     address                  text,
     stream                   boolean not null default false,
-    stored                   boolean not null,
+    stage                    jobs.stage not null,
+    stored                   boolean not null generated always as (stage >= 'closing') stored,
+    peer                     uuid,
     destination              text,
-    receiver                 uuid,
-    moving                   uuid,
     route                    uuid not null default uuidv7(),
     former                   jsonb not null default '{}',
     retention                interval,
     recoverable_since        timestamptz,
     visible_from             timestamptz not null default '-infinity',
+    buffered_from            timestamptz not null default '-infinity',
     senders                  text[] not null default '{}',
     pruned_through           bigint not null default 0,
     receipts_pruned_through  bigint not null default 0,
     pruned_accepted_position bigint not null default 0,
     paused                   boolean not null default false,
     retired                  boolean not null default false,
-    check (not stored or destination is null and (receiver is null or moving is not null and receiver = moving) and recoverable_since is null and retention is not null)
+    check (stage = 'sending' or (peer is null) = (stage = 'serving')),
+    check (not stored or destination is null and recoverable_since is null and retention is not null)
 );
 
 create table jobs.schedule (
@@ -186,20 +189,28 @@ create table jobs.inbox (
 
 create table jobs.stream (
     name           text primary key,
-    number         int generated always as identity unique,
     generation     uuid not null default uuidv7(),
     next_position  bigint not null default 0,
+    stored_bytes   bigint not null default 0,
     partition_size bigint not null check (partition_size > 0),
     max_bytes      bigint
 );
 
+create table jobs.stream_start (
+    stream    text primary key,
+    position  bigint not null default 0,
+    stored_at timestamptz,
+    bytes     bigint not null default 0
+);
+
 create table jobs.stream_buffer (
-    id      uuid primary key,
-    stream  text not null,
-    key     text,
-    payload json not null,
-    headers jobs.headers not null default '{}',
-    sent_at timestamptz not null
+    id          uuid primary key,
+    stream      text not null,
+    key         text,
+    payload     json not null,
+    headers     jobs.headers not null default '{}',
+    sent_at     timestamptz not null,
+    buffered_at timestamptz not null
 );
 
 create table jobs.stream_record (
@@ -211,18 +222,8 @@ create table jobs.stream_record (
     stored_at timestamptz not null,
     payload   json not null,
     headers   jobs.headers not null,
+    bytes     int not null,
     primary key (stream, position)
-) partition by range (stream, position);
-
-create table jobs.stream_partition (
-    stream              text not null,
-    first_position      bigint not null,
-    end_position        bigint not null,
-    relation            regclass not null,
-    newest_sent_at      timestamptz,
-    preceding_stored_at timestamptz,
-    retired             boolean not null default false,
-    primary key (stream, first_position)
 );
 
 create table jobs.consumer_group (
@@ -256,4 +257,4 @@ create index outbox_position on jobs.outbox (queue, position);
 create index outbox_acknowledged on jobs.outbox (queue, acknowledged_at) where acknowledged_at is not null;
 create index outbox_accepted on jobs.outbox (queue, accepted_position) where accepted_position is not null;
 create index outbox_conflicts on jobs.outbox (queue, conflicted_at, id) where conflicted_at is not null;
-create index stream_buffer_order on jobs.stream_buffer (stream, sent_at, id);
+create index stream_buffer_order on jobs.stream_buffer (stream, buffered_at, id);

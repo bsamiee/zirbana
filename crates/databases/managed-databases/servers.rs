@@ -1,4 +1,4 @@
-use core::{fmt, iter, num::NonZero};
+use core::{fmt, num::NonZero};
 use std::collections::BTreeSet;
 
 use ipnet::IpNet;
@@ -6,7 +6,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::json;
 use url::Host;
-use zirbana_accounts::{Comparison, Condition, Difference, Observation, Refusal, Resource};
+use zirbana_accounts::{Comparison, Condition, Difference, Observation, Provider, ProviderError, Refusal, Resource};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -46,22 +46,20 @@ pub struct Server {
 }
 
 impl Server {
+    pub const EXPIRY: &str = "expires-at";
+
     pub fn major(&self) -> Option<NonZero<u16>> { self.version.as_deref().and_then(major_version) }
 
     pub fn runs(&self, engine: Engine) -> bool { self.engine == Software::Known(engine) }
 
     pub fn admits(&self, network: &IpNet) -> bool { self.sources.iter().flatten().any(|source| source.contains(network)) }
 
-    pub fn endpoint(&self, route: Route<'_>) -> Option<&Endpoint> { self.reached(route, false) }
+    pub fn endpoint(&self, route: Route<'_>) -> Option<&Endpoint> { self.reached(route).find(|endpoint| !endpoint.pooled) }
 
-    pub fn pooler(&self, route: Route<'_>) -> Option<&Endpoint> { self.reached(route, true) }
+    pub fn pooler(&self, route: Route<'_>) -> Option<&Endpoint> { self.reached(route).find(|endpoint| endpoint.pooled) }
 
-    fn reached(&self, route: Route<'_>, pooled: bool) -> Option<&Endpoint> {
-        self.endpoints.iter().filter(|endpoint| endpoint.pooled == pooled).find(|endpoint| match route {
-            Route::Public => endpoint.role == self.role && endpoint.private != Some(true),
-            Route::Private => endpoint.role == self.role && endpoint.private != Some(false),
-            Route::Host(name) => endpoint.host.to_string().trim_end_matches('.').eq_ignore_ascii_case(name.trim_end_matches('.')),
-        })
+    pub(crate) fn reached(&self, route: Route<'_>) -> impl Iterator<Item = &Endpoint> {
+        self.endpoints.iter().filter(move |endpoint| endpoint.is_on(route) && (endpoint.role == self.role || matches!(route, Route::Host(_))))
     }
 }
 
@@ -71,27 +69,33 @@ impl Resource for Server {
     type Capabilities = Capabilities;
 
     const KIND: &'static str = "database server";
-    const MANAGED: &'static [&'static str] = &["capacity", "sources", "expiresAt", "managedAdministrator"];
+    const MANAGED: &'static [&'static str] = <Setting<'static> as strum::VariantNames>::VARIANTS;
+
+    fn review(request: &Request<'_>, provider: Provider, capabilities: Capabilities) -> Result<(), ProviderError> {
+        let refusal = match request.origin {
+            Origin::Empty { engine, .. } if !capabilities.engines.contains(&engine) => Some(Refusal::Unsupported("the provider does not run this engine")),
+            Origin::Empty { administrator: Some(_), .. } if capabilities.administrator == AdministratorSource::Supplier =>
+                Some(Refusal::Unsupported("the provider draws the login of the administrator")),
+            Origin::Empty { .. } | Origin::Restored { .. } => request.change().lacking(None).iter().find_map(|setting| setting.refusal(capabilities)),
+        };
+        refusal.map_or(Ok(()), |refusal| Err(provider.refuse(request.name, refusal)))
+    }
+
+    fn completion<'input>(request: &Self::Request<'input>) -> Option<Self::Change<'input>> { Some(request.change()) }
 
     fn compare(server: &Observation<Self>, change: &Change<'_>, capabilities: Capabilities) -> Comparison {
-        let Self { capacity, sources, expires_at, administrator, .. } = &server.observed;
-        let missing = change.missing(Some(&server.observed));
-        let changes = [
-            missing.capacity.as_ref().map(|_| (json!(change.capacity), json!(capacity))),
-            missing.sources.as_ref().map(|desired| (json!(desired), json!(sources))),
-            missing.expires_at.map(|desired| (json!(desired), json!(expires_at))),
-            missing.managed_administrator.then(|| (json!(AdministratorSource::SecretStore), json!(administrator.as_ref().map(|administrator| administrator.password)))),
-        ];
-        let differences = iter::zip(Self::MANAGED, changes).filter_map(|(field, change)| change.map(|(desired, observed)| Difference { field: (*field).into(), desired, observed }));
-        let differences = differences.collect::<Vec<_>>();
+        let (lacking, observed) = (change.lacking(Some(&server.observed)), json!(server.observed));
+        let differences = lacking.iter().map(|setting| {
+            let field = <&str>::from(setting);
+            Difference::new(field, setting, observed.get(field))
+        });
         let refusal = match &server.condition {
             Condition::Leaving => Some(Refusal::State("it is being deleted")),
-            Condition::Failed(_) if differences.is_empty() => Some(Refusal::State("it has failed or is stopped")),
-            Condition::Ready if sources.is_none() && matches!(change.sources, Some(SourceChange::Admit(_) | SourceChange::Withdraw(_))) =>
-                Some(Refusal::State("its supplier does not say who reaches it")),
-            Condition::Ready | Condition::Pending | Condition::Failed(_) => missing.refusal(capabilities),
+            Condition::Failed(_) if lacking.is_empty() => Some(Refusal::State("it has failed or is stopped")),
+            Condition::Ready if server.observed.sources.is_none() && matches!(change.sources, Some(SourceChange::Adjust { .. })) => Some(Refusal::State("its supplier does not say who reaches it")),
+            Condition::Ready | Condition::Pending | Condition::Failed(_) => lacking.iter().find_map(|setting| setting.refusal(capabilities)),
         };
-        Comparison { refusal, is_changing: server.is_pending(), differences }
+        Comparison { refusal, is_changing: server.is_pending(), differences: differences.collect() }
     }
 }
 
@@ -133,6 +137,16 @@ pub struct Endpoint {
     pub pooled: bool = false,
 }
 
+impl Endpoint {
+    pub(crate) fn is_on(&self, route: Route<'_>) -> bool {
+        match route {
+            Route::Public => self.private != Some(true),
+            Route::Private => self.private != Some(false),
+            Route::Host(name) => self.host.to_string().trim_end_matches('.').eq_ignore_ascii_case(name.trim_end_matches('.')),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route<'input> {
     Public,
@@ -149,5 +163,4 @@ pub(crate) fn major_version(name: &str) -> Option<NonZero<u16>> { name.split(['.
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use copying::{Backup, Billing, CopyMethod, Copying};
-pub(crate) use orders::Missing;
-pub use orders::{AdministratorSource, Capabilities, Capacity, Change, Engine, Firewall, Login, Network, Origin, Point, Request, Source, SourceChange, SuspendTimeout};
+pub use orders::{AdministratorSource, Capabilities, Capacity, Change, Engine, Firewall, Login, Network, Origin, Point, Request, Setting, Source, SourceChange, SuspendTimeout};

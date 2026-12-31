@@ -8,7 +8,6 @@ use clap::error::{ContextKind, ContextValue};
 use sysexits::ExitCode;
 use tokio::runtime::Builder;
 use tracing_subscriber::EnvFilter;
-use tracing_subscriber::filter::{LevelFilter, ParseError};
 use tracing_subscriber::fmt::MakeWriter;
 
 use crate::process::ignore_closed;
@@ -67,8 +66,6 @@ fn report(failure: &impl Failure) -> process::ExitCode {
     failure.exit_code()
 }
 
-pub fn log(level: LevelFilter, directives: Option<&str>, writer: impl for<'event> MakeWriter<'event> + Send + Sync + 'static) -> Result<(), ParseError> {
-    let filter = EnvFilter::builder().with_default_directive(level.into()).parse(directives.unwrap_or_default())?;
+pub fn log(filter: EnvFilter, writer: impl for<'event> MakeWriter<'event> + Send + Sync + 'static) {
     tracing_subscriber::fmt().with_env_filter(filter).with_writer(writer).with_ansi(false).log_internal_errors(false).init();
-    Ok(())
 }

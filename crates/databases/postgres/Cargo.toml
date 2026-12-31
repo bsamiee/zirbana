@@ -46,7 +46,7 @@ client = [
     "dep:walkdir",
 ]
 accounts = ["client", "dep:zirbana-accounts"]
-docker = ["client", "dep:bollard", "dep:ipnet", "dep:tar", "dep:tracing", "dep:uuid", "dep:zirbana-docker", "dep:zirbana-registry", "dep:zirbana-terminal", "schemars?/uuid1", "tokio/io-util"]
+docker = ["client", "dep:bollard", "dep:ipnet", "dep:tar", "dep:tracing", "dep:uuid", "dep:zirbana-docker", "dep:zirbana-machine", "dep:zirbana-registry", "dep:zirbana-terminal", "schemars?/uuid1", "tokio/io-util"]
 opentelemetry = ["client", "dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
 schema = ["dep:schemars"]
 
@@ -93,6 +93,7 @@ uuid = { workspace = true, features = ["serde", "std", "v7"], optional = true }
 walkdir = { workspace = true, optional = true }
 zirbana-accounts = { workspace = true, features = ["azure", "google", "object-store"], optional = true }
 zirbana-docker = { workspace = true, optional = true }
+zirbana-machine = { workspace = true, optional = true }
 zirbana-registry = { workspace = true, optional = true }
 zirbana-telemetry = { workspace = true, features = ["signals"], optional = true }
 zirbana-terminal = { workspace = true, optional = true }

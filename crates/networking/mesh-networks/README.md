@@ -80,6 +80,8 @@ Machines that somebody else joined are used as they are. Their `owner` is `None`
 
 Requests that join one machine to the same tailnet or NetBird server share its client and its membership, and `owner` is the first of them. `leave` ends the membership with the last request. Until then, `Departure::shared_by` lists the others, so withdraw your access rules for the machine. When you pass no machine, nobody can ask who else uses it, and the membership ends for all.
 
+When the last request comes without its stored membership, `leave` first puts the membership of `owner` under that request, as the nickname of the login at Tailscale and the name of the group at NetBird. A repeated `leave` finds it there although the member is already gone.
+
 Machines can be in more than one network at once, for example while one moves from Tailscale to WireGuard. Each client holds one login, so a move from one tailnet or NetBird server to another leaves the first one before it joins the next. A login that expired counts as none, and `join` replaces it.
 
 ### [02.1]-[MACHINE_CHANGES]
@@ -156,17 +158,28 @@ use zirbana_mesh_networks::access::{Connection, Protocol, Rules};
 use zirbana_mesh_networks::{Membership, Mesh};
 
 pub async fn connect(network: &Mesh, owner: Uuid, web: &Membership, database: &Membership) -> Result<Rules, ProviderError> {
-    let connection = Connection { from: web.member.identity.clone().into(), to: database.member.identity.clone(), protocol: Protocol::Tcp, first_port: 5432, last_port: 5432 };
+    let connection = Connection { from: web.member.identity.clone().into(), to: database.member.identity.clone(), protocol: Protocol::Tcp(5432.into()) };
     network.reconcile(owner, &BTreeSet::from([connection])).await
 }
 ```
 
-`compare` answers the same without a change. At Tailscale it also lets the control plane check the edited policy file with the `tests` your team keeps in it:
-- `missing` and `obsolete` are the rules to add and to remove. Those with a device that somebody deleted stay `missing` until it joins again
+`compare` answers the same without a change, and `Rules::is_current` says that nothing is `missing`, `unlisted` or `obsolete`. At Tailscale it also lets the control plane check the edited policy file with the `tests` your team keeps in it:
+- `missing` and `obsolete` are the rules to add and to remove. Both are empty after `reconcile`, unless the policy file is kept elsewhere
+- `unlisted` holds connections with a device that somebody deleted. Their rules come once it joins again
 - `wider` lists rules of your team that admit one of these members to another on a port nobody declared here
-- `external` is set when the tailnet keeps its policy file elsewhere, such as in Git. Nothing is written then. Add `additions` to that file
+- `external` is set when rules differ and the tailnet keeps its policy file elsewhere, such as in Git. Nothing is written, so add `additions` there
 
 `from` is a member or an address, for a caller whose membership another owner keeps. An address that no device of the network has is left out.
+
+Your own rules count by what they open now: one member to one other, over one protocol and range of ports. One edited in the console to open more, less or something else is `obsolete`, and the declared one is `missing`.
+
+| [INDEX] | [PROTOCOL]   | [TAILSCALE]              | [NETBIRD]                              |
+| :-----: | :----------- | :----------------------- | :------------------------------------- |
+|  [01]   | `Tcp`, `Udp` | `tcp:5432`, `tcp:80-443` | `port_ranges`, and none for every port |
+|  [02]   | `Icmp`       | `icmp:*`                 | `icmp`                                 |
+|  [03]   | `Any`        | `*`                      | `all`                                  |
+
+Rules of your team that open ICMP alone are never `wider`. One in a form this library cannot read counts as open for everything.
 
 | [INDEX] | [SUBJECT]      | [TAILSCALE]                                               | [NETBIRD]                           |
 | :-----: | :------------- | :-------------------------------------------------------- | :---------------------------------- |

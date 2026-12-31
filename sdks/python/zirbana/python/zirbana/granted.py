@@ -1,8 +1,4 @@
-"""Builders of a definition, and the types they accept.
-
-`zirbana-bindings` writes this file from the schema of the definition. Change a type or a description
-where the schema declares it, and the form of this file in the generator's `python.rs`.
-"""
+"""Builders of a definition and the types they take, written by `cargo xtask generate` from the schema of the definition."""
 
 from zirbana import _values
 lazy import zirbana
@@ -72,6 +68,7 @@ class Bucket(_values.Recorded):
         return zirbana.Field(self, "tls")
 
 
+
 def bucket(address: str, /) -> Bucket:
     """Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one."""
     return _values.build(Bucket, {"address": address}, reference=address)
@@ -116,6 +113,7 @@ class Cache(_values.Recorded):
         return zirbana.Field(self, "user")
 
 
+
 def cache(address: str, /) -> Cache:
     """Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one."""
     return _values.build(Cache, {"address": address}, reference=address)
@@ -130,6 +128,7 @@ class Container(_values.Recorded):
     @property
     def public_url(self) -> zirbana.Field[Literal["text"]]:
         return zirbana.Field(self, "publicUrl")
+
 
 
 def container(address: str, /) -> Container:
@@ -184,6 +183,7 @@ class Database(_values.Recorded):
         return zirbana.Field(self, "user")
 
 
+
 def database(address: str, /) -> Database:
     """Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one."""
     return _values.build(Database, {"address": address}, reference=address)
@@ -228,6 +228,7 @@ class Kv(_values.Recorded):
         return zirbana.Field(self, "user")
 
 
+
 def kv(address: str, /) -> Kv:
     """Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one."""
     return _values.build(Kv, {"address": address}, reference=address)
@@ -244,6 +245,7 @@ class Machine(_values.Recorded):
         return zirbana.Field(self, "host")
 
 
+
 def machine(address: str, /) -> Machine:
     """Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one."""
     return _values.build(Machine, {"address": address}, reference=address)
@@ -258,6 +260,7 @@ class Process(_values.Recorded):
     @property
     def public_url(self) -> zirbana.Field[Literal["text"]]:
         return zirbana.Field(self, "publicUrl")
+
 
 
 def process(address: str, /) -> Process:

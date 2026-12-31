@@ -1,8 +1,10 @@
 using System.Collections;
 using System.Collections.Immutable;
 using System.Globalization;
+using System.Reflection;
 using System.Text;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 
 namespace Zirbana.Definition;
 
@@ -53,7 +55,7 @@ internal sealed class Evaluation
         bool flag => JsonValue.Create(flag),
         long number => JsonValue.Create(number),
         double number when double.IsFinite(number) => JsonNode.Parse(Fraction(number)),
-        Enum word => JsonValue.Create(Words.Of(word)),
+        Enum word => JsonValue.Create(word.GetType().GetField($"{word}")!.GetCustomAttribute<JsonStringEnumMemberNameAttribute>()!.Name),
         Choice => Write(Choice.Unwrap(value), position),
         Setting setting when position.Declares(setting) => Write(setting.Value, Record(position.In(setting), setting.Site)),
         Output output => Resolve(output.Producer, output.Name, position, address => new JsonObject { ["output"] = new JsonObject { ["from"] = address, ["field"] = output.Field } }),

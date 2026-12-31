@@ -7,18 +7,16 @@ use zirbana_accounts_tests::Outcome;
 use zirbana_declarations::{
     Binding, ExternalEndpoint, ExternalEndpointFields, Process, ProcessRun, ResourceKind, app, bucket, container, expiring, image, instance, local, override_, postgres, queue, receive, secret, volume,
 };
-use zirbana_docker::{Docker, Host};
-use zirbana_faults::wire;
 use zirbana_jobs::NewJob;
 use zirbana_jobs::resources::Sender;
 use zirbana_leases::LeaseError;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_resources::{App, AppProcess, Endpoint, ObjectStorage, QueueReceiver, RelationalDatabase, Request, Resource};
 
-use crate::support::checkout::{Checkout, page, served};
-use crate::support::fixtures::{Holder, Inventory, artifacts, settles};
+use crate::support::checkout::{Checkout, fetched, page, served};
+use crate::support::fixtures::{Holder, Kind, settles};
 use crate::support::programs::httpd;
-use crate::support::{BUSYBOX, own_home, session_on};
+use crate::support::{BUSYBOX, Invocation};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -81,8 +79,6 @@ fn declare_shared(trial: &Checkout) -> io::Result<()> {
 
 async fn lines(database: &mut PgConnection) -> Outcome<Vec<String>> { Ok(sqlx::query_scalar("SELECT place || ' ' || body FROM line ORDER BY place, body").fetch_all(database).await?) }
 
-async fn fetched(url: &str) -> reqwest::Result<String> { reqwest::get(url).await?.error_for_status()?.text().await }
-
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -91,13 +87,12 @@ async fn leased_apps_run_beside_each_other_on_data_of_their_own_and_leave_nothin
     declare_shared(&trial)?;
     let _session = trial.session_process().await?;
     let engine = trial.fixtures()?;
-    let lease = || engine.fixture(App { name: "notes" }).into_future();
+    let lease = || engine.fixture(App { name: "notes" });
     let (mine, theirs) = tokio::join!(lease(), lease());
     let (mine, theirs) = (mine?, theirs?);
-    let [bucket, other_bucket] = [mine.resource(PHOTOS)?.bucket.clone(), theirs.resource(PHOTOS)?.bucket.clone()];
+    let [bucket, other_bucket] = [mine.resource(PHOTOS)?.bucket, theirs.resource(PHOTOS)?.bucket];
     assert_eq!(mine.resource(HISTORY)?.port, mine.resource(DB)?.port, "the server of a database that `up` would take from staging");
-    let held = async || -> Outcome<Inventory> { Ok(Inventory::of_backend(&trial.docker, &trial.backend).await?) };
-    assert_eq!(held().await?.volumes, BTreeSet::new(), "volumes of the backend, whose servers keep the data of `up` on one");
+    assert_eq!(trial.docker.volumes().await?, BTreeSet::new(), "volumes of the checkout, whose servers keep the data of `up` on one");
 
     let (mut own, mut other) = (PgConnection::connect(&mine.resource(DB)?.url).await?, PgConnection::connect(&theirs.resource(DB)?.url).await?);
     sqlx::query("INSERT INTO line VALUES ('test', 'mine')").execute(&mut own).await?;
@@ -119,7 +114,7 @@ async fn leased_apps_run_beside_each_other_on_data_of_their_own_and_leave_nothin
     mine.release().await?;
     assert_eq!(lines(&mut other).await?, beside, "one lease ends without the other");
     drop(theirs);
-    settles(held, Inventory::default(), "what the leases leave while the process of their test lives on").await
+    settles(async || trial.objects().await, BTreeSet::new(), "what the leases leave while the process of their test lives on").await
 }
 
 #[tokio::test]
@@ -133,11 +128,12 @@ async fn a_leased_process_stops_and_returns_at_its_address_beside_the_session_of
     };
     let _session = trial.session_process().await?;
     let up = trial.up().await?;
-    let present = async || -> Outcome<_> { Ok((files()?, Inventory::of_backend(&trial.docker, &trial.backend).await?, artifacts(&trial).await?)) };
+    let present = async || -> Outcome<_> { Ok((files()?, trial.objects().await?)) };
     let before = present().await?;
 
     let lease = trial.fixtures()?.fixture(App { name: "site" }).await?;
-    assert_ne!(artifacts(&trial).await?, before.2, "the image and the folder of the lease");
+    let leased = &trial.objects().await? - &before.1;
+    assert!([Kind::Folder, Kind::Image].iter().all(|own| leased.iter().any(|(kind, _)| kind == own)), "the image and the folder of the lease: {leased:?}");
     let web = lease.process(WEB)?;
     assert_ne!(web.port.get(), served(&up.session, &site)?.port(), "the session has its own address");
     assert_eq!(fetched(&web.url).await?, "amber");
@@ -147,9 +143,12 @@ async fn a_leased_process_stops_and_returns_at_its_address_beside_the_session_of
     web.start().await?;
     assert_eq!(fetched(&web.url).await?, "amber", "the address stays with its process");
 
-    drop(web);
     lease.release().await?;
-    assert_eq!(present().await?, before, "files of the project with the reader that `up` wrote, what runs, and images and folders, once the lease was released");
+    let shared = leased.into_iter().filter(|(kind, _)| *kind == Kind::Network).collect::<BTreeSet<_>>();
+    let released = (before.0.clone(), &before.1 | &shared);
+    assert_eq!(present().await?, released, "files of the project with the reader that `up` wrote, what runs, and images and folders, once the lease was released, beside the network of all fixtures");
+    drop(web);
+    settles(present, before, "what stays once nothing holds the engine of the fixtures").await?;
     assert_eq!(page(&up.session, &site).await?, "amber", "the session of the checkout goes on");
     up.interrupted().await
 }
@@ -157,7 +156,6 @@ async fn a_leased_process_stops_and_returns_at_its_address_beside_the_session_of
 #[tokio::test]
 async fn a_refused_lease_says_why_leaves_nothing_and_lets_the_next_one_try_again() -> Outcome {
     let (trial, shelves) = (Checkout::new("refused").await?, volume("shelf"));
-    let identity = own_home(&trial.docker, trial.home.path())?;
     let index = container("index", BUSYBOX).command(["httpd", "-f"]).port(80).lifetime(expiring("1h"));
     let apps = [
         ("till", Process::new().entry(["sh", "-c", r#"echo "$((40 + 2)) sheets"; exit 3"#])),
@@ -167,8 +165,8 @@ async fn a_refused_lease_says_why_leaves_nothing_and_lets_the_next_one_try_again
     ];
     let apps = apps.map(|(name, process)| app(name, image(BUSYBOX)).processes("serve", process.port(8080)));
     trial.declare(&trial.backend().apps(apps).local(local().volumes(&shelves).containers(&index)))?;
-    let socket = trial.path("docker.sock");
-    let mut holder = Holder::start(trial.home.path(), trial.root.path(), &format!("unix://{}", socket.display()))?;
+    let proxy = trial.proxy()?;
+    let mut holder = Holder::start(trial.engine(&[]).through(&proxy.socket))?;
     let mut refusal = async |app: &str| -> Outcome<String> {
         match holder.acquire(&json!({ "app": app })).await {
             Err(LeaseError::Refused(refused)) => Ok(refused.message().to_owned()),
@@ -176,13 +174,14 @@ async fn a_refused_lease_says_why_leaves_nothing_and_lets_the_next_one_try_again
         }
     };
 
+    let absent = proxy.withdraw()?;
     let unreached = refusal("till").await?;
-    let _relay = wire::relay(&socket, trial.socket()?)?;
-    let _session = session_on(trial.home.path(), &Docker::connect(Host::socket(&socket))?, false).await?;
+    drop(absent);
+    let _session = trial.session_through(&proxy.socket).await?;
     let ended = refusal("till").await?;
     let (shelves, index) = (shelves.address(), index.address());
     let causes = [
-        (unreached, vec![socket.to_str().ok_or("the socket has no text")?]),
+        (unreached, vec![proxy.socket.to_str().ok_or("the socket has no text")?]),
         (refusal("billing").await?, vec!["BILLING_KEY"]),
         (refusal("tile").await?, vec!["tile", "till"]),
         (refusal("shelf").await?, vec![shelves.as_str()]),
@@ -193,5 +192,5 @@ async fn a_refused_lease_says_why_leaves_nothing_and_lets_the_next_one_try_again
     assert!(unexplained.is_empty(), "refusals that leave out their cause: {unexplained:?}");
     assert!(!ended.contains("BILLING_KEY"), "a lease asks for the secrets of another app: {ended}");
     holder.leave().await?;
-    settles(async || Ok(Inventory::of_home(&trial.docker, &identity).await?), Inventory::default(), "what refused leases leave").await
+    settles(async || trial.objects().await, BTreeSet::new(), "what refused leases leave").await
 }

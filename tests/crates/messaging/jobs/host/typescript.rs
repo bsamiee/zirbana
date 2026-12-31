@@ -4,9 +4,8 @@ use rstest::rstest;
 use sqlx::ConnectOptions;
 use tokio::process::Command;
 use zirbana_jobs::postgres::schema::StreamStorage;
-use zirbana_jobs_tests::postgres::{installed, local, remote, stream};
+use zirbana_jobs_tests::postgres::{Jobs, local, remote, stream};
 use zirbana_postgres::replication;
-use zirbana_postgres_tests::{Database, SharedServer};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -32,10 +31,9 @@ async fn publish((queue, table): (&str, &str), body: &str) -> Result<(), Box<dyn
         body,
     ]
     .concat();
-    let server = SharedServer::of_this_run()?;
-    let Database { pool, .. } = &installed(&server, queue, &[local(LOCAL.0), remote(REMOTE.0), stream(STREAM.0, StreamStorage::default())]).await?;
-    replication::install(&mut *pool.acquire().await?).await?;
-    let mut url = pool.connect_options().to_url_lossy();
+    let jobs = Jobs::of(&[local(LOCAL.0), remote(REMOTE.0), stream(STREAM.0, StreamStorage::default())]).await?;
+    replication::install(&mut *jobs.pool().acquire().await?).await?;
+    let mut url = jobs.login().to_url_lossy();
     url.set_query(None);
     let mut node = Command::new("node");
     node.args(["--input-type=module", "--eval", &app, "--", url.as_str(), queue, table]).current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../sdks/typescript/zirbana"));
@@ -45,13 +43,10 @@ async fn publish((queue, table): (&str, &str), body: &str) -> Result<(), Box<dyn
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[rstest]
-#[case::local(LOCAL)]
-#[case::outbox(REMOTE)]
 #[tokio::test]
-async fn the_order_and_its_send_share_commit_savepoint_and_rollback(#[case] queue: (&str, &str)) -> Result<(), Box<dyn Error>> {
+async fn an_order_and_its_send_share_commit_savepoint_and_rollback() -> Result<(), Box<dyn Error>> {
     publish(
-        queue,
+        REMOTE,
         "const checkout = async (tx, id) => {
               await tx`INSERT INTO orders (id) VALUES (${id})`;
               const receipt = await send(tx, queue, { orderId: id }, { key: 'checkout' });
@@ -130,68 +125,39 @@ async fn client_options_apply_to_app_data_and_leave_the_message_and_receipt_inta
 }
 
 #[tokio::test]
-async fn a_lease_preserves_json_types_even_when_text_looks_like_json() -> Result<(), Box<dyn Error>> {
+async fn a_message_arrives_with_its_types_and_digits_or_leaves_the_order_open() -> Result<(), Box<dyn Error>> {
     publish(
         LOCAL,
-        r#"const inputs = [
-               ['object', { sku: 'a', lines: [{ note: null }] }],
+        r#"const kept = [
+               ['object', { sku: 'a', lines: [{ note: 'a\\u0000b' }, { note: null }] }],
                ['array', [0.1, -0.5, 1e-7, true, [], {}, '', '𐍈\u2028']],
                ['string', '{"order":17}'], ['string', 'null'], ['string', '9007199254740993'],
                ['number', 0], ['boolean', false], ['null', null],
            ];
-           const expected = await sql.begin(tx => Array.fromAsync(inputs, async ([kind, message]) => {
-               const { id } = await send(tx, queue, message);
-               return { id, kind, message, headers: {} };
-           }));
+           const exact = [Number.MAX_SAFE_INTEGER, 9007199254740993n, -9223372036854775809n, 18446744073709551617n];
+           const order = (id, payload, options) => sql.begin(async tx => {
+               await tx`INSERT INTO orders (id) VALUES (${id})`;
+               return send(tx, queue, payload, options);
+           });
+           const expected = await sql.begin(async tx => {
+               await tx`INSERT INTO orders (id) VALUES (29)`;
+               for (const payload of [2 ** 53, { ids: [1, -(2 ** 53)] }, NaN, { total: -Infinity }])
+                   await assert.rejects(send(tx, queue, payload), RangeError);
+               return Array.fromAsync(kept, async ([kind, message]) => ({ id: (await send(tx, queue, message)).id, kind, message, headers: {} }));
+           });
+           const digits = await order(30, exact);
+           await assert.rejects(order(17, 1, { delay: '-1 second' }), { code: 'JB003' });
+           await assert.rejects(order(17, 'a\u0000b'), { code: '22P05' });
+           await assert.rejects(order(17, '\ud800'), { code: '22P02' });
+           await assert.rejects(order(17, 10n ** 140000n), { code: '22003' });
+           assert.deepEqual(await orders(), [{ id: 29 }, { id: 30 }]);
+           const [{ numbers }] = await observer`SELECT ARRAY(SELECT jsonb_path_query(message::jsonb, '$[*]')::text) AS numbers FROM jobs.job WHERE id = ${digits.id}`;
+           assert.deepEqual(numbers, exact.map(String));
            const delivered = await observer`
-               SELECT id, json_typeof(payload) AS kind, payload AS message, headers FROM jobs.lease(${name}, ARRAY(SELECT uuidv7() FROM generate_series(1, ${inputs.length + 1})), 5, '1 minute', NULL)
+               SELECT id, json_typeof(payload) AS kind, payload AS message, headers FROM jobs.lease(${name}, ARRAY(SELECT uuidv7() FROM generate_series(1, ${kept.length + 2})), 5, '1 minute', NULL)
+               WHERE id <> ${digits.id}
            `;
            assert.deepEqual(new Set(delivered), new Set(expected));"#,
-    )
-    .await
-}
-
-#[tokio::test]
-async fn unsafe_numbers_leave_the_order_open_for_an_exact_retry() -> Result<(), Box<dyn Error>> {
-    publish(
-        LOCAL,
-        "const [batch, single] = await sql.begin(async tx => {
-              await tx`INSERT INTO orders (id) VALUES (29)`;
-              const submit = payload => send(tx, queue, payload, { key: 'order-29' });
-              await assert.rejects(submit(2 ** 53), RangeError);
-              await assert.rejects(submit({ ids: [1, -(2 ** 53)] }), RangeError);
-              await assert.rejects(submit(NaN), RangeError);
-              await assert.rejects(submit({ total: -Infinity }), RangeError);
-              return [await submit([Number.MAX_SAFE_INTEGER, 9007199254740993n, -9223372036854775809n]), await send(tx, queue, 18446744073709551617n)];
-          });
-          assert.deepEqual(await orders(), [{ id: 29 }]);
-          const stored = await observer`
-              SELECT id, json_typeof(message) AS kind, ARRAY(SELECT jsonb_path_query(message::jsonb, '$[*]')::text) AS numbers FROM ${observer(table)}
-          `;
-          assert.deepEqual(new Set(stored), new Set([
-              { ...batch, kind: 'array', numbers: ['9007199254740991', '9007199254740993', '-9223372036854775809'] },
-              { ...single, kind: 'number', numbers: ['18446744073709551617'] },
-          ]));",
-    )
-    .await
-}
-
-#[tokio::test]
-async fn what_a_queue_cannot_keep_aborts_the_order() -> Result<(), Box<dyn Error>> {
-    publish(
-        LOCAL,
-        r"const submit = (id, note, delay) => sql.begin(async tx => {
-              await tx`INSERT INTO orders (id) VALUES (${id})`;
-              return send(tx, queue, { id, note }, { delay });
-          });
-          await assert.rejects(submit(17, '', '-1 second'), { code: 'JB003' });
-          await assert.rejects(submit(17, 'a\u0000b'), { code: '22P05' });
-          await assert.rejects(submit(17, '\ud800'), { code: '22P02' });
-          await assert.rejects(submit(17, 10n ** 140000n), { code: '22003' });
-          const note = 'a\\u0000b';
-          const receipt = await submit(29, note);
-          assert.deepEqual(await orders(), [{ id: 29 }]);
-          assert.deepEqual(await messages(), [{ id: receipt.id, queue: name, message: { id: 29, note }, headers: {} }]);",
     )
     .await
 }

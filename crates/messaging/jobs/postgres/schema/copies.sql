@@ -5,7 +5,6 @@ $$;
 create or replace function jobs.fork(history jobs.history) returns json language plpgsql as $$
 declare
     counts json;
-    dropped regclass;
 begin
     perform from jobs.queue q order by q.name for update;
     while fork.history = 'keep' and (select sum(jobs.append_records(s.name)) from jobs.stream s) > 0 loop
@@ -23,15 +22,13 @@ begin
     delete from jobs.key_claim c using ended e where c.job = e.id;
     truncate jobs.signal, jobs.outbox, jobs.inbox, jobs.inbox_position, jobs.stream_buffer, jobs.worker, jobs.draining_origin;
     if fork.history = 'discard' then
-        truncate jobs.job, jobs.workflow_step, jobs.key_claim;
-        for dropped in delete from jobs.stream_partition p returning p.relation loop
-            execute format('drop table %s', dropped);
-        end loop;
+        truncate jobs.job, jobs.workflow_step, jobs.key_claim, jobs.stream_record;
+        update jobs.stream_start t set position = s.next_position, stored_at = default, bytes = s.stored_bytes from jobs.stream s where s.name = t.stream;
         perform pg_clear_attribute_stats(s.schemaname, s.tablename, s.attname, s.inherited) from pg_stats s join pg_class c on c.oid = s.tableid
             where c.relnamespace = (select j.relnamespace from pg_class j where j.oid = 'jobs.job'::regclass);
     end if;
-    update jobs.queue q set stored = q.stored or q.receiver = q.moving is true, destination = null, receiver = null, recoverable_since = null, moving = null, route = default, former = default,
-                            visible_from = default, pruned_through = default, receipts_pruned_through = default, pruned_accepted_position = default;
+    update jobs.queue q set stage = case when q.stage >= 'frozen' then 'serving' else 'sending' end::jobs.stage, destination = null, peer = null, recoverable_since = null, route = default, former = default,
+                            visible_from = default, buffered_from = default, pruned_through = default, receipts_pruned_through = default, pruned_accepted_position = default;
     update jobs.stream set generation = default;
     update jobs.consumer_group g set position = greatest(g.position, s.next_position), unfinished_from = greatest(g.position, s.next_position), dropped_records = default
         from jobs.stream s where s.name = g.stream;

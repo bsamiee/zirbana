@@ -59,7 +59,7 @@ Hints confine nobody:
 
 Pass a progress token to receive changes under `_meta["zirbana/progress"]`. A `run` event names the environment and run ID. In a Rust client on rmcp 3.17, take `NotificationMetaObject` from `extensions` of the `NotificationContext`, as its `meta` is always empty. Each `runEvent` includes a persistent `sequence`. If notifications fall behind or delivery fails, the tool result sets `_meta["zirbana/progressIncomplete"]` to `true`. To replay missed events, call `run-follow` with `after` set to the last sequence before the gap, or zero if you received none.
 
-Closing the connection requests cancellation of an attached `apply`. Use `detach: true` to start a worker on the submitting machine or `handoff: true` to leave the run for the controller. Both return a receipt. Save `result.value.environment` and `result.value.id` before closing the connection.
+Closing the connection requests cancellation of an attached `apply`. Use `submission: "detach"` to start a worker on the submitting machine or `submission: "handoff"` to leave the run for the controller. Both return a receipt. Save `result.value.environment` and `result.value.id` before closing the connection.
 
 On another connection, call `run-follow` with the receipt's `environment` and `id` and the project's folder in `in.directory`. Closing this connection ends only the watch. Read `result.status.state` for the outcome of the run. The watch can complete even when the run fails. In that case `result.status.failure` holds the cause and any partial result. Use `run-resume` or [`run-cancel`](../../../docs/design/releases.md#03-interruption) with the same identity to continue interrupted work or ask the worker to stop.
 

@@ -76,43 +76,6 @@ pub struct NeededExtension {
     pub objects: NEVec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Cause {
-    Unreachable,
-    Busy,
-    Forbidden,
-    Refused,
-}
-
-impl From<&sqlx::Error> for Cause {
-    fn from(failure: &sqlx::Error) -> Self {
-        let code = postgres_error(failure).map(|database_error| match database_error.routine() {
-            Some("simple_heap_update" | "simple_heap_delete") => b"40001".as_slice(),
-            _ => database_error.code().as_bytes(),
-        });
-        match (code, failure) {
-            (Some(b"25P03" | b"25P04" | b"53000" | b"53200" | b"53300" | b"55006" | b"55P03" | b"57000" | b"57014" | b"57P05" | [b'4', b'0', ..]), _) | (None, sqlx::Error::PoolTimedOut) => Self::Busy,
-            (Some(b"25006" | b"3D000" | b"53100" | b"57P01" | b"57P02" | b"57P03" | b"57P04" | b"XX001" | b"XX002" | [b'0' | b'5', b'8', ..]), _)
-            | (None, sqlx::Error::Protocol(_) | sqlx::Error::WorkerCrashed | sqlx::Error::BeginFailed) => Self::Unreachable,
-            (None, sqlx::Error::Io(source)) if source.kind() != ErrorKind::InvalidData => Self::Unreachable,
-            (Some(b"42501" | [b'2', b'8', ..]), _) => Self::Forbidden,
-            _ => Self::Refused,
-        }
-    }
-}
-
-impl From<Cause> for ErrorKind {
-    fn from(cause: Cause) -> Self {
-        match cause {
-            Cause::Unreachable => Self::HostUnreachable,
-            Cause::Busy => Self::ResourceBusy,
-            Cause::Forbidden => Self::PermissionDenied,
-            Cause::Refused => Self::InvalidInput,
-        }
-    }
-}
-
 impl PostgresError {
     pub(crate) fn refused(subject: impl Display, reason: impl Display) -> Self { Self::Refused { subject: subject.to_string(), reason: reason.to_string() } }
 
@@ -140,18 +103,11 @@ impl PostgresError {
     }
 
     pub fn kind(&self) -> ErrorKind {
-        let is_lasting = |kind: &ErrorKind| {
-            matches!(
-                kind,
-                ErrorKind::AlreadyExists | ErrorKind::FileTooLarge | ErrorKind::InvalidData | ErrorKind::InvalidInput | ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::Unsupported
-            )
-        };
         match self {
-            Self::Independent(failures) => failures.iter().map(Self::kind).find(is_lasting).unwrap_or_else(|| failures.first().kind()),
+            Self::Independent(failures) => failures.iter().find(|failure| !failure.is_transient()).unwrap_or_else(|| failures.first()).kind(),
             Self::Cleanup { failure, .. } | Self::SchemaApply { source: failure, .. } => failure.kind(),
-            Self::Session { .. } | Self::Query(_) | Self::Statement(_) if self.code() == Some("53100") => ErrorKind::StorageFull,
-            Self::Session { error, .. } | Self::Query(error) | Self::Statement(DescribeError { error, .. }) => Cause::from(error.as_ref()).into(),
-            Self::Archive(failure) => Cause::from(failure.fault).into(),
+            Self::Session { error, .. } | Self::Query(error) | Self::Statement(DescribeError { error, .. }) => kind(error),
+            Self::Archive(failure) => failure.fault.into(),
             #[cfg(feature = "docker")]
             Self::Docker(failure) => failure.kind(),
             Self::Io(failure) => failure.kind(),
@@ -172,6 +128,8 @@ impl PostgresError {
             | Self::SchemaChanged { .. } => ErrorKind::InvalidInput,
         }
     }
+
+    pub fn is_transient(&self) -> bool { matches!(self.kind(), ErrorKind::HostUnreachable | ErrorKind::ResourceBusy) }
 
     pub(crate) fn with_remaining_steps<'step>(self, steps: impl Iterator<Item = &'step Step>) -> Self {
         match self {
@@ -197,6 +155,8 @@ impl PostgresError {
         value.map_err(|source| Self::Decode { tool, source })
     }
 
+    pub(crate) fn is_unreachable(&self) -> bool { self.query().map(kind) == Some(ErrorKind::HostUnreachable) }
+
     pub(crate) fn database_error(&self) -> Option<&PgDatabaseError> { postgres_error(self.query()?) }
 
     pub fn code(&self) -> Option<&str> { self.database_error().map(PgDatabaseError::code) }
@@ -220,6 +180,23 @@ impl From<sqlx::Error> for PostgresError {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub fn kind(failure: &sqlx::Error) -> ErrorKind {
+    let code = postgres_error(failure).map(|refusal| match refusal.routine() {
+        Some("simple_heap_update" | "simple_heap_delete") => b"40001".as_slice(),
+        _ => refusal.code().as_bytes(),
+    });
+    match (code, failure) {
+        (Some(b"53100"), _) => ErrorKind::StorageFull,
+        (Some(b"25P03" | b"25P04" | b"53000" | b"53200" | b"53300" | b"55006" | b"55P03" | b"57000" | b"57014" | b"57P05" | [b'4', b'0', ..]), _) | (None, sqlx::Error::PoolTimedOut) =>
+            ErrorKind::ResourceBusy,
+        (Some(b"25006" | b"3D000" | b"57P01" | b"57P02" | b"57P03" | b"57P04" | b"XX001" | b"XX002" | [b'0' | b'5', b'8', ..]), _)
+        | (None, sqlx::Error::Protocol(_) | sqlx::Error::WorkerCrashed | sqlx::Error::BeginFailed) => ErrorKind::HostUnreachable,
+        (None, sqlx::Error::Io(source)) if source.kind() != ErrorKind::InvalidData => ErrorKind::HostUnreachable,
+        (Some(b"42501" | [b'2', b'8', ..]), _) => ErrorKind::PermissionDenied,
+        _ => ErrorKind::InvalidInput,
+    }
+}
 
 pub(crate) fn postgres_error(failure: &sqlx::Error) -> Option<&PgDatabaseError> { failure.as_database_error()?.try_downcast_ref() }
 

@@ -84,6 +84,7 @@ Shop and Mail can stand on different machines, and declaring the queue is enough
 - `apply` dials the ways from that machine and takes the first that answers. An open one never stands in for an encrypted one
 - Orders commit while the machines are apart, and wait in Shop's outbox
 - `queue status` says for each outbox whether a relay delivers from it, and how long its oldest message waits
+- Mail's machine has a relay of its own. It delivers nothing, and removes what the queues there have kept for their time
 - `daemon status daemon:outbox-relay production` shows the relay on each machine
 - [Rotations](security.md#041-rotation) of Mail's server give the new login to the relay beside Shop too
 
@@ -295,18 +296,18 @@ Readers go on until the program ends them, and a server that waits for its open 
 
 Workers clean up in batches. `keep` of a queue or stream defaults to seven days.
 
-| [INDEX] | [STORED]                   | [ELIGIBLE_FOR_REMOVAL]                                           |
-| :-----: | :------------------------- | :--------------------------------------------------------------- |
-|  [01]   | Completed or cancelled job | With no pending effects, after `keep` or one minute for streams  |
-|  [02]   | Dead letter and steps      | After `keep` from finish, once released with no pending effects  |
-|  [03]   | Signal                     | After `keep` unless unfinished or failed jobs still need it      |
-|  [04]   | Stream record, even unread | After `keep` from send or earlier in full partitions over `size` |
-|  [05]   | Accepted outbox message    | After destination `keep`, and once neither side can lose it      |
-|  [06]   | Receipt at receiver        | Once the sender reports pruning through that position            |
+| [INDEX] | [STORED]                   | [ELIGIBLE_FOR_REMOVAL]                                          |
+| :-----: | :------------------------- | :-------------------------------------------------------------- |
+|  [01]   | Completed or cancelled job | With no pending effects, after `keep` or one minute for streams |
+|  [02]   | Dead letter and steps      | After `keep` from finish, once released with no pending effects |
+|  [03]   | Signal                     | After `keep` unless unfinished or failed jobs still need it     |
+|  [04]   | Stream record, even unread | After `keep` from send, or earlier as the oldest beyond `size`  |
+|  [05]   | Accepted outbox message    | After destination `keep`, and once neither side can lose it     |
+|  [06]   | Receipt at receiver        | Once the sender reports pruning through that position           |
 
 Unfinished jobs persist. Signal cleanup extends retention when any unfinished or failed job on the queue arrived by the signal's expiry, even when that job never waited for the signal.
 
-Stream records expire from the oldest on. Cleanup marks a full partition once every record in it and before it expired, or the partition and all newer ones together exceed `size`, and no reader counts on it from then on. Once all full partitions are marked, it trims expired records from the start of the open one. A session of the schema's owner, such as the relay, detaches it beside readers and senders and drops it. An open dump delays the drop and nothing else. Shortening `keep` or imposing a smaller stream `size` can delete stored data. Plans mark those changes `data: deleted`.
+Stream records expire from the oldest on, in batches, beside readers, senders and an open dump. Beyond `size`, which counts payloads and headers, the oldest go early. The newest record always stays. New records use the space again after a vacuum, and [maintenance](postgresql.md#051-maintenance) gives the rest back to the disk. Shortening `keep` or imposing a smaller stream `size` can delete stored data. Plans mark those changes `data: deleted`.
 
 Pending outbox messages wait for delivery and [conflicts](#021-messages_set_aside) for resolution. Raising the retention of a queue also keeps messages acknowledged before. An open send transaction can delay pruning for its queue. Receipts suppress repeats with matching IDs and content. After pruning, a replay without a matching receipt at or below the reported position becomes a conflict.
 
@@ -346,6 +347,7 @@ Both databases together say where a move is, so any process can finish an interr
 - So a failover of either side finds a move that can go on. A former home that comes back frozen gives up its copy
 - After the release only the target has the contents
 - When one of both databases is lost for good, the other one ends the move alone
+- Homes keep receipts of what they sent themselves, as of any other sender, so an archive from before the move repeats nothing
 
 `apply` moves a queue or stream when its definition names another receiver, database or server. A stream, and a queue with a database of its own, goes to the same database on the new server. Before you confirm, the plan shows both databases, what the queue holds, what a shorter `keep` or smaller `size` deletes and the handlers it waits for. It refuses a move with an obstacle and says how to clear it.
 
@@ -361,6 +363,34 @@ Both databases together say where a move is, so any process can finish an interr
 - Databases a stream leaves at its former server go with the next complete `apply` that finds nothing in them. Tables of an app keep them
 
 [`Move`](../../crates/messaging/jobs/README.md#044-moves) does this between any databases with the job schema.
+
+### [08.2]-[STREAM_STORAGE]
+
+All streams of a database share one table. Until 31 December 2026, each had partitions of 200,000 records that left with a `DROP TABLE`. Both layouts then took the same loads in turns on PostgreSQL 19 with 8 GiB of memory:
+
+| [INDEX] | [LOAD]                                       | [MEASURE]                      | [ONE_TABLE]      | [PARTITIONS]     |
+| :-----: | :------------------------------------------- | :----------------------------- | :--------------- | :--------------- |
+|  [01]   | 20,000 records a second, 20 million kept     | CPU per million records        | 94 s             | 96 s             |
+|  [02]   | Same                                         | WAL per million records        | 2.0 GB           | 1.3 GB           |
+|  [03]   | Same                                         | Largest size                   | 9.9 GB           | 8.1 GB           |
+|  [04]   | 20,000 records a second, kept for one minute | WAL per million records        | 1.7 GB           | 1.3 GB           |
+|  [05]   | Same                                         | Largest size                   | 1.2 GB           | 0.6 GB           |
+|  [06]   | Same                                         | Slowest append in 200 seconds  | 0.5 s            | 0.3 s            |
+|  [07]   | 100,000 records a second offered             | Stored per second in each turn | 41,000 to 53,000 | 37,000 to 50,000 |
+
+One table stays, as rate and CPU are the same and its costs have another remedy:
+- Deletes take 54 bytes of WAL per record and the index 28. The rest is full pages, which PostgreSQL writes at the first change after a checkpoint
+- Servers of the engine compress these pages with `zstd`. In a trial, that took one table from 2,401 to 1,505 bytes per record
+- Dead records wait for autovacuum, which starts at one fifth of the table. They were 10% of 20 million records on average and 20% at most
+- After a shorter `keep`, `REPACK` cut 10.5 GB to 0.6 GB in 32 seconds. Beside 20,000 records a second, sends waited up to 20 seconds for its WAL
+
+Partitions would take 122 more lines and these rules:
+- Appends create tables, so they run with the rights of the schema's owner
+- Partitions leave through a session of the owner, outside a transaction. Workers without these rights leave them to a relay
+- Plans can be older than a partition whose rows they see. Each read has to look for the partition first
+- Streams return to a former home once the owner has removed their former partitions there
+
+Earlier comparisons contradicted each other, and the layout changed with each of them on the same day. Their sessions had planned beside an empty buffer, so a flood read every waiting record until the next autovacuum, in both layouts. Compare CPU and WAL per record beside the rate, in sessions that planned before the flood began.
 
 ## [09]-[LANGUAGES]
 

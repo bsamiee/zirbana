@@ -8,9 +8,7 @@ use zirbana_terminal::console::Console;
 use zirbana_terminal::process::ExitStatus;
 
 use super::{Call, Open, Operation, Request};
-use crate::definition::disclosure::Printable;
 use crate::host::{Host, Run};
-use crate::releases::reviews::Rendered;
 use crate::{Cancel, DeploymentError, Failure, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -25,46 +23,22 @@ pub enum Kind {
     Process,
 }
 
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` is no answer of an operation",
-    note = "answer with a report that is `Serialize`, `JsonSchema` and `Display` and holds no secret, or with `Partial` of one"
-)]
-pub impl(crate) trait Answer {
-    type Report: Serialize + JsonSchema + Display + Printable;
+pub(crate) trait Completion<Report> {
+    fn report(&self) -> &Report;
 
-    fn into_partial(self) -> Partial<Self::Report>;
+    fn into_failures(self) -> Vec<DeploymentError>;
 }
 
-impl<Whole: Serialize + JsonSchema + Display + Printable> Answer for Whole {
-    type Report = Self;
+impl<Report> Completion<Report> for Report {
+    fn report(&self) -> &Self { self }
 
-    fn into_partial(self) -> Partial<Self> { Partial::new(self, []) }
+    fn into_failures(self) -> Vec<DeploymentError> { Vec::new() }
 }
 
-impl<Report: Serialize + JsonSchema + Display + Printable> Answer for Partial<Report> {
-    type Report = Report;
+impl<Report, Failures: IntoIterator<Item = DeploymentError>> Completion<Report> for (Report, Failures) {
+    fn report(&self) -> &Report { &self.0 }
 
-    fn into_partial(self) -> Self { self }
-}
-
-#[derive(Debug)]
-pub struct Partial<Report> {
-    pub report: Report,
-    pub failures: Vec<DeploymentError>,
-}
-
-impl<Report> Partial<Report> {
-    pub fn new(report: Report, failures: impl IntoIterator<Item = DeploymentError>) -> Self { Self { report, failures: failures.into_iter().collect() } }
-}
-
-impl<Report: Serialize + Display + Printable> Partial<Rendered<Report>> {
-    pub(super) fn failing<Failures: IntoIterator<Item = DeploymentError>>(report: Report, failures: impl FnOnce(Report) -> Failures) -> Result<Self, DeploymentError> {
-        Ok(Self::new(Rendered::new(&report)?, failures(report)))
-    }
-}
-
-impl<Report, Failures: IntoIterator<Item = DeploymentError>> From<(Report, Failures)> for Partial<Report> {
-    fn from((report, failures): (Report, Failures)) -> Self { Self::new(report, failures) }
+    fn into_failures(self) -> Vec<DeploymentError> { self.1.into_iter().collect() }
 }
 
 // --- [REPLIES]
@@ -82,7 +56,7 @@ pub impl(crate) trait Reply<O: Operation> {
 
     fn settled(&mut self);
 
-    fn output(&mut self) -> Option<Console<'_>>;
+    fn output<'run>(&'run mut self, stdin: Option<&'run str>) -> Option<Console<'run>>;
 }
 
 impl<O: Operation, S: Surface> Reply<O> for S {
@@ -90,7 +64,7 @@ impl<O: Operation, S: Surface> Reply<O> for S {
 
     fn settled(&mut self) { self.settle(); }
 
-    fn output(&mut self) -> Option<Console<'_>> { self.console() }
+    fn output<'run>(&'run mut self, stdin: Option<&'run str>) -> Option<Console<'run>> { self.console().map(|console| stdin.map(str::as_bytes).into_iter().fold(console, Console::with_input)) }
 }
 
 struct Collected {
@@ -118,6 +92,15 @@ pub enum OperationResult<T> {
     Failed { failure: Box<Failure<T>> },
 }
 
+impl<T> OperationResult<T> {
+    pub fn into_result(self) -> Result<T, Box<Failure<T>>> {
+        match self {
+            Self::Completed { result } => Ok(result),
+            Self::Failed { failure } => Err(failure),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Invocation {
     pub result: OperationResult<Value>,
@@ -129,7 +112,7 @@ impl Invocation {
 }
 
 impl From<DeploymentError> for Invocation {
-    fn from(error: DeploymentError) -> Self { Self { result: OperationResult::Failed { failure: Box::new(Failure::from_error(&error, None)) }, ended: Err(error) } }
+    fn from(error: DeploymentError) -> Self { Self { result: OperationResult::Failed { failure: Box::new(Failure::new(&error, None)) }, ended: Err(error) } }
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema, derive_more::Display)]
@@ -238,9 +221,11 @@ impl<O: Operation> Request<O> {
 }
 
 impl Run {
-    pub fn failure(&self, error: &DeploymentError, partial: Option<Value>) -> Box<Failure<Value>> { Box::new(Failure::from_error(error, partial).in_directory(self.directory())) }
+    pub fn failure<T>(&self, error: &DeploymentError, partial: Option<T>) -> Failure<T> { Failure::new(error, partial).in_directory(self.directory.as_deref()) }
 
-    fn failed(&self, error: DeploymentError, partial: Option<Value>) -> Invocation { Invocation { result: OperationResult::Failed { failure: self.failure(&error, partial) }, ended: Err(error) } }
+    fn failed(&self, error: DeploymentError, partial: Option<Value>) -> Invocation {
+        Invocation { result: OperationResult::Failed { failure: Box::new(self.failure(&error, partial)) }, ended: Err(error) }
+    }
 
     pub fn answer(&self, outcome: Result<Value, DeploymentError>) -> Invocation {
         match outcome {

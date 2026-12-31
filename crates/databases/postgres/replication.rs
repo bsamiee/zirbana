@@ -1,4 +1,5 @@
 use core::{iter, str::FromStr};
+use std::collections::BTreeMap;
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -6,7 +7,7 @@ use serde_with::{DeserializeFromStr, SerializeDisplay};
 use sqlx::PgConnection;
 use sqlx::types::Text;
 
-use crate::schema::installation::{self, Privileges, SchemaObjects};
+use crate::schema::installation::{Privileges, SchemaObjects};
 use crate::{errors::PostgresError, installation::MAX_IDENTIFIER_LENGTH, server::execute, statistics::Sample};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -47,6 +48,13 @@ impl FromStr for Lsn {
         let halves = text.split_once('/').and_then(|(high, low)| Some((half(high)?, half(low)?)));
         halves.map(|(high, low)| Self((high << u32::BITS) | low)).ok_or_else(|| InvalidPosition(text.to_owned()))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[display("timeline {id} of cluster {system}")]
+pub struct Timeline {
+    pub system: u64,
+    pub id: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, SerializeDisplay, DeserializeFromStr, derive_more::Display)]
@@ -113,7 +121,7 @@ impl Sample for RecoveryPoint {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn install(connection: &mut PgConnection) -> Result<(), PostgresError> { installation::reconcile(connection, &SCHEMA).await.map(drop) }
+pub async fn install(connection: &mut PgConnection) -> Result<(), PostgresError> { SCHEMA.reconcile(connection).await.map(drop) }
 
 pub async fn is_followed(connection: &mut PgConnection, position: Lsn) -> Result<bool, PostgresError> {
     let followed = sqlx::query_scalar(
@@ -125,10 +133,17 @@ pub async fn is_followed(connection: &mut PgConnection, position: Lsn) -> Result
                     AND (name LIKE '%.history.ready' OR substr(name, 9, 16) COLLATE "C" < substr(pg_walfile_name(lsn), 9))))
         FROM CAST($1 AS pg_lsn) lsn"#,
     );
-    Ok(followed.bind(Text(position)).fetch_one(connection).await?)
+    let sees_followers = sqlx::query_scalar::<_, bool>("SELECT pg_has_role('pg_monitor', 'USAGE')").fetch_one(&mut *connection).await?;
+    if sees_followers { Ok(followed.bind(Text(position)).fetch_one(connection).await?) } else { Ok(true) }
 }
 
 pub async fn archive_again(connection: &mut PgConnection, since: Lsn) -> Result<(), PostgresError> { Ok(execute(connection, archiving_again(since)).await?) }
+
+pub(crate) fn control_file(printed: &str) -> BTreeMap<&str, &str> { printed.lines().filter_map(|line| line.split_once(':')).map(|(name, value)| (name, value.trim())).collect() }
+
+pub(crate) fn recorded_position(control: &BTreeMap<&str, &str>, timeline: &str, lsn: &str) -> Result<Position, InvalidPosition> {
+    ["Database system identifier", timeline, lsn].map(|name| control.get(name).copied().unwrap_or_default()).join("-").parse()
+}
 
 pub(crate) fn archiving_again(since: Lsn) -> String {
     format!(
@@ -143,14 +158,14 @@ pub async fn archived_through(connection: &mut PgConnection) -> Result<Option<Ti
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use self::failover::{Contact, Election, ElectionError, Fence, Former, Ineligible, LastPosition, Loss, Promotion};
+pub use self::failover::{Election, ElectionError, Fence, Former, LastPosition, Loss, Objection, Promotion};
 #[cfg(feature = "docker")]
 pub(crate) use self::failover::{KEEP_PASSED, UNDO_PASSING};
-pub use self::members::{Member, Role, Standby, WriterPosition};
+pub use self::members::{Member, Role, Standby};
 #[cfg(feature = "docker")]
-pub(crate) use self::membership::{AUTHORITY, expose, host, identified};
-pub use self::membership::{Address, Membership, StandbyLogin};
-pub use self::modes::{DataDirectory, Doubt, Mode, Verdict};
-pub use self::quorum::{InvalidPolicy, Nonvoter, Policy, Quorum, StillVoting};
-pub use self::reads::{Isolation, Read, Unreached};
-pub use self::routing::{Activity, BootTime, Reading, Routing, Writer};
+pub(crate) use self::membership::{AUTHORITY, expose};
+pub use self::membership::{Address, Membership};
+pub use self::modes::{DataDirectory, Mode, Verdict};
+pub use self::quorum::{Nonvoter, Policy, Quorum};
+pub use self::reads::{Isolation, Unreached};
+pub use self::routing::{Activity, BootTime, Reading, Routing};

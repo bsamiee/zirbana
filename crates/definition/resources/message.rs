@@ -1,6 +1,7 @@
 use core::{fmt, marker::PhantomData, ops::Deref};
+use std::ffi::OsString;
 
-use crate::reading::{Rejection, Value, Variables};
+use crate::reading::{Fault, Value};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -31,8 +32,11 @@ impl<Connection, Message> Deref for Channel<Connection, Message> {
 }
 
 impl<Connection: Value, Message> Value for Channel<Connection, Message> {
-    fn read(variables: &mut Variables<'_>) -> Result<Self, Rejection> {
-        Connection::read(variables).map(Self::from)
+    fn read(
+        source: &mut dyn FnMut(&str) -> Option<OsString>,
+        name: &str,
+    ) -> Result<Self, Vec<Fault>> {
+        Connection::read(source, name).map(Self::from)
     }
 }
 

@@ -21,22 +21,29 @@ def visit(url: str) -> str | None:
         return None
 
 
-async def deliver(fixtures: Any) -> list[object]:
+async def deliver(fixtures: Any) -> dict[str, object]:
     class Leases:
         main = fixtures.db
         signed = fixtures.signed
 
     payloads, stop = list[object](), asyncio.Event()
+    async with fixture(Leases, engine=engine) as leases, await AsyncConnection.connect(leases.main.pool_url) as connection:
 
-    async def handle(job: Job[object]) -> None:
-        payloads.append(job.payload)
-        stop.set()
+        async def ask(statement: str) -> Any:
+            row = await (await connection.execute(statement)).fetchone()
+            return row and row[0]
 
-    async with fixture(Leases, engine=engine) as leases:
-        async with await AsyncConnection.connect(leases.main.pool_url) as connection:
-            await send(connection, leases.signed, "indigo")
+        async def handle(job: Job[object]) -> None:
+            payloads.append(job.payload)
+            quote = await job.step_in_transaction("quote", connection, lambda _, __: ask("INSERT INTO ledger VALUES (7) RETURNING amount"))
+            await job.complete_in_transaction(connection, lambda _: ask(f"INSERT INTO ledger VALUES ({-quote}) RETURNING amount"))
+            stop.set()
+
+        await connection.execute("CREATE TABLE ledger (amount integer)")
+        await send(connection, leases.signed, "indigo")
+        await connection.commit()
         await work(leases.signed, handle, engine=engine, shutdown=stop)
-    return payloads
+        return {"payloads": payloads, "posted": await ask("SELECT count(*) FROM ledger WHERE abs(amount) = 7")}
 
 
 async def main() -> None:

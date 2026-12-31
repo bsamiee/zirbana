@@ -1,0 +1,42 @@
+openapi: 3.1.0
+webhooks: { arrived: { post: { responses: { 200: {} } } } }
+paths:
+  /style: { get: { operationId: style, parameters: [{ name: filter, in: query, style: deepObject, schema: { type: object } }], responses: { 200: {} } } }
+  /location: { get: { operationId: location, parameters: [{ name: filter, in: querystring, content: {} }], responses: { 200: {} } } }
+  /nested: { get: { operationId: nested, parameters: [{ name: cats, in: query, schema: { type: array, items: { $ref: '#/components/schemas/Cat' } } }], responses: { 200: {} } } }
+  /absent: { get: { operationId: absent, parameters: [{ name: bird, in: query, schema: { $ref: '#/components/schemas/Bird' } }], responses: { 200: {} } } }
+  /remote: { get: { operationId: remote, parameters: [{ name: cat, in: query, schema: { $ref: 'https://example.com/cat.json' } }], responses: { 200: {} } } }
+  /unplaced: { get: { operationId: unplaced, parameters: [{ name: id, in: path, schema: {} }], responses: { 200: {} } } }
+  /undeclared/{id}: { get: { operationId: undeclared, responses: { 200: {} } } }
+  /unanswered: { get: { operationId: unanswered, responses: { 302: {} } } }
+  /once: { get: { operationId: read, responses: { 200: {} } } }
+  /twice: { get: { operationId: read, responses: { 200: {} } } }
+  /circular: { get: { operationId: circular, responses: { 200: { content: { application/json: { schema: { $ref: '#/components/schemas/Loop' } } } } } } }
+  /dynamic: { get: { operationId: dynamic, responses: { 200: { content: { application/json: { schema: { $ref: '#/components/schemas/Page' } } } } } } }
+  /recursive: { get: { operationId: recursive, responses: { 200: { content: { application/json: { schema: { $ref: '#/components/schemas/Leaf' } } } } } } }
+  /events:
+    get:
+      operationId: events
+      responses:
+        200:
+          content:
+            text/event-stream:
+              itemSchema:
+                oneOf:
+                  - { properties: { event: { const: change }, data: { contentMediaType: application/json } } }
+                  - { properties: { event: { const: change }, data: { type: string } } }
+  /chats: { post: { operationId: chat, responses: { 200: { content: { application/json: {}, text/event-stream: {} } } } } }
+  /streams: { get: { operationId: chat_stream, responses: { 200: {} } } }
+  /files:
+    get:
+      operationId: files
+      callbacks: {}
+      responses: { 200: { headers: {}, links: {}, content: { application/json: { schema: { type: string } }, text/csv: {} } } }
+components:
+  schemas:
+    Cat: { type: object, properties: {} }
+    Loop: { allOf: [{ $ref: '#/components/schemas/Loop' }] }
+    Page: { type: object, properties: { next: { $ref: '#/components/schemas/Node' } } }
+    Node: { type: object, properties: { page: { $ref: '#/components/schemas/Page' }, own: { $dynamicRef: '#node' } } }
+    Leaf: { type: object, properties: { leaves: { type: array, items: { $ref: '#/components/schemas/Leaf' } } } }
+  securitySchemes: { key: { type: apiKey, in: query, name: key } }

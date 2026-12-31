@@ -121,6 +121,7 @@ impl Access {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pool {
     PgBouncer { host: Host<String>, port: NonZero<u16> },
+    Shared { host: Host<String>, port: NonZero<u16> },
     Routed,
     Named(BTreeMap<String, BTreeMap<String, NamedPool>>),
 }
@@ -135,7 +136,7 @@ pub struct NamedPool {
 impl Pool {
     pub fn connection<'connection>(&'connection self, direct: Connection<'connection>, principal: &str) -> Option<Connection<'connection>> {
         match self {
-            Self::PgBouncer { host, port } => Some(Connection { host, address: None, port: *port, ..direct }),
+            Self::PgBouncer { host, port } | Self::Shared { host, port } => Some(Connection { host, address: None, port: *port, ..direct }),
             Self::Routed => Some(direct),
             Self::Named(databases) => {
                 let NamedPool { host, port, database } = databases.get(direct.database)?.get(principal)?;

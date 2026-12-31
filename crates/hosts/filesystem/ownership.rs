@@ -73,17 +73,19 @@ pub struct Ownership {
     pub group: u32,
     pub group_name: String,
     pub login_group: u32,
+    pub is_own: bool,
 }
 
 impl Ownership {
-    pub fn read(metadata: &Metadata) -> io::Result<Self> {
+    pub fn read(metadata: &Metadata, own: u32) -> io::Result<Self> {
         let (user, group) = (User::from_uid(Uid::from_raw(metadata.uid()))?, Group::from_gid(Gid::from_raw(metadata.gid()))?);
         let login_group = user.as_ref().map_or(0, |entry| entry.gid.as_raw());
         let [user_name, group_name] = [user.map(|entry| entry.name), group.map(|entry| entry.name)].map(Option::unwrap_or_default);
-        Ok(Self { user: metadata.uid(), user_name, group: metadata.gid(), group_name, login_group })
+        Ok(Self { user: metadata.uid(), user_name, group: metadata.gid(), group_name, login_group, is_own: metadata.uid() == own })
     }
 
-    pub fn is(&self, owner: &Owner) -> bool {
+    pub fn is(&self, owner: Option<&Owner>) -> bool {
+        let Some(owner) = owner else { return self.is_own };
         let is_in_group = owner.group.as_ref().map_or(self.group == self.login_group, |group| group.is(self.group, &self.group_name));
         is_in_group && owner.user.is(self.user, &self.user_name)
     }

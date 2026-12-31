@@ -5,11 +5,12 @@ use serde::{Deserialize, Serialize};
 use tokio::task::spawn_blocking;
 use uuid::Uuid;
 
+use crate::claim::Claim;
 use crate::encryption::DataKey;
+use crate::errors::StateFailure;
+use crate::partition::{ATTACHMENTS, Partition};
 use crate::records::{Address, Value};
 use crate::scope::Subtree;
-use crate::store::write_confirmed;
-use crate::{claim::Claim, errors::StateFailure, partition::Partition};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -19,10 +20,6 @@ pub struct Blob {
     address: Subtree,
     writer: Uuid,
     key: DataKey,
-}
-
-impl Blob {
-    fn path(&self, partition: &Partition) -> Path { partition.attached_to(&self.address).join(format!("{}-{}", self.writer, self.key.fingerprint())) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -36,13 +33,13 @@ impl<A: Address, V: Value> Claim<A, V> {
             key.seal(&[], contents).map(|sealed| (Blob { address, writer, key }, sealed))
         });
         let (blob, sealed) = sealing.await.map_err(Error::from)??;
-        write_confirmed(&*partition.store, &blob.path(partition), None, &sealed.into()).await?;
+        partition.store.write_confirmed(&partition.attachment(&blob), None, &sealed.into()).await?;
         Ok(blob)
     }
 
     pub async fn retain_attached(&self, address: &A, blobs: &BTreeSet<Blob>) -> Result<(), StateFailure> {
         let partition = self.partition();
-        let (folder, retained) = (partition.attached_to(&Subtree::of(address)), blobs.iter().map(|blob| blob.path(partition)).collect::<BTreeSet<_>>());
+        let (folder, retained) = (partition.attached_to(&Subtree::of(address)), blobs.iter().map(|blob| partition.attachment(blob)).collect::<BTreeSet<_>>());
         let listed = partition.store.list(&folder).await?;
         self.require_writes(address).await?;
         partition.remove_all(listed.into_iter().filter(|key| key.parent().as_ref() == Some(&folder) && !retained.contains(key))).await
@@ -51,10 +48,12 @@ impl<A: Address, V: Value> Claim<A, V> {
 
 impl Partition {
     pub async fn open(&self, blob: &Blob) -> Result<Vec<u8>, StateFailure> {
-        let path = blob.path(self);
-        let altered = || StateFailure::altered(format_args!("`{path}` of {}", self.store));
-        let stored = self.store.read(&path).await?.ok_or_else(altered)?;
-        let key = blob.key.clone();
-        spawn_blocking(move || key.open(&[], &stored.bytes)).await.map_err(Error::from)?.ok_or_else(altered)
+        let (path, key) = (self.attachment(blob), blob.key.clone());
+        let stored = self.store.read(&path).await?.ok_or_else(|| self.altered(&path))?;
+        spawn_blocking(move || key.open(&[], &stored.bytes)).await.map_err(Error::from)?.ok_or_else(|| self.altered(&path))
     }
+
+    fn attachment(&self, Blob { address, writer, key }: &Blob) -> Path { self.attached_to(address).join(format!("{writer}-{}", key.fingerprint())) }
+
+    fn attached_to(&self, address: &Subtree) -> Path { address.segments().fold(self.folder(ATTACHMENTS), Path::join) }
 }

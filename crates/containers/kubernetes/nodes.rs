@@ -13,8 +13,8 @@ use tokio::time::{Instant, sleep};
 
 use crate::client::Cluster;
 use crate::errors::KubernetesError;
-use crate::objects::instant;
-use crate::obstacles::is_ended;
+use crate::objects::delete;
+use crate::pods::{Reading, instant};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -53,7 +53,6 @@ pub struct Node {
     pub internal_addresses: Vec<IpAddr>,
     pub external_addresses: Vec<IpAddr>,
     pub system: NodeSystemInfo,
-    pub conditions: Vec<NodeCondition>,
 }
 
 impl From<v1::Node> for Node {
@@ -62,17 +61,15 @@ impl From<v1::Node> for Node {
         let (spec, status) = (node.spec.unwrap_or_default(), node.status.unwrap_or_default());
         let addresses = |kind: &str| status.addresses.iter().flatten().filter(|address| address.type_ == kind).filter_map(|address| address.address.parse().ok()).collect();
         let (internal_addresses, external_addresses) = (addresses("InternalIP"), addresses("ExternalIP"));
-        let conditions = status.conditions.unwrap_or_default();
         Self {
             name,
             uid,
-            readiness: Readiness::of(&conditions),
+            readiness: Readiness::of(status.conditions.as_deref().unwrap_or_default()),
             is_schedulable: spec.unschedulable != Some(true),
             is_out_of_service: spec.taints.iter().flatten().any(|taint| taint.key == OUT_OF_SERVICE),
             internal_addresses,
             external_addresses,
             system: status.node_info.unwrap_or_default(),
-            conditions,
         }
     }
 }
@@ -120,8 +117,9 @@ impl Occupant {
             Some("Never" | "OnFailure") => BTreeSet::from([Loss::Progress]),
             _ => has_local_data.then_some(Loss::LocalData).into_iter().chain(controller.is_none().then_some(Loss::Unmanaged)).collect(),
         };
-        let occupancy = if pod.metadata.deletion_timestamp.is_some() { Occupancy::Terminating } else { Occupancy::Running };
-        (!is_bound && !is_ended(pod)).then(|| Self { namespace: pod.namespace().unwrap_or_default(), name: pod.name_any(), uid: pod.uid().unwrap_or_default(), losses, occupancy })
+        let Reading { is_leaving, is_ended, .. } = pod.into();
+        let occupancy = if is_leaving { Occupancy::Terminating } else { Occupancy::Running };
+        (!is_bound && !is_ended).then(|| Self { namespace: pod.namespace().unwrap_or_default(), name: pod.name_any(), uid: pod.uid().unwrap_or_default(), losses, occupancy })
     }
 
     fn may_leave(&self) -> bool {
@@ -148,13 +146,7 @@ impl Cluster {
 
     pub async fn node(&self, name: &str) -> Result<Option<Node>, KubernetesError> { Ok(self.members().get_opt(name).await?.map(Node::from)) }
 
-    pub async fn remove_node(&self, name: &str, uid: &str) -> Result<(), KubernetesError> {
-        let params = DeleteParams { preconditions: Some(Preconditions { uid: Some(uid.to_owned()), resource_version: None }), ..DeleteParams::default() };
-        match self.members().delete_opt(name, &params).await {
-            Err(kube::Error::Api(refusal)) if refusal.is_conflict() => Ok(()),
-            deleted => Ok(deleted.map(drop)?),
-        }
-    }
+    pub async fn remove_node(&self, name: &str, uid: &str) -> Result<(), KubernetesError> { delete(&self.members(), name, uid).await }
 
     fn members(&self) -> Api<v1::Node> { Api::all(self.api().clone()) }
 }
@@ -167,18 +159,19 @@ impl Cluster {
     pub async fn uncordon(&self, node: &str) -> Result<(), KubernetesError> { Ok(self.members().uncordon(node).await.map(drop)?) }
 
     pub async fn take_out_of_service(&self, node: &str) -> Result<(), KubernetesError> {
-        let taint = Taint { key: OUT_OF_SERVICE.to_owned(), value: Some("nodeshutdown".to_owned()), effect: "NoExecute".to_owned(), time_added: None };
-        self.revise_taints(node, |taints| (!taints.iter().any(|taint| taint.key == OUT_OF_SERVICE)).then(|| taints.iter().chain([&taint]).cloned().collect())).await
+        self.taint(node, Some(Taint { key: OUT_OF_SERVICE.to_owned(), value: Some("nodeshutdown".to_owned()), effect: "NoExecute".to_owned(), time_added: None })).await
     }
 
-    pub async fn return_to_service(&self, node: &str) -> Result<(), KubernetesError> {
-        self.revise_taints(node, |taints| taints.iter().any(|taint| taint.key == OUT_OF_SERVICE).then(|| taints.iter().filter(|taint| taint.key != OUT_OF_SERVICE).cloned().collect())).await
-    }
+    pub async fn return_to_service(&self, node: &str) -> Result<(), KubernetesError> { self.taint(node, None).await }
 
-    async fn revise_taints(&self, node: &str, revise: impl Fn(&[Taint]) -> Option<Vec<Taint>>) -> Result<(), KubernetesError> {
+    async fn taint(&self, node: &str, service: Option<Taint>) -> Result<(), KubernetesError> {
         loop {
             let current = self.members().get(node).await?;
-            let Some(taints) = revise(&current.spec.and_then(|spec| spec.taints).unwrap_or_default()) else { break Ok(()) };
+            let (known, others) = current.spec.and_then(|spec| spec.taints).unwrap_or_default().into_iter().partition::<Vec<_>, _>(|taint| taint.key == OUT_OF_SERVICE);
+            if known.is_empty() == service.is_none() {
+                break Ok(());
+            }
+            let taints = others.into_iter().chain(service.clone()).collect::<Vec<_>>();
             let change = json!({ "metadata": { "resourceVersion": current.metadata.resource_version }, "spec": { "taints": taints } });
             match self.members().patch(node, &PatchParams::default(), &Patch::Merge(change)).await {
                 Err(kube::Error::Api(refusal)) if refusal.is_conflict() => (),
@@ -219,7 +212,7 @@ impl Cluster {
         let evicted = Api::<Pod>::namespaced(self.api().clone(), &occupant.namespace).evict(&occupant.name, &params).await.map_err(KubernetesError::from);
         let occupancy = match evicted {
             Ok(refusal) if refusal.is_failure() => Occupancy::Refused(refusal.message),
-            Ok(_) => Occupancy::Terminating,
+            Ok(_) | Err(KubernetesError::Replaced { .. }) => Occupancy::Terminating,
             Err(failure) => match failure.status() {
                 Some(status) if status.is_not_found() || cause(status, "NamespaceTerminating").is_some() => Occupancy::Terminating,
                 Some(status) => match cause(status, "DisruptionBudget") {

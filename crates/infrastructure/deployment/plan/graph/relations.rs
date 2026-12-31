@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use itertools::{Either, Itertools};
-use zirbana::builds::Builder;
+use itertools::Itertools;
 use zirbana::errors::grouped;
 use zirbana::machine::assets::Asset;
 use zirbana::names::{Hostname, Name};
 use zirbana::reference::{Address, ComputeTarget, Id, Kind, Segment};
 use zirbana::route::{Addressed, Issuance};
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::resources::Run;
 use zirbana_placement::scheduling;
 use zirbana_placement::services::{Hosting, Instance, ServicePlacement};
@@ -40,8 +40,6 @@ impl<'plan> Attachment<'plan> {
     }
 
     fn target(&self) -> Option<&'plan Name> { self.place.on().filter(|_| self.is_moving) }
-
-    fn turn(&self) -> (bool, bool) { (self.is_moving, self.place.left().is_none()) }
 }
 
 // --- [CHANGES]
@@ -50,17 +48,15 @@ impl<'plan> Attachment<'plan> {
 struct Declared<'graph>(&'graph BTreeMap<Address, Desired<Infrastructure>>);
 
 impl<'graph> Declared<'graph> {
-    fn changes(self) -> impl Iterator<Item = (StepKind<'graph>, &'graph Desired<Infrastructure>)> { self.0.iter().filter_map(|(address, change)| Some((StepKind::of(address)?, change))) }
-
-    fn steps(self, is_chosen: impl Fn(StepKind<'graph>) -> bool) -> impl Iterator<Item = Address> { self.changes().filter(move |(kind, _)| is_chosen(*kind)).map(|(_, change)| change.address.clone()) }
-
-    fn staying(self, is_chosen: impl Fn(StepKind<'graph>) -> bool) -> impl Iterator<Item = Address> {
-        self.changes().filter(move |(kind, change)| !change.is_leaving() && is_chosen(*kind)).map(|(_, change)| change.address.clone())
+    fn having(self, is_chosen: impl Fn(StepKind<'graph>, &'graph Desired<Infrastructure>) -> bool) -> impl Iterator<Item = Address> {
+        self.0.iter().filter(move |&(address, step)| StepKind::of(address).is_some_and(|kind| is_chosen(kind, step))).map(|(address, _)| address.clone())
     }
 
-    fn leaving(self, is_chosen: impl Fn(StepKind<'graph>) -> bool) -> impl Iterator<Item = Address> {
-        self.changes().filter(move |(kind, change)| change.is_leaving() && is_chosen(*kind)).map(|(_, change)| change.address.clone())
-    }
+    fn steps(self, is_chosen: impl Fn(StepKind<'graph>) -> bool) -> impl Iterator<Item = Address> { self.having(move |kind, _| is_chosen(kind)) }
+
+    fn staying(self, is_chosen: impl Fn(StepKind<'graph>) -> bool) -> impl Iterator<Item = Address> { self.having(move |kind, step| !step.is_leaving() && is_chosen(kind)) }
+
+    fn leaving(self, is_chosen: impl Fn(StepKind<'graph>) -> bool) -> impl Iterator<Item = Address> { self.having(move |kind, step| step.is_leaving() && is_chosen(kind)) }
 }
 
 // --- [RELATIONS]
@@ -71,7 +67,6 @@ pub(super) struct Relations<'plan> {
     pub started: BTreeMap<Address, Name>,
     callers: BTreeMap<&'plan Name, BTreeSet<&'plan Name>>,
     leaving: &'plan BTreeSet<Name>,
-    issuances: BTreeMap<&'plan Hostname, Issuance<'plan>>,
 }
 
 impl<'plan> Relations<'plan> {
@@ -86,12 +81,11 @@ impl<'plan> Relations<'plan> {
             started: tasks.filter_map(|(task, record)| Some((task.clone(), TaskRun::latest(record)?.machine()?.name().clone()))).collect(),
             callers: grouped(calls.chain(entries)),
             leaving,
-            issuances: planning.issuances(&planning.placement.routes),
         }
     }
 
     pub(super) fn ordered(&self, stated: &Desired<Infrastructure>, declared: &BTreeMap<Address, Desired<Infrastructure>>) -> Desired<Infrastructure> {
-        let Self { planning, attachments, started, callers, leaving, issuances } = self;
+        let Self { planning, attachments, started, callers, leaving } = self;
         let (address, declared) = (&stated.address, Declared(declared));
         let (topology, placement, state) = (&planning.topology, &planning.placement, planning.state);
         let own = address.root().try_as_volume_ref();
@@ -100,30 +94,18 @@ impl<'plan> Relations<'plan> {
         let Some(step) = StepKind::of(address) else { return change };
         match step {
             // --- [NETWORKS]
-            StepKind::Firewall(network) => change.needing(address.parent()).needing(declared.staying(|kind| matches!(kind, StepKind::Subnet(of, _) if of == network))),
+            StepKind::Peering(..) if change.is_leaving() => change.needing(declared.steps(|kind| matches!(kind, StepKind::RouteTable(..)))),
+            StepKind::Firewall(_) | StepKind::Gateway(..) | StepKind::Peering(..) => change.needing(topology.needed(address)),
             StepKind::FirewallRelease(_) => change
                 .needing(address.parent())
                 .needing(declared.steps(|kind| matches!(kind, StepKind::ProxyRelease(_) | StepKind::Publication(_) | StepKind::Route(_))))
                 .following(declared.leaving(is_meshed)),
-            StepKind::Subnet(..) if change.is_leaving() => change.needing(address.parent()),
-            StepKind::Subnet(network, _) => change.needing(address.parent()).following(declared.leaving(|kind| matches!(kind, StepKind::Subnet(of, _) if of == network))),
-            StepKind::Gateway(..) | StepKind::RouteTable(..) if change.is_leaving() => change,
-            StepKind::Gateway(network, range) => {
-                let uplink = topology.uplink(network, range).into_iter().flat_map(|range| [StepKind::Subnet(network, range), StepKind::RouteTable(network, range)]);
-                change.needing(address.parent()).needing(uplink.chain([StepKind::Firewall(network)]).map(Address::from))
-            }
+            StepKind::Subnet(network, _) => change.needing(address.parent()).following(declared.leaving(|kind| matches!(kind, StepKind::Subnet(of, _) if of == network && !stated.is_leaving()))),
             StepKind::RouteTable(network, range) => {
                 let (routers, others): (Vec<_>, Vec<_>) = planning.hosts().partition(|host| topology.routes_through(network, range, host));
-                let routers = routers.into_iter().flat_map(|host| [StepKind::Machine(host), StepKind::Forwarding(host)]);
-                let members = others.into_iter().filter(|host| topology.is_member(network, range, host)).map(StepKind::Machine);
-                change
-                    .needing(address.parent())
-                    .needing(routers.chain([StepKind::Firewall(network), StepKind::Gateway(network, range)]).map(Address::from))
-                    .needing(declared.staying(|kind| matches!(kind, StepKind::Peering(local, peer) if [local, peer].contains(&network))))
-                    .following(members.map(Address::from))
+                let members = others.into_iter().filter(|host| topology.is_member(network, range, host));
+                change.needing(topology.needed(address)).needing(routers.into_iter().map(machine)).following(members.map(machine))
             }
-            StepKind::Peering(..) if change.is_leaving() => change.needing(declared.steps(|kind| matches!(kind, StepKind::RouteTable(..)))),
-            StepKind::Peering(network, peer) => change.needing([StepKind::Network(network), StepKind::Network(peer)].map(Address::from)),
 
             // --- [MESHES]
             StepKind::Mesh(mesh) if change.is_leaving() => change.needing(declared.leaving(|kind| matches!(kind, StepKind::Membership(_, of) if of == mesh))),
@@ -146,8 +128,8 @@ impl<'plan> Relations<'plan> {
             StepKind::AttachmentRelease(asset) => {
                 let Some(attachment) = attachments.get(asset) else { return change };
                 let host = attachment.place.on().filter(|host| attachments.values().all(|other| other.place.left() != Some(*host)));
-                let unexports = declared.changes().filter(|(_, step)| matches!(&step.work, Work::Unexport(Unexport { disk, .. }) if asset.try_as_disk_ref() == Some(disk.name())));
-                let change = change.needing(host.map(|host| StepKind::Machine(host).into())).needing(unexports.map(|(_, step)| step.address.clone()));
+                let unexports = declared.having(|_, step| matches!(&step.work, Work::Unexport(Unexport { disk, .. }) if asset.try_as_disk_ref() == Some(disk.name())));
+                let change = change.needing(host.map(machine)).needing(unexports);
                 self.resumable(change.following(self.earlier(asset, attachment).map(StepKind::AttachmentRelease).map(Address::from)))
             }
 
@@ -156,17 +138,16 @@ impl<'plan> Relations<'plan> {
                 change.needing(declared.steps(|kind| matches!(kind, StepKind::Mount(of, _) | StepKind::MountRelease(of, _) if of == filesystem))),
             StepKind::SharedFilesystemRelease(_) => {
                 let Work::Unexport(Unexport { on, .. }) = &stated.work else { return change };
-                let leaving = declared.changes().filter(|(_, step)| matches!(&step.work, Work::Unexport(other) if other.on == *on)).map(|(_, step)| step.address.root()).collect_vec();
-                let is_released = |filesystem: &Name| leaving.iter().any(|left| left.try_as_shared_filesystem_ref() == Some(filesystem));
-                let own = declared.steps(|kind| matches!(kind, StepKind::MountRelease(filesystem, host) if is_released(filesystem) && host == on.name()));
-                let others = declared.steps(|kind| matches!(kind, StepKind::MountRelease(filesystem, host) if is_released(filesystem) && host != on.name()));
+                let leaving = declared.having(|_, step| matches!(&step.work, Work::Unexport(other) if other.on == *on)).collect_vec();
+                let released = declared.steps(|kind| matches!(kind, StepKind::MountRelease(filesystem, _) if leaving.contains(&StepKind::SharedFilesystemRelease(filesystem).into())));
+                let (own, others): (Vec<_>, Vec<_>) = released.partition(|mount| matches!(StepKind::of(mount), Some(StepKind::MountRelease(_, host)) if host == on.name()));
                 self.resumable(change.needing(own).following(others))
             }
             StepKind::Mount(_, host) if change.is_leaving() => change.following(declared.leaving(|kind| matches!(kind, StepKind::VolumeMount(_, on) if on == host))),
             StepKind::Mount(filesystem, host) => {
                 let Work::Mount(FilesystemMount { server, .. }) = &stated.work else { return change };
-                let is_served = |step: &Desired<Infrastructure>| matches!(&step.work, Work::Export(export) if server.try_as_machine_ref() == Some(&export.on));
-                let exports = declared.changes().filter(|(kind, step)| *kind != StepKind::SharedFilesystem(filesystem) && is_served(step)).map(|(_, step)| step.address.clone());
+                let exports =
+                    declared.having(|kind, step| kind != StepKind::SharedFilesystem(filesystem) && matches!(&step.work, Work::Export(export) if server.try_as_machine_ref() == Some(&export.on)));
                 let needed = [StepKind::SharedFilesystem(filesystem), StepKind::MountRelease(filesystem, host), StepKind::Runtime(host), StepKind::MachineCertificate(host)];
                 let reaching = declared.staying(|kind| matches!(kind, StepKind::MountTarget(of, _) if of == filesystem) || matches!(kind, StepKind::Membership(on, _) if on == host));
                 change.needing(needed.map(Address::from)).following(exports).following(reaching)
@@ -179,9 +160,9 @@ impl<'plan> Relations<'plan> {
             // --- [MACHINES]
             StepKind::Machine(host) => {
                 let left = attachments.iter().filter(|(_, attachment)| attachment.place.left() == Some(host)).map(|(asset, _)| StepKind::AttachmentRelease(asset));
-                let assets = attachments.iter().filter(|(asset, attachment)| match asset {
-                    Segment::Image(_) | Segment::Address(_) => attachment.place.on() == Some(host),
-                    _ => attachment.place.former() == Some(host) && declared.0.get(&Address::from(StepKind::Asset(asset))).is_some_and(|disk| !disk.needs.contains(address)),
+                let assets = attachments.iter().filter(|(asset, attachment)| {
+                    let place = if matches!(asset, Segment::Image(_) | Segment::Address(_)) { attachment.place.on() } else { attachment.place.former() };
+                    place == Some(host) && declared.0.get(&Address::from(StepKind::Asset(asset))).is_some_and(|step| !step.needs.contains(address))
                 });
                 change
                     .needing(self.networks(host).map(StepKind::Network).chain(left).map(Address::from))
@@ -233,24 +214,25 @@ impl<'plan> Relations<'plan> {
                 .needing(declared.steps(|kind| matches!(kind, StepKind::Proxy(_) | StepKind::Publication(_) | StepKind::Route(_))))
                 .following(declared.steps(is_release)),
             StepKind::MachineRelease(host) => {
-                let containers = declared.changes().filter_map(|(kind, _)| if let StepKind::Publication(owner @ Segment::Container(_)) = kind { Some(owner) } else { None }).collect_vec();
-                let hostnames = containers.iter().flat_map(|owner| self.routes(owner)).map(|routed| StepKind::Route(&routed.hostname));
+                let published = declared.steps(|kind| matches!(kind, StepKind::Publication(Segment::Container(_)))).collect_vec();
+                let hostnames = published.iter().flat_map(|publication| self.routes(publication.root())).map(|routed| StepKind::Route(&routed.hostname));
                 change
-                    .needing(containers.iter().copied().map(StepKind::Publication).chain(hostnames).chain([StepKind::Services(host)]).map(Address::from))
+                    .needing(hostnames.chain([StepKind::Services(host)]).map(Address::from).chain(published.iter().cloned()))
                     .needing(self.replicated())
                     .needing(declared.steps(is_release))
                     .following(declared.steps(|kind| is_queue(kind) || matches!(kind, StepKind::ProxyRelease(_))))
             }
 
             // --- [CLUSTERS]
-            StepKind::Cluster(_) if change.is_leaving() => change.needing(declared.steps(|kind| matches!(kind, StepKind::Release(_) | StepKind::Volume(_)))),
             StepKind::Cluster(_) => change.following(declared.steps(|kind| matches!(kind, StepKind::Server(_)))),
 
             // --- [SERVICES]
             StepKind::Server(_) => {
                 let instance = placement.instance(address);
-                let hosts = planning.hosts().filter(|_| instance.is_some_and(|instance| state.is_routed(instance))).map(StepKind::Runtime);
-                change.needing(instance.filter(|instance| self.is_loading(instance)).map(|_| StepKind::DataCopy.into())).following(hosts.map(Address::from))
+                let programs = instance.filter(|instance| instance.hosting.engine() == Some(ServiceEngine::Postgres)).map_or_default(|instance| placement.programs(instance));
+                let pooled = programs.iter().flat_map(|program| placement.on(program).0.into_keys()).filter_map(ComputeTarget::try_as_machine);
+                let hosts = pooled.filter(|on| planning.prepared.contains(on.name())).map(|on| Address::from(StepKind::Runtime(on.name())));
+                change.needing(instance.filter(|instance| self.is_loading(instance)).map(|_| StepKind::DataCopy.into())).following(hosts)
             }
             StepKind::ServerRuntime(server) => {
                 let replicated = placement.instance(address).filter(|instance| state.is_replicated(instance));
@@ -278,36 +260,33 @@ impl<'plan> Relations<'plan> {
             // --- [WORKLOADS]
             StepKind::Artifacts(app) => {
                 let on = placement.on(&Segment::App(app.clone()).into());
-                let is_building = |machine| planning.builders().iter().any(|builder| matches!(builder, Builder::Machine(reference) if reference.includes(machine)));
-                let building = planning.environment.machines.iter().filter(|machine| is_building(machine)).map(|machine| machine.id.name());
+                let building = planning.environment.machines.iter().filter(|machine| planning.environment.builds.reserves(machine)).map(|machine| machine.id.name());
                 change.needing(on.clusters().map(Address::from)).needing(on.machines().map(Id::name).chain(building).map(|on| StepKind::Runtime(on).into()))
             }
             StepKind::Process(..) => {
                 let (on, called) = (placement.on(address), placement.dependencies.called_by(address));
                 let calling = on.machines().filter(|on| !placement.fronted(on).is_disjoint(&called));
-                let endpoints = declared.changes().filter(|(_, step)| step.address.root() == address.root() && step.work.is_reconciled_endpoint());
                 change
-                    .needing(endpoints.map(|(_, step)| step.address.clone()))
+                    .needing(declared.having(|_, step| step.address.root() == address.root() && step.work.is_reconciled_endpoint()))
                     .needing(self.trusted_certificates(address))
                     .needing(on.clusters().map(Address::from))
                     .needing(calling.map(proxy))
                     .following(started.get(address).map(|on| StepKind::Runtime(on).into()))
             }
             StepKind::Release(app) => {
-                let steps = declared.changes().filter(|(kind, step)| *kind != StepKind::Release(app) && step.address.root() == address.root());
-                let (parts, others): (Vec<_>, Vec<_>) = steps.partition(|(_, step)| step.part_of.as_ref() == Some(address));
-                let ordered = parts.iter().map(|(_, part)| self.ordered(part, declared.0)).collect_vec();
-                let required = ordered.iter().flat_map(|part| &part.needs).filter(|need| parts.iter().all(|(_, part)| part.address != **need));
+                let own = declared.0.values().filter(|step| step.address.root() == address.root() && StepKind::of(&step.address).is_some_and(|kind| kind != StepKind::Release(app)));
+                let (parts, others): (Vec<_>, Vec<_>) = own.partition(|step| step.part_of.as_ref() == Some(address));
+                let called = parts.iter().map(|part| &part.address).collect::<BTreeSet<_>>();
+                let ordered = parts.iter().map(|part| self.ordered(part, declared.0)).collect_vec();
+                let required = ordered.iter().flat_map(|part| &part.needs).filter(|need| !called.contains(need));
                 let mounted = ordered.iter().flat_map(|part| &part.after).filter(|step| matches!(StepKind::of(step), Some(StepKind::VolumeMount(..))));
-                let is_first = |kind, step: &Desired<Infrastructure>| change.is_leaving() || matches!(kind, StepKind::Artifacts(_) | StepKind::Process(..)) || step.work.is_reconciled_endpoint();
-                let (first, last): (Vec<_>, Vec<_>) =
-                    others.into_iter().partition_map(|(kind, step)| if is_first(kind, step) { Either::Left(step.address.clone()) } else { Either::Right(step.address.clone()) });
+                let (first, beside): (Vec<_>, Vec<_>) = others.into_iter().partition(|step| matches!(step.address.kind(), Kind::Artifacts | Kind::Process) || step.work.is_reconciled_endpoint());
                 let machines = planning.running_apps().get(app).into_iter().flatten().map(|on| StepKind::Runtime(on).into());
-                let called = parts.iter().map(|(_, part)| &part.address).collect::<BTreeSet<_>>();
+                let beside = beside.into_iter().map(|step| step.address.clone()).chain(machines);
                 let fronting = planning.environment.machines.iter().map(|machine| &machine.id).filter(|on| !placement.fronted(on).is_disjoint(&called));
-                let earlier = mounted.cloned().chain(last).chain(fronting.map(proxy)).chain(self.takers(address, declared));
-                let change = change.needing(required.cloned().chain(first)).following(earlier);
-                if change.is_leaving() { change.needing(machines) } else { change.following(machines) }
+                let change = change.needing(required.cloned().chain(first.into_iter().map(|step| step.address.clone())));
+                let change = change.following(mounted.cloned().chain(fronting.map(proxy)).chain(self.takers(address, declared)));
+                if change.is_leaving() { change.needing(beside) } else { change.following(beside) }
             }
             StepKind::Container(_) => change.needing(self.trusted_certificates(address)).needing(declared.steps(|kind| matches!(kind, StepKind::Proxy(_)) && planning.routes_container(address))),
             StepKind::Publication(owner) => {
@@ -327,7 +306,7 @@ impl<'plan> Relations<'plan> {
             StepKind::Route(host) => {
                 let moving = attachments.iter().filter(|(_, attachment)| attachment.target().is_some_and(|target| planning.entrances.contains(target)));
                 let change = change.needing(moving.map(|(asset, _)| StepKind::Attachment(asset).into()));
-                match issuances.get(host) {
+                match planning.issuance(host) {
                     Some(Issuance::Http(_)) => {
                         let issued = state.issued_for(host).map(|(subject, _)| subject).collect_vec();
                         change.following(self.certificate(host)).following(declared.leaving(|kind| matches!(kind, StepKind::Certificate(subject) if issued.contains(&subject))))
@@ -336,7 +315,8 @@ impl<'plan> Relations<'plan> {
                 }
             }
             StepKind::Certificate(subject) if change.is_leaving() => {
-                let issued = issuances.iter().filter(|(_, issuance)| !matches!(issuance, Issuance::Http(_))).map(|(host, _)| *host);
+                let hostnames = placement.routes.iter().map(|routed| &routed.hostname);
+                let issued = hostnames.filter(|host| matches!(planning.issuance(host), Some(Issuance::Dns(..) | Issuance::Private)));
                 let served = issued.filter(|host| state.certified(host).is_some_and(|(former, _)| former == subject));
                 change
                     .needing(declared.steps(|kind| matches!(kind, StepKind::Proxy(_))))
@@ -373,9 +353,9 @@ impl<'plan> Relations<'plan> {
         if is_begun { Desired { needs: BTreeSet::new(), after: change.needs.into_iter().chain(change.after).collect(), ..change } } else { change }
     }
 
-    fn earlier(&self, asset: &Segment, attachment: &Attachment<'_>) -> impl Iterator<Item = &Segment> {
-        let turn = (attachment.turn(), asset);
-        self.attachments.iter().filter(move |(other, earlier)| (earlier.turn(), *other) < turn && attachment.place.meets(&earlier.place)).map(|(other, _)| other)
+    fn earlier<'held>(&'held self, asset: &'held Segment, attachment: &'held Attachment<'plan>) -> impl Iterator<Item = &'held Segment> {
+        let turn = |asset, attachment: &Attachment<'_>| (attachment.is_moving, attachment.place.left().is_none(), asset);
+        self.attachments.iter().filter(move |(other, earlier)| turn(*other, earlier) < turn(asset, attachment) && attachment.place.meets(&earlier.place)).map(|(other, _)| other)
     }
 
     // --- [NETWORKS]
@@ -406,8 +386,8 @@ impl<'plan> Relations<'plan> {
     }
 
     fn trusted_certificates(&self, program: &Address) -> impl Iterator<Item = Address> {
-        let read = self.planning.read_routes(&self.planning.placement, program);
-        read.filter(|routed| matches!(self.issuances.get(&routed.hostname), Some(Issuance::Private))).filter_map(|routed| self.certificate(&routed.hostname))
+        let read = self.planning.connectivity.read_routes(program);
+        read.filter(|routed| matches!(self.planning.issuance(&routed.hostname), Some(Issuance::Private))).filter_map(|routed| self.certificate(&routed.hostname))
     }
 
     fn certificate(&self, host: &Hostname) -> Option<Address> { answering(&self.planning.certificates, host).cloned() }
@@ -422,5 +402,7 @@ const fn is_meshed(kind: StepKind<'_>) -> bool { matches!(kind, StepKind::Mesh(_
 const fn is_queue(kind: StepKind<'_>) -> bool { matches!(kind, StepKind::Queue(_)) }
 
 const fn is_release(kind: StepKind<'_>) -> bool { matches!(kind, StepKind::Release(_)) }
+
+fn machine(host: &Name) -> Address { StepKind::Machine(host).into() }
 
 fn proxy(on: &Id<{ Kind::Machine }>) -> Address { scheduling::proxy(on).child(Segment::Runtime) }

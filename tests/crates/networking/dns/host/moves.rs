@@ -8,7 +8,7 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use zirbana_accounts_tests::Outcome;
 use zirbana_dns::capabilities::{Capabilities, Unsupported};
-use zirbana_dns::moves::{Copies, DelegationSigner, MoveClient, Stage};
+use zirbana_dns::moves::{Copies, DelegationSigner, Move, MoveClient, Stage};
 use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_dns::{DnsError, Progress, ZoneProvider, zones::Visibility};
 use zirbana_dns_tests::{Hierarchy, Symptom};
@@ -66,7 +66,6 @@ impl Visited {
 
     async fn withdraw(&mut self) -> Result<(), DnsError> {
         self.moving.current = self.moving.client.withdraw(self.moving.current.clone()).await?;
-        self.moving.client = self.moving.client.clone().reversed();
         Ok(())
     }
 
@@ -289,7 +288,8 @@ async fn a_move_goes_on_without_a_zone_that_somebody_deleted() -> Outcome {
     assert_matches!(progress, Progress::Wait { is_blocked: false, reason: DnsError::Missing { source, .. }, .. } if matches!(*source, DnsError::Held { .. }));
     let draining = visited.moving.current.clone();
     visited.expire()?;
-    assert_matches!(visited.turn().await?, Progress::Done);
+    let left = visited.moving.client.lead(visited.moving.current.clone(), Duration::ZERO, async |_: &Move, _: &Progress| Ok::<_, DnsError>(())).await?;
+    assert_eq!(left.stage, Stage::Left);
 
     source.set_deleted(false);
     destination.set_deleted(true);

@@ -1,4 +1,5 @@
 use core::error::Error;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
 use k8s_openapi::api::core::v1::ConfigMap;
@@ -7,6 +8,7 @@ use kube::api::{ListParams, PostParams};
 use kube::{Api, ResourceExt};
 use zirbana_k3s::Members;
 use zirbana_k3s::configuration::NodeName;
+use zirbana_k3s::membership::Action;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -16,6 +18,12 @@ mod replacement;
 mod upgrade;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn stop_before(members: Members<'_>, is_reached: impl Fn(&Action) -> bool) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut convergence = members.converge(Duration::from_mins(5));
+    while !is_reached(convergence.next().await??.ok_or("the cluster settled before")?) {}
+    Ok(())
+}
 
 async fn write_mark(members: Members<'_>, name: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
     let labels = BTreeMap::from([("trial".to_owned(), "mark".to_owned())]);
@@ -30,6 +38,5 @@ async fn read_marks(members: Members<'_>) -> Result<BTreeSet<String>, Box<dyn Er
 }
 
 async fn voters(members: Members<'_>) -> Result<BTreeSet<NodeName>, Box<dyn Error + Send + Sync>> {
-    let control_plane = members.observe().await?.control_plane.map_err(|failure| failure.unwrap_or_else(|| "no server has a database".to_owned()))?;
-    Ok(control_plane.voters.into_iter().filter(|(_, voter)| voter.is_ready).map(|(node, _)| node).collect())
+    Ok(members.observe().await?.nodes.into_iter().filter(|(_, status)| status.votes()).map(|(node, _)| node).collect())
 }

@@ -1,14 +1,14 @@
 use std::io::{self, ErrorKind};
-use std::{collections::BTreeMap, collections::HashSet, sync::Arc};
+use std::{collections::HashSet, sync::Arc};
 
-use futures::{StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt, future};
 use http::HeaderValue;
 use itertools::Itertools;
 use oci_client::errors::OciDistributionError;
-use oci_client::manifest::{IMAGE_MANIFEST_LIST_MEDIA_TYPE, IMAGE_MANIFEST_MEDIA_TYPE, ImageIndexEntry, OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MEDIA_TYPE};
+use oci_client::manifest::{IMAGE_MANIFEST_LIST_MEDIA_TYPE, IMAGE_MANIFEST_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MEDIA_TYPE};
 use oci_client::secrets::RegistryAuth;
 use oci_spec::distribution::Reference;
-use oci_spec::image::{Descriptor, Digest, ImageManifest, MediaType};
+use oci_spec::image::{Descriptor, Digest};
 use serde::de::DeserializeOwned;
 #[cfg(feature = "layout")]
 use {
@@ -17,11 +17,10 @@ use {
 };
 
 use crate::connection::{Registry, repeated};
-use crate::content::{BlobStream, Content, all, walk, waves};
-use crate::credentials::{Credential, Host};
+use crate::content::{BlobStream, Content, StandIn, all, first_of, walk, waves};
+use crate::credentials::Host;
 use crate::errors::RegistryError;
-use crate::manifest::{Document, decode};
-use crate::platforms;
+use crate::manifest::{Contents, Document, decode};
 use crate::reference::{PinnedImage, attachment_tags, digest, referrers_tag, tagged};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -29,34 +28,31 @@ use crate::reference::{PinnedImage, attachment_tags, digest, referrers_tag, tagg
 pub(crate) struct Repository {
     pub(crate) reference: Reference,
     pub(crate) registry: Arc<Registry>,
-    mirror: Option<Box<Self>>,
-    copy: Option<Box<Self>>,
+    others: Vec<(StandIn, Self)>,
     api: oci_client::Client,
 }
 
 impl Repository {
-    pub(crate) fn new(registry: Arc<Registry>, reference: Reference, mirror: Option<Self>) -> Self {
+    pub(crate) fn new(registry: Arc<Registry>, reference: Reference) -> Self {
         let api = registry.protocol(reference.repository());
-        Self { reference, registry, mirror: mirror.map(Box::new), copy: None, api }
+        Self { reference, registry, others: Vec::new(), api }
     }
 
-    pub(crate) fn with_copy(self, copy: Option<Self>) -> Self { Self { copy: copy.map(Box::new), ..self } }
+    pub(crate) fn or(self, others: Vec<(StandIn, Self)>) -> Self { Self { others, ..self } }
 
-    pub(crate) fn pin(&self, digest: Digest) -> PinnedImage { PinnedImage::new(&self.reference, digest) }
+    fn others(&self) -> Vec<(StandIn, &Self)> { self.others.iter().map(|(place, other)| (*place, other)).collect() }
 
     pub(crate) fn at_digest(&self, id: &Digest) -> Reference { self.reference.clone_with_digest(id.to_string()) }
 
-    pub(crate) async fn reader(&self) -> Option<Credential> { self.registry.reader(self.reference.repository()).await }
-
     // --- [READING]
 
-    pub(crate) async fn digest_of(&self, target: &Reference) -> Result<Digest, RegistryError> {
+    pub(crate) async fn pinned(&self, target: &Reference) -> Result<PinnedImage, RegistryError> {
         let answered = repeated(async || self.api.fetch_manifest_digest(target, &RegistryAuth::Anonymous).await.map_err(RegistryError::refused(target))).await?;
-        digest(&target.whole(), target.digest().unwrap_or(&answered))
+        Ok(PinnedImage::new(target, digest(&target.whole(), target.digest().unwrap_or(&answered))?))
     }
 
-    pub(crate) async fn find(&self, target: &Reference) -> Result<Option<Digest>, RegistryError> {
-        match self.digest_of(target).await {
+    pub(crate) async fn find(&self, target: &Reference) -> Result<Option<PinnedImage>, RegistryError> {
+        match self.pinned(target).await {
             Err(absent) if absent.kind() == ErrorKind::NotFound => Ok(None),
             answer => answer.map(Some),
         }
@@ -70,14 +66,8 @@ impl Repository {
     pub(crate) async fn referrers_of(&self, subject: &Digest, artifact_type: Option<&str>) -> Result<Vec<Descriptor>, RegistryError> {
         let target = self.at_digest(subject);
         let index = repeated(async || self.api.pull_referrers(&target, artifact_type).await.map_err(RegistryError::refused(&target))).await?;
-        index.manifests.into_iter().map(descriptor).collect()
-    }
-
-    async fn mirrored<'read, T, F: Future<Output = Result<T, RegistryError>>>(&'read self, read: impl Fn(&'read Self) -> F) -> Result<T, RegistryError> {
-        match (read(self).await, self.mirror.as_deref()) {
-            (Err(failure), Some(mirror)) if matches!(failure.kind(), ErrorKind::Interrupted | ErrorKind::ResourceBusy | ErrorKind::Other) => read(mirror).await.map_err(|_| failure),
-            (answer, _) => answer,
-        }
+        let index = Document::decode(subject.clone(), serde_json::to_vec(&index).map_err(io::Error::from)?.into())?;
+        Ok(index.manifest.contents.children().to_vec())
     }
 
     async fn read_manifest(&self, id: &Digest) -> Result<Document, RegistryError> {
@@ -95,10 +85,7 @@ impl Repository {
         Ok(chunks.map_err(broken).boxed())
     }
 
-    pub(crate) async fn configuration<C: DeserializeOwned>(&self, manifest: &ImageManifest) -> Result<C, RegistryError> {
-        let config = manifest.config().digest();
-        decode(config.as_ref(), &self.bytes(config).await?)
-    }
+    pub(crate) async fn configuration<C: DeserializeOwned>(&self, config: &Descriptor) -> Result<C, RegistryError> { decode(config.digest().as_ref(), &self.bytes(config.digest()).await?) }
 
     #[cfg(feature = "layout")]
     pub(crate) async fn download(&self, id: &Digest) -> Result<File, RegistryError> {
@@ -125,7 +112,7 @@ impl Repository {
 
     pub(crate) async fn write_name(&self, document: &Document) -> Result<PinnedImage, RegistryError> {
         self.write(self.reference.tag().unwrap_or_else(|| document.digest.digest()), document).await?;
-        Ok(self.pin(document.digest.clone()))
+        Ok(PinnedImage::new(&self.reference, document.digest.clone()))
     }
 
     pub(crate) async fn copy_blob(&self, part: &Descriptor, source: &impl Content) -> Result<(), RegistryError> {
@@ -157,7 +144,7 @@ impl Repository {
         if entries.len() == listed.len() {
             return Ok(());
         }
-        self.write(&referrers_tag(subject), &Document::index(entries, BTreeMap::new())?).await
+        self.write(&referrers_tag(subject), &Document::encode(Contents::Index { manifests: entries }.into())?).await
     }
 
     // --- [COPYING]
@@ -166,24 +153,24 @@ impl Repository {
         if let Some(expected) = self.reference.digest().filter(|&expected| expected != image.as_ref()) {
             return Err(RegistryError::Content { expected: digest(&self.reference.whole(), expected)?, found: image.clone() });
         }
-        let root = source.manifest(image).await?;
         let walking = walk(HashSet::from([image.clone()]), async |id: Digest| {
-            let (document, referrers, attachments) = (source.manifest(&id).await?, source.referrers(&id).await?, source.attachments(&id).await?);
-            let next = document.manifest.children().iter().chain(&referrers).map(Descriptor::digest).chain(attachments.iter().map(|(_, id)| id)).cloned().collect();
+            let (document, referrers, attachments) = future::join3(source.manifest(&id), source.referrers(&id), source.attachments(&id)).await;
+            let (document, referrers, attachments) = (document?, referrers?, attachments?);
+            let children = document.manifest.contents.children().iter().chain(&referrers).map(Descriptor::digest);
+            let next = children.chain(attachments.iter().map(|(_, id)| id)).cloned().collect();
             Ok(((document, referrers, attachments), next))
         });
-        let (nodes, absent) = walking.await?;
-        absent.into_values().next().map_or(Ok(()), Err)?;
+        let nodes = walking.await?;
 
-        let held = all(nodes.keys().map(async |id| self.find(&self.at_digest(id)).await)).await?.into_iter().flatten().collect::<HashSet<_>>();
+        let held = all(nodes.keys().map(async |id| self.find(&self.at_digest(id)).await)).await?.into_iter().flatten().map(|image| image.digest).collect::<HashSet<_>>();
         let is_absent = |document: &&Document| !held.contains(&document.digest);
-        let blobs = nodes.values().map(|(document, ..)| document).filter(is_absent).flat_map(|document| document.manifest.blobs()).unique_by(|blob| blob.digest());
+        let blobs = nodes.values().map(|(document, ..)| document).filter(is_absent).flat_map(|document| document.manifest.contents.blobs()).unique_by(|blob| blob.digest());
         all(blobs.map(|blob| self.copy_blob(blob, source))).await?;
         for wave in waves(&nodes, |(document, ..)| document.manifest.named()).into_iter().rev() {
             all(wave.into_iter().map(|(document, ..)| document).filter(is_absent).map(|document| self.write(document.digest.as_ref(), document))).await?;
         }
 
-        let children = nodes.values().flat_map(|(document, ..)| document.manifest.children()).map(Descriptor::digest).collect::<HashSet<_>>();
+        let children = nodes.values().flat_map(|(document, ..)| document.manifest.contents.children()).map(Descriptor::digest).collect::<HashSet<_>>();
         let attached = nodes.iter().map(|(id, (_, referrers, _))| (id, referrers.iter().filter(|artifact| !children.contains(artifact.digest())).cloned().collect()));
         all(attached.map(|(subject, artifacts)| self.index_referrers(subject, artifacts))).await?;
         let named = nodes.values().flat_map(|(.., attachments)| attachments).filter_map(|(tag, id)| Some((tag, &nodes.get(id)?.0)));
@@ -192,44 +179,22 @@ impl Repository {
             None => self.write(tag, document).await,
         });
         all(naming).await?;
-        self.write_name(&root).await
+        let (root, ..) = nodes.get(image).ok_or_else(|| io::Error::from(ErrorKind::NotFound))?;
+        self.write_name(root).await
     }
 }
 
 impl Content for Repository {
-    async fn manifest(&self, id: &Digest) -> Result<Document, RegistryError> {
-        let published = repeated(async || self.mirrored(|registry| registry.read_manifest(id)).await).await;
-        match (published, self.copy.as_deref()) {
-            (Err(failure), Some(copy)) => repeated(async || copy.read_manifest(id).await).await.map_err(|_| failure),
-            (published, _) => published,
-        }
-    }
+    async fn manifest(&self, id: &Digest) -> Result<Document, RegistryError> { repeated(async || first_of(self, self.others(), RegistryError::kind, |place| place.read_manifest(id)).await).await }
 
     async fn referrers(&self, subject: &Digest) -> Result<Vec<Descriptor>, RegistryError> { self.referrers_of(subject, None).await }
 
     async fn attachments(&self, subject: &Digest) -> Result<Vec<(String, Digest)>, RegistryError> {
-        let looking = attachment_tags(subject).map(async |tag| Ok(self.find(&tagged(&self.reference, &tag)).await?.map(|id| (tag, id))));
+        let looking = attachment_tags(subject).map(async |tag| Ok(self.find(&tagged(&self.reference, &tag)).await?.map(|image| (tag, image.digest))));
         Ok(all(looking).await?.into_iter().flatten().collect())
     }
 
-    async fn blob(&self, id: &Digest) -> Result<BlobStream, RegistryError> {
-        match (self.mirrored(|registry| registry.read_blob(id)).await, self.copy.as_deref()) {
-            (Err(failure), Some(copy)) => copy.read_blob(id).await.map_err(|_| failure),
-            (published, _) => published,
-        }
-    }
+    async fn blob(&self, id: &Digest) -> Result<BlobStream, RegistryError> { first_of(self, self.others(), RegistryError::kind, |place| place.read_blob(id)).await }
 
     fn mount_source(&self, host: &Host) -> Option<&Reference> { (self.registry.host == *host).then_some(&self.reference) }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn descriptor(entry: ImageIndexEntry) -> Result<Descriptor, RegistryError> {
-    let digest = entry.digest.parse::<Digest>().map_err(|source| RegistryError::Digest { subject: entry.media_type.clone(), found: entry.digest.clone(), source })?;
-    let mut descriptor = Descriptor::new(MediaType::from(entry.media_type.as_str()), u64::try_from(entry.size).map_err(io::Error::other)?, digest);
-    descriptor
-        .set_platform(entry.platform.map(platforms::of_entry))
-        .set_annotations(entry.annotations.map(|annotations| annotations.into_iter().collect()))
-        .set_artifact_type(entry.artifact_type.map(|kind| MediaType::from(kind.as_str())));
-    Ok(descriptor)
 }

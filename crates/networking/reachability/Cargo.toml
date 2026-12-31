@@ -20,16 +20,16 @@ path = "../../../tests/crates/networking/reachability/paths.rs"
 
 [dependencies]
 derive_more.workspace = true
-ipnet = { workspace = true, features = ["serde"] }
+ipnet = { workspace = true, features = ["schemars1", "serde"] }
 itertools.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
 schemars.workspace = true
 serde.workspace = true
+serde_with.workspace = true
 thiserror.workspace = true
 url = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
-proptest = { workspace = true, features = ["attr-macro"] }
 rstest.workspace = true
 
 [lints]

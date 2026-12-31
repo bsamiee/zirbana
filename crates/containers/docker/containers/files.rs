@@ -17,8 +17,8 @@ use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite,
 use tokio_util::io::{ReaderStream, StreamReader};
 use zirbana_terminal::process::{CommandError, ExitStatus, line};
 
-use super::{exec::Limits, temporary};
-use crate::client::{Docker, ProjectClient, within};
+use super::temporary;
+use crate::client::{Docker, ProjectClient, RESPONSE_LIMIT, within};
 use crate::errors::{DockerError, allow_missing};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -29,6 +29,7 @@ mod exchange;
 
 const ARCHIVE_BUFFER: usize = 64 * 1024;
 const FILE_MODE: u32 = 0o600;
+const LARGEST_FILE: u64 = 16 << 20;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -198,12 +199,12 @@ impl Docker {
         }
         let table = async |path: &str| {
             let linked = self.file_status(container, path).await?.map(|file| file.link_target).filter(|target| !target.is_empty());
-            let table = self.read_archived(container, linked.as_deref().unwrap_or(path), Limits { .. }).await?;
+            let table = self.read_archived(container, linked.as_deref().unwrap_or(path)).await?;
             Ok::<_, DockerError>(String::from_utf8_lossy_owned(table.unwrap_or_default()))
         };
         let (users, groups) = future::join(table("/etc/passwd"), future::OptionFuture::from(group.map(|_| table("/etc/group")))).await;
         let (users, groups) = (users?, groups.transpose()?.unwrap_or_default());
-        let known = |name: &str, id: &str| number(id).ok_or_else(|| DockerError::UnknownAccount { container: container.to_owned(), name: name.to_owned() });
+        let known = |name: &str, id: &str| number(id).ok_or_else(|| DockerError::malformed(format!("user or group `{name}` of container {container}"), io::Error::from(ErrorKind::NotFound)));
         let (uid, primary) = account(&users, user).unwrap_or((user, "0"));
         let gid = group.map_or(primary, |name| account(&groups, name).map_or(name, |(id, _)| id));
         Ok(Some((known(user, uid)?, known(group.unwrap_or(user), gid)?)))
@@ -235,42 +236,33 @@ impl Docker {
 }
 
 impl ProjectClient {
-    pub async fn read_file(&self, container: &str, path: &str, limits: Limits) -> Result<Option<Vec<u8>>, DockerError> {
+    pub async fn read_file(&self, container: &str, path: &str) -> Result<Option<Vec<u8>>, DockerError> {
+        const GO_FILE_TYPE: u32 = 0x8F28_0000;
         let path = &absolute(path);
+        let paths = &[path];
         let Some(file) = self.file_status(container, path).await? else { return Ok(None) };
-        permissions(&file).ok_or_else(|| DockerError::NotRegularFile { container: container.to_owned(), path: path.clone() })?;
-        match self.run_within(container, &["cat", "--"], &[path], limits).await {
-            Err(stopped) if stopped.status() == Some(409) => self.read_archived(container, path, limits).await,
-            Err(DockerError::Exited { source: CommandError { status: ExitStatus::Exited(128..), .. }, .. }) => self.read_archived(container, path, limits).await,
-            Err(DockerError::Exited { .. }) if self.file_status(container, path).await?.is_none() => Ok(None),
-            read => read.map(Some),
+        let is_readable = file.file_mode & GO_FILE_TYPE == 0 && u64::try_from(file.size).is_ok_and(|size| size <= LARGEST_FILE);
+        let is_answer = |read: &Result<_, DockerError>| !read.as_ref().is_err_and(|unread| unread.status() == Some(409) || matches!(unread, DockerError::Exited { .. }));
+        let printed = future::OptionFuture::from(is_readable.then(|| self.run_within(container, &["cat", "--"], paths))).await.filter(is_answer);
+        match printed {
+            Some(read) => read.map(Some),
+            None => self.read_archived(container, path).await,
         }
     }
 }
 
 impl Docker {
-    pub(crate) async fn read_archived(&self, container: &str, path: &str, limits: Limits) -> Result<Option<Vec<u8>>, DockerError> {
-        Ok(self.read_upload(container, path, limits).await?.map(|file| file.bytes.expose_secret().to_vec()))
-    }
-
-    async fn read_upload(&self, container: &str, path: &str, limits: Limits) -> Result<Option<Upload>, DockerError> {
-        let limit = limits.bytes;
+    pub(crate) async fn read_archived(&self, container: &str, path: &str) -> Result<Option<Vec<u8>>, DockerError> {
         let mut archive = Vec::new();
-        let capacity = limit.saturating_add(ARCHIVE_BUFFER);
-        let mut download = self.archive(container, path).take(u64::try_from(capacity).unwrap_or(u64::MAX));
-        match within(limits.within, container, download.read_to_end(&mut archive)).await {
+        let mut download = self.archive(container, path).take(LARGEST_FILE + ARCHIVE_BUFFER as u64);
+        match within(RESPONSE_LIMIT, container, download.read_to_end(&mut archive)).await {
             Err(absent) if absent.status() == Some(404) => return Ok(None),
             Err(DockerError::Engine(Error::DockerResponseServerError { status_code: 500, message })) if message.starts_with("RWLayer of container ") => {
                 return self.wait_removed(container).await.map(|()| None);
             }
             downloaded => downloaded?,
         };
-        match regular_file(path, &archive) {
-            Ok(Some(file)) if file.bytes.expose_secret().len() <= limit => Ok(Some(file)),
-            Ok(None) => Err(DockerError::NotRegularFile { container: container.to_owned(), path: path.to_owned() }),
-            Err(source) if archive.len() < capacity => Err(DockerError::malformed(format!("archive of `{path}` in container `{container}`"), source)),
-            Ok(Some(_)) | Err(_) => Err(DockerError::OutputLimit { container: format!("{container}:{path}"), limit }),
-        }
+        regular_file(&archive).map(Some).map_err(|source| DockerError::malformed(format!("file `{path}` of container {container}"), source))
     }
 
     pub async fn download_archive(&self, container: &str, path: &str, output: &mut (impl AsyncWrite + Unpin)) -> Result<u64, DockerError> {
@@ -285,22 +277,21 @@ impl Docker {
 // --- [COMMANDS]
 
 impl ProjectClient {
-    async fn run_within(&self, container: &str, command: &[&str], paths: &[impl AsRef<str>], limits: Limits) -> Result<Vec<u8>, DockerError> {
-        let own = words(command, "", paths);
-        let config = ExecConfig { user: Some("0".to_owned()), privileged: Some(true), cmd: Some(own.clone()), ..ExecConfig::default() };
-        match self.capture(container, config, None, limits).await?.success(line(&own)).map_err(DockerError::exited(container)) {
+    async fn run_within(&self, container: &str, command: &[&str], paths: &[impl AsRef<str>]) -> Result<Vec<u8>, DockerError> {
+        let config = ExecConfig { user: Some("0".to_owned()), privileged: Some(true), ..ExecConfig::default() };
+        match self.commands(container).with(config).exec(words(command, "", paths)).await {
             Err(DockerError::Exited { source: CommandError { status: ExitStatus::Exited(126 | 127), .. }, .. }) => {
                 let host = HostConfig { pid_mode: Some(format!("container:{container}")), cap_add: Some(vec!["SYS_PTRACE".to_owned()]), ..HostConfig::default() };
-                self.run_beside(container, host, words(command, "/proc/1/root", paths), limits).await
+                self.run_beside(container, host, &words(command, "/proc/1/root", paths)).await
             }
             ran => ran,
         }
     }
 
-    pub(super) async fn run_beside(&self, container: &str, host: HostConfig, command: Vec<String>, limits: Limits) -> Result<Vec<u8>, DockerError> {
-        let invocation = line(&command);
+    pub(super) async fn run_beside(&self, container: &str, host: HostConfig, command: &[impl AsRef<str>]) -> Result<Vec<u8>, DockerError> {
         let started = temporary::Container::with_curl(self, host).await?;
-        started.scoped(async |helper| helper.run(command, limits).await?.success(invocation).map_err(DockerError::exited(container))).await
+        let output = started.scoped(async |helper| helper.commands().run(command).await).await?;
+        output.success(line(command.iter().map(AsRef::as_ref))).map_err(DockerError::exited(container))
     }
 }
 
@@ -308,16 +299,15 @@ fn words(command: &[&str], root: &str, paths: &[impl AsRef<str>]) -> Vec<String>
     command.iter().map(|&word| word.to_owned()).chain(paths.iter().map(|path| format!("{root}{}", path.as_ref()))).collect()
 }
 
-fn regular_file(path: &str, archive: &[u8]) -> io::Result<Option<Upload>> {
+fn regular_file(archive: &[u8]) -> io::Result<Vec<u8>> {
     let mut archive = Archive::new(archive);
-    let first = archive.entries()?.next().transpose()?;
-    let Some(mut file) = first.filter(|entry| entry.header().entry_type().is_file()) else { return Ok(None) };
-    let (header, mut bytes) = (file.header().clone(), Vec::new());
+    let mut file = archive.entries()?.next().ok_or(ErrorKind::UnexpectedEof)??;
+    file.header().entry_type().is_file().ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "it is no regular file"))?;
+    (file.size() <= LARGEST_FILE).ok_or(ErrorKind::FileTooLarge)?;
+    let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    let is_whole = u64::try_from(bytes.len()) == Ok(file.size());
-    is_whole.ok_or(ErrorKind::UnexpectedEof)?;
-    let id = |id: u64| u32::try_from(id).map_err(io::Error::other);
-    Ok(Some(Upload { path: path.to_owned(), mode: header.mode()?, owner: FileOwner::Ids(id(header.uid()?)?, id(header.gid()?)?), bytes: bytes.into(), .. }))
+    (u64::try_from(bytes.len()) == Ok(file.size())).ok_or(ErrorKind::UnexpectedEof)?;
+    Ok(bytes)
 }
 
 fn folder_alone(path: &str, archive: &[u8]) -> io::Result<Vec<u8>> {
@@ -326,12 +316,6 @@ fn folder_alone(path: &str, archive: &[u8]) -> io::Result<Vec<u8>> {
     let mut copy = Builder::new(Vec::new());
     copy.append_data(&mut folder.header().clone(), path.trim_matches('/'), io::empty())?;
     copy.into_inner()
-}
-
-fn permissions(file: &PathStatResponse) -> Option<u32> {
-    const GO_FILE_TYPE: u32 = 0x8F28_0000;
-    let mode = file.file_mode;
-    (mode & GO_FILE_TYPE == 0).then_some((mode & 0o777) | ((mode >> 12) & 0o6000) | ((mode >> 11) & 0o1000))
 }
 
 fn absolute(path: &str) -> String { format!("/{}", path.trim_matches('/')) }

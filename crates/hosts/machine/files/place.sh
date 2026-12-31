@@ -49,7 +49,7 @@ each() {
     for placed do
         eval "set -- $placed"
         index=$((index + 1))
-        kind=$1 path=$2 outer=$3 mode=$4 owner=$5 detail=$6
+        kind=$1 path=$2 outer=$3 detail=$4 mode=$5 owner=$6
         parent=${outer:-$path}
         parent=${parent%/*}
         staged=$parent/$batch.new/${path#"$parent/"} former=$parent/$batch.gone
@@ -78,12 +78,6 @@ copy() {
 
 fetch() {
     digest=${detail%% *} url=${detail#* }
-    case $(ls -ld -- "$path" 2>/dev/null) in -rwxr-xr-x*)
-        case $(sha256sum < "$path") in "$digest"*)
-            ln -- "$path" "$staged" 2>/dev/null || cp -p -- "$path" "$staged"
-            return;;
-        esac;;
-    esac
     curl --fail --silent --show-error --location --connect-timeout 15 --speed-limit 1 --speed-time 30 --retry 3 --output "$staged" -- "$url"
     received=$(sha256sum < "$staged")
     test "${received%% *}" = "$digest" || refuse "$url" "SHA-256 ${received%% *} in place of $digest"

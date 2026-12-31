@@ -1,6 +1,5 @@
 use core::{fmt, iter};
 use std::borrow::Cow;
-use std::error::Report;
 
 use bytesize::ByteSize;
 use futures::future::join_all;
@@ -11,12 +10,12 @@ use serde::{Deserialize, Serialize};
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana_postgres::docker::Commit;
-use zirbana_postgres::replication::{LastPosition, Loss, Member, Position, Quorum, Role, Standby};
-use zirbana_provisioning::record::{Record, Waiting};
-use zirbana_state::{Document, StateFailure};
+use zirbana_postgres::replication::{LastPosition, Loss, Position, Quorum, Role, Standby};
+use zirbana_provisioning::record::Waiting;
+use zirbana_state::Document;
 
 use super::messages::Messages;
-use super::{MemberServer, automatic, standbys};
+use super::{MemberServer, automatic, follows, standbys};
 use crate::DeploymentError;
 use crate::operator::Operator;
 use crate::state::Snapshot;
@@ -72,6 +71,8 @@ pub struct MemberStatus {
     pub lag_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     pub paused: bool,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub streaming: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub silent: Option<String>,
 }
@@ -111,7 +112,7 @@ impl Operator<'_> {
             let (status, declared) = (self.read_servers(&state, instance).await?, standbys(self.environment, &state.services.address(instance)).and_then(automatic));
             let planned = status.members.iter().any(|member| member.writes && member.silent.is_none());
             let following = status.members.iter().filter(|member| !is_applied && !member.writes && !member.paused && to.is_none_or(|to| member.machine == *to));
-            let successor = following.filter(|member| member.position.is_some()).min_by_key(|member| member.lag_bytes).map(|member| member.machine.clone());
+            let successor = following.filter(|member| member.position.is_some() && (member.streaming || !planned)).min_by_key(|member| member.lag_bytes).map(|member| member.machine.clone());
             Ok::<_, DeploymentError>(Switchover { status, successor, planned, max_lag: if planned { 0 } else { max_lag.or(declared).unwrap_or_default() }, applied: is_applied })
         };
         Ok((self.run.bounded(reading).await?, failure))
@@ -120,18 +121,26 @@ impl Operator<'_> {
     async fn read_servers(&self, state: &Snapshot, instance: &Name) -> Result<ClusterStatus, DeploymentError> {
         let address = state.services.stored(instance)?.instance.address(instance);
         let servers = self.member_servers(state, state.services.members(instance)).await;
-        let answers = join_all(servers.iter().map(MemberServer::sample::<Member>)).await;
+        let answers = join_all(servers.iter().map(MemberServer::sample)).await;
         let written = iter::zip(&servers, &answers).find(|(server, _)| server.stored.writes(state)).and_then(|(_, answer)| Some(answer.as_ref().ok()?.position));
-        let heard = || LastPosition::latest(answers.iter().flatten().filter_map(LastPosition::heard_by)).map(|last| last.position());
+        let heard = || LastPosition::latest(answers.iter().flatten().flat_map(|member| &member.last_positions)).map(|last| last.position());
         let known = written.or_else(heard);
         let members = iter::zip(&servers, &answers).map(|(server, answer)| {
             let sampled = answer.as_ref().ok();
             let position = sampled.map(|member| member.position);
             let lag_bytes = known.zip(position).map(|(known, position)| known.lsn.bytes_since(position.lsn));
             let paused = sampled.is_some_and(|member| matches!(member.role, Role::Standby(Standby { is_paused: true, .. })));
-            MemberStatus { machine: server.on.clone(), writes: server.stored.writes(state), position, lag_bytes, paused, silent: answer.as_ref().err().map(|silent| Report::new(silent).to_string()) }
+            MemberStatus {
+                machine: server.on.clone(),
+                writes: server.stored.writes(state),
+                position,
+                lag_bytes,
+                paused,
+                streaming: sampled.is_some_and(follows),
+                silent: answer.as_ref().err().map(ToString::to_string),
+            }
         });
-        let open = state.record(&address.operation()).and_then(Record::open);
+        let open = state.open(&address.operation());
         let failover = open.and_then(|open| Some(OpenFailover { stage: open.receipt.as_ref()?.stage().into(), waiting: open.waiting() }));
         let divergences = self.divergences(instance).await?.read().await?.unwrap_or_default();
         Ok(ClusterStatus { environment: self.name().clone(), instance: instance.clone(), replication: state.replication(instance).cloned(), members: members.collect(), failover, divergences })
@@ -145,7 +154,7 @@ impl Operator<'_> {
         let divergences = self.divergences(instance).await?;
         let recording = divergences.revise(|recorded| {
             let others = recorded.unwrap_or_default().into_iter().filter(|known| (&known.machine, known.end) != (&diverged.machine, diverged.end));
-            Ok::<_, StateFailure>((others.chain([diverged.clone()]).collect(), ()))
+            (others.chain([diverged.clone()]).collect(), ())
         });
         Ok(recording.await?)
     }
@@ -155,12 +164,16 @@ impl Operator<'_> {
 
 impl fmt::Display for MemberStatus {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { machine, writes, position, lag_bytes, paused, silent } = self;
+        let Self { machine, writes, position, lag_bytes, paused, streaming, silent } = self;
         write!(out, "{machine} {}", if *writes { "writes" } else { "follows" })?;
         position.iter().try_for_each(|position| write!(out, ", at {}", position.lsn))?;
         lag_bytes.iter().filter(|_| !writes).try_for_each(|&bytes| write!(out, ", {} behind", ByteSize(bytes)))?;
         silent.iter().try_for_each(|silent| write!(out, ", and does not answer: {silent}"))?;
-        if *paused { write!(out, ", with its replay paused") } else { Ok(()) }
+        match (paused, *writes || *streaming || silent.is_some()) {
+            (true, _) => write!(out, ", with its replay paused"),
+            (false, false) => write!(out, ", without a stream from the writer"),
+            (false, true) => Ok(()),
+        }
     }
 }
 

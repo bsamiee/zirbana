@@ -7,9 +7,8 @@ use serde::{Deserialize, Serialize};
 use zirbana::reference::{Address, Kind};
 
 use crate::candidates::Stage;
-use crate::dependencies::{Dependencies, LinkIndex, reachable};
+use crate::dependencies::{Dependencies, Effect, Link, LinkIndex, Relation, reachable};
 use crate::errors::{PlacementConflict, require_empty};
-use crate::links::{Effect, Link, Relation};
 use crate::placement::Intent;
 use crate::{PlanError, inventory::Evidence};
 
@@ -158,7 +157,7 @@ impl<On: Stage> Intent<On> {
 
         let links = dependencies.indexed(|link| &link.from);
         let apps = dependencies.links.iter().filter(|link| link.relation == Relation::Runs).map(|link| (&link.to, &link.from)).collect::<BTreeMap<_, _>>();
-        let preparing = processes.iter().filter(|run| run.trigger.is_task() && !run.trigger.is_deferred()).map(|run| Address::from(&run.process)).collect::<BTreeSet<_>>();
+        let preparing = processes.iter().filter(|run| run.trigger.is_preparation()).map(|run| Address::from(&run.process)).collect::<BTreeSet<_>>();
         let needs = |program: &Address| {
             let owners = apps.get(program).copied().into_iter().chain(declared.get(program).copied());
             owners.flat_map(|owner| links.of(owner)).filter(|link| link.relation.has(Effect::Brings)).map(|link| &link.to).collect_vec()

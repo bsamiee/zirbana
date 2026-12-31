@@ -1,27 +1,24 @@
-use core::error::Error;
+use core::{iter, slice};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use itertools::Itertools;
-use serde::Deserialize;
-use serde_json::{Value, json};
 use sysexits::ExitCode;
-use uuid::Uuid;
-use zirbana::decoding::read;
 use zirbana::errors::grouped;
 use zirbana::reference::Segment;
-use zirbana_deployment::host::paths::{EngineHome, Location};
+use zirbana_accounts_tests::Outcome;
+use zirbana_backup::Archive;
+use zirbana_declarations::{
+    App, Instance, Process, ResourceKind, Unnamed, Visibility, Volume, app, backups, bucket, container, environment, external_zone, image, ingress, instance, place, postgres, route, volume,
+};
+use zirbana_deployment::continuity::Backups;
 use zirbana_placement::catalog::ServiceEngine;
 
-use crate::support::checkout::with;
-use crate::support::deployment::{Deployment, Plan, answering, app};
+use crate::support::deployment::{Deployment, HOST};
 use crate::support::machines::Machine;
-use crate::support::stores::{Archives, archive_store_on};
-use crate::support::{BUSYBOX, succeeded};
-
-// --- [DEFINITIONS] ---------------------------------------------------------------------
-
-fn aliased(value: Value, former: Option<&str>) -> Value { with(value, &json!({ "aliases": former.as_slice() })) }
+use crate::support::programs::{idle, idle_container, kill_on_stop, site};
+use crate::support::stores::bucket_of;
+use crate::support::{BUSYBOX, Invocation};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -30,128 +27,99 @@ fn mark(machine: &Machine, container: &str, folder: &str) -> io::Result<String> 
     machine.exec(&["docker", "exec", container, "sh", "-ec", KEEP, "sh", folder])
 }
 
-async fn marks(machine: &Machine) -> Result<BTreeMap<String, BTreeSet<String>>, Box<dyn Error>> {
+async fn marks(machine: &Machine) -> Outcome<BTreeMap<String, BTreeSet<String>>> {
     let running = machine.components().await?.into_iter().map(|(address, id)| Ok((address.root().to_string(), [mark(machine, &id, "/data")?])));
     Ok(grouped(running.collect::<io::Result<Vec<_>>>()?))
 }
 
-async fn proxied(machine: &Machine) -> Result<BTreeSet<String>, Box<dyn Error>> {
-    let running = machine.running().await?;
-    let (_, proxy) = running.iter().find(|(name, _)| name.ends_with("ingress.proxy")).ok_or("no proxy runs")?;
-    Ok(machine.run(proxy, &["grep", "-r", "", "/var/lib/traefik"]).await?.lines().map(str::to_owned).collect())
-}
-
-fn lose_state(shop: &Deployment) -> io::Result<()> { fs_err::remove_dir_all(EngineHome::User(shop.home.path()).path(Location::Store)) }
-
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_rename_keeps_the_data_the_servers_the_route_and_the_history_of_an_app() -> Result<(), Box<dyn Error>> {
+async fn a_rename_keeps_the_data_the_servers_the_route_and_the_history_of_an_app() -> Outcome {
+    const ROLL_BACK: &[&str] = &["rollback", "production", "--apply"];
     let shop = Deployment::start("rename").await?;
-    let [machine] = &shop.machines;
-    let server = |name: &str, app: &str| json!({ "service": "postgres", "id": format!("instance:{name}"), "serves": [app] });
-    let renamed = |is_aliased: bool, server: &Value, database: &Value| -> Result<(), Box<dyn Error>> {
-        let former = |address| is_aliased.then_some(address);
-        let orders = aliased(app("orders", database, &json!({ "serve": answering("second") })), former("app:shop"));
-        let edge = aliased(with(machine.declaration(), &json!({ "id": "machine:edge" })), former("machine:web"));
-        let routed = shop.routed("app:orders/process:serve").to_string().replace("machine:web", "machine:edge").parse()?;
-        Ok(shop.define(&json!([orders]), &with(routed, &json!({ "machines": [edge], "instances": [server] })))?)
+    let [web] = &shop.machines;
+    let serving = |app: &App, server: &Instance, machine: &zirbana_declarations::Machine| {
+        let page = app.select("web");
+        let production = environment("production").machines(machine).networks(shop.office_of([machine])).zone(external_zone(HOST)).ingress(ingress(machine));
+        let placed = production.instances(server.clone().serves(app)).place(place(&page).on(machine).replicas(2)).routes(route(&page).visibility(Visibility::Private));
+        shop.backend().apps(app).environments(placed)
     };
-    let kept = async || -> Result<_, Box<dyn Error>> {
-        let stored = "SELECT word, ARRAY(SELECT datname::text FROM pg_database ORDER BY datname) FROM kept";
-        let rows: (String, Vec<String>) = sqlx::query_as(stored).fetch_one(&mut shop.postgres(machine, "shop_db").await?).await?;
-        let servers = machine.components().await?.into_iter().filter(|(address, _)| !matches!(address.root(), Segment::App(_))).map(|(_, id)| id).collect::<BTreeSet<_>>();
-        Ok((rows, servers, machine.volumes().await?))
+    let kept = async || -> Outcome<_> {
+        let stored = web.query("shop_db", "SELECT word, ARRAY(SELECT datname::text FROM pg_database ORDER BY datname) FROM kept").await?;
+        let servers = web.components().await?.into_iter().filter(|(address, _)| !matches!(address.root(), Segment::App(_))).map(|(_, id)| id).collect::<BTreeSet<_>>();
+        Ok((stored, servers, web.volumes().await?))
     };
-    let (database, main) = (json!({ "db": { "postgres": {} } }), server("main", "app:orders"));
+    let [main, shared] = ["main", "shared"].map(|name| instance(ResourceKind::Postgres, name));
+    let (edge, renamed) = (web.called("edge"), site("orders", "second"));
+    let orders = renamed.clone().resources("db", postgres());
 
-    let first = app("shop", &database, &json!({ "serve": answering("first") }));
-    shop.define(&json!([first]), &with(shop.routed("app:shop/process:serve"), &json!({ "instances": [server("shared", "app:shop")] })))?;
-    shop.converge().await?;
-    sqlx::query("CREATE TABLE kept AS SELECT 'kept' AS word").execute(&mut shop.postgres(machine, "shop_db").await?).await?;
+    shop.deploy(&serving(&site("shop", "first").resources("db", postgres()), &shared, &web.handle())).await?;
+    web.query("shop_db", "CREATE TABLE kept AS SELECT 'kept' AS word").await?;
     let before = kept().await?;
 
-    renamed(true, &aliased(main.clone(), Some("instance:shared")), &database)?;
-    shop.converge().await?;
-    assert_eq!((machine.served("example.org").await?.as_str(), kept().await?), ("second", before.clone()), "servers and proxy run on, and no database is made beside the first");
+    shop.deploy(&serving(&orders.clone().aliases("app:shop"), &main.clone().aliases("instance:shared"), &edge.clone().aliases("machine:web"))).await?;
+    assert_eq!((web.served(HOST).await?.as_str(), kept().await?), ("second", before.clone()), "servers and proxy run on, and no database is made beside the first");
 
-    renamed(false, &main, &database)?;
-    let idle = Plan::deserialize(shop.plan().await?)?;
-    let former = proxied(machine).await?;
-    let ((), changed) = machine.changes(shop.converge()).await?;
-    let written = &former ^ &proxied(machine).await?;
-    assert_eq!((idle.reasons(), changed), (BTreeMap::new(), Vec::new()), "nothing depends on the former names once they are applied: {written:#?} in the proxy, after {:#?}", idle.drift);
+    shop.declare(&serving(&orders, &main, &edge))?;
+    let idle = shop.review().await?;
+    let ((), changed) = web.changes(shop.converge()).await?;
+    assert_eq!((idle.reasons(), changed), (BTreeMap::new(), Vec::new()), "nothing depends on the former names once they are applied: {:#?}", idle.drift);
 
-    succeeded(shop.engine(&["rollback", "production", "--apply"]).output().await?)?;
-    assert_eq!((machine.served("example.org").await?.as_str(), kept().await?), ("first", before.clone()), "a release from before the rename returns with its database");
+    shop.engine(ROLL_BACK).text().await?;
+    assert_eq!((web.served(HOST).await?.as_str(), kept().await?), ("first", before.clone()), "a release from before the rename returns with its database");
 
-    renamed(false, &main, &json!({ "ledger": { "postgres": { "aliases": ["app:orders/database:db"] } } }))?;
-    shop.converge().await?;
-    let refused = shop.engine(&["rollback", "production", "--apply"]).output().await?;
-    let found = (ExitCode::try_from(refused.status), machine.served("example.org").await?, kept().await?);
-    assert_eq!(found, (Ok(ExitCode::DataErr), "second".to_owned(), before), "a release that knows the database by another key would start on an empty one: {refused:?}");
+    shop.deploy(&serving(&renamed.clone().resources("ledger", postgres().aliases("app:orders/database:db")), &main, &edge)).await?;
+    shop.engine(ROLL_BACK).refused(ExitCode::DataErr).await?;
+    assert_eq!((web.served(HOST).await?.as_str(), kept().await?), ("second", before), "a release that knows the database by another key would start on an empty one");
 
-    renamed(false, &server("shared", "app:orders"), &json!({ "ledger": { "postgres": {} } }))?;
-    let review = Plan::deserialize(shop.plan().await?)?;
+    shop.declare(&serving(&renamed.resources("ledger", postgres()), &shared, &edge))?;
+    let review = shop.review().await?;
     let is_told = review.failures.iter().any(|failure| ["instance:shared", "app:orders/database:ledger", "main"].iter().all(|named| failure.contains(named)));
     assert!(is_told, "another server under the first name would be empty, as the data is on `main`: {review:?}");
     Ok(())
 }
 
 #[tokio::test]
-async fn what_apps_and_containers_store_follows_their_rename_and_stays_apart_from_their_namesakes() -> Result<(), Box<dyn Error>> {
+async fn what_apps_and_containers_store_follows_their_rename_and_stays_apart_from_their_namesakes() -> Outcome {
     let shop = Deployment::on("stored", ["web", "edge"]).await?;
-    let [web, edge] = &shop.machines;
-    let image = ServiceEngine::Seaweedfs.image().to_string();
-    let declare = |owners: &[(&str, usize, Option<&str>)], on: &str| {
-        let keep = json!({ "stop": { "signal": "KILL", "within": "1s" } });
-        let source = json!({ "source": { "image": { "reference": image } } });
-        let apps = owners.iter().map(|(name, _, former)| {
-            let serving = with(app(name, &json!({}), &json!({ "serve": { "entry": ["sleep", "infinity"], "keep": keep } })), &source);
-            aliased(serving, former.map(|former| format!("app:{former}")).as_deref())
-        });
-        let containers = owners.iter().map(|(name, _, former)| {
-            let storing = json!({ "id": format!("container:{name}"), "image": image, "command": ["master"], "keep": keep });
-            aliased(storing, former.map(|former| format!("container:{former}")).as_deref())
-        });
-        let places = owners
-            .iter()
-            .flat_map(|(name, copies, _)| [json!({ "workload": format!("app:{name}/process:serve"), "on": on, "replicas": copies }), json!({ "workload": format!("container:{name}"), "on": on })]);
-        shop.define(&json!(apps.collect::<Vec<_>>()), &json!({ "containers": containers.collect::<Vec<_>>(), "place": places.collect::<Vec<_>>() }))
+    let ([web, edge], storing) = (&shop.machines, ServiceEngine::Seaweedfs.image().to_string());
+    let storing_as = |owners: &[(&str, u16, Option<&str>)], on: &Machine| {
+        let resting = Process::new().entry(["sleep", "infinity"]).keep(kill_on_stop());
+        let apps = owners.iter().map(|(name, _, former)| app(*name, image(&storing)).processes("web", &resting).aliases(former.map(|former| format!("app:{former}")))).collect::<Vec<_>>();
+        let containers = owners.iter().map(|(name, _, former)| container(*name, &storing).command("master").keep(kill_on_stop()).aliases(former.map(|former| format!("container:{former}"))));
+        let containers = containers.collect::<Vec<_>>();
+        let copies = iter::zip(&apps, owners).map(|(app, (_, copies, _))| place(app).on(on).replicas(*copies));
+        let places = copies.chain(containers.iter().map(|container| place(container).on(on))).collect::<Vec<_>>();
+        shop.backend().apps(&apps).environments(shop.production().containers(&containers).place(places))
     };
     let under = |marks: &BTreeMap<String, BTreeSet<String>>, name: &str| ["app", "container"].map(|kind| marks.get(&format!("{kind}:{name}")).cloned().unwrap_or_default());
 
-    declare(&[("store", 2, None)], "machine:web")?;
-    shop.converge().await?;
+    shop.deploy(&storing_as(&[("store", 2, None)], web)).await?;
     let first = under(&marks(web).await?, "store");
     assert_eq!(first.each_ref().map(BTreeSet::len), [2, 1], "each copy stores in a volume of its own");
 
-    declare(&[("archive", 1, Some("store"))], "machine:web")?;
-    shop.converge().await?;
+    shop.deploy(&storing_as(&[("archive", 1, Some("store"))], web)).await?;
     let [copy, container] = under(&marks(web).await?, "archive");
     assert_eq!((copy.len(), copy.is_subset(&first[0]), &container), (1, true, &first[1]), "both find what they wrote");
 
-    declare(&[("store", 2, None)], "machine:web")?;
-    shop.converge().await?;
+    shop.deploy(&storing_as(&[("store", 2, None)], web)).await?;
     let namesakes = under(&marks(web).await?, "store");
     let taken = namesakes.iter().flatten().filter(|mark| first.iter().flatten().contains(mark)).collect::<Vec<_>>();
     assert_eq!((namesakes.each_ref().map(BTreeSet::len), taken), ([2, 1], Vec::new()), "others under the former name start empty");
 
     let both = [("archive", 2, None), ("store", 2, None)];
-    declare(&both, "machine:web")?;
-    shop.converge().await?;
+    shop.deploy(&storing_as(&both, web)).await?;
     let stored = marks(web).await?;
     assert_eq!([under(&stored, "archive"), under(&stored, "store")], [first, namesakes], "whoever returns finds what it wrote, also the copy that was gone");
 
-    declare(&both, "machine:edge")?;
-    let review = Plan::deserialize(shop.plan().await?)?;
+    shop.declare(&storing_as(&both, edge))?;
+    let review = shop.review().await?;
     let held = stored.keys().filter(|owner| review.failures.iter().any(|failure| failure.contains(owner.as_str()))).collect::<Vec<_>>();
     assert_eq!(held, stored.keys().collect::<Vec<_>>(), "what is stored on one machine holds its owner there: {review:?}");
 
-    declare(&[], "machine:web")?;
-    shop.converge().await?;
-    declare(&both, "machine:edge")?;
-    shop.converge().await?;
+    shop.deploy(&storing_as(&[], web)).await?;
+    shop.deploy(&storing_as(&both, edge)).await?;
     let moved = marks(edge).await?;
     let taken = moved.values().flatten().filter(|mark| stored.values().flatten().contains(mark)).collect::<Vec<_>>();
     assert_eq!((moved.keys().collect::<Vec<_>>(), marks(web).await?), (stored.keys().collect::<Vec<_>>(), BTreeMap::new()), "all of them run on the other machine alone");
@@ -160,65 +128,48 @@ async fn what_apps_and_containers_store_follows_their_rename_and_stays_apart_fro
 }
 
 #[tokio::test]
-async fn a_renamed_volume_and_its_namesake_are_told_apart_after_their_records_are_lost() -> Result<(), Box<dyn Error>> {
+async fn a_renamed_volume_and_its_namesake_are_told_apart_after_their_records_are_lost() -> Outcome {
     let shop = Deployment::start("volumes").await?;
     let [web] = &shop.machines;
-    let deploy = async |volumes: Value, mounts: Value| -> Result<String, Box<dyn Error>> {
-        let store = json!({ "id": "container:store", "image": BUSYBOX, "command": ["sleep", "infinity"], "mounts": mounts, "keep": { "stop": { "signal": "KILL" } } });
-        shop.define(&json!([]), &json!({ "containers": [store], "volumes": volumes }))?;
-        shop.converge().await?;
-        Ok(web.components().await?.into_values().exactly_one()?)
+    let deploy = async |volumes: &[Volume]| -> Outcome<String> {
+        let store = iter::zip(["/data", "/new"], volumes).fold(idle_container("store"), |store, (folder, volume)| store.mounts(folder, volume));
+        shop.deploy(&shop.backend().environments(shop.production().containers(&store).volumes(volumes))).await?;
+        web.copy(store.address()).await
     };
-    let store = deploy(json!([{ "id": "volume:files" }]), json!({ "/data": "volume:files" })).await?;
+    let [archive, files] = ["archive", "files"].map(volume);
+    let store = deploy(slice::from_ref(&files)).await?;
     let original = mark(web, &store, "/data")?;
-    deploy(json!([{ "id": "volume:archive", "aliases": ["volume:files"] }]), json!({ "/data": "volume:archive" })).await?;
+    deploy(&[archive.clone().aliases("volume:files")]).await?;
 
-    let both = async || {
-        lose_state(&shop)?;
-        let store = deploy(json!([{ "id": "volume:archive" }, { "id": "volume:files" }]), json!({ "/data": "volume:archive", "/new": "volume:files" })).await?;
-        Ok::<_, Box<dyn Error>>((mark(web, &store, "/data")?, mark(web, &store, "/new")?, web.volumes().await?))
+    let volumes = [archive, files];
+    let both = async || -> Outcome<_> {
+        shop.lose_state()?;
+        let store = deploy(&volumes).await?;
+        Ok((mark(web, &store, "/data")?, mark(web, &store, "/new")?, web.volumes().await?))
     };
-    let (kept, fresh, volumes) = both().await?;
-    assert_eq!((&kept, kept == fresh, volumes.len()), (&original, false, 2), "the former name gets a volume of its own");
-    assert_eq!(both().await?, (kept, fresh, volumes), "both survive a second loss");
+    let (kept, fresh, held) = both().await?;
+    assert_eq!((&kept, kept == fresh, held.len()), (&original, false, 2), "the former name gets a volume of its own");
+    assert_eq!(both().await?, (kept, fresh, held), "both survive a second loss");
     Ok(())
 }
 
 #[tokio::test]
-async fn after_state_loss_a_reused_bucket_name_cannot_take_another_servers_archives() -> Result<(), Box<dyn Error>> {
-    #[derive(Debug, PartialEq, Eq, Deserialize)]
-    struct Archive {
-        id: Uuid,
-    }
-
-    #[derive(Deserialize)]
-    struct History {
-        archives: Vec<Archive>,
-    }
-
-    let shop = Deployment::start("histories").await?;
-    let Archives { endpoint, writer, joined: _joined, .. } = archive_store_on(&shop.network, "archives").await?;
-    let backup = json!({ "store": { "s3Compatible": { "bucket": "archives", "endpoint": endpoint, "region": "us-east-1" } } });
-    let deploy = async |assignments: &[(&str, &str, Option<&str>)]| -> Result<(), Box<dyn Error>> {
-        let serve = json!({ "serve": { "entry": ["sleep", "infinity"], "keep": { "stop": { "signal": "KILL" } } } });
-        let apps = assignments.iter().map(|(_, name, former)| aliased(app(name, &json!({ "files": { "bucket": {} } }), &serve), *former));
-        let instances = assignments.iter().map(|(server, name, _)| json!({ "service": "bucket", "id": format!("instance:{server}"), "serves": [format!("app:{name}")] }));
-        shop.define(&json!(apps.collect::<Vec<_>>()), &json!({ "instances": instances.collect::<Vec<_>>(), "backup": backup }))?;
-        shop.converge().await
+async fn after_state_loss_a_reused_bucket_name_cannot_take_another_servers_archives() -> Outcome {
+    let (shop, archives) = Deployment::start("histories").await?.with_archives().await?;
+    let deploy = async |assignments: &[(&str, &str, Option<&str>)]| -> Outcome {
+        let apps = assignments.iter().map(|(_, name, former)| app(*name, image(BUSYBOX)).resources("files", bucket(Unnamed)).processes("web", idle()).aliases(*former)).collect::<Vec<_>>();
+        let servers = iter::zip(assignments, &apps).map(|((server, ..), app)| instance(ResourceKind::Bucket, *server).serves(app)).collect::<Vec<_>>();
+        shop.deploy(&shop.backend().apps(&apps).environments(shop.production().instances(servers).backup(backups(bucket_of(&archives))))).await
     };
-    let history = async |operation: &str, name: &str| -> Result<Vec<Archive>, Box<dyn Error>> {
-        let address = format!("app:{name}/bucket:files");
-        let output = shop.engine(&["backup", operation, "production", &address, "--json"]).envs(writer).output().await?;
-        Ok(read::<History>(succeeded(output)?.as_bytes())?.archives)
-    };
+    let listed = async |address: &str| -> Outcome<Vec<Archive>> { Ok(shop.answer::<Backups>(&["backup", "list", "production", address]).await?.archives().cloned().collect()) };
     deploy(&[("first", "web", None)]).await?;
-    let saved = history("create", "web").await?;
+    let saved = shop.back_up(&["app:web/bucket:files"]).await?;
     assert_eq!(saved.len(), 1);
     deploy(&[("first", "archive", Some("app:web"))]).await?;
     deploy(&[("first", "archive", None), ("second", "web", None)]).await?;
 
-    lose_state(&shop)?;
+    shop.lose_state()?;
     deploy(&[("first", "archive", None), ("second", "shop", Some("app:web"))]).await?;
-    assert_eq!((history("list", "archive").await?, history("list", "shop").await?), (saved, Vec::new()), "archives stay with the server they came from");
+    assert_eq!((listed("app:archive/bucket:files").await?, listed("app:shop/bucket:files").await?), (saved, Vec::new()), "archives stay with the server they came from");
     Ok(())
 }

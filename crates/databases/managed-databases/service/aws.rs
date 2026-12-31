@@ -4,38 +4,33 @@ use std::{collections::BTreeSet, error::Report};
 use async_trait::async_trait;
 use aws_sdk_rds::auth_token::{self, AuthTokenGenerator};
 use aws_sdk_rds::operation::modify_db_instance::ModifyDBInstanceError;
-use aws_sdk_rds::types::{DbInstance, Filter, OrderableDbInstanceOption, Parameter, Tag};
+use aws_sdk_rds::types::{DbInstance, Filter, MasterUserSecret, OrderableDbInstanceOption, Parameter, Tag};
 use aws_sdk_rds::{Client, config::Builder, primitives::DateTime};
 use aws_smithy_types_convert::date_time::DateTimeExt;
 use bytesize::ByteSize;
-use futures::{StreamExt, TryStreamExt, future::join_all, future::join3};
+use futures::{StreamExt, TryStreamExt, future::join};
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use reqwest::Method;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
-use tokio::net::lookup_host;
 use url::Host;
 use uuid::Uuid;
-use zirbana_accounts::aws::{Account, home_region, items, read_error, secret, write_error};
+use zirbana_accounts::aws::{Account, PROVIDER, home_region, items, read_error, secret, write_error};
 use zirbana_accounts::aws_sdk::SafeMutationRetries;
-use zirbana_accounts::{
-    Condition, Discovery, Guarantees, Idempotency, Location, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Scope, Submission, Supplier, http, present,
-};
-use zirbana_costs::prices::{Estimate, PriceList, Product, Query};
+use zirbana_accounts::{Condition, Discovery, Guarantees, Idempotency, Location, Lookup, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Scope, Submission, Supplier, http, present};
+use zirbana_costs::Partial;
+use zirbana_costs::prices::{PriceList, Product, Quantity, Query};
 
-use super::instances::{EXPIRY, capacity, expiry, marks};
+use super::instances::{capacity, expiry, marks};
 use super::{DatabaseService, Trust};
-use crate::endpoints::ServerName;
 use crate::offers::{Offer, Terms};
 use crate::servers::{
-    AdministratorLogin, AdministratorSource, Backup, Billing, Capabilities, Change, CopyMethod, Copying, Endpoint, Engine, Firewall, Login, Missing, Network, Origin, Point, Request, Role, Route,
-    Server, Software, Source, major_version,
+    AdministratorLogin, AdministratorSource, Backup, Billing, Capabilities, Capacity, Change, CopyMethod, Copying, Endpoint, Engine, Firewall, Login, Network, Origin, Point, Request, Role, Server,
+    Setting, Software, Source, major_version,
 };
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-const PROVIDER: Provider = Provider::Aws;
 
 const CAPABILITIES: Capabilities = Capabilities { administrator: AdministratorSource::SecretStore, firewall: Firewall::SecurityGroups, .. };
 
@@ -57,10 +52,11 @@ impl Supplier<Server> for Account {
 
     fn capabilities(&self) -> Capabilities { CAPABILITIES }
 
-    fn list(&self) -> Discovery<'_, Server> { self.discover(|config| items(Client::new(&config).describe_db_instances().into_paginator().items().send()).map(|native| observe(&native?)).boxed()) }
+    fn list(&self) -> Discovery<'_, Server> { instances(self, None) }
+
+    async fn find_by_id(&self, id: &str) -> Result<Option<Observation<Server>>, ProviderError> { Lookup::Id(id).select(PROVIDER, instances(self, Some(filter(id)))).await }
 
     fn check(&self, request: &Request<'_>) -> Result<(), ProviderError> {
-        request.check(PROVIDER, CAPABILITIES)?;
         let has_zone = request.network.is_some_and(|network| network.dns_zone.is_some());
         (!has_zone).ok_or_else(|| PROVIDER.refuse(request.name, Refusal::Unsupported("RDS takes no DNS zone for its network")))?;
         request.sources.map(security_groups).transpose().map(drop)
@@ -74,7 +70,7 @@ impl Supplier<Server> for Account {
             Origin::Restored { server, point: Point::Backup(_) } => present(read(self, self.location(), server).await)?,
             Origin::Restored { server, point: Point::Latest | Point::Time(_) } => Some(read(self, self.location(), server).await?),
         };
-        let (client, zone, source) = (write_client(self, self.location()), self.zone_name().await?, source.as_ref());
+        let (client, zone, source) = (write_client(self, self.location()), self.zone_name(None).await?, source.as_ref());
         let subnet = network.map(|network| network.id.as_str()).or_else(|| source?.db_subnet_group()?.db_subnet_group_name()).map(str::to_owned);
         let public = network.map(|network| network.public).or_else(|| source?.publicly_accessible());
         let groups = groups.or_else(|| Some(source?.vpc_security_groups().iter().filter_map(|group| group.vpc_security_group_id().map(str::to_owned)).collect())).filter(|groups| !groups.is_empty());
@@ -85,15 +81,15 @@ impl Supplier<Server> for Account {
                 let call = $call.db_instance_class(&capacity.size).set_multi_az(capacity.nodes.map(|nodes| nodes.get() > 1)).set_availability_zone(zone).copy_tags_to_snapshot(true);
                 let call = call.set_tags(Some(tags(marks(owner, expires_at)))).set_db_subnet_group_name(subnet).set_publicly_accessible(public).set_vpc_security_group_ids(groups);
                 let call = call.set_db_parameter_group_name(parameters).set_enable_iam_database_authentication(source.and_then(DbInstance::iam_database_authentication_enabled));
-                let call = call.set_storage_type(source.and_then(|source| source.storage_type().map(str::to_owned))).set_iops(iops).set_storage_throughput(throughput);
+                let call = call
+                    .set_backup_retention_period(expires_at.map(|_| 0))
+                    .set_storage_type(source.and_then(|source| source.storage_type().map(str::to_owned)))
+                    .set_iops(iops)
+                    .set_storage_throughput(throughput);
                 let answer = call.send().await.map_err(write_error)?;
                 Ok(Submission { id: answer.db_instance.and_then(|native| native.db_instance_identifier), operation: Operation::default() })
             }};
         }
-        let restore = |server: &str| {
-            let call = client.restore_db_instance_to_point_in_time().source_db_instance_identifier(server).target_db_instance_identifier(name);
-            call.set_allocated_storage(storage).set_backup_retention_period(expires_at.map(|_| 0))
-        };
         match origin {
             Origin::Empty { version, administrator, .. } => {
                 let call = client.create_db_instance().db_instance_identifier(name).engine("postgres").set_engine_version(version.map(str::to_owned));
@@ -104,29 +100,35 @@ impl Supplier<Server> for Account {
             Origin::Restored { server, point: Point::Backup(backup) } => {
                 let is_available = self.backups(server).await?.iter().any(|copy| copy.id == *backup && copy.ready);
                 is_available.ok_or_else(|| PROVIDER.refuse(backup, Refusal::State("the source instance has no such available snapshot")))?;
-                let call = client.restore_db_instance_from_db_snapshot().db_instance_identifier(name).db_snapshot_identifier(backup).set_allocated_storage(storage);
-                submit!(call.set_backup_retention_period(expires_at.map(|_| 0)))
+                submit!(client.restore_db_instance_from_db_snapshot().db_instance_identifier(name).db_snapshot_identifier(backup).set_allocated_storage(storage))
             }
-            Origin::Restored { server, point: Point::Latest } => submit!(restore(server).use_latest_restorable_time(true)),
-            Origin::Restored { server, point: Point::Time(at) } => submit!(restore(server).restore_time(DateTime::from_jiff(*at))),
+            Origin::Restored { server, point } => {
+                let at = if let Point::Time(at) = point { Some(DateTime::from_jiff(*at)) } else { None };
+                let call = client.restore_db_instance_to_point_in_time().source_db_instance_identifier(server).target_db_instance_identifier(name);
+                submit!(call.set_allocated_storage(storage).set_use_latest_restorable_time(at.is_none().then_some(true)).set_restore_time(at))
+            }
         }
     }
 
     async fn mark(&self, server: &Observation<Server>, owner: Uuid) -> Result<Operation, ProviderError> { add_tags(self, server, [(Owner::KEY, owner.to_string())]).await }
 
     async fn apply(&self, server: &Observation<Server>, change: &Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
-        let Missing { capacity, sources, expires_at, managed_administrator } = change.missing(Some(&server.observed));
-        if let Some(at) = expires_at {
+        let lacking = change.lacking(Some(&server.observed));
+        if let [Setting::ExpiresAt(at), ..] = *lacking {
             return add_tags(self, server, marks(PROVIDER.owner(server)?, Some(at))).await;
         }
-        let (native, groups) = (current(self, server).await?, sources.as_deref().map(security_groups).transpose()?);
-        let (nodes, storage) = capacity.as_ref().map_or_default(|capacity| (capacity.nodes, capacity.storage_bytes));
-        let grown = storage.map(|bytes| PROVIDER.gibibytes(bytes)).transpose()?;
+        let native = current(self, server).await?;
         let call = write_client(self, &server.location).modify_db_instance().db_instance_identifier(&server.identity.id).apply_immediately(true);
-        let call = call.set_vpc_security_group_ids(groups).set_manage_master_user_password(managed_administrator.then_some(true));
-        let call = call.set_db_instance_class(capacity.map(|capacity| capacity.size)).set_multi_az(nodes.map(|nodes| nodes.get() > 1));
-        let call = call.set_allocated_storage(grown).set_iops(grown.and(provisioned(&native).0));
-        call.send().await.map(|_| Operation::default()).map_err(|failure| {
+        let call = lacking.into_iter().try_fold(call, |call, setting| match setting {
+            Setting::Sources(sources) => Ok::<_, ProviderError>(call.set_vpc_security_group_ids(Some(security_groups(&sources)?))),
+            Setting::Capacity(Capacity { size, nodes, storage_bytes, .. }) => {
+                let grown = storage_bytes.map(|bytes| PROVIDER.gibibytes(bytes)).transpose()?;
+                Ok(call.db_instance_class(size).set_multi_az(nodes.map(|nodes| nodes.get() > 1)).set_allocated_storage(grown).set_iops(grown.and(provisioned(&native).0)))
+            }
+            Setting::Administrator(_) => Ok(call.manage_master_user_password(true)),
+            Setting::ExpiresAt(_) => Ok(call),
+        });
+        call?.send().await.map(|_| Operation::default()).map_err(|failure| {
             let is_changing = server.failure().is_none() && failure.as_service_error().is_some_and(ModifyDBInstanceError::is_invalid_db_instance_state_fault);
             let refusal = write_error(failure);
             if is_changing { refusal.unconfirmed() } else { refusal }
@@ -150,27 +152,14 @@ impl Supplier<Server> for Account {
 impl DatabaseService for Account {
     // --- [CONNECTIONS]
 
-    async fn find_host(&self, name: &str) -> Result<Option<Observation<Server>>, ProviderError> {
-        let (region, id) = match ServerName::parse(name) {
-            Some(ServerName { provider: Provider::Aws, region: Some(region), id: Some(id), .. }) => (region, id),
-            Some(_) => return Ok(None),
-            None => return find_alias(Supplier::<Server>::list(self), name).await,
-        };
-        let location = Location { region: Some(region), zone: None };
-        let Some(native) = present(read(self, &location, &id).await)? else { return Ok(None) };
-        Ok(Some(Observation { location, ..observe(&native)? }).filter(|server| server.observed.endpoint(Route::Host(name)).is_some()))
-    }
-
-    async fn administrator_login(&self, server: &Observation<Server>, _: &Endpoint) -> Result<Option<Login>, ProviderError> {
+    async fn administrator_password(&self, server: &Observation<Server>) -> Result<Option<SecretString>, ProviderError> {
         let native = current(self, server).await?;
-        if native.master_user_secret().is_none() {
-            return Ok(None);
-        }
+        let Some(managed) = native.master_user_secret() else { return Ok(None) };
         let refuse = |reason| PROVIDER.refuse(&server.identity.id, Refusal::State(reason));
-        let (arn, user) = managed_administrator(&native).ok_or_else(|| refuse("the administrator login is not ready"))?;
+        let arn = managed.secret_arn().filter(|_| is_issued(managed)).ok_or_else(|| refuse("the administrator login is not ready"))?;
         let secret = secret(&self.at(&server.location), arn, None).await?.ok_or_else(|| refuse("the secret of its administrator no longer exists"))?;
         let Credentials { password } = http::parse(secret.value.expose_secret()).map_err(ProviderError::sdk(PROVIDER, "decode the RDS login"))?;
-        Ok(Some(Login { user: user.to_owned(), password }))
+        Ok(Some(password))
     }
 
     async fn identity_login(&self, server: &Observation<Server>, endpoint: &Endpoint, user: &str) -> Result<Login, ProviderError> {
@@ -190,9 +179,10 @@ impl DatabaseService for Account {
 
     // --- [COPIES]
 
-    fn copying(&self, _: &Observation<Server>, point: &Point) -> Result<Copying, ProviderError> {
+    fn copying(&self, server: &Observation<Server>, point: &Point) -> Result<Copying, ProviderError> {
+        server.observed.expires_at.is_none().ok_or_else(|| PROVIDER.refuse(&server.identity.id, Refusal::Unsupported("a copy with an end has no backups. Copy its source")))?;
         let includes_creation = !matches!(point, Point::Backup(_));
-        Ok(Copying { method: CopyMethod::Restore, billing: Billing { includes_creation, minimum_seconds: 10 * 60, .. }, nests: false, .. })
+        Ok(Copying { method: CopyMethod::Restore, billing: Billing { includes_creation, minimum_seconds: 10 * 60, .. }, .. })
     }
 
     async fn window(&self, server: &Observation<Server>) -> Result<RangeInclusive<Timestamp>, ProviderError> {
@@ -203,7 +193,7 @@ impl DatabaseService for Account {
     }
 
     async fn backups(&self, server: &str) -> Result<Vec<Backup>, ProviderError> {
-        let rows = Client::new(self.config()).describe_db_snapshots().filters(Filter::builder().name("db-instance-id").values(server).build()).into_paginator().items().send();
+        let rows = Client::new(self.config()).describe_db_snapshots().filters(filter(server)).into_paginator().items().send();
         let backups = items(rows).map(|native| {
             let native = native?;
             Ok(Backup {
@@ -231,14 +221,15 @@ impl DatabaseService for Account {
         let rows = client.describe_orderable_db_instance_options().engine("postgres").db_instance_class(terms.size).into_paginator().page_size(1000).items().send();
         let classes = [("instanceType", terms.size), ("databaseEngine", "PostgreSQL"), ("productFamily", "Database Instance")];
         let products = self.products(Query { service: "AmazonRDS", region: Some(region), terms: &classes }, terms.at);
-        let (orderable, products, extensions) = join3(items(rows).try_collect::<Vec<_>>(), products, extensions(&client, terms.major)).await;
-        let orderable = orderable?;
-        let options = orderable.iter().filter(|row| terms.major.is_none() || row.engine_version().and_then(major_version) == terms.major).collect::<Vec<_>>();
+        let (orderable, products) = join(items(rows).try_collect::<Vec<_>>(), products).await;
+        let (orderable, release) = (orderable?, |row: &OrderableDbInstanceOption| row.engine_version().and_then(major_version));
+        let Some(major) = terms.major.or_else(|| orderable.iter().filter_map(release).max()) else { return Ok(None) };
+        let options = orderable.iter().filter(|row| release(row) == Some(major)).collect::<Vec<_>>();
         let supported = |feature: fn(&OrderableDbInstanceOption) -> Option<bool>| options.iter().copied().map(feature).all_equal_value().ok().flatten();
         let replicas = supported(OrderableDbInstanceOption::read_replica_capable);
         let attribute = |name: &str| products.as_deref().unwrap_or_default().iter().map(|product| product.attribute(name)).all_equal_value().ok().flatten();
-        let is_single = |product: &Product| product.attribute("group").is_none() && product.has("deploymentOption", "Single-AZ");
-        let (extensions, unread) = extensions.map_or_else(|error| (None, Some(Report::new(error).to_string())), |names| (names, None));
+        let is_single = |product: &&Product| product.attribute("group").is_none() && product.has("deploymentOption", "Single-AZ");
+        let (extensions, unread) = extensions(&client, major).await.map_or_else(|error| (None, Some(Report::new(error).to_string())), |names| (names, None));
         let unreported = replicas.is_none().then(|| format!("Read replica support differs or is unreported for {}", terms.size));
         Ok((!orderable.is_empty()).then(|| Offer {
             engine: terms.engine,
@@ -250,7 +241,7 @@ impl DatabaseService for Account {
             memory_bytes: attribute("memory").and_then(|size| size.parse::<ByteSize>().ok()).map(|size| size.as_u64()),
             vcpus: attribute("vcpu").and_then(|count| count.parse().ok()),
             extensions,
-            estimate: Estimate::new(terms.size, &products, is_single),
+            estimate: products.as_ref().map(|products| Partial::of(terms.size, products.iter().filter(is_single), Quantity::ONE)).into(),
             notes: unread.into_iter().chain(unreported).collect(),
             ..
         }))
@@ -259,21 +250,18 @@ impl DatabaseService for Account {
 
 // --- [READS]
 
+fn filter(id: &str) -> Filter { Filter::builder().name("db-instance-id").values(id).build() }
+
+fn instances(account: &Account, named: Option<Filter>) -> Discovery<'_, Server> {
+    account.discover(move |config| {
+        let rows = Client::new(&config).describe_db_instances().set_filters(named.clone().map(|named| vec![named])).into_paginator().items().send();
+        items(rows).map(|native| observe(&native?)).boxed()
+    })
+}
+
 async fn read(account: &Account, location: &Location, id: &str) -> Result<DbInstance, ProviderError> {
     let answer = Client::new(&account.at(location)).describe_db_instances().db_instance_identifier(id).send().await.map_err(read_error)?;
     answer.db_instances.into_iter().flatten().find(|native| native.db_instance_identifier() == Some(id)).ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))
-}
-
-async fn find_alias(discovery: Discovery<'_, Server>, name: &str) -> Result<Option<Observation<Server>>, ProviderError> {
-    let addresses = async |host: String| lookup_host((host, 0)).await.map_or_else(|_| BTreeSet::new(), |addresses| addresses.map(|address| address.ip()).collect::<BTreeSet<_>>());
-    let named = &addresses(name.to_owned()).await;
-    let leads_here = async |server: &Observation<Server>| {
-        let hosts = server.observed.endpoints.iter().map(|endpoint| addresses(endpoint.host.to_string()));
-        join_all(hosts).await.iter().any(|host| !host.is_disjoint(named))
-    };
-    let servers = if named.is_empty() { Vec::new() } else { discovery.try_collect::<Vec<_>>().await? };
-    let answers = join_all(servers.iter().map(leads_here)).await;
-    Ok(servers.into_iter().zip(answers).find(|(_, is_named)| *is_named).map(|(server, _)| server))
 }
 
 async fn current(account: &Account, server: &Observation<Server>) -> Result<DbInstance, ProviderError> {
@@ -281,11 +269,8 @@ async fn current(account: &Account, server: &Observation<Server>) -> Result<DbIn
     server.confirm(PROVIDER, Some(observe(&native)?)).map(|_| native)
 }
 
-async fn extensions(client: &Client, major: Option<NonZero<u16>>) -> Result<Option<BTreeSet<String>>, ProviderError> {
-    let versions = items(client.describe_db_engine_versions().engine("postgres").into_paginator().items().send()).try_collect::<Vec<_>>().await?;
-    let newest = versions.iter().filter_map(|version| Some((version.engine_version().and_then(major_version)?, version.db_parameter_group_family()?)));
-    let Some((_, family)) = newest.filter(|(release, _)| major.is_none_or(|major| *release == major)).max_by_key(|(release, _)| *release) else { return Ok(None) };
-    let settings = client.describe_engine_default_parameters().db_parameter_group_family(family).into_paginator().items().send();
+async fn extensions(client: &Client, major: NonZero<u16>) -> Result<Option<BTreeSet<String>>, ProviderError> {
+    let settings = client.describe_engine_default_parameters().db_parameter_group_family(format!("postgres{major}")).into_paginator().items().send();
     let settings = items(settings).try_collect::<Vec<_>>().await?;
     let names = settings.iter().find(|setting| setting.parameter_name() == Some("rds.extensions")).and_then(Parameter::parameter_value);
     Ok(names.map(|names| names.split(',').map(|name| name.trim().to_owned()).collect()))
@@ -322,12 +307,7 @@ fn security_groups(sources: &BTreeSet<Source>) -> Result<Vec<String>, ProviderEr
 
 // --- [OBSERVATIONS]
 
-fn managed_administrator(native: &DbInstance) -> Option<(&str, &str)> {
-    let secret = native.master_user_secret()?;
-    let arn = secret.secret_arn().filter(|arn| !arn.is_empty())?;
-    let user = native.master_username().filter(|user| !user.is_empty())?;
-    matches!(secret.secret_status(), Some("active" | "impaired")).then_some((arn, user))
-}
+fn is_issued(secret: &MasterUserSecret) -> bool { matches!(secret.secret_status(), Some("active" | "impaired")) }
 
 fn provisioned(native: &DbInstance) -> (Option<i32>, Option<i32>) {
     let iops = native.iops.filter(|iops| matches!((native.storage_type(), iops), (Some("io1" | "io2"), _) | (Some("gp3"), 3001..)));
@@ -335,7 +315,7 @@ fn provisioned(native: &DbInstance) -> (Option<i32>, Option<i32>) {
 }
 
 fn condition(native: &DbInstance) -> Condition {
-    let is_signing_in = native.master_user_secret().is_none() || managed_administrator(native).is_some();
+    let is_signing_in = native.master_user_secret().is_none_or(is_issued);
     match native.db_instance_status().unwrap_or_default() {
         "available" | "storage-initialization" | "storage-optimization" => is_signing_in.into(),
         "delete-precheck" | "deleting" => Condition::Leaving,
@@ -373,7 +353,7 @@ fn observe(native: &DbInstance) -> Result<Observation<Server>, ProviderError> {
         endpoints: address.map(|(host, port)| Endpoint { host, port, role, private: (native.publicly_accessible() == Some(false)).then_some(true), .. }).into_iter().collect(),
         administrator: native.master_username().map(|user| AdministratorLogin { user: user.to_owned(), database: "postgres".to_owned(), password }),
         created_at: native.instance_create_time().and_then(|at| at.to_jiff().ok()),
-        expires_at: marks().find(|(key, _)| *key == EXPIRY).and_then(|(_, at)| expiry(at)),
+        expires_at: marks().find(|(key, _)| *key == Server::EXPIRY).and_then(|(_, at)| expiry(at)),
         ..
     };
     Ok(Observation { name: Some(id.to_owned()), ..Observation::new(id, immutable, Owner::among(marks()), condition(native), observed) })

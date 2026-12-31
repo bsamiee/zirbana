@@ -32,7 +32,7 @@ PAID: OrderInput = {"state": "paid", "total": LARGE}
 
 
 class Leased:
-    url = os.environ["SECURE_URL"]
+    url = os.environ["ORDERS_SECURE_URL"]
     authority = os.environ["AUTHORITY"]
 
 
@@ -238,6 +238,7 @@ async def stand_ins() -> None:
     orders.get_order.return_value = later.get_order.return_value = {"id": 4, "state": "paid"}
     assert (state(orders), await state_later(later), state(Closed())) == ("paid", "paid", "closed")
     assert inspect.signature(OrdersClient.get_order) == inspect.signature(AsyncOrdersClient.get_order)
+    assert "The client lacks `find_orders`" in (inspect.getdoc(OrdersClient) or "")
 
 
 async def main() -> None:

@@ -8,10 +8,9 @@ use jiff::Timestamp;
 use object_store::aws::{AmazonS3Builder, AwsCredential};
 use object_store::client::{HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService, ReqwestConnector};
 use object_store::{BackoffConfig, ClientOptions, CredentialProvider, Error, ObjectStore, Result, RetryConfig, RetryError};
-use reqwest::StatusCode;
 
 use crate::aws_sdk::{self, AccessKey};
-use crate::errors::{Answer, ProviderError, Refusal};
+use crate::errors::{Answer, ProviderError, Refusal, Status};
 use crate::http::Cache;
 use crate::provider::{Login, Provider};
 
@@ -92,8 +91,8 @@ pub enum Service {
 
 // --- [TRANSPORT]
 
-#[derive(Debug, Clone, Copy)]
-pub struct RedactingConnector;
+#[derive(Debug)]
+struct RedactingConnector;
 
 impl HttpConnector for RedactingConnector {
     fn connect(&self, options: &ClientOptions) -> Result<HttpClient> { ReqwestConnector::default().connect(options).map(|client| HttpClient::new(Redacting(client))) }
@@ -160,14 +159,15 @@ impl From<ProviderError> for Error {
 
 pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
     let status = match cause.downcast_ref() {
-        Some(Error::NotFound { .. }) => Some(StatusCode::NOT_FOUND),
-        Some(Error::PermissionDenied { .. }) => Some(StatusCode::FORBIDDEN),
-        Some(Error::Unauthenticated { .. }) => Some(StatusCode::UNAUTHORIZED),
-        Some(Error::AlreadyExists { .. }) => Some(StatusCode::CONFLICT),
-        Some(Error::Precondition { .. }) => Some(StatusCode::PRECONDITION_FAILED),
-        _ => cause.downcast_ref().and_then(RetryError::status),
+        Some(Error::NotFound { .. }) => Status::Absent,
+        Some(Error::PermissionDenied { .. }) => Status::Forbidden,
+        Some(Error::Unauthenticated { .. }) => Status::Unauthenticated,
+        Some(Error::AlreadyExists { .. }) => Status::Conflict,
+        Some(Error::Precondition { .. }) => Status::Changed,
+        Some(Error::NotSupported { .. } | Error::NotImplemented { .. }) => Status::Unsupported,
+        _ => cause.downcast_ref().and_then(RetryError::status)?.into(),
     };
-    status.map(|_| Answer { status, .. })
+    Some(status.into())
 }
 
 // --- [ACCOUNTS]

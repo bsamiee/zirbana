@@ -5,18 +5,17 @@ use async_trait::async_trait;
 use hex_literal::hex;
 use ipnet::IpNet;
 use reqwest::{Method, Url};
-use secrecy::SecretString;
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::{Identity, Kind, Mutations, Observation, Owner, ProviderError};
+use zirbana_accounts::{Identity, Kind, Mutations, Observation, Operation, Owner, ProviderError};
 use zirbana_filesystem::Download;
 use zirbana_machine::Machine;
 use zirbana_machine::facts::Distribution;
 use zirbana_machine::packages::{PackageManager, Repository, Software};
 
 use super::{Group, PROVIDER, PeerDetails, Reference};
-use crate::control_plane::{Client, ControlPlane};
+use crate::control_plane::{Client, ControlPlane, EnrollmentKey};
 use crate::mesh::{Detachment, Enrollment, MeshError, Prerequisite};
 use crate::peers::Peer;
 
@@ -61,7 +60,6 @@ impl ControlPlane for super::Client {
         software: Software { name: "netbird", packages: &["netbird"], .. },
         repository,
         unit: "netbird.service",
-        resume: &["netbird", "up"],
         status: &["netbird", "status", "--json"],
         state: "/var/lib/netbird",
         remains: &["/etc/netbird", "/var/log/netbird"],
@@ -89,10 +87,6 @@ impl ControlPlane for super::Client {
 
     async fn log_in(&self, machine: &Machine, enrollment: &Enrollment<'_>) -> Result<(), MeshError> {
         const SHORTEST: Duration = Duration::from_hours(24);
-        #[derive(Deserialize)]
-        struct SetupKey {
-            key: SecretString,
-        }
         let name = Owner::name(enrollment.name, enrollment.request);
         let groups = self.groups().await?;
         let assigned = self.groups.iter().map(|name| {
@@ -106,7 +100,7 @@ impl ControlPlane for super::Client {
         };
         let groups = assigned.into_iter().chain([own]).collect::<Vec<_>>();
         let body = json!({ "name": name, "type": "one-off", "expires_in": enrollment.within.max(SHORTEST).as_secs(), "auto_groups": groups, "usage_limit": 1, "ephemeral": false });
-        let SetupKey { key } = self.api.write(Method::POST, ["setup-keys"], &body).await?;
+        let key = self.api.write::<EnrollmentKey>(Method::POST, ["setup-keys"], &body).await?;
         let options = [
             "netbird".to_owned(),
             "up".to_owned(),
@@ -114,7 +108,7 @@ impl ControlPlane for super::Client {
             format!("--management-url={}", self.api.url([])?.origin().ascii_serialization()),
             format!("--hostname={}", enrollment.name),
         ];
-        Client::log_in(machine, options.into_iter().chain(self.port.map(|port| format!("--wireguard-port={port}"))), &key).await
+        Client::log_in(machine, options.into_iter().chain(self.port.map(|port| format!("--wireguard-port={port}"))), key).await
     }
 
     async fn configure(&self, _: &Machine, enrollment: &Enrollment<'_>, member: &Identity) -> Result<(), MeshError> {
@@ -122,6 +116,14 @@ impl ControlPlane for super::Client {
         let enrolled = groups.iter().filter(|group| group.owner() == Some(enrollment.request)).flat_map(|group| &group.peers);
         let former = enrolled.filter(|peer| peer.id != member.id).map(|peer| self.api.delete(["peers", &peer.id]));
         Ok(Mutations::new().then(former).await.map(drop)?)
+    }
+
+    async fn take_over(&self, _: &Machine, owner: Uuid, request: Uuid) -> Result<(), MeshError> {
+        for group in self.groups().await?.iter().filter(|group| group.owner() == Some(owner)) {
+            let name = group.name.replace(&owner.simple().to_string(), &request.simple().to_string());
+            self.replace(group, &name, None).await?;
+        }
+        Ok(())
     }
 
     async fn log_out(&self, machine: &Machine, requests: &BTreeSet<Uuid>, is_member: bool) -> Result<bool, MeshError> {
@@ -159,12 +161,16 @@ impl super::Client {
     async fn assign(&self, member: &str) -> Result<Vec<Group>, ProviderError> {
         let _assignment = self.assignment.lock().await;
         let groups = self.groups().await?;
-        for id in groups.iter().filter(|group| self.groups.contains(&group.name) && !group.has(member)).map(|group| &group.id) {
-            let Group { name, peers, resources, .. } = self.api.get::<Group>(["groups", id], &[]).await?;
-            let peers = peers.iter().map(|peer| peer.id.as_str()).chain([member]).collect::<Vec<_>>();
-            self.api.submit(Method::PUT, ["groups", id], Some(&json!({ "name": name, "peers": peers, "resources": resources }))).await?;
+        for id in groups.iter().filter(|group| self.groups.contains(&group.name) && !group.peers.iter().any(|peer| peer.id == member)).map(|group| &group.id) {
+            let group = self.api.get::<Group>(["groups", id], &[]).await?;
+            self.replace(&group, &group.name, Some(member)).await?;
         }
         Ok(groups)
+    }
+
+    async fn replace(&self, Group { id, peers, resources, .. }: &Group, name: &str, member: Option<&str>) -> Result<Operation, ProviderError> {
+        let peers = peers.iter().map(|peer| peer.id.as_str()).chain(member).collect::<Vec<_>>();
+        self.api.submit(Method::PUT, ["groups", id], Some(&json!({ "name": name, "peers": peers, "resources": resources }))).await
     }
 }
 

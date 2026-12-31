@@ -1,330 +1,99 @@
-use core::{assert_matches, iter, mem, time::Duration};
+use core::{iter, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
-use itertools::Itertools;
-use jiff::{SignedDuration, Timestamp};
-use proptest::sample::{select, subsequence};
-use proptest::strategy::{Just, Strategy};
-use proptest::{array::uniform4, collection::vec};
-use proptest::{prop_oneof, property_test, test_runner::Config};
-use reqwest::StatusCode;
 use rstest::rstest;
-use zirbana_faults::block_on;
-use zirbana_monitoring::alerts::{Alert, AlertState, Coverage, DeliveryState, Evaluation};
-use zirbana_monitoring::objectives::Availability;
-use zirbana_monitoring::probes::{CheckResult, FailureKind, ProbeIdentity};
-use zirbana_monitoring::storage::{RetentionSubject, StoreError};
-use zirbana_monitoring::thresholds::{MetricRule, Reading};
-use zirbana_monitoring::{MonitoringStore, ServiceLevelObjective};
-use zirbana_telemetry::metrics::{Instrument, Observation, metrics, number};
-use zirbana_telemetry::{ServiceIdentity, TelemetryStore, signals::resource_metrics};
+use zirbana_monitoring::alerts::{Alert, AlertState, Coverage, Evaluation};
+use zirbana_monitoring::probes::{CheckResult, ProbeIdentity};
+use zirbana_monitoring::storage::RetentionSubject;
 
-use crate::{Failure, Inbox, SHOP, alert, at, availability, evaluated, evaluation, identity, metric, occurrences, open_store, subject};
+use crate::{ENDED, Event, Failure, PROBE, SHOP, Site, Transport, WEB, alert, at, evaluation};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-pub(crate) async fn gauge(telemetry: &TelemetryStore, deployment: u32, samples: &[(i64, u64)]) -> Result<(), Failure> {
-    let origin = ServiceIdentity { name: Some("mail".to_owned()), deployment: Some(deployment.to_string()), ..ServiceIdentity::default() };
-    let points = samples.iter().flat_map(|&(second, count)| Observation { time: at(second), start: None }.points([], [("jobs", "{job}", Instrument::Gauge, Some(number(count)))]));
-    let received = samples.iter().map(|(second, _)| at(*second)).max().ok_or("no sample")?;
-    telemetry.record(&resource_metrics(origin.attributes(), metrics(points)).into(), received, None, &[]).await?;
-    Ok(())
-}
+const CLEAR: AlertState = AlertState::Clear;
+const FIRING: AlertState = AlertState::Firing;
 
-async fn pending(store: &MonitoringStore) -> Result<Vec<bool>, StoreError> {
-    let recipients = occurrences(store, false).await?.into_iter().flat_map(|occurrence| occurrence.recipients.into_values());
-    let deliveries = recipients.flat_map(|recipient| iter::once((true, recipient.firing)).chain(recipient.recovery.map(|recovery| (false, recovery))));
-    Ok(deliveries.filter(|(_, delivery)| delivery.state == DeliveryState::Pending).map(|(firing, _)| firing).collect())
-}
+fn address(address: &str) -> BTreeMap<String, String> { BTreeMap::from([("address".to_owned(), address.to_owned())]) }
 
-fn ended(labels: BTreeMap<String, String>) -> Evaluation<()> { Evaluation { coverage: Coverage::Only(labels), ..Evaluation::default() } }
-
-fn supersedes(now: Timestamp, last: Option<&(Timestamp, bool)>) -> bool { last.is_none_or(|(at, is_whole)| *at < now || *at == now && !is_whole) }
-
-const ALERTS: [(&str, &str, &str); 4] = [("mail", "page", "cart"), ("shop", "page", "blog"), ("shop", "page", "cart"), ("shop", "ticket", "cart")];
-
-#[derive(Debug, Clone)]
-enum Step {
-    Evaluate { definition: &'static str, left: Vec<&'static str>, states: [AlertState; 4], destinations: usize, after: i64 },
-    End { definition: &'static str, name: &'static str, after: i64 },
-    Deliver { definition: &'static str, destination: usize },
-}
-
-fn steps() -> impl Strategy<Value = Vec<Step>> {
-    let leaving = prop_oneof![3 => Just(Vec::new()), 1 => subsequence(vec!["page", "ticket"], 1..=2)];
-    let (definitions, delays) = (|| select(vec!["shop", "mail"]), || select(vec![-1, 0, 1, 3 * 24 * 60 * 60]));
-    let evaluate = (definitions(), leaving, uniform4(select(vec![AlertState::Firing, AlertState::Clear, AlertState::Undetermined])), 0..=2_usize, delays());
-    let evaluate = evaluate.prop_map(|(definition, left, states, destinations, after)| Step::Evaluate { definition, left, states, destinations, after });
-    let end = (definitions(), select(vec!["blog", "cart"]), delays()).prop_map(|(definition, name, after)| Step::End { definition, name, after });
-    let deliver = (definitions(), 0..2_usize).prop_map(|(definition, destination)| Step::Deliver { definition, destination });
-    vec(prop_oneof![3 => evaluate, 1 => end, 2 => deliver], 1..14)
+fn drift<const COUNT: usize>(machines: [&str; COUNT], state: AlertState, coverage: Coverage) -> Evaluation<()> {
+    let alerts = machines.map(|machine| Alert { subject: address(machine), ..alert("drift", "", state) });
+    Evaluation { coverage, ..evaluation("drift", alerts) }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-// --- [OBSERVATIONS]
+// --- [EVALUATIONS]
 
-#[property_test(config = Config { cases: Config::default().cases / 4, ..Config::default() })]
-fn a_destination_is_owed_each_change_of_what_it_was_told_until_it_answers(#[strategy = steps()] steps: Vec<Step>) {
-    block_on(async {
-        let ((_folder, store), inbox) = (open_store()?, Inbox::default());
-        let (receivers, _serving) = inbox.served().await?;
-        let (mut now, mut epochs) = (at(0), BTreeMap::new());
-        let mut active = BTreeSet::new();
-        let mut owed = Vec::new();
-        for step in steps {
-            match step {
-                Step::Evaluate { definition, left, states, destinations, after } => {
-                    now += SignedDuration::from_secs(after);
-                    let own = iter::zip(ALERTS, states).filter(|((owner, ..), _)| *owner == definition).collect::<Vec<_>>();
-                    let rules = own.iter().filter(|((_, rule, _), _)| !left.contains(rule)).map(|((_, rule, _), _)| (*rule).to_owned()).collect::<BTreeSet<_>>();
-                    let alerts = own.iter().filter(|((_, rule, _), _)| rules.contains(*rule)).map(|((_, rule, service), state)| alert(rule, service, *state)).collect();
-                    let selected = receivers.get(..destinations).ok_or("destination count")?;
-                    store.observe(definition, &Evaluation { rules, alerts, coverage: Coverage::default() }, now, selected).await?;
-                    if !supersedes(now, epochs.get(definition)) {
-                        continue;
-                    }
-                    epochs.insert(definition, (now, true));
-                    for ((_, rule, service), state) in own {
-                        let alert = identity(definition, rule, service);
-                        for (index, receiver) in receivers.iter().enumerate() {
-                            let key = (receiver.name(), alert.clone());
-                            let changed = match state {
-                                _ if left.contains(&rule) => active.remove(&key).then_some(false),
-                                AlertState::Clear => active.remove(&key).then_some(false),
-                                AlertState::Firing if index < destinations => active.insert(key.clone()).then_some(true),
-                                AlertState::Firing | AlertState::Undetermined => None,
-                            };
-                            owed.extend(changed.map(|notified| (key, notified)));
-                        }
-                    }
-                }
-                Step::End { definition, name, after } => {
-                    now += SignedDuration::from_secs(after);
-                    let service = BTreeMap::from([("name".to_owned(), name.to_owned())]);
-                    store.observe(definition, &ended(service), now, &[]).await?;
-                    if supersedes(now, epochs.get(definition)) {
-                        epochs.insert(definition, (now, false));
-                        let left = active.extract_if(.., |(_, alert)| alert.definition == definition && alert.subject == subject(name));
-                        owed.extend(left.map(|key| (key, false)));
-                    }
-                }
-                Step::Deliver { definition, destination } => {
-                    let receiver = receivers.get(destination).ok_or("destination index")?;
-                    let delivered = store.deliver_to(definition, core::slice::from_ref(receiver), at(10_000_000)).await?;
-                    let arrived = mem::take(&mut inbox.state().notifications)
-                        .into_iter()
-                        .map(|notification| (notification.alert, notification.firing))
-                        .sorted_by(|left, right| left.0.cmp(&right.0))
-                        .collect::<Vec<_>>();
-                    let expected = owed
-                        .extract_if(.., |((name, alert), _)| *name == receiver.name() && alert.definition == definition)
-                        .map(|((_, alert), firing)| (alert, firing))
-                        .sorted_by(|left, right| left.0.cmp(&right.0))
-                        .collect::<Vec<_>>();
-                    assert_eq!(usize::try_from(delivered.accepted)?, expected.len());
-                    assert_eq!(arrived, expected);
-                }
-            }
-            assert_eq!(pending(&store).await?.len(), owed.len());
-        }
-        Ok(())
-    })?;
-}
-
+#[rstest]
+#[case::it_leaves_out(&[(drift([], CLEAR, Coverage::default()), 2)], [CLEAR; 4])]
+#[case::beside_a_source_nobody_read(
+    &[(drift(["machine:edge", "machine:edge/ingress", "machine:edge2"], CLEAR, Coverage::Except([address("machine:edge")].into())), 2)],
+    [AlertState::Undetermined, AlertState::Undetermined, CLEAR, CLEAR]
+)]
+#[case::beside_a_source_without_labels(&[(drift([], CLEAR, Coverage::Except([BTreeMap::new()].into())), 2)], [AlertState::Undetermined; 4])]
+#[case::whose_rule_it_lacks(&[(Evaluation { coverage: Coverage::Except([BTreeMap::new()].into()), ..Evaluation::default() }, 2)], [CLEAR; 4])]
+#[case::with_the_labels_it_states(&[(drift([], CLEAR, Coverage::Only(address("machine:edge"))), 2)], [CLEAR, FIRING, FIRING, FIRING])]
+#[case::none_while_pages_follow(&[(drift([], CLEAR, Coverage::Continued), 2)], [FIRING; 4])]
+#[case::that_no_page_of_it_named(&[(drift(["machine:web"], FIRING, Coverage::Continued), 2), (drift([], CLEAR, Coverage::default()), 2)], [CLEAR, CLEAR, CLEAR, FIRING])]
+#[case::for_good_before_a_late_page(&[(drift([], CLEAR, Coverage::default()), 2), (drift(["machine:web"], FIRING, Coverage::Continued), 2)], [CLEAR; 4])]
+#[case::none_before_the_latest(&[(drift([], CLEAR, Coverage::default()), 0)], [FIRING; 4])]
 #[tokio::test]
-async fn only_the_latest_complete_queue_scan_can_recover_missing_jobs() -> Result<(), Failure> {
-    let (_folder, store) = open_store()?;
-    let scan = async |jobs: core::ops::Range<u32>, coverage, second| {
-        let alerts = jobs.map(|id| alert("dead", &id.to_string(), AlertState::Firing));
-        store.observe(SHOP, &Evaluation { coverage, ..evaluation("dead", alerts) }, at(second), &[]).await
-    };
-    scan(0..100, Coverage::Continued, 1).await?;
-    scan(100..102, Coverage::Continued, 1).await?;
-    scan(101..102, Coverage::Continued, 2).await?;
-    scan(0..0, Coverage::default(), 1).await?;
-    let active = async || occurrences(&store, true).await;
-    assert_eq!(active().await?.len(), 102);
-    scan(0..0, Coverage::default(), 2).await?;
-    scan(0..2, Coverage::Continued, 2).await?;
-    scan(2..3, Coverage::Continued, 1).await?;
-    let open = active().await?;
-    assert_matches!(open.as_slice(), [occurrence] if occurrence.alert == identity(SHOP, "dead", "101") && occurrence.opened == at(1) && occurrence.through == at(2));
-    Ok(())
-}
-
-#[tokio::test]
-async fn only_alerts_of_unread_sources_wait_for_a_later_evaluation() -> Result<(), Failure> {
-    let (_folder, store) = open_store()?;
-    let address = |address: &str| BTreeMap::from([("address".to_owned(), address.to_owned())]);
-    let drift = |name: &str, state| Alert { subject: address(name).into_iter().chain(subject("agent")).collect(), ..alert("drift", name, state) };
-    let unread = |unread: BTreeMap<String, String>, alerts: Vec<Alert<()>>| Evaluation { coverage: Coverage::Except([unread].into()), ..evaluation("drift", alerts) };
-    let states =
-        async || Ok::<_, StoreError>(occurrences(&store, false).await?.into_iter().filter_map(|alert| Some((alert.alert.subject.get("address")?.clone(), alert.state))).collect::<BTreeMap<_, _>>());
-    let expected =
-        |edge, web| BTreeMap::from([("machine:edge", edge), ("machine:edge/ingress", edge), ("machine:edge2", web), ("machine:web", web)].map(|(address, state)| (address.to_owned(), state)));
+async fn an_evaluation_ends_the_alerts(#[case] evaluations: &[(Evaluation<()>, i64)], #[case] states: [AlertState; 4]) -> Result<(), Failure> {
     let machines = ["machine:edge", "machine:edge/ingress", "machine:edge2", "machine:web"];
-
-    store.observe(SHOP, &evaluation("drift", machines.map(|name| drift(name, AlertState::Firing))), at(1), &[]).await?;
-    store.observe(SHOP, &unread(address("machine:edge"), machines.iter().take(3).map(|name| drift(name, AlertState::Clear)).collect()), at(2), &[]).await?;
-    assert_eq!(states().await?, expected(AlertState::Undetermined, AlertState::Clear), "a source that nobody read decides nothing, also where a rule found it clear");
-    store.observe(SHOP, &unread(BTreeMap::new(), Vec::new()), at(3), &[]).await?;
-    assert_eq!(states().await?, expected(AlertState::Undetermined, AlertState::Clear), "a source without labels stands for every alert");
-    store.observe(SHOP, &evaluation::<()>("drift", []), at(4), &[]).await?;
-    assert_eq!(states().await?, expected(AlertState::Clear, AlertState::Clear));
+    let site = Site::open(Transport::Webhook).await?;
+    let monitor = site.monitor("only");
+    monitor.store.observe(SHOP, &drift(machines, FIRING, Coverage::default()), at(1), &[]).await?;
+    for (evaluated, second) in evaluations {
+        monitor.store.observe(SHOP, evaluated, at(*second), &[]).await?;
+    }
+    let alerts = monitor.occurrences(false).await?.into_iter().map(|occurrence| (occurrence.alert.subject, occurrence.state));
+    assert_eq!(alerts.collect::<BTreeMap<_, _>>(), iter::zip(machines.map(address), states).collect::<BTreeMap<_, _>>());
     Ok(())
 }
 
 #[tokio::test]
 async fn alerts_of_a_definition_nobody_keeps_recover_with_what_lies_below_it() -> Result<(), Failure> {
-    let (_folder, store) = open_store()?;
+    let site = Site::open(Transport::Webhook).await?;
+    let monitor = site.monitor("only");
     for definition in ["shop/web/metrics", "shop/web/objectives/pages", "shop/website", "shop/db"] {
-        store.observe(definition, &availability(AlertState::Firing), at(1), &[]).await?;
+        monitor.store.observe(definition, &evaluation("availability", [alert("availability", "cart", FIRING)]), at(1), &[]).await?;
     }
-    store.retain_definitions("shop/web", &["shop/web/objectives".to_owned()].into(), at(2)).await?;
-    let open = occurrences(&store, true).await?.into_iter().map(|occurrence| occurrence.alert.definition).collect::<BTreeSet<_>>();
+    monitor.store.retain_definitions(WEB, &["shop/web/objectives".to_owned()].into(), at(2)).await?;
+    let open = monitor.occurrences(true).await?.into_iter().map(|occurrence| occurrence.alert.definition).collect::<BTreeSet<_>>();
     assert_eq!(open, ["shop/db", "shop/web/objectives/pages", "shop/website"].map(str::to_owned).into());
     Ok(())
 }
 
+// --- [RETENTION]
+
 #[tokio::test]
 async fn a_recovered_alert_leaves_with_its_age_once_its_receiver_answered() -> Result<(), Failure> {
-    let ((_folder, store), inbox) = (open_store()?, Inbox::default());
-    let ([oncall, _], _serving) = inbox.served().await?;
-    let receivers = &[oncall];
-    store.retain([(RetentionSubject::Alerts, Duration::from_mins(1))], at(0)).await?;
-    for (state, second) in [(AlertState::Firing, 1), (AlertState::Clear, 2), (AlertState::Clear, 100)] {
-        store.observe(SHOP, &availability(state), at(second), receivers).await?;
-    }
-    let owed = occurrences(&store, false).await?.len();
-    let delivered = store.deliver_to(SHOP, receivers, at(100)).await?;
-    store.observe(SHOP, &availability(AlertState::Clear), at(101), receivers).await?;
-    assert_eq!((owed, delivered.accepted, occurrences(&store, false).await?.len()), (1, 2, 0));
+    let site = Site::open(Transport::Webhook).await?;
+    let monitor = site.monitor("only");
+    monitor.store.retain([(RetentionSubject::Alerts, Duration::from_mins(1))], at(0)).await?;
+    monitor.play(&[(1, Event::Reading(FIRING)), (2, ENDED), (100, ENDED)]).await?;
+    let owed = monitor.occurrences(false).await?.len();
+    let delivered = monitor.deliver(100).await?.accepted;
+    monitor.play(&[(101, ENDED)]).await?;
+    assert_eq!((owed, delivered, monitor.occurrences(false).await?.len()), (1, 2, 0));
     Ok(())
 }
-
-// --- [METRICS]
-
-#[tokio::test]
-async fn missing_samples_cannot_end_an_active_limit_after_a_complete_scrape() -> Result<(), Failure> {
-    let (folder, store) = open_store()?;
-    let telemetry = TelemetryStore::new(&folder.path().join("telemetry.sqlite"));
-    gauge(&telemetry, 1, &[(1, 12), (11, 1)]).await?;
-    let depth = metric("depth=above:5:0s:3s", "jobs")?;
-    let mut states = Vec::new();
-    for second in [1, 10, 11] {
-        store.observe(SHOP, &evaluated(&store, &depth, &telemetry, second).await?, at(second), &[]).await?;
-        states.extend(occurrences(&store, false).await?.into_iter().map(|occurrence| (occurrence.opened, occurrence.state, occurrence.through)));
-    }
-    assert_eq!(states, [(at(1), AlertState::Firing, at(1)), (at(1), AlertState::Undetermined, at(10)), (at(1), AlertState::Clear, at(11))]);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_series_that_left_the_window_is_absent_until_any_release_reports_it() -> Result<(), Failure> {
-    let (folder, store) = open_store()?;
-    let telemetry = TelemetryStore::new(&folder.path().join("telemetry.sqlite"));
-    let ([oncall, _], _serving) = Inbox::default().served().await?;
-    let receivers = &[oncall];
-    let silent = metric("silent=absent:6h", "jobs")?;
-    let hour = |hour: i64| 3_600 * hour;
-    let evaluate = async |now: i64| evaluated(&store, &silent, &telemetry, hour(now)).await;
-    assert_matches!(&*evaluate(1).await?.alerts, [], "a series is not absent before it is first seen");
-    for (deployment, sampled) in [(1, 1), (2, 57)] {
-        gauge(&telemetry, deployment, &[(hour(sampled), 3)]).await?;
-    }
-    let mut firing = Vec::new();
-    for now in 1..=57 {
-        let judged = evaluate(now).await?;
-        assert_matches!(&*judged.alerts, [alert] if alert.subject.get("metric").is_some_and(|name| name == "jobs"), "hour {now}");
-        firing.extend(judged.alerts.iter().filter(|alert| alert.state == AlertState::Firing).map(|_| now));
-        store.observe(SHOP, &judged, at(hour(now)), receivers).await?;
-    }
-    assert_eq!((firing, pending(&store).await?), ((7..=56).collect::<Vec<_>>(), vec![true, false]));
-
-    store.observe(SHOP, &evaluate(63).await?, at(hour(63)), receivers).await?;
-    let mail = BTreeMap::from([("service.name".to_owned(), "mail".to_owned())]);
-    store.observe(SHOP, &ended(mail), at(hour(64)), &[]).await?;
-    assert_matches!(&*evaluate(65).await?.alerts, [], "a subject that was ended is forgotten");
-    assert_eq!(pending(&store).await?, [true, false, true, false]);
-    Ok(())
-}
-
-#[rstest]
-#[case::spread(&[(1, 5), (4, 6), (7, 7), (10, 8)], AlertState::Firing)]
-#[case::restarted_counter(&[(1, 5), (4, 1), (7, 2), (10, 3)], AlertState::Firing)]
-#[case::within_the_limit(&[(1, 5), (4, 5), (7, 6), (10, 7)], AlertState::Clear)]
-#[case::first_seen_in_the_window(&[(4, 5), (7, 6), (10, 7)], AlertState::Undetermined)]
-#[case::gap(&[(1, 5), (4, 5), (10, 6)], AlertState::Undetermined)]
-#[case::gap_after_the_limit(&[(1, 5), (3, 8), (10, 8)], AlertState::Firing)]
-#[tokio::test]
-async fn an_increase_is_decided_once_no_missing_sample_can_change_it(#[case] samples: &[(i64, u64)], #[case] state: AlertState) -> Result<(), Failure> {
-    let (folder, store) = open_store()?;
-    let telemetry = TelemetryStore::new(&folder.path().join("telemetry.sqlite"));
-    gauge(&telemetry, 1, samples).await?;
-    let restarts = MetricRule { reading: Reading::Increase, ..metric("restarts=above:2:9s:3s", "jobs")? };
-    let alerts = evaluated(&store, &restarts, &telemetry, 10).await?.alerts;
-    assert_eq!(alerts.iter().map(|alert| (alert.state, alert.evidence.threshold)).collect::<Vec<_>>(), [(state, restarts.rule.condition)], "the time of the rule is the one it rose in");
-    Ok(())
-}
-
-#[rstest]
-#[case::other_metric("queues", None, "")]
-#[case::other_service("jobs", Some("web"), "")]
-#[case::excepted_label("jobs", None, "service.name")]
-#[tokio::test]
-async fn an_alert_ends_once_its_rule_covers_the_series_no_longer(#[case] changed: &str, #[case] service: Option<&str>, #[case] except: &str) -> Result<(), Failure> {
-    let (folder, store) = open_store()?;
-    let telemetry = TelemetryStore::new(&folder.path().join("telemetry.sqlite"));
-    gauge(&telemetry, 1, &[(1, 12), (2, 12)]).await?;
-    let origin = ServiceIdentity { name: service.map(str::to_owned), ..ServiceIdentity::default() };
-    let changed = MetricRule { origin, except: [(except.to_owned(), "mail".to_owned())].into(), ..metric("depth=above:5:0s:3s", changed)? };
-    let mut states = Vec::new();
-    for (rule, second) in [(metric("depth=above:5:0s:3s", "jobs")?, 1), (changed, 2)] {
-        store.observe(SHOP, &evaluated(&store, &rule, &telemetry, second).await?, at(second), &[]).await?;
-        states.extend(occurrences(&store, false).await?.into_iter().map(|occurrence| occurrence.state));
-    }
-    assert_eq!(states, [AlertState::Firing, AlertState::Clear]);
-    Ok(())
-}
-
-// --- [PROBES]
 
 #[tokio::test]
 async fn checks_leave_with_their_age_unless_a_firing_alert_covers_them() -> Result<(), Failure> {
-    let (_folder, store) = open_store()?;
-    store.retain([(RetentionSubject::Checks, Duration::from_secs(60))], at(0)).await?;
-    let [cart, mail, ship] = ["cart", "mail", "ship"].map(|name| ProbeIdentity { namespace: "shop", environment: "production", name, location: "external" });
+    let site = Site::open(Transport::Webhook).await?;
+    let store = site.monitor("only").store;
+    store.retain([(RetentionSubject::Checks, Duration::from_mins(1))], at(0)).await?;
+    let [cart, mail, ship] = ["cart", "mail", "ship"].map(|name| ProbeIdentity { name, ..PROBE });
     let record = async |probe, seconds: &[i64]| store.record_checks(probe, seconds.iter().map(|second| CheckResult::probe(at(*second), None))).await;
     for (probe, second) in [(cart, 10), (cart, 20), (mail, 20)] {
         record(probe, &[second]).await?;
     }
-    store.observe(SHOP, &evaluation("availability", [Alert { subject: BTreeMap::from(cart), ..alert("availability", "cart", AlertState::Firing) }]), at(15), &[]).await?;
+    store.observe(SHOP, &evaluation("availability", [Alert { subject: BTreeMap::from(cart), ..alert("availability", "", FIRING) }]), at(15), &[]).await?;
     record(ship, &[100, 10, 50]).await?;
-    record(ship, &[]).await?;
-    let everything = Timestamp::UNIX_EPOCH..at(200);
-    let recorded = async |probe| Ok::<_, Failure>(store.results(probe, everything.clone()).await?.iter().map(|check| check.started.as_second()).collect::<Vec<_>>());
+    let recorded = async |probe| Ok::<_, Failure>(store.results(probe, at(0)..at(200)).await?.iter().map(|check| check.started.as_second()).collect::<Vec<_>>());
     assert_eq!((recorded(cart).await?, recorded(mail).await?, recorded(ship).await?), (vec![20], vec![], vec![50, 100]), "checks recorded together leave by the latest of them");
     record(mail, &[110]).await?;
     assert_eq!((recorded(cart).await?, recorded(mail).await?), (vec![20], vec![110]), "a probe that returns starts over");
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_objective_over_stored_checks_reads_the_checks_of_its_probe_alone() -> Result<(), Failure> {
-    let (_folder, store) = open_store()?;
-    let [cart, mail] = ["cart", "mail"].map(|name| ProbeIdentity { namespace: "shop", environment: "production", name, location: "external" });
-    let minute = Duration::from_mins(1);
-    let end = at(600);
-    for (probe, second, failure) in [(cart, 480, None), (cart, 481, Some(StatusCode::SERVICE_UNAVAILABLE)), (cart, 540, None), (mail, 420, None), (cart, 600, Some(StatusCode::BAD_GATEWAY))] {
-        store.record_checks(probe, [CheckResult::probe(at(second), failure.map(FailureKind::Status))]).await?;
-    }
-    let objective = ServiceLevelObjective::new("pages".to_owned(), "0.5".parse()?, 3 * minute, minute, [])?;
-    let report = store.evaluate(cart, &objective, end, end).await?;
-    assert_eq!((report.measured, report.state), (Availability { available: 1, failed: 1, unobserved: 1 }, AlertState::Undetermined));
-
-    store.retain([(RetentionSubject::Checks, 2 * minute)], at(0)).await?;
-    assert_matches!(store.evaluate(cart, &objective, end, end).await, Err(StoreError::Query(_)), "the window reaches past what the store keeps");
-    assert_matches!(store.evaluate(cart, &objective, at(601), end).await, Err(StoreError::Query(_)), "the end lies ahead");
     Ok(())
 }

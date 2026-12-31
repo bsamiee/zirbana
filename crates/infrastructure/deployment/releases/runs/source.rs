@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::{io, sync::Arc};
 
@@ -17,7 +17,7 @@ use zirbana_build::{ArchivedTree, WorkingTree};
 use zirbana_filesystem::existing;
 use zirbana_state::{Blob, Claim, Partition, Scope, StateFailure, Value};
 
-use super::Record;
+use super::{Record, RunState};
 use crate::DeploymentError;
 use crate::host::{Host, Sql};
 use crate::operator::{Claimed, Context, Operator};
@@ -44,11 +44,12 @@ pub(super) enum Source {
 
 impl Source {
     pub(super) async fn capture<V: Value>(context: &Context<'_>, claim: &Claim<Uuid, V>, id: Uuid) -> Result<Self, DeploymentError> {
-        let (host, document) = (context.host, context.document);
-        let Some(named) = context.environment else { return Ok(Self::Local { folder: host.root.clone() }) };
+        let (host, named) = (context.host, context.environment);
+        if named.is_local() {
+            return Ok(Self::Local { folder: host.root.clone() });
+        }
         let source = async { WorkingTree::read(&host.root, None).await?.archive().await };
-        let apps = document.apps.iter().filter(|app| named.runs(&app.id));
-        let (tree, sql, programs) = join3(source, Sql::capture(host, apps, |_| true), programs(&host.root, named)).await;
+        let (tree, sql, programs) = join3(source, Sql::capture(host, context.apps(), |_| true), programs(&host.root, named)).await;
         let archive = Archive { tree: tree?, sql, programs: programs? };
         let packing = spawn_blocking(move || {
             let mut bytes = Vec::new();
@@ -58,11 +59,18 @@ impl Source {
         Ok(Self::Portable { archive: claim.attach(&id, packing.await.map_err(io::Error::other)??).await? })
     }
 
-    pub(super) async fn open(&self, runs: &Partition, host: &Host) -> Result<Checkout, DeploymentError> {
+    const fn archive(&self) -> Option<&Blob> {
+        match self {
+            Self::Local { .. } => None,
+            Self::Portable { archive } => Some(archive),
+        }
+    }
+
+    pub(super) async fn open(&self, runs: &Partition, host: &Host) -> Result<(Host, Option<TempDir>), DeploymentError> {
         match self {
             Self::Local { folder } => {
-                (host.root == *folder).ok_or_else(|| DeploymentError::Destination { name: folder.display().to_string(), reason: "resume this local run from its original checkout".to_owned() })?;
-                Ok(Checkout { host: host.clone(), folder: None })
+                (host.root == *folder).ok_or_else(|| DeploymentError::refused(folder.display(), "resume this local run from its original checkout"))?;
+                Ok((host.clone(), None))
             }
             Self::Portable { archive } => {
                 let bytes = runs.open(archive).await?;
@@ -75,15 +83,10 @@ impl Source {
                 });
                 join_all(placing).await.into_iter().collect::<io::Result<()>>()?;
                 let host = Host { sql: Some(Arc::new(sql)), retained: Some(archive.clone()), ..host.staged(folder.path().to_path_buf()) };
-                Ok(Checkout { host, folder: Some(folder) })
+                Ok((host, Some(folder)))
             }
         }
     }
-}
-
-pub(super) struct Checkout {
-    pub(super) host: Host,
-    folder: Option<TempDir>,
 }
 
 // --- [RELEASES]
@@ -116,10 +119,63 @@ async fn programs(root: &Path, environment: &Environment) -> Result<BTreeMap<Pat
         let bytes = existing(fs_err::tokio::read(root.join(path)).await).map_err(|error| DeploymentError::from(error).at(&daemon.id))?;
         Ok::<_, DeploymentError>(bytes.map(|bytes| (path.clone(), bytes)))
     });
-    DeploymentError::collected(join_all(reading).await).map(|programs| programs.into_iter().flatten().collect())
+    Ok(DeploymentError::settled::<_, Vec<_>>(reading).await?.into_iter().flatten().collect())
 }
 
 fn retained(main: &Partition, revision: Uuid) -> zirbana_state::Document<Retained> { main.child("runs").child("releases").document(&revision.to_string()) }
+
+impl Context<'_> {
+    pub(crate) async fn forget_inputs(&self) {
+        if let Err(error) = Box::pin(self.forget_former()).await {
+            tracing::warn!(environment = %self.name(), %error, "inputs of former runs stay in the store until the next one ends");
+        }
+    }
+
+    async fn forget_former(&self) -> Result<(), DeploymentError> {
+        let runs = self.partition().await?.child("runs");
+        let recorded = runs.inspect::<Uuid, Record>().await?.state;
+        let documents = runs.child("releases").documents::<Retained>().await?;
+        let state = self.state().await?;
+        let releases = state.releases.whole().into_iter().chain(state.releases.unfinished().map(|(_, release)| release)).map(|release| release.revision.id).collect::<BTreeSet<_>>();
+        let documents = documents.into_iter().filter_map(|(release, document)| Some((release.parse::<Uuid>().ok()?, document)));
+        let (current, former): (BTreeMap<_, _>, BTreeMap<_, _>) = documents.partition(|(release, _)| releases.contains(release));
+        let retained = DeploymentError::settled::<_, Vec<_>>(current.values().map(async |document| Ok(document.read().await?))).await?;
+        let needed = retained.iter().flatten().filter_map(|retained| retained.source.archive().cloned()).collect::<BTreeSet<_>>();
+
+        let is_whole = |record: &&Record| matches!(record.state, RunState::Succeeded { .. }) && record.deploys.as_ref().is_some_and(BTreeSet::is_empty);
+        let released = recorded.iter().map(|(_, record)| record).filter(is_whole).map(|record| record.submitted).chain(state.releases.last_whole().map(|whole| whole.at)).max();
+        let is_over = |record: &Record| match record.state {
+            _ if record.source.archive().is_some_and(|archive| needed.contains(archive)) => false,
+            RunState::Queued | RunState::Running { .. } | RunState::Cancelling => false,
+            RunState::Succeeded { .. } => true,
+            RunState::Failed { .. } | RunState::Cancelled { .. } => released.is_some_and(|released| released > record.submitted),
+        };
+        let over = recorded.iter().filter(|(_, record)| is_over(record)).map(|(id, record)| (*id, record.at)).collect::<BTreeMap<_, _>>();
+        let ids = over.keys().chain(former.keys()).copied().collect::<BTreeSet<_>>();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let claim = match runs.claim::<Uuid, Record>(Scope::write(ids.clone()), &self.host.claimant("forget the inputs of former runs")).await {
+            Err(StateFailure::Held { .. }) => return Ok(()),
+            claimed => claimed?,
+        };
+        let forgetting = claim.during(async |claim| {
+            for id in ids {
+                let record = claim.found().get(&id);
+                if record.map(|record| record.at) == over.get(&id).copied() {
+                    claim.retain_attached(&id, &needed).await?;
+                    if let Some(record) = record {
+                        runs.child(&id.to_string()).document("report").write(record).await?;
+                        claim.set(id, None).await?;
+                    }
+                    OptionFuture::from(former.get(&id).map(zirbana_state::Document::remove)).await.transpose()?;
+                }
+            }
+            Ok(())
+        });
+        forgetting.await
+    }
+}
 
 fn operated(state: &Snapshot) -> Option<Uuid> { state.releases.whole().filter(|_| state.is_operated()).map(|release| release.revision.id) }
 
@@ -133,7 +189,7 @@ impl Operator<'_> {
         if cached.as_ref().is_none_or(|deployed| (deployed.revision, &deployed.running, &deployed.waiting) != (revision, &running, &waiting)) {
             let missing = || StateFailure::conflict(main, format!("has no retained inputs for release {revision}. Apply {} from its intended checkout", self.name()));
             let retained = retained(main, revision).read().await?.ok_or_else(missing)?;
-            let Checkout { host, folder } = retained.source.open(&main.child("runs"), self.host).await?;
+            let (host, folder) = retained.source.open(&main.child("runs"), self.host).await?;
             *cached = Some(Arc::new(Deployed { document: self.running_document(retained, state)?, host, revision, running, waiting, _folder: folder }));
         }
         Ok(cached.clone())
@@ -162,11 +218,12 @@ impl Claimed<'_> {
         let source = match self.host.retained.clone() {
             Some(archive) => Source::Portable { archive },
             None => {
-                let claim = main.child("runs").claim::<Uuid, Record>(Scope::write([revision]), &self.host.claimant("retain deployed context")).await?;
-                claim.during(async |claim| self.run.bounded(async || Source::capture(self, claim, revision).await).await).await?
+                let (runs, holder) = (main.child("runs"), self.host.claimant("retain deployed context"));
+                let capturing = async |claim: &Claim<Uuid, Record>| self.run.bounded(async || Source::capture(self, claim, revision).await).await;
+                runs.claim(Scope::write([revision]), &holder).during(capturing).await?
             }
         };
         self.claim.require_current().await?;
-        Ok(retained.revise(|_| Ok::<_, StateFailure>((Retained { document: self.document.clone(), source: source.clone() }, ()))).await?)
+        Ok(retained.write(&Retained { document: self.document.clone(), source }).await?)
     }
 }

@@ -4,15 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use futures::future::OptionFuture;
 use ipnet::{IpNet, Ipv4Net};
 use itertools::Itertools;
-use zirbana::filesystem::{Server, Source};
+use zirbana::filesystem::Source;
 use zirbana::reference::{Address, ComputeTarget};
-use zirbana_compute::quotas::{QuotaDemand, demands};
+use zirbana_costs::{Partial, quotas::QuotaDemand};
 use zirbana_reachability::networks::{Attachment, Host, Interface, Network};
 
-use super::Findings;
+use super::{Finding, Findings};
 use crate::DeploymentError;
 use crate::errors::refused;
-use crate::machines::filesystems::hosted::{self, Observed, Reviewed};
+use crate::machines::filesystems::hosted::{self, Reviewed};
 use crate::network::connectivity::Connectivity;
 use crate::operator::Operator;
 use crate::plan::Draft;
@@ -22,12 +22,13 @@ use crate::state::Snapshot;
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Findings {
-    pub(super) fn of_filesystem(address: Address, reviewed: Result<Reviewed, DeploymentError>) -> (Option<(Address, Observed)>, Self) {
+    pub(super) fn of_filesystem(address: Address, reviewed: Result<Reviewed, DeploymentError>) -> Self {
         let mut findings = Self::default();
-        let Some(Reviewed { observed, estimate, quotas, loses_backups, parts }) = findings.settle(address.clone(), reviewed) else { return (None, findings) };
-        findings.extend([Self::read(parts), Self::offered(&address, estimate, quotas)]);
+        let Some(Reviewed { observed, estimate, limits, loses_backups, parts }) = findings.settle(address.clone(), reviewed) else { return findings };
+        findings.extend([Self::read(parts), Self::offered(&address, estimate, limits)]);
         findings.extend(loses_backups.then(|| Note::RemainingBackups { filesystem: address.clone() }));
-        (Some((address, observed)), findings)
+        findings.extend([(address, observed)]);
+        findings
     }
 }
 
@@ -38,11 +39,12 @@ impl Draft<'_> {
         let plain = plain.filter(|(_, machines)| !machines.is_empty()).map(|(filesystem, machines)| Note::UnencryptedMount { filesystem, machines });
         let open = hosted::open_targets(connectivity, &self.inventory.hosted).into_iter().map(|(target, network)| Note::OpenMountTarget { target, network });
         let mut findings = plain.chain(open).collect::<Findings>();
+        findings.extend(hosted::refusals(connectivity, &self.inventory.hosted));
         let offers = OptionFuture::from(self.priced().map(|at| hosted::target_offers(connectivity, &self.inventory.hosted, at))).await.unwrap_or_default();
-        let offers = offers.into_iter().map(|(address, offer)| Findings::offered(&address, Some(offer.estimate), Some(offer.quotas).filter(|quotas| !quotas.is_empty())));
+        let offers = offers.into_iter().map(|(address, (estimate, limits))| Findings::offered(&address, Some(estimate), limits.filter(|limits| *limits != Partial::default())));
         let ordered = offers.collect::<Findings>();
-        let orders = ordered.offers.iter().filter_map(|(address, offer)| Some((address.clone(), offer.quotas.as_deref()?, <&[_]>::default())));
-        let exceeded = demands(orders).into_iter().map(|demand| (demand.units(|_| true), demand)).filter(|(needed, demand)| *needed > demand.remaining);
+        let orders = ordered.0.iter().filter_map(Finding::try_as_offer_ref).filter_map(|(address, offer)| Some((address.clone(), offer.limits.as_ref()?.items.as_slice())));
+        let exceeded = QuotaDemand::of(orders).into_iter().map(|demand| (demand.units(|_| true), demand)).filter(|(needed, demand)| *needed > demand.remaining);
         findings.extend(exceeded.flat_map(|(needed, QuotaDemand { scope, name, remaining, required, .. })| {
             let reason = format!("{name} ({scope}) has {remaining} left, and this plan needs {needed}");
             required.into_keys().map(move |order| refused(&order, reason.clone()))
@@ -56,32 +58,28 @@ impl Operator<'_> {
     pub(super) fn with_filesystems(&self, hosts: &BTreeMap<ComputeTarget, Host<Address>>, state: Option<&Snapshot>) -> Vec<Host<Address>> {
         let environment = self.environment;
         let supplied = environment.shared_filesystems.iter().filter_map(|filesystem| {
-            let Server::Supplier(scope) = environment.filesystem_server(&filesystem.id)? else { return None };
-            Some((Address::from(&filesystem.id), hosted::networks(filesystem, environment, state), discriminant(&scope.location)))
+            let scope = filesystem.source.provider_scope()?;
+            Some((Address::from(&filesystem.id), hosted::networks(filesystem, environment, state), discriminant(&scope.account)))
         });
         let supplied = supplied.collect_vec();
-        let interface =
-            |network: Network, range: IpNet| Interface { device: None, network, attachment: Attachment { range, address: None }, masquerade: None, routes: BTreeMap::new(), forwards: false };
-        let undeclared = |filesystem: &Address, machine: &Address| {
-            let network = Network { name: machine.to_string(), declared_by: filesystem.to_string(), identity: None, prefixes: BTreeSet::new(), peers: BTreeMap::new() };
-            interface(network, Ipv4Net::default().into())
-        };
-        let located = environment.machines.iter().filter_map(|machine| Some((Address::from(&machine.id), discriminant(&machine.capacity.provider_scope()?.location)))).collect::<BTreeMap<_, _>>();
-        let beside = |location| located.iter().filter(move |(_, provider)| **provider == location).map(|(machine, _)| machine);
+        let interface = |network: Network, range: IpNet| Interface::new(network, Attachment { range, address: None });
+        let undeclared = |filesystem: &Address, machine: &Address| interface(Network { name: machine.to_string(), declared_by: filesystem.to_string(), .. }, Ipv4Net::default().into());
+        let located = environment.machines.iter().filter_map(|machine| Some((Address::from(&machine.id), discriminant(&machine.capacity.provider_scope()?.account)))).collect::<BTreeMap<_, _>>();
+        let beside = |supplier| located.iter().filter(move |(_, provider)| **provider == supplier).map(|(machine, _)| machine);
         let joined = hosts.values().flat_map(|host| &host.interfaces).map(|interface| &interface.network).filter(|network| !network.is_encrypted());
         let joined = joined.map(|network| (network.name.as_str(), network)).collect::<BTreeMap<_, _>>();
-        let filesystems = supplied.iter().map(|(address, networks, location)| {
+        let filesystems = supplied.iter().map(|(address, networks, supplier)| {
             let interfaces = match networks {
                 Some(networks) => {
                     let subnets = networks.iter().flat_map(|network| network.subnets.iter().map(move |subnet| (network.id.name().as_ref(), subnet.cidr)));
                     subnets.filter_map(|(network, range)| Some(interface((*joined.get(network)?).clone(), range))).collect()
                 }
-                None => beside(*location).map(|machine| undeclared(address, machine)).collect(),
+                None => beside(*supplier).map(|machine| undeclared(address, machine)).collect(),
             };
-            Host { id: address.clone(), addresses: BTreeSet::new(), egress: None, interfaces }
+            Host { id: address.clone(), interfaces, .. }
         });
         let machines = hosts.values().map(|host| {
-            let near = supplied.iter().filter(|(_, networks, location)| networks.is_none() && located.get(&host.id) == Some(location));
+            let near = supplied.iter().filter(|(_, networks, supplier)| networks.is_none() && located.get(&host.id) == Some(supplier));
             let near = near.map(|(filesystem, ..)| undeclared(filesystem, &host.id));
             Host { interfaces: host.interfaces.iter().cloned().chain(near).collect(), ..host.clone() }
         });

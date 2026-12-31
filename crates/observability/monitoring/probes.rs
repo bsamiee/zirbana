@@ -112,7 +112,21 @@ impl TryFrom<Url> for Target {
             "http" | "https" => Ok(Self::Http(url.into())),
             "tcp" => address(None).map(Self::Tcp),
             "tls" => address(Some(443)).map(Self::Tls),
-            scheme => Err(InvalidSetting::new("endpoint", format!("uses {scheme}, where a probe reads http, https, tcp or tls"))),
+            "grpc" | "grpcs" => {
+                let endpoint = format!("{}{}", url.scheme().replace("grpc", "http"), &url[Position::AfterScheme..Position::BeforePath]).parse();
+                let service = Some(url.path().trim_matches('/')).filter(|service| !service.is_empty()).map(str::to_owned);
+                Ok(Self::Grpc { endpoint: endpoint.map_err(|source: url::ParseError| InvalidSetting::new("endpoint", source.to_string()))?, service })
+            }
+            scheme => Err(InvalidSetting::new("endpoint", format!("uses {scheme}, where a probe reads http, https, grpc, grpcs, tcp or tls"))),
+        }
+    }
+}
+
+impl Target {
+    pub fn with_any_answer(self) -> Self {
+        match self {
+            Self::Http(request) => Self::Http(HttpRequest { expected: StatusCode::OK..=StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS, answer_limit: 0, ..request }),
+            Self::Grpc { .. } | Self::Tcp(_) | Self::Tls(_) => self,
         }
     }
 }

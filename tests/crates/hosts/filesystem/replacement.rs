@@ -12,7 +12,7 @@ use secrecy::ExposeSecret;
 use tempfile::{NamedTempFile, TempDir};
 use walkdir::WalkDir;
 use zirbana_filesystem::Owner;
-use zirbana_filesystem::replacement::{Content, Occupied, Placement, Source, place, rename, replace};
+use zirbana_filesystem::replacement::{Content, Occupied, Source, place, rename, replace};
 
 use crate::folder_in_memory;
 
@@ -48,7 +48,7 @@ fn placement() -> impl Strategy<Value = (&'static str, Content)> {
     let paths = vec!["one", "two", "box", "box/one", "box/two"];
     let file = (select(vec![0o400, 0o666, 0o755]), vec(any::<u8>(), 0..4)).prop_map(|(mode, bytes)| Content::file(bytes, mode));
     let copy = select(paths.clone()).prop_map(|source| Content::Copy(source.into()));
-    let content = prop_oneof![3 => file, 3 => copy, 1 => Just(Content::Link("nowhere".into())), 1 => Just(Content::Absent)];
+    let content = prop_oneof![3 => file, 3 => copy, 2 => Just(Content::Link("kept".into())), 1 => Just(Content::Absent)];
     (prop_oneof![20 => select(paths), 1 => Just("box/..")], content)
 }
 
@@ -79,14 +79,14 @@ fn expected_entries(before: &BTreeMap<PathBuf, Entry>, batch: &[(&str, Content)]
 #[property_test]
 fn batches_copy_original_entries_and_preserve_paths_on_staging_failure(#[strategy = vec(vec(placement(), 1..5), 1..4)] batches: Vec<Vec<(&'static str, Content)>>) {
     let root = folder_in_memory()?;
+    let [folder, kept] = ["box", "kept"].map(|name| root.path().join(name));
+    fs_err::create_dir(kept)?;
     for batch in batches {
-        drop(fs_err::create_dir(root.path().join("box")));
+        drop(fs_err::read_link(&folder).and_then(|_| fs_err::remove_file(&folder)));
+        drop(fs_err::create_dir(&folder));
         let before = entries(root.path())?;
-        let got =
-            place(batch.iter().map(|(path, content)| Placement {
-                path: root.path().join(path),
-                content: if let Content::Copy(source) = content { Content::Copy(root.path().join(source)) } else { content.clone() },
-            }));
+        let within = |content: &Content| if let Content::Copy(source) = content { Content::Copy(root.path().join(source)) } else { content.clone() };
+        let got = place(batch.iter().map(|(path, content)| (root.path().join(path), within(content))));
         let want = expected_entries(&before, &batch);
         prop_assert_eq!((got.is_ok(), entries(root.path())?), (want.is_some(), want.unwrap_or(before)), "{:?} of {:?}", got, batch);
     }
@@ -116,20 +116,14 @@ fn a_batch_reports_and_replaces_only_what_differs() -> io::Result<()> {
 }
 
 #[test]
-fn batches_refuse_writes_through_staged_symlinks_and_keep_moved_files_on_failure() -> io::Result<()> {
+fn a_batch_cut_off_between_its_folders_keeps_what_it_had_moved_and_nothing_it_had_only_staged() -> io::Result<()> {
     let root = TempDir::new()?;
     let at = |path: &str| root.path().join(path);
-    replace(&at("kept/one"), Some(0o600), b"kept".as_slice())?;
-    let through = |content| place([Placement { path: at("way"), content: Content::Link("kept".into()) }, Placement { path: at("way/one"), content }]);
-    assert_matches!(through(Content::file(b"leak".to_vec(), 0o600)), Err(refused) if refused.kind() == ErrorKind::NotADirectory);
-    through(Content::Copy(at("absent")))?;
-    assert_eq!((opened(&at("kept/one"))?.1.as_str(), fs_err::read_link(at("way"))?), ("kept", "kept".into()));
-    replace(&at("one"), Some(0o600), b"moved".as_slice())?;
-    let moved = [("kept", Content::Absent), ("one", Content::Absent), ("way/one", Content::Copy(at("one"))), ("later", Content::file("private", 0o600))];
-    assert_matches!(place(moved.map(|(path, content)| Placement { path: at(path), content })), Err(cut) if cut.kind() == ErrorKind::NotFound);
-    let left = entries(root.path())?;
-    assert!(left.values().any(|entry| *entry == Entry::File { bytes: b"moved".to_vec(), mode: 0o600 }), "{left:?}");
-    assert!(!left.values().any(|entry| *entry == Entry::File { bytes: b"private".to_vec(), mode: 0o600 }), "a file that was only staged stays: {left:?}");
+    place([(at("kept/one"), Content::file("kept", 0o600)), (at("one"), Content::file("moved", 0o600)), (at("way"), Content::Link("kept".into()))])?;
+    let batch = [("kept", Content::Absent), ("one", Content::Absent), ("way/one", Content::Copy(at("one"))), ("later", Content::file("private", 0o600))];
+    assert_matches!(place(batch.map(|(path, content)| (at(path), content))), Err(cut) if cut.kind() == ErrorKind::NotFound);
+    let left = entries(root.path())?.into_values().collect::<Vec<_>>();
+    assert_eq!(["moved", "private"].map(|text| left.contains(&Entry::File { bytes: text.into(), mode: 0o600 })), [true, false], "{left:?}");
     Ok(())
 }
 
@@ -158,7 +152,7 @@ fn readers_observe_complete_versions_with_their_modes() -> io::Result<()> {
         let cut = text.as_bytes().take(1).chain(fs_err::File::open(folder.path())?);
         assert_matches!(replace(&path, Some(mode), cut), Err(refused) if refused.kind() == ErrorKind::IsADirectory);
         replace(&path, Some(mode), text.as_bytes())?;
-        place([Placement { path: path.clone(), content: Content::file(text.into_bytes(), mode) }]).map(drop)
+        place([(&path, Content::file(text.into_bytes(), mode))]).map(drop)
     };
     placing(0)?;
     let reading = || {

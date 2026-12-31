@@ -1,3 +1,5 @@
+use core::error::Error;
+use core::fmt::{Debug, Display};
 use core::{iter, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -10,7 +12,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use crate::environment::Environment;
 use crate::errors::{Pointer, Refusal, Segment, Site, Subject};
 use crate::project::Document;
-use crate::reference::{Address, LOCAL};
+use crate::reference::Address;
 use crate::values::View;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -27,6 +29,8 @@ pub struct Diagnostic<Message = Refusal> {
     pub position: Option<Position>,
     pub related: Vec<Position>,
 }
+
+impl<Message: Debug + Display> Error for Diagnostic<Message> {}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema, derive_more::Display)]
 #[display("{}:{line}", file.display())]
@@ -62,7 +66,7 @@ impl SourceMap {
     }
 
     pub fn locate(&self, document: &Document, environment: Option<&Environment>, refusals: NEVec<Refusal>) -> NEVec<Diagnostic> {
-        let views = environment.map_or_else(|| document.views().collect(), |environment| vec![View { document, environment: Some(environment) }]);
+        let views = environment.map_or_else(|| document.views().collect(), |environment| vec![View::new(document, environment)]);
         let declarations = views.into_iter().rev().flat_map(|view| view.declarations().into_iter().rev());
         let declared = declarations.map(|declaration| (declaration.address, declaration.at)).collect::<BTreeMap<_, _>>();
         let within = environment.map(|environment| Address::from(&environment.id));
@@ -83,7 +87,6 @@ impl SourceMap {
 fn pointer(declared: &BTreeMap<Address, Site>, within: Option<&Address>, Site { subject, field }: &Site) -> Pointer {
     match subject {
         Subject::Backend => field.clone(),
-        Subject::Local => Pointer(vec![Segment::Key(LOCAL.to_owned())]).join(field.0.iter().cloned()),
         Subject::Declared(address) if let Some(held) = declared.get(address) => pointer(declared, within, held).join(field.0.iter().cloned()),
         Subject::Declared(address) => {
             let mut owners = iter::successors(address.parent(), Address::parent).chain(within.cloned());

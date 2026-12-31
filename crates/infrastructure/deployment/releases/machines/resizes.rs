@@ -1,8 +1,6 @@
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
-use futures::future::OptionFuture;
-use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use nonempty_collections::NEBTreeSet;
 use zirbana::environment::Environment;
@@ -12,12 +10,11 @@ use zirbana::reference::{Address, Id, Kind, Producer, Segment};
 use zirbana_placement::resources::Resources;
 use zirbana_placement::services::Instance;
 use zirbana_provisioning::graph::{Action, Change, DataEffect, Graph, Interruption, Reason, Wait};
-use zirbana_provisioning::record::{Record, Request};
+use zirbana_provisioning::record::Request;
 
-use super::disturbed;
+use super::{MachineRequest, disturbed};
 use crate::DeploymentError;
 use crate::changes::observation::ResourceObservation;
-use crate::continuity::refused;
 use crate::machines::hosts::Provision;
 use crate::operator::Operator;
 use crate::plan::Planner;
@@ -49,7 +46,7 @@ impl Planning<'_> {
         let address = Address::from(&machine.id);
         let is_resized = self.inventory.machines.get(machine.id.name()).is_some_and(|seen| seen.provision == Some(Provision::Resize) && seen.host.is_some());
         let is_settled = self.state.record(&address).is_some_and(|record| record.current.is_some() && record.open().is_none());
-        let is_serving = matches!(self.state.availability(machine), Availability::Active | Availability::Cordoned { cause: Cause::Resize, .. });
+        let is_serving = matches!(self.state.target(machine).availability, Availability::Active | Availability::Cordoned { cause: Cause::Resize, .. });
         let is_only_one = self.environment.machines.iter().all(|other| other.id == machine.id);
         self.review.restates() && is_resized && is_settled && is_serving && !is_only_one && self.state.work(&address.child(Segment::Runtime)).is_some()
     }
@@ -57,7 +54,7 @@ impl Planning<'_> {
     fn served_alone(&self, machine: &Machine) -> BTreeSet<Address> {
         let Resources { containers, daemons, instances, volumes } = &self.placement.resources;
         let on = &machine.id;
-        let has_others = self.environment.machines.iter().any(|other| other.id != *on && self.state.availability(other).accepts_work());
+        let has_others = self.environment.machines.iter().any(|other| other.id != *on && self.state.target(other).accepts_work());
         let holds = |volume: &Id<{ Kind::Volume }>| {
             let mut held = volumes.iter().filter(|held| held.id == *volume).flat_map(|held| held.on.machines());
             held.any(|place| place == on)
@@ -100,50 +97,52 @@ pub(crate) fn keeping(graph: &Graph<Infrastructure>, state: &Snapshot, machines:
     Ok(Graph::new(changes, [])?)
 }
 
-fn due<'run>(planner: &Planner<'run>, state: &Snapshot, serving: &BTreeSet<Address>) -> Vec<(&'run Machine, Option<MachineOperation>)> {
-    let is_open = |machine: &Machine| state.machine_operation(machine.id.name()).is_some_and(|open| *open.operation == MachineOperation::Change(MachineChange::Resize));
-    let due = planner.environment.machines.iter().filter_map(|machine| {
-        let requested = serving.contains(&Address::from(&machine.id)).then(|| MachineChange::Resize.into());
-        (requested.is_some() || is_open(machine)).then_some((machine, requested))
-    });
-    due.sorted_by_key(|(machine, _)| !is_open(machine)).collect()
-}
-
 // --- [TURNS]
 
 impl Planner<'_> {
-    pub(crate) async fn resize_machines(&self, serving: &BTreeSet<Address>, outcome: Outcome) -> Outcome {
-        let reading = self.is_whole().then(|| self.state());
-        let mut due = match OptionFuture::from(reading).await.transpose() {
-            Ok(state) => state.map_or_default(|state| due(self, &state, serving)).into_iter(),
+    pub(crate) async fn resize_machines(&self, serving: &BTreeSet<Address>, mut outcome: Outcome) -> Outcome {
+        if !self.is_whole() {
+            return outcome;
+        }
+        let state = match self.state().await {
+            Ok(state) => state,
             Err(failure) if failure.is_cancelled() => return outcome,
             Err(failure) => return Outcome { failures: outcome.failures.into_iter().chain([failure]).collect(), ..outcome },
         };
-        let unready = outcome.unfinished.keys().filter(|address| address.root().try_as_machine_ref().is_some()).map(|address| Address::from(address.root().clone())).collect::<BTreeSet<_>>();
-        let turns = stream::iter(due.by_ref()).map(Ok);
-        let turns = turns.try_for_each(async |(machine, requested)| self.resize_machine(machine, requested).await.map_err(|failure| (Address::from(&machine.id), failure)));
-        let failed = OptionFuture::from(unready.is_empty().then_some(turns)).await.and_then(Result::err);
-        let held = unready.into_iter().chain(failed.as_ref().map(|(machine, _)| machine.clone())).map(|machine| (Producer::from(machine), Wait::Success)).collect::<BTreeMap<_, _>>();
-        let withheld = due.map(|(machine, _)| (Address::from(&machine.id), Unfinished::Withheld(held.clone())));
-        let failed = failed.map(|(machine, failure)| (machine, if failure.is_awaited() || failure.is_cancelled() { Unfinished::Pending(failure) } else { Unfinished::Failed(failure) }));
-        Outcome { unfinished: withheld.chain(outcome.unfinished).chain(failed).collect(), ..outcome }
+        let is_open = |machine: &Machine| state.machine_operation(machine.id.name()).is_some_and(|open| *open.operation == MachineOperation::Change(MachineChange::Resize));
+        let unready = outcome.unfinished.keys().filter(|address| address.root().try_as_machine_ref().is_some()).map(Address::owner);
+        let mut unready = unready.map(|machine| (Producer::from(machine), Wait::Success)).collect::<BTreeMap<_, _>>();
+        for machine in self.environment.machines.iter().sorted_by_key(|machine| !is_open(machine)) {
+            let address = Address::from(&machine.id);
+            let request = match (serving.contains(&address), is_open(machine)) {
+                (true, _) => MachineChange::Resize.into(),
+                (false, true) => MachineRequest::Continuation,
+                (false, false) => continue,
+            };
+            let ended = if unready.is_empty() { self.resize_machine(machine, request).await.map_err(Unfinished::Failed) } else { Err(Unfinished::Withheld(unready.clone())) };
+            if let Err(unfinished) = ended {
+                unready.insert(address.clone().into(), Wait::Success);
+                outcome.unfinished.entry(address).or_insert(unfinished);
+            }
+        }
+        outcome
     }
 }
 
 impl Operator<'_> {
-    async fn resize_machine(&self, machine: &Machine, requested: Option<MachineOperation>) -> Result<(), DeploymentError> {
+    async fn resize_machine(&self, machine: &Machine, request: MachineRequest) -> Result<(), DeploymentError> {
         let state = self.state().await?;
-        disturbed(&state, &self.environment.machines, &machine.id).map_or(Ok(()), |other| {
-            Err(refused(&machine.id, format_args!("keeps its size for now, as {} is out of service and one machine leaves at a time. Apply again once that one is back", other.id)))
+        disturbed(&state, &self.environment.machines, Some(&machine.id)).map_or(Ok(()), |other| {
+            Err(DeploymentError::refused(&machine.id, format_args!("keeps its size for now, as {} is out of service and one machine leaves at a time. Apply again once that one is back", other.id)))
         })?;
-        self.change_machine(machine, requested, None).await?;
+        self.change_machine(machine, request).await?;
         let state = self.state().await?;
-        let refusal = rejected(&state, &machine.id).and_then(|order| order.outcome.as_ref()?.result.as_ref().err());
+        let refusal = rejected(&state, &machine.id).and_then(Request::rejection);
         let is_sized = state.work_of::<MachineOrder>(&Address::from(&machine.id)).is_some_and(|order| order.capacity == machine.capacity);
         match refusal {
-            Some(refusal) => Err(refused(&machine.id, format_args!("is in service again with its former size, as its supplier refused the new one: {refusal}"))),
+            Some(refusal) => Err(DeploymentError::refused(&machine.id, format_args!("is in service again with its former size, as its supplier refused the new one: {refusal}"))),
             None if is_sized => Ok(()),
-            None => Err(refused(&machine.id, "is in service again with its former size")),
+            None => Err(DeploymentError::refused(&machine.id, "is in service again with its former size")),
         }
     }
 }
@@ -151,12 +150,12 @@ impl Operator<'_> {
 // --- [REFUSALS]
 
 pub(crate) fn is_refused(state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> bool {
-    let begun = state.record(&Address::from(machine).operation()).and_then(Record::open).map(|change| change.at);
-    let ended = rejected(state, machine).and_then(|order| order.outcome.as_ref()).map(|outcome| outcome.at);
+    let begun = state.open(&Address::from(machine).operation()).map(|change| change.at);
+    let ended = rejected(state, machine).and_then(Request::ended);
     begun.zip(ended).is_some_and(|(begun, ended)| begun <= ended)
 }
 
 fn rejected<'state>(state: &'state Snapshot, machine: &Id<{ Kind::Machine }>) -> Option<&'state Request<Infrastructure>> {
     let record = state.record(&Address::from(machine)).filter(|record| record.current.is_some())?;
-    record.latest.as_ref().filter(|order| order.action == Action::Update && order.is_rejected())
+    record.latest.as_ref().filter(|order| order.action == Action::Update && order.rejection().is_some())
 }

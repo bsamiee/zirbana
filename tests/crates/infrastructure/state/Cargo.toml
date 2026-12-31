@@ -22,6 +22,7 @@ derive_more = { workspace = true, features = ["debug"] }
 jiff.workspace = true
 object_store.workspace = true
 tokio = { workspace = true, features = ["time"] }
+uuid = { workspace = true, features = ["v4"] }
 zirbana-faults.workspace = true
 zirbana-state.workspace = true
 
@@ -37,7 +38,6 @@ serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
-uuid = { workspace = true, features = ["v4"] }
 zirbana-docker-tests.workspace = true
 zirbana-postgres-tests.workspace = true
 zirbana-state = { workspace = true, features = ["postgres"] }

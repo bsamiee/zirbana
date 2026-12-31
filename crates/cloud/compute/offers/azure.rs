@@ -1,26 +1,25 @@
-use core::iter;
-use core::num::NonZero;
+use core::{future::ready, iter};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use futures::future::{OptionFuture, join, join_all, join3};
 use jiff::Timestamp;
 use serde::Deserialize;
-use zirbana_accounts::azure::{COMPUTE_API, NETWORK_API, Resource, Subscription};
-use zirbana_accounts::quotas::{Quota, QuotaScope};
+use zirbana_accounts::azure::{NETWORK_INTERFACES, PROVIDER, Resource, ResourceType, Subscription, VIRTUAL_MACHINES};
+use zirbana_accounts::quotas::{Quota, QuotaScope, ServiceLimit, ServiceLimits};
 use zirbana_accounts::{Location, ProviderError, Refusal, Scope};
-use zirbana_costs::Gap;
-use zirbana_costs::prices::{Estimate, PriceList, Product, Query};
+use zirbana_costs::prices::{Price, PriceList, Product, Quantity, Query};
+use zirbana_costs::{Gap, Partial, quotes::Quote};
 
-use super::{Availability, Catalog, DiskOrder, MachineOrder, Offer, Order, Place, Storage, boot_disk};
+use super::{Availability, Catalog, DiskOrder, Offer, Order, Place, Storage, boot_disk};
 use crate::addresses::AddressFamily;
 use crate::disks::azure::STANDARD_DISK;
 use crate::hardware::DiskKind;
 use crate::hardware::azure::{ResourceKind, ResourceSku, Restriction, sku, skus};
-use crate::machines::Size;
-use crate::machines::azure::{BootImage, Launch, PROVIDER};
-use crate::quotas::{Limit, Usage};
+use crate::machines::MachineOrder;
+use crate::machines::azure::{BootImage, Interface, Launch};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -57,14 +56,6 @@ impl ResourceSku {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-enum Redundancy {
-    #[display("LRS")]
-    Local,
-    #[display("ZRS")]
-    Zone,
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Listed {
@@ -88,19 +79,20 @@ struct VmFamily {
 
 #[async_trait]
 impl Catalog for Subscription {
-    async fn offers(&self, machine: Option<&MachineOrder<'_>>, at: Timestamp) -> Result<Vec<Offer>, ProviderError> {
+    async fn offers(&self, machine: Option<&MachineOrder>, at: Timestamp) -> Result<Vec<Offer>, ProviderError> {
         const LICENSED: &str = "Azure bills the license of a commercial system in the image, such as Red Hat or SUSE Linux, beside this price";
         const SOLD: &str = "the publisher of the image bills its software beside the machine, at a price the list leaves out";
         let (size, region) = (machine.map(|machine| machine.size.name(PROVIDER)).transpose()?, self.region()?);
         let terms = size.map(|size| ("armSkuName", size)).into_iter().collect::<Vec<_>>();
         let query = Query { service: "Virtual Machines", region: Some(region), terms: &terms };
-        let image = machine.and_then(MachineOrder::launch::<Launch>).map(|launch| launch.image.boot(self));
+        let image = machine.map(|machine| machine.launch::<Launch>(PROVIDER)).transpose()?.flatten().map(|launch| launch.image.boot(self));
         let (skus, products, image) = join3(skus(self, region), self.client.products(query, at), OptionFuture::from(image)).await;
         let skus = skus?;
         let (sold, licensed) = match &image {
             None => (None, None),
-            Some(Ok(BootImage { plan: Some(_), .. })) => (Some(SOLD.to_owned()), None),
-            Some(_) => (None, Some(LICENSED.to_owned())),
+            Some(Ok(BootImage { plan: Some(_), .. })) => (Some(Gap::Omitted(SOLD.to_owned())), None),
+            Some(Ok(BootImage { plan: None, .. })) => (None, Some(LICENSED.to_owned())),
+            Some(Err(unread)) => (Some(Gap::from(unread)), None),
         };
         let selected = skus.iter().filter(|sku| sku.resource_type == ResourceKind::VirtualMachines && size.is_none_or(|size| sku.name.eq_ignore_ascii_case(size)));
         let offers = selected.map(|sku| Offer {
@@ -109,20 +101,26 @@ impl Catalog for Subscription {
             hardware: sku.hardware(),
             storage: sku.storage(),
             locations: sku.locations(region, self.location().zone.as_ref()),
-            estimate: Estimate::new(&sku.name, &products, |product| product.has("armSkuName", &sku.name) && is_linux_on_demand(product)).omit(sold.clone()),
+            estimate: {
+                let listed = products.as_ref().map(|products| {
+                    let sizes = products.iter().filter(|product| product.has("armSkuName", &sku.name) && is_linux_on_demand(product));
+                    Partial::of(&sku.name, sizes, Quantity::ONE)
+                });
+                [Partial::<Price>::from(listed), sold.clone().into()].into_iter().collect()
+            },
             notes: licensed.iter().cloned().collect(),
             ..
         });
         Ok(offers.collect())
     }
 
-    async fn launch_orders(&self, machine: &MachineOrder<'_>) -> Vec<Result<Order<'static>, ProviderError>> {
+    async fn launch_orders(&self, machine: &MachineOrder) -> Vec<Result<Order<'static>, ProviderError>> {
         const UNDECIDED: Refusal = Refusal::Unsupported("Azure picks its kind for a size without premium storage. Give it one to know its price");
-        let (boot, launch) = (machine.boot, machine.launch::<Launch>());
+        let (MachineOrder { boot, .. }, launch) = (machine, || machine.launch::<Launch>(PROVIDER));
         let disk = async {
-            let image = launch.filter(|_| boot.bytes.is_none() || boot.kind.is_none()).map(|launch| launch.image.boot(self));
+            let image = launch()?.filter(|_| boot.bytes.is_none() || boot.kind.is_none()).map(|launch| launch.image.boot(self));
             let image = OptionFuture::from(image).await.transpose()?.unwrap_or_default();
-            let kind = match boot.kind.cloned().or_else(|| image.kind.map(|name| DiskKind { name, .. })) {
+            let kind = match boot.kind.clone().or_else(|| image.kind.map(|name| DiskKind { name, .. })) {
                 Some(kind) => kind,
                 None => {
                     let has_premium_storage = sku(self, self.region()?, machine.size.name(PROVIDER)?).await?.has_premium_storage();
@@ -131,62 +129,61 @@ impl Catalog for Subscription {
             };
             boot_disk(PROVIDER, boot.bytes.or(image.bytes), Some(kind))
         };
-        let address = launch.filter(|launch| !launch.private && launch.network_interface.is_none()).map(|_| Ok(Order::PublicAddress));
+        let address = launch().ok().flatten().filter(|launch| launch.interface == Interface::New { public_ip: true }).map(|_| Ok(Order::PublicAddress));
         iter::once(disk.await).chain(address).collect()
     }
 
-    async fn estimate(&self, order: &Order<'_>, at: Timestamp) -> Result<Estimate, ProviderError> {
+    async fn quotas(&self, machine: &MachineOrder, at: Timestamp) -> Result<Partial<Quota>, ProviderError> {
         let region = self.region()?;
-        let metered = async |service: &str, meter: &str, families: &[&str]| {
-            let products = self.client.products(Query { service, region: Some(region), terms: &[("meterName", meter)] }, at).await;
-            Estimate::new(meter, &products, |product| product.attribute("productName").is_some_and(|name| families.iter().any(|family| name.ends_with(family))))
+        let (sku, usage) = join(sku(self, region, machine.size.name(PROVIDER)?), usage(self, VIRTUAL_MACHINES, at)).await;
+        let (sku, usage) = (sku?, usage?);
+        let cores = sku.cores().map(u64::from);
+        let family = async {
+            let family = sku.family.as_deref().ok_or_else(|| ProviderError::incomplete(PROVIDER, &sku.name))?;
+            let url = self.provider_url(ResourceType { namespace: "Microsoft.ComputeLimit", version: "2026-07-31", ..VIRTUAL_MACHINES }, ["locations", region, "vmFamilies", family])?;
+            let has_categories = usage.limits.keys().any(|name| name.ends_with("Category"));
+            let group = OptionFuture::from(has_categories.then(|| self.client.find::<Resource<VmFamily>>(&url))).await.transpose()?.flatten();
+            usage.quota(group.and_then(|group| group.properties.category).as_deref().unwrap_or(family), cores)
         };
-        Ok(match order {
-            Order::Server(machine) => self.offer(machine, at).await?.estimate,
-            Order::Disk(disk) => {
-                let parts = join_all(disk_meters(self, region, disk).await?.into_iter().filter(|(_, count)| *count != Some(0)).map(async |(meter, count)| match count {
-                    Some(count) => metered("Storage", &meter, &["Managed Disks", "Premium SSD v2", "Ultra Disks"]).await.of_bytes(disk.bytes).times(count.into()),
-                    None => Gap::Omitted(format!("the order leaves out how much it takes of {meter}, which is billed too")).into(),
-                }));
-                parts.await.into_iter().sum()
-            }
-            Order::Snapshot => metered("Storage", &format!("{} Snapshots", snapshot_redundancy(self, region, at).await?), &[SNAPSHOTS]).await,
-            Order::Image => Gap::Omitted("the price list of Azure names no meter for a managed image".to_owned()).into(),
-            Order::PublicAddress | Order::Address(AddressFamily::Ipv4) => metered("Virtual Network", "Standard IPv4 Static Public IP", &["IP Addresses"]).await,
-            Order::Address(AddressFamily::Ipv6(_)) => Estimate::free(&order.to_string()),
-        })
+        Ok([usage.quota("virtualMachines", Some(1)), usage.quota("cores", cores), family.await].into_iter().collect())
     }
 
-    async fn quotas(&self, order: &Order<'_>, at: Timestamp) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError> {
-        let region = self.region()?;
-        let compute = usage(self, ("Microsoft.Compute", COMPUTE_API), region, at);
+    async fn quote<'order>(&'order self, order: &'order Order<'_>, at: Timestamp) -> Result<Quote<'order>, ProviderError> {
+        let address = meter(self, "Virtual Network", "Standard IPv4 Static Public IP".to_owned(), &["IP Addresses"], Quantity::ONE, at);
+        let addresses = counted(self, NETWORK_INTERFACES, "StandardSkuPublicIpAddresses", at);
         Ok(match order {
-            Order::Server(machine) => server_quotas(self, region, machine.size, compute).await?,
-            Order::Disk(disk) => {
-                let usage = compute.await?;
-                let kind = disk.kind_or(STANDARD_DISK).to_ascii_lowercase();
-                let pool = kind.trim_end_matches("_lrs").replace('_', "");
-                let count = disk.current.is_none().then(|| usage.quota(&format!("{pool}DiskCount"), Some(1)));
-                count.into_iter().chain(usage.find(&format!("{pool}DiskSizeInGB"), Some(disk.added_gibibytes()))).collect()
-            }
+            Order::Disk(disk) => Quote::new(disk_price(self, disk_meters(self, disk).await?, at), disk_limits(self, disk, at)),
             Order::Snapshot => {
-                let (usage, redundancy) = join(compute, snapshot_redundancy(self, region, at)).await;
-                let count = match redundancy? {
-                    Redundancy::Local => "StandardSnapshotCount",
-                    Redundancy::Zone => "ZRSSnapshotCount",
-                };
-                vec![usage?.quota(count, Some(1))]
+                let terms = [("productName", SNAPSHOTS), ("meterName", "ZRS Snapshots")];
+                let zonal = self.client.products(Query { service: "Storage", region: Some(self.region()?), terms: &terms }, at).await?;
+                let (redundancy, count) = if zonal.is_empty() { ("LRS", "StandardSnapshotCount") } else { ("ZRS", "ZRSSnapshotCount") };
+                Quote::new(meter(self, "Storage", format!("{redundancy} Snapshots"), &[SNAPSHOTS], Quantity::Metered, at), counted(self, VIRTUAL_MACHINES, count, at))
             }
-            Order::Image => Vec::new(),
-            Order::PublicAddress | Order::Address(_) => vec![usage(self, ("Microsoft.Network", NETWORK_API), region, at).await?.quota("StandardSkuPublicIpAddresses", Some(1))],
+            Order::Image => Quote::new(ready(Gap::Omitted("the price list of Azure names no meter for a managed image".to_owned())), ready(None::<Quota>)),
+            Order::PublicAddress | Order::Address(AddressFamily::Ipv4) => Quote::new(address, addresses),
+            Order::Address(AddressFamily::Ipv6(_)) => Quote::new(ready(Price::free(order)), addresses),
         })
     }
 }
 
 // --- [PRICES]
 
-async fn disk_meters(subscription: &Subscription, region: &str, disk: &DiskOrder<'_>) -> Result<Vec<(String, Option<u64>)>, ProviderError> {
-    let (name, gibibytes) = (disk.kind_or(STANDARD_DISK), PROVIDER.gibibytes::<u64>(disk.bytes)?);
+async fn meter(subscription: &Subscription, service: &str, name: String, families: &[&str], quantity: Quantity, at: Timestamp) -> Result<Partial<Price>, ProviderError> {
+    let products = subscription.client.products(Query { service, region: Some(subscription.region()?), terms: &[("meterName", name.as_str())] }, at).await?;
+    let is_of_family = |product: &&Product| product.attribute("productName").is_some_and(|product| families.iter().any(|family| product.ends_with(family)));
+    Ok(Partial::of(&name, products.iter().filter(is_of_family), quantity))
+}
+
+async fn disk_price(subscription: &Subscription, meters: Vec<(String, Option<Quantity>)>, at: Timestamp) -> Result<Partial<Price>, ProviderError> {
+    let parts = meters.into_iter().map(async |(name, quantity)| match quantity {
+        Some(quantity) => meter(subscription, "Storage", name, &["Managed Disks", "Premium SSD v2", "Ultra Disks"], quantity, at).await,
+        None => Ok(Gap::Omitted(format!("the order leaves out how much it takes of {name}, which is billed too")).into()),
+    });
+    Ok(join_all(parts).await.into_iter().collect())
+}
+
+async fn disk_meters(subscription: &Subscription, disk: &DiskOrder<'_>) -> Result<Vec<(String, Option<Quantity>)>, ProviderError> {
+    let (region, name, gibibytes) = (subscription.region()?, disk.kind_or(STANDARD_DISK), PROVIDER.gibibytes::<u64>(disk.bytes)?);
     let unsold = || PROVIDER.refuse(name, Refusal::Unsupported("the region sells no disk of this kind and size"));
     let skus = skus(subscription, region).await?;
     let kinds = skus.iter().filter(|sku| sku.resource_type == ResourceKind::Disks && sku.name.eq_ignore_ascii_case(name) && sku.fits(gibibytes));
@@ -194,14 +191,14 @@ async fn disk_meters(subscription: &Subscription, region: &str, disk: &DiskOrder
     let ResourceSku { name, size, tier, .. } = sold.min_by_key(|sku| sku.capability::<u64>("MaxSizeGiB")).ok_or_else(unsold)?;
     let (_, redundancy) = name.split_once('_').ok_or_else(unsold)?;
     if size.ends_with(|letter: char| letter.is_ascii_digit()) {
-        return Ok(vec![(format!("{size} {redundancy} Disk"), Some(1))]);
+        return Ok(vec![(format!("{size} {redundancy} Disk"), Some(Quantity::ONE))]);
     }
-    let billed = |rate: fn(&DiskKind) -> Option<NonZero<u32>>, included: u64| {
-        let stated = disk.kind.as_ref().and_then(rate).map(|rate| NonZero::<u64>::from(rate).get());
-        if tier == "Ultra" { stated } else { Some(stated.unwrap_or(included).saturating_sub(included)) }
-    };
-    let parts = [("Capacity", Some(1)), ("IOPS", billed(|kind| kind.iops, 3_000)), ("Throughput (MBps)", billed(|kind| kind.throughput, 125))];
-    Ok(parts.map(|(part, count)| (format!("{tier} {redundancy} Provisioned {part}"), count)).into())
+    let [iops, throughput] = disk.rates();
+    let billed = |rate: Option<u64>, included: u64| if tier == "Ultra" { rate } else { Some(rate.unwrap_or(0).saturating_sub(included)) };
+    let rates = [("IOPS", billed(iops, 3_000)), ("Throughput (MBps)", billed(throughput, 125))].into_iter().filter(|(_, count)| *count != Some(0));
+    let rates = rates.map(|(part, count)| (part, count.map(|count| Quantity::Pieces(count.into()))));
+    let parts = iter::once(("Capacity", Some(Quantity::capacity(disk.bytes)))).chain(rates);
+    Ok(parts.map(|(part, quantity)| (format!("{tier} {redundancy} Provisioned {part}"), quantity)).collect())
 }
 
 fn is_linux_on_demand(product: &Product) -> bool {
@@ -209,31 +206,22 @@ fn is_linux_on_demand(product: &Product) -> bool {
     !names("productName", [" Win", "Cloud"]) && !names("skuName", [" Spot", " Low Priority"])
 }
 
-async fn snapshot_redundancy(subscription: &Subscription, region: &str, at: Timestamp) -> Result<Redundancy, ProviderError> {
-    let terms = [("productName", SNAPSHOTS), ("meterName", "ZRS Snapshots")];
-    let zonal = subscription.client.products(Query { service: "Storage", region: Some(region), terms: &terms }, at).await?;
-    Ok(if zonal.is_empty() { Redundancy::Local } else { Redundancy::Zone })
-}
-
 // --- [LIMITS]
 
-async fn usage(subscription: &Subscription, (namespace, version): (&str, &str), region: &str, observed: Timestamp) -> Result<Usage, ProviderError> {
-    let url = subscription.resource_url(["providers", namespace, "locations", region, "usages"], version)?;
-    let limits = subscription.client.rows(url).map_ok(|Listed { name, current_value, limit }| Limit { name: name.value, used: Some(current_value), most: Some(limit) });
+async fn usage(subscription: &Subscription, kind: ResourceType, observed: Timestamp) -> Result<ServiceLimits, ProviderError> {
+    let region = subscription.region()?;
+    let url = subscription.provider_url(kind, ["locations", region, "usages"])?;
+    let limits = subscription.client.rows(url).map_ok(|Listed { name, current_value, limit }| (name.value, ServiceLimit { value: Some(limit), used: Some(current_value) }));
     let scope = QuotaScope { provider: PROVIDER, account: subscription.id.clone(), region: Some(region.to_owned()) };
-    Ok(Usage { scope, limits: limits.try_collect().await?, observed })
+    Ok(ServiceLimits { scope, limits: Arc::new(limits.try_collect().await?), observed })
 }
 
-async fn server_quotas(subscription: &Subscription, region: &str, size: &Size, usage: impl Future<Output = Result<Usage, ProviderError>>) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError> {
-    let (sku, usage) = join(sku(subscription, region, size.name(PROVIDER)?), usage).await;
-    let (sku, usage) = (sku?, usage?);
-    let cores = sku.cores().map(u64::from);
-    let family = async {
-        let family = sku.family.ok_or_else(|| ProviderError::incomplete(PROVIDER, size))?;
-        let url = subscription.resource_url(["providers", "Microsoft.ComputeLimit", "locations", region, "vmFamilies", &family], "2026-07-31")?;
-        let has_categories = usage.limits.iter().any(|limit| limit.name.ends_with("Category"));
-        let group = OptionFuture::from(has_categories.then(|| subscription.client.find::<Resource<VmFamily>>(&url))).await.transpose()?.flatten();
-        usage.quota(&group.and_then(|group| group.properties?.category).unwrap_or(family), cores)
-    };
-    Ok(vec![usage.quota("virtualMachines", Some(1)), usage.quota("cores", cores), family.await])
+async fn counted(subscription: &Subscription, kind: ResourceType, name: &str, at: Timestamp) -> Result<Quota, ProviderError> { usage(subscription, kind, at).await?.quota(name, Some(1)) }
+
+async fn disk_limits(subscription: &Subscription, disk: &DiskOrder<'_>, at: Timestamp) -> Result<Partial<Quota>, ProviderError> {
+    let usage = usage(subscription, VIRTUAL_MACHINES, at).await?;
+    let kind = disk.kind_or(STANDARD_DISK).to_ascii_lowercase();
+    let pool = kind.trim_end_matches("_lrs").replace('_', "");
+    let count = disk.current.is_none().then(|| usage.quota(&format!("{pool}DiskCount"), Some(1)));
+    Ok(count.into_iter().chain(usage.find(&format!("{pool}DiskSizeInGB"), Some(disk.added_gibibytes()))).collect())
 }

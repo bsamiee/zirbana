@@ -18,10 +18,10 @@ use hickory_resolver::proto::rr::Name;
 use itertools::Itertools;
 use serde_json::Value;
 use uuid::Uuid;
-use zirbana_accounts::aws::{Account, items, read_error, submitted, write_error};
+use zirbana_accounts::aws::{Account, PROVIDER, items, read_error, submitted, write_error};
 use zirbana_accounts::aws_sdk::SafeMutationRetries;
 use zirbana_accounts::http::{pages, parse};
-use zirbana_accounts::{Condition, Discovery, Guarantees, Idempotency, Lookup, Observation, Operation, Owner, Ownership, Provider, ProviderError, Scope, Submission, Supplier, present};
+use zirbana_accounts::{Condition, Discovery, Guarantees, Idempotency, Observation, Operation, Owner, Ownership, ProviderError, Scope, Submission, Supplier, present};
 
 use super::{Content, Record, Visibility, Zone, ZoneProvider, check_unused, create_once, is_authority, list_record_sets, own_zone, policies};
 use crate::capabilities::{Capabilities, Capacity, RequestLimits};
@@ -30,8 +30,6 @@ use crate::errors::DnsError;
 use crate::records::{RecordKey, RecordSet, presentation::PresentationFormat};
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-const PROVIDER: Provider = Provider::Aws;
 
 const CAPABILITIES: Capabilities = Capabilities { values: Some(400), value_characters: Some(4_000), transaction: Some(RequestLimits { values: 1_000, characters: 32_000, .. }), .. };
 
@@ -47,12 +45,7 @@ impl Supplier<Zone> for Account {
 
     fn list(&self) -> Discovery<'_, Zone> { read_each(self, items(client(self).list_hosted_zones().into_paginator().items().send())) }
 
-    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Zone>>, ProviderError> {
-        match lookup {
-            Lookup::Id(id) => Ok(read_zones(self, vec![identifier(id).to_owned()]).await?.pop()),
-            Lookup::Owner(_) => lookup.select(PROVIDER, Supplier::<Zone>::list(self)).await,
-        }
-    }
+    async fn find_by_id(&self, id: &str) -> Result<Option<Observation<Zone>>, ProviderError> { Ok(read_zones(self, vec![identifier(id).to_owned()]).await?.pop()) }
 
     async fn find_order(&self, domain: &&str, owner: Uuid) -> Result<Option<Observation<Zone>>, ProviderError> { own_zone(self, domain, owner).await }
 

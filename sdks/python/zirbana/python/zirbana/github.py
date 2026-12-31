@@ -1,8 +1,4 @@
-"""Builders of a definition, and the types they accept.
-
-`zirbana-bindings` writes this file from the schema of the definition. Change a type or a description
-where the schema declares it, and the form of this file in the generator's `python.rs`.
-"""
+"""Builders of a definition and the types they take, written by `cargo xtask generate` from the schema of the definition."""
 
 from zirbana import _values
 lazy import zirbana
@@ -18,6 +14,7 @@ type Cron = str
 """Cron expression of GitHub Actions in UTC: minute, hour, day, month and weekday, such as `30 5 * * MON-FRI`."""
 
 
+
 class EngineRelease(TypedDict, closed=True):
     repository: Repository
     """GitHub repository that publishes the engine release."""
@@ -25,6 +22,7 @@ class EngineRelease(TypedDict, closed=True):
     """Exact engine version, without the release tag's `v` prefix."""
     run: NotRequired[int]
     """GitHub Actions run ID with the private installation artifact. Omit to download the tagged release assets."""
+
 
 
 class PreviewPolicy(TypedDict, closed=True):
@@ -48,6 +46,7 @@ class Delivery(_values.Declaration):
     """GitHub delivery settings. By default, use the Git repository's origin and default branch."""
 
     __slots__ = ()
+
 
 
 def delivery(

@@ -1,9 +1,9 @@
+use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use bollard::models::Volume;
-use futures::future::{OptionFuture, join_all};
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::future::OptionFuture;
 use itertools::{Either, Itertools};
 use zirbana::names::Name;
 use zirbana::reference::{Address, Segment};
@@ -11,10 +11,10 @@ use zirbana_docker::{ProjectClient, volumes::identity};
 use zirbana_provisioning::execution::Step;
 use zirbana_state::records::Fingerprint;
 
-use super::report::{DockerRemoval, Effect, ProgramRemoval, Reason};
+use super::report::{Effect, Reason, Target};
 use super::selection::{Survey, needed_by};
 use super::workloads::Runtime;
-use super::{RemovalError, Removing};
+use super::{Removing, refusal};
 use crate::DeploymentError;
 use crate::containers::volumes::{self, records::RecordedVolume};
 use crate::host::each;
@@ -31,8 +31,7 @@ use crate::state::work::storage::Attachment;
 pub(super) struct Hosts<'seen> {
     pub(super) machines: &'seen BTreeMap<Name, Runtime>,
     pub(super) absent: &'seen BTreeSet<Name>,
-    pub(super) docker: &'seen [DockerRemoval],
-    pub(super) programs: &'seen [ProgramRemoval],
+    pub(super) leaving: &'seen BTreeMap<Target, Effect>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -41,7 +40,7 @@ pub(super) struct Hosts<'seen> {
 
 impl Survey<'_> {
     async fn recorded_volume(&self, volume: VolumeEntry<'_>, docker: &ProjectClient, on: &Name) -> Result<RecordedVolume, DeploymentError> {
-        let recorded = RecordedVolume::on(self.state, volume, Some(on))?;
+        let recorded = RecordedVolume::of(self.state, volume, Some(on))?;
         let mounting = volume.disk().map(async |disk| {
             let asset = self.as_recorded().asset(&disk.into(), self.state.into()).await?;
             asset.guest_disk().await?.require_mounted(&docker.host().machine, self.state).await
@@ -54,37 +53,35 @@ impl Survey<'_> {
         self.recorded_volume(volume, docker, on).await?.observe(docker, EngineHome::System).await
     }
 
-    async fn review_volume(&self, volume: VolumeEntry<'_>, on: Option<&Name>, hosts: Hosts<'_>) -> Result<(), DeploymentError> {
-        let owner = volume.owner();
-        let unreached = |reason: String| Err(Reason::Unnamed(reason).into());
-        let on = match (on, volume.disk(), volume.shared_filesystem()) {
-            (None, Some(disk), _) => return unreached(format!("attach {disk} to a reachable machine before deleting {owner}")),
-            (None, None, Some(filesystem)) => return unreached(format!("mount {filesystem} on a machine before deleting {owner}. A whole `apply` does it where a program uses one of its volumes")),
-            (_, None, None) if !volume.is_local() => return unreached(format!("the engine cannot delete {volume} yet")),
-            (None, None, None) => return Ok(()),
-            (Some(on), ..) => on,
-        };
-        let Some(runtime) = hosts.machines.get(on) else { return unreached(format!("machine:{on} holds {owner} and was not reached")) };
+    async fn review_volume(&self, volume: VolumeEntry<'_>, on: &Name, hosts: Hosts<'_>) -> Result<Option<(String, Fingerprint)>, DeploymentError> {
+        let runtime = hosts.machines.get(on).ok_or_else(|| Reason::Unnamed(format!("machine:{on} holds {} and was not reached", volume.owner())))?;
         let inventory = runtime.storage.get_or_try_init(|| Inventory::read(&runtime.docker)).await?;
         let observed = inventory.volume(volume.name());
         let recorded = self.recorded_volume(volume, &runtime.docker, on).await?;
         recorded.require_removable(&runtime.docker, observed).await?;
-        let leaving = |user: &str| hosts.docker.iter().any(|removal| removal.machine.name() == on && removal.id == user);
+        let leaving = |user: &str| hosts.leaving.keys().any(|target| matches!(target, Target::Container { machine, id, .. } if machine.name() == on && id == user));
         let mismatch = observed.and_then(|observed| recorded.mismatch(&runtime.docker.project, observed)).map(Reason::Stated);
-        mismatch.or_else(|| inventory.shared(&recorded, leaving)).map_or(Ok(()), |reason| Err(reason.into()))
+        mismatch.or_else(|| inventory.shared(&recorded, leaving)).map_or(Ok(()), Err)?;
+        let fingerprint = observed.map(|observed| Fingerprint::of(&(on, identity(observed)))).transpose()?;
+        Ok(observed.map(|observed| observed.name.clone()).zip(fingerprint))
     }
 
-    fn places(&self, volume: VolumeEntry<'_>, absent: &BTreeSet<Name>) -> Vec<Option<Name>> {
-        let state = self.state;
-        let is_enrolled = |on: &Name| state.hosts.contains_key(on) || state.record(&StepKind::Machine(on).into()).is_some_and(|record| !record.is_vacant());
+    fn places(&self, volume: VolumeEntry<'_>, absent: &BTreeSet<Name>) -> Result<Vec<Option<Name>>, Reason> {
+        let (state, owner) = (self.state, volume.owner());
+        let is_enrolled = |on: &Name| state.hosts.contains_key(on) || !state.is_vacant(&StepKind::Machine(on).into());
         match (volume.disk(), volume.shared_filesystem()) {
-            (Some(disk), _) => vec![state.outputs::<Attachment>(&Address::from(disk).child(Segment::Attachment)).map(|attached| attached.machine.name().clone())],
+            (Some(disk), _) => match state.outputs::<Attachment>(&Address::from(disk).child(Segment::Attachment)) {
+                Some(attached) => Ok(vec![Some(attached.machine.name().clone())]),
+                None => Err(Reason::Unnamed(format!("attach {disk} to a reachable machine before deleting {owner}"))),
+            },
             (None, Some(filesystem)) => {
-                let mounting = volume.machines().cloned().map(Some).collect::<Vec<_>>();
-                let standing = || self.recorded.machines.iter().map(|machine| machine.id.name()).find(|on| state.is_mounted(filesystem, on)).cloned();
-                if mounting.is_empty() { vec![standing()] } else { mounting }
+                let standing = self.recorded.machines.iter().map(|machine| machine.id.name()).find(|on| state.is_mounted(filesystem, on));
+                let mounting = iter::chain(volume.machines(), standing.filter(|_| volume.machines().next().is_none())).cloned().map(Some).collect::<Vec<_>>();
+                let unmounted = || Reason::Unnamed(format!("mount {filesystem} on a machine before deleting {owner}. A whole `apply` does it where a program uses one of its volumes"));
+                (!mounting.is_empty()).then_some(mounting).ok_or_else(unmounted)
             }
-            (None, None) => vec![volume.machine().filter(|on| !absent.contains(*on) && (!self.has_left(on) || is_enrolled(on))).cloned()],
+            (None, None) if !volume.is_local() => Err(Reason::Unnamed(format!("the engine cannot delete {volume} yet"))),
+            (None, None) => Ok(vec![volume.machine().filter(|on| !absent.contains(*on) && (!self.has_left(on) || is_enrolled(on))).cloned()]),
         }
     }
 
@@ -95,27 +92,24 @@ impl Survey<'_> {
             _ if !self.is_chosen(target) => Some(Reason::Data(BTreeSet::from([target.clone()]))),
             [Segment::App(_), Segment::Process(_), Segment::Replica(_)] if !volumes.iter().copied().filter_map(VolumeEntry::machine).all_equal() =>
                 Some(Reason::Stated(format!("more than one machine has `{target}`. Insert `/machine:<name>` before the replica number"))),
-            [Segment::Volume(name)] if let Some(moving) = state.volumes.moves.get(name) => Some(Reason::Stated(moving.to_string())),
+            _ if let Some(moving) = volumes.iter().find_map(|volume| state.volumes.moves.get(volume.key)) => Some(Reason::Stated(moving.to_string())),
             _ => data.iter().find(|owner| self.declares(owner) && !self.is_abandoned(owner)).map(needed_by),
         };
         refusal.map_or(Ok(()), Err)?;
         if let [volume] = volumes
-            && let Some(claim) = self.claim(*volume, hosts.programs).await?
+            && let Some(claim) = self.claim(*volume, hosts.leaving).await?
         {
             return Ok(claim);
         }
-        let places = volumes.iter().flat_map(|&volume| self.places(volume, hosts.absent).into_iter().map(move |on| (on, volume)));
-        let reviewing = stream::iter(places).then(async |(on, volume)| self.review_volume(volume, on.as_ref(), hosts).await.map(|()| (on, volume)));
-        let reviewed = reviewing.try_collect::<Vec<_>>().await?;
-        let observations = reviewed.iter().filter_map(|(on, volume)| {
-            let observed = hosts.machines.get(on.as_ref()?)?.storage.get()?.volume(volume.name())?;
-            Some(Fingerprint::of(&(on, identity(observed))).map(|identity| (observed.name.clone(), identity)))
-        });
-        let identities = observations.collect::<Result<_, _>>()?;
-        let (deleted, forgotten): (Vec<_>, Vec<_>) = reviewed.into_iter().partition_map(|(on, volume)| match on {
+        let places = volumes.iter().map(|&volume| Ok::<_, Reason>(self.places(volume, hosts.absent)?.into_iter().map(move |on| (on, volume))));
+        let (deleted, forgotten): (Vec<_>, Vec<_>) = places.flatten_ok().collect::<Result<Vec<_>, _>>()?.into_iter().partition_map(|(on, volume)| match on {
             Some(on) => Either::Left((on, volume)),
             None => Either::Right(volume),
         });
+        let mut identities = BTreeSet::new();
+        for (on, volume) in &deleted {
+            identities.extend(self.review_volume(*volume, on, hosts).await?);
+        }
         let deleted = deleted.into_iter().into_group_map().into_iter().map(|(on, volumes)| (on, volumes.into_iter().collect()));
         Ok(Effect::Storage { deleted: deleted.collect(), forgotten: forgotten.into_iter().collect(), data, identities })
     }
@@ -128,21 +122,16 @@ impl Survey<'_> {
         let recorded = self.recorded_volume(volume, docker, on).await?;
         let exclusive = async || {
             let inventory = Inventory::read(runtime.current().await?).await?;
-            inventory.shared(&recorded, |_| false).map_or(Ok(()), |reason| Err(RemovalError::refused(reason.to_string())))?;
+            inventory.shared(&recorded, |_| false).map_or(Ok(()), |reason| Err(refusal(reason.to_string())))?;
+            admit().await?;
             Ok::<_, DeploymentError>(inventory)
         };
-        let remove = async || {
-            let inventory = exclusive().await?;
-            let Some(volume) = inventory.volume(name) else { return Ok(()) };
-            recorded.mismatch(&docker.project, volume).map_or(Ok(()), |reason| Err(RemovalError::refused(reason)))?;
-            reviewed.is_some_and(|held| identity(held) == identity(volume)).ok_or_else(|| RemovalError::refused(format!("{name} changed after removal was planned")))?;
-            admit().await?;
-            docker.remove_observed_volume(volume).await.map_err(DeploymentError::from)
-        };
         let unregister = async || {
-            remove().await?;
-            exclusive().await?.volume(name).is_none().ok_or_else(|| RemovalError::refused(format!("{name} was recreated during removal")))?;
-            admit().await
+            exclusive().await?;
+            if let Some(volume) = reviewed {
+                docker.remove_observed_volume(volume).await?;
+            }
+            exclusive().await?.volume(name).is_none().ok_or_else(|| refusal(format!("{name} was made again after its removal was planned")))
         };
         recorded.remove(docker, reviewed, unregister).await
     }
@@ -172,9 +161,9 @@ impl Removing<'_> {
         let admit = async || step.admit().await.map(drop).map_err(DeploymentError::from);
         let selected = deleted.iter().flat_map(|(on, volumes)| volumes.iter().map(move |volume| (on, volume)));
         let removed = each(selected, self.claimed.run.parallel, async |(on, volume)| survey.remove_volume(volume, on, self.runtime(on)?, &admit).await).await;
-        DeploymentError::all(removed.into_iter().filter_map(Result::err))?;
+        DeploymentError::collected::<_, ()>(removed)?;
         let directories = deleted.values().flat_map(Volumes::iter).filter(|volume| volume.shared_filesystem().is_some()).unique_by(|volume| volume.owner());
         let deleting = directories.map(|volume| self.inputs.operator.delete_shared_volume(&state, volume, &admit));
-        DeploymentError::all(join_all(deleting).await.into_iter().filter_map(Result::err))
+        DeploymentError::settled(deleting).await
     }
 }

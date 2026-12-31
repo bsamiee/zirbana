@@ -1,4 +1,4 @@
-#![cfg_attr(feature = "client", feature(default_field_values))]
+#![cfg_attr(feature = "client", feature(default_field_values, error_reporter))]
 
 // --- [MODULES] -------------------------------------------------------------------------
 

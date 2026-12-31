@@ -87,6 +87,16 @@ fn a_receiver_stores_what_others_send_and_counts_who_connects() -> Result<(), Fa
 }
 
 #[test]
+fn a_share_states_how_old_the_data_may_be_that_its_app_reads() -> Result<(), Failure> {
+    let apps = [app("blog", node("blog")).resources("db", postgres()), app("shop", node("shop")).resources("db", postgres().max_staleness("10s"))];
+    let placement = Fleet::new(&studio(production(["web"])).apps(apps))?.placed()?;
+    let shares = placement.resources.instances.iter().flat_map(|instance| &instance.shares);
+    let stated = shares.filter_map(|share| Some((share.owner.to_string(), share.kind.try_as_database_ref()?.max_staleness.map(|age| age.to_string()))));
+    assert_eq!(stated.sorted().collect_vec(), [("app:blog/database:db".to_owned(), None), ("app:shop/database:db".to_owned(), Some("10s".to_owned()))]);
+    Ok(())
+}
+
+#[test]
 fn a_server_names_each_program_that_uses_it_also_one_without_a_place() -> Result<(), Failure> {
     let [blog, shop] = [("blog", 8), ("shop", 1)].map(|(name, cpus)| program(name, Process::new().cpus(cpus)).resources("media", bucket("media")));
     let placement = Fleet::new(&studio(production(["web"])).apps([blog, shop]))?.placed()?;
@@ -168,7 +178,7 @@ fn a_plan_refuses(#[case] declared: Backend, #[case] want: &[&str]) -> Result<()
 #[case::nobody_can_run(studio(production(["web"])).apps(app("shop", node("shop")).resources("login", identity())))]
 fn no_machine_holds_a_server_that(#[case] declared: Backend) -> Result<(), Failure> {
     let placement = Fleet::new(&declared)?.placed()?;
-    assert_eq!((placement.allocations().map(|held| held.workload).collect_vec(), placement.refused.len()), (vec![&web("shop")], 0));
+    assert_eq!((placement.allocations.iter().map(|held| &held.workload).collect_vec(), placement.refused.len()), (vec![&web("shop")], 0));
     Ok(())
 }
 
@@ -195,8 +205,8 @@ fn database_servers_share_the_memory_that_is_left(#[case] databases: &[&str], #[
     let shop = databases.iter().fold(program("shop", process), |shop, key| shop.resources(*key, postgres()));
     let fleet = Fleet::new(&studio(production(["web"])).apps(shop))?.each(|limits| limits.memory_bytes = Some(32 << 30));
     let (earlier, now) = (fleet.placed()?, observed(fleet));
-    let admitted = earlier.admit(&now.evidence);
-    admitted.result?;
+    let admitted = earlier.admit(None, &now.evidence);
+    admitted.result.map_err(PlanError::Conflicts)?;
     let budgets = [&now.placed()?.memory, &admitted.memory].map(|memory| memory.values().flat_map(BTreeMap::values).map(|budget| budget.0.get() >> 30).collect_vec());
     assert_eq!(budgets, [want, want]);
     Ok(())

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use uuid::Uuid;
@@ -25,47 +26,35 @@ pub struct ContractId<A> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound = "", deny_unknown_fields)]
 pub struct Contract<E: Exchange> {
-    pub identity: Uuid,
+    pub(super) identity: Uuid,
     pub object: E::Address,
     pub terms: E::Terms,
     #[serde_as(as = "Vec<(_, _)>")]
-    pub consumers: BTreeMap<E::Environment, Admission<E>>,
+    pub(super) consumers: BTreeMap<E::Environment, Admission<E>>,
 }
 
 impl<E: Exchange> Contract<E> {
-    pub(super) fn is_offered_to(&self, consumer: &E::Environment) -> bool { matches!(self.consumers.get(consumer), Some(Admission::Offered(_))) }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(bound = "", rename_all = "kebab-case")]
-pub enum Admission<E: Exchange> {
-    Offered(Option<Issued<E>>),
-    Withdrawn(Issued<E>),
-    Revoked,
-}
-
-impl<E: Exchange> Admission<E> {
-    pub const fn issued(&self) -> Option<&Issued<E>> {
-        match self {
-            Self::Offered(issued) => issued.as_ref(),
-            Self::Withdrawn(issued) => Some(issued),
-            Self::Revoked => None,
-        }
-    }
-
-    fn resupplied(self, supply: impl FnOnce(&E::Supply) -> Option<E::Supply>) -> Self {
-        let resupplied = |issued: Issued<E>| Issued { supply: supply(&issued.supply).unwrap_or(issued.supply), ..issued };
-        match self {
-            Self::Offered(issued) => Self::Offered(issued.map(resupplied)),
-            Self::Withdrawn(issued) => Self::Withdrawn(resupplied(issued)),
-            Self::Revoked => Self::Revoked,
-        }
-    }
+    pub(super) fn is_offered_to(&self, consumer: &E::Environment) -> bool { self.consumers.get(consumer).is_some_and(|admission| admission.permit == Permit::Offered) }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(bound = "", deny_unknown_fields)]
-pub struct Issued<E: Exchange> {
+pub(super) struct Admission<E: Exchange> {
+    pub permit: Permit,
+    pub issued: Option<Issued<E>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Permit {
+    Offered,
+    Withdrawn,
+    Revoked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(bound = "", deny_unknown_fields)]
+pub(super) struct Issued<E: Exchange> {
     pub generation: Uuid,
     pub supply: E::Supply,
     pub credential: Sealed<E::Credential>,
@@ -113,13 +102,7 @@ impl Holding {
 
     pub(super) fn includes(&self, generation: Uuid) -> bool { self.generations().any(|taken| taken == generation) }
 
-    pub(super) fn joined(&self, other: &Self) -> Self {
-        match (self, other) {
-            (Self::Awaited, Self::Awaited) => Self::Awaited,
-            (Self::Taken(generations), Self::Awaited) | (Self::Awaited, Self::Taken(generations)) => Self::Taken(generations.clone()),
-            (Self::Taken(generations), Self::Taken(others)) => Self::Taken(generations | others),
-        }
-    }
+    pub(super) fn joined(&self, other: &Self) -> Self { if self.is_taken() || other.is_taken() { Self::Taken(self.generations().chain(other.generations()).collect()) } else { Self::Awaited } }
 }
 
 // --- [PUBLICATIONS]
@@ -143,7 +126,7 @@ impl<E: Exchange> Default for Publication<E> {
 impl<E: Exchange> Publication<E> {
     pub(super) const fn is_empty(&self) -> bool { self.contracts.is_empty() && self.uses.is_empty() }
 
-    pub(super) fn issued(&self) -> impl Iterator<Item = &Issued<E>> { self.contracts.values().flat_map(|contract| contract.consumers.values()).filter_map(Admission::issued) }
+    pub(super) fn issued(&self) -> impl Iterator<Item = &Issued<E>> { self.contracts.values().flat_map(|contract| contract.consumers.values()).filter_map(|admission| admission.issued.as_ref()) }
 
     pub(super) fn uses_of(&self, contract: &ContractId<E::Environment>) -> impl Iterator<Item = (&E::Address, &Use<E>)> {
         self.uses.iter().filter(move |((_, of), _)| of == contract).map(|((program, _), used)| (program, used))
@@ -157,19 +140,15 @@ impl<E: Exchange> Publication<E> {
     }
 
     pub(super) fn announcing(self, uses: BTreeMap<(E::Address, ContractId<E::Environment>), Use<E>>) -> Self {
-        let joined = uses.into_iter().map(|(key, announced)| match self.uses.get(&key) {
-            Some(former) => (key, announced.joined(former)),
-            None => (key, announced),
-        });
-        let joined = joined.collect::<Vec<_>>();
-        Self { uses: self.uses.into_iter().chain(joined).collect(), ..self }
+        let both = self.uses.into_iter().merge_join_by(uses, |(former, _), (announced, _)| former.cmp(announced));
+        Self { uses: both.map(|used| used.reduce(|(key, former), (_, announced)| (key, announced.joined(&former)))).collect(), ..self }
     }
 
     pub(super) fn resupplied(self, supply: impl Fn(&E::Address, &E::Supply) -> Option<E::Supply>) -> Self {
         let contracts = self.contracts.into_iter().map(|(revision, contract)| {
-            let Contract { identity, object, terms, consumers } = contract;
-            let consumers = consumers.into_iter().map(|(consumer, admission)| (consumer, admission.resupplied(|former| supply(&object, former)))).collect();
-            (revision, Contract { identity, object, terms, consumers })
+            let resupplied = |issued: Issued<E>| Issued { supply: supply(&contract.object, &issued.supply).unwrap_or(issued.supply), ..issued };
+            let consumers = contract.consumers.into_iter().map(|(consumer, admission)| (consumer, Admission { issued: admission.issued.map(resupplied), ..admission })).collect();
+            (revision, Contract { consumers, ..contract })
         });
         Self { contracts: contracts.collect(), ..self }
     }

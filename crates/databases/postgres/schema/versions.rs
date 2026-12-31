@@ -5,11 +5,12 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use sqlx::{Connection, PgConnection, postgres::PgAdvisoryLock, types::Json};
 
-use super::catalog::{Catalog, Id, Interface};
-use super::changes::Fill;
+use super::catalog::{Catalog, Compatibility, Id, Interface, Kind, Scope};
+use super::changes::{Changes, Conflict, Fill, Retention};
 use super::digest;
 use super::installation::{Privileges, SchemaObjects};
-use crate::{errors::PostgresError, hazards::Hazard, server::rolled_back};
+use crate::server::{literal, rolled_back};
+use crate::{errors::PostgresError, hazards::Hazard};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -18,6 +19,44 @@ pub const SCHEMA: SchemaObjects<'static> = SchemaObjects { name: "schema_version
 pub static LOCK: LazyLock<PgAdvisoryLock> = LazyLock::new(|| PgAdvisoryLock::new(SCHEMA.name));
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [STATE]
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct State {
+    pub catalog: Catalog,
+    pub records: Records,
+}
+
+impl State {
+    pub async fn read(connection: &mut PgConnection, scope: &Scope<'_>) -> Result<Self, PostgresError> { Self::read_within(connection, scope.settings()).await }
+
+    pub(crate) async fn read_within(connection: &mut PgConnection, scope: String) -> Result<Self, PostgresError> {
+        Ok(Self { catalog: Catalog::read_within(&mut *connection, scope).await?, records: Records::read(connection).await? })
+    }
+
+    pub fn changes(&self, declared: &Catalog, needed: &BTreeSet<String>, adopted: &BTreeSet<Id>) -> Result<Changes, Conflict> {
+        let Self { catalog, records } = self;
+        let versions = needed.iter().filter_map(|version| Some((version.clone(), records.interface(version)?.clone()))).collect();
+        catalog.changes(declared, &Retention { versions: &versions, excluded: &(&records.excluded | adopted), renamed: &records.renamed() })
+    }
+
+    pub fn compatibility(&self, versions: &BTreeSet<String>) -> BTreeMap<String, Compatibility> {
+        let (database, renamed) = (self.catalog.interface(), self.records.renamed());
+        let judged = |version: &String| self.records.interface(version).map_or(Compatibility::Unrecorded, |interface| interface.compatibility(&database, &renamed));
+        versions.iter().map(|version| (version.clone(), judged(version))).collect()
+    }
+
+    pub(crate) fn digest(&self) -> String { digest([self.catalog.digest(), serde_json::json!(self.records.renames).to_string()]) }
+
+    pub(crate) fn stage(&self, excluded: &BTreeSet<Id>) -> String { digest([self.catalog.stage(excluded), serde_json::json!(self.records.renames).to_string()]) }
+
+    pub(crate) fn settled(&self, version: &str, basis: &str, needed_versions: &BTreeSet<String>) -> Option<&Version> {
+        self.records.versions.get(version).filter(|recorded| recorded.basis == basis && recorded.kept_for.is_subset(needed_versions))
+    }
+}
+
+// --- [RECORDS]
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct Records {
@@ -35,42 +74,41 @@ pub struct Version {
     pub kept_for: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct RenamedColumns {
-    pub trigger: Option<InstalledTrigger>,
-    pub columns: Vec<ColumnRename>,
+    pub body: Option<String>,
+    pub columns: BTreeSet<ColumnRename>,
 }
 
 impl RenamedColumns {
-    pub(crate) fn open_fills(&self) -> Vec<Fill> {
-        let is_kept_equal = self.trigger.as_ref().is_some_and(|trigger| trigger.is_enabled);
-        let open = self.columns.iter().filter(|rename| is_kept_equal && rename.state == State::Filling);
-        open.map(|ColumnRename { former, current, up, .. }| Fill { column: current.clone(), expression: up.as_ref().unwrap_or(former).clone() }).collect()
+    pub(crate) fn open_fills(&self) -> Vec<Fill> { self.columns.iter().filter(|rename| self.body.is_some() && !rename.is_filled).map(ColumnRename::fill).collect() }
+
+    pub(super) fn statement(&self, table: &str) -> String {
+        let columns = literal(&serde_json::json!(self.columns).to_string());
+        format!("CALL {}.rename_columns({}::regclass, {columns}, {})", SCHEMA.name, literal(table), self.body.as_deref().map_or_else(|| "NULL".to_owned(), literal))
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub struct InstalledTrigger {
-    pub function: String,
-    pub body: String,
-    pub is_enabled: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 pub struct ColumnRename {
     pub former: String,
     pub current: String,
-    pub up: Option<String>,
-    pub down: Option<String>,
-    pub state: State,
+    pub conversion: Option<Conversion>,
+    pub is_filled: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, derive_more::Display)]
-#[serde(rename_all = "kebab-case")]
-#[display(rename_all = "kebab-case")]
-pub enum State {
-    Filling,
-    Synchronized,
+impl ColumnRename {
+    pub(super) fn fill(&self) -> Fill { Fill { column: self.current.clone(), expression: self.conversion.as_ref().map_or(&self.former, |conversion| &conversion.up).clone() } }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+pub struct Conversion {
+    pub up: String,
+    pub down: String,
+}
+
+impl Conversion {
+    pub(super) fn inverted(self) -> Self { Self { up: self.down, down: self.up } }
 }
 
 impl Records {
@@ -80,15 +118,7 @@ impl Records {
                 from schema_versions.version where kept_for <> 'null'),
             'former': (select coalesce(json_object_agg(digest, interface), '{}') from schema_versions.version where kept_for = 'null'),
             'excluded': (select coalesce(json_agg(object), '[]') from schema_versions.exclusion),
-            'renames': (select coalesce(json_object_agg(relation, json_object('trigger': trigger, 'columns': columns)), '{}') from (
-                select r.relation::text as relation, installed.trigger, json_agg(
-                    json_object('former': former, 'current': current, 'up': up, 'down': down, 'state': state) order by former, current) as columns
-                from schema_versions.column_rename r join pg_catalog.pg_class c on c.oid = r.relation left join lateral (
-                    select jsonb_build_object('function', p.oid::regproc::text, 'body', p.prosrc, 'is_enabled', g.tgenabled = 'A' and not exists (
-                        select from pg_partition_tree(g.tgrelid) t join pg_catalog.pg_trigger held on held.tgrelid = t.relid and held.tgfoid = g.tgfoid where held.tgenabled <> 'A')) as trigger
-                    from pg_catalog.pg_trigger g join pg_catalog.pg_proc p on p.oid = g.tgfoid and p.pronamespace = 'schema_versions'::regnamespace
-                    where g.tgrelid = r.relation and not g.tgisinternal
-                ) installed on true group by r.relation, installed.trigger) renamed)
+            'renames': (select coalesce(json_object_agg(relation, json_object('body': body, 'columns': columns)), '{}') from schema_versions.renamed_table)
         )";
 
     pub async fn read(connection: &mut PgConnection) -> Result<Self, PostgresError> {
@@ -108,33 +138,21 @@ impl Records {
         Ok(rolled_back(transaction, records).await?)
     }
 
-    pub(crate) fn stage(&self, catalog: &Catalog, excluded: &BTreeSet<Id>) -> String { digest([catalog.stage(excluded), serde_json::json!(self.renames).to_string()]) }
-
     pub(crate) fn interface(&self, version: &str) -> Option<&Interface> { self.versions.get(version).map(|recorded| &recorded.interface).or_else(|| self.former.get(version)) }
 
-    pub(crate) fn interfaces<'version>(&self, versions: impl IntoIterator<Item = &'version String>) -> BTreeMap<String, Interface> {
-        versions.into_iter().filter_map(|version| Some((version.clone(), self.interface(version)?.clone()))).collect()
+    fn renamed(&self) -> BTreeSet<Id> {
+        let names = self.renames.iter().flat_map(|(table, renamed)| renamed.columns.iter().flat_map(move |rename| [&rename.former, &rename.current].map(|name| format!("{table}.{name}"))));
+        names.map(|path| Id { kind: Kind::Column, path }).collect()
     }
 
-    pub async fn exclude(connection: &mut PgConnection, undeclared: impl IntoIterator<Item = &Id>) -> Result<(), PostgresError> {
-        let excluding = sqlx::query("INSERT INTO schema_versions.exclusion SELECT unnest($1::text[]) ON CONFLICT DO NOTHING").bind(undeclared.into_iter().map(Id::to_string).collect_vec());
-        Ok(excluding.execute(connection).await.map(drop)?)
-    }
-
-    pub async fn settle(
-        connection: &mut PgConnection,
-        digest: &str,
-        applied: &Version,
-        declared: impl IntoIterator<Item = &Id>,
-        needed: &BTreeSet<String>,
-        former: &BTreeSet<String>,
-    ) -> Result<(), PostgresError> {
+    pub async fn settle(connection: &mut PgConnection, digest: &str, applied: &Version, excluded: &BTreeSet<Id>, needed: &BTreeSet<String>, former: &BTreeSet<String>) -> Result<(), PostgresError> {
         let settling = sqlx::query(
             "WITH applied AS (
                 INSERT INTO schema_versions.version (digest, interface, basis, approved, kept_for) VALUES ($1, $2, $3, $4, $5)
                 ON CONFLICT (digest) DO UPDATE SET
                     (applied_at, interface, basis, approved, kept_for) = ROW(excluded.applied_at, excluded.interface, excluded.basis, excluded.approved, excluded.kept_for)
-            ), declared AS (DELETE FROM schema_versions.exclusion WHERE object = ANY($6)
+            ), declared AS (DELETE FROM schema_versions.exclusion WHERE object <> ALL($6)
+            ), adopted AS (INSERT INTO schema_versions.exclusion SELECT unnest($6::text[]) ON CONFLICT DO NOTHING
             ), renamed AS (DELETE FROM schema_versions.column_rename WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_class WHERE oid = relation)
             ), filled AS (DELETE FROM schema_versions.backfill WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_class WHERE oid = relation)
             ), former AS (UPDATE schema_versions.version SET (basis, approved, kept_for) = ROW(''::text, '[]'::jsonb, 'null'::jsonb)
@@ -143,6 +161,7 @@ impl Records {
         );
         let Version { interface, basis, approved, kept_for } = applied;
         let settling = settling.bind(digest).bind(Json(interface)).bind(basis).bind(Json(approved)).bind(Json(kept_for));
-        Ok(settling.bind(declared.into_iter().map(Id::to_string).collect_vec()).bind(needed.iter().collect_vec()).bind(former.iter().collect_vec()).execute(connection).await.map(drop)?)
+        let settling = settling.bind(excluded.iter().map(Id::to_string).collect_vec()).bind(needed.iter().collect_vec()).bind(former.iter().collect_vec());
+        Ok(settling.execute(connection).await.map(drop)?)
     }
 }

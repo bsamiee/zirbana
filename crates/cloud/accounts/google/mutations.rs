@@ -12,7 +12,7 @@ pub trait Mutation: Sized + Send {
 }
 
 macro_rules! mutations {
-    (|$held:ident, $project:ident| $scoped:expr, $client:ty, $api:expr, $service:expr, $contended:expr, $($call:ident $request:ty),+) => {$(
+    (|$held:ident, $project:ident| $scoped:expr, $client:ty, $api:expr, $service:expr, $($call:ident $request:ty),+) => {$(
         #[::async_trait::async_trait]
         impl $crate::google::Mutation for $request {
             async fn submit($held, $project: &$crate::google::Project) -> Result<$crate::Operation, $crate::ProviderError> {
@@ -23,7 +23,7 @@ macro_rules! mutations {
                     let sent = ::google_cloud_gax::options::RequestOptionsBuilder::with_idempotency(call, false).send().await;
                     sent.map_err($crate::google::write_error(concat!("call ", $api, ".", stringify!($call))))
                 };
-                $project.submitted(&service, Box::pin($crate::uncontended($crate::Scope::limits($project), $contended, send)).await?.name)
+                $project.submitted(&service, Box::pin($crate::uncontended($crate::Scope::limits($project), $crate::Status::Locked, send)).await?.name)
             }
         }
     )+};
@@ -38,7 +38,6 @@ mutations!(
     google_cloud_filestore_v1::client::CloudFilestoreManager,
     "file.projects.locations",
     super::Service::Filestore,
-    |_| false,
     create_instance google_cloud_filestore_v1::model::CreateInstanceRequest,
     create_snapshot google_cloud_filestore_v1::model::CreateSnapshotRequest,
     delete_instance google_cloud_filestore_v1::model::DeleteInstanceRequest,
@@ -53,7 +52,6 @@ mutations!(
     google_cloud_sql_v1::client::SqlInstancesService,
     "sqladmin.instances",
     super::Service::Sql,
-    is_operation_in_progress,
     clone google_cloud_sql_v1::model::SqlInstancesCloneRequest,
     delete google_cloud_sql_v1::model::SqlInstancesDeleteRequest,
     insert google_cloud_sql_v1::model::SqlInstancesInsertRequest,
@@ -68,11 +66,5 @@ mutations!(
     google_cloud_sql_v1::client::SqlUsersService,
     "sqladmin.users",
     super::Service::Sql,
-    is_operation_in_progress,
     update google_cloud_sql_v1::model::SqlUsersUpdateRequest
 );
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-#[cfg(feature = "google-sql")]
-fn is_operation_in_progress(error: &ProviderError) -> bool { super::reasons(error).any(|reason| reason == "operationInProgress") }

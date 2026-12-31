@@ -5,9 +5,9 @@ use std::path::PathBuf;
 
 use ipnet::IpNet;
 use uuid::Uuid;
-use zirbana::filesystem::{ExportLocation, Source};
+use zirbana::filesystem::{Server, Source};
 use zirbana::provider::ProviderName;
-use zirbana::reference::{Address, Id, Kind, Origin};
+use zirbana::reference::{Address, Id, Kind};
 use zirbana_volumes::Export;
 use zirbana_volumes::mounts::Mount;
 
@@ -34,13 +34,6 @@ pub struct FilesystemDetails {
 pub struct MountTarget {
     pub subnet: SubnetReference,
     pub security_groups: Option<BTreeSet<ProviderName>> = None,
-    pub origin: Origin,
-}
-
-#[stored]
-pub struct MountTargetDetails {
-    pub address: IpAddr,
-    pub export: Export,
 }
 
 #[stored]
@@ -90,30 +83,20 @@ pub struct TlsIdentity {
 #[stored]
 pub struct FilesystemMount {
     pub on: Id<{ Kind::Machine }>,
-    pub server: FilesystemServer,
-}
-
-#[stored(strum::EnumTryAs)]
-pub enum FilesystemServer {
-    Machine(Id<{ Kind::Machine }>),
-    Supplier,
-    External(ExportLocation),
+    pub server: Server,
 }
 
 #[stored]
 pub struct MountedFilesystem {
     pub mount: Mount,
-    pub address: Option<IpAddr> = None,
     pub target: Option<Address> = None,
     pub identity: Option<TlsIdentity> = None,
-    pub capacity_bytes: u64,
 }
 
 #[stored(stage)]
 pub enum MountStage {
-    Mounting,
+    Mounting(Option<PausedWriters>),
     Stopping(PausedWriters),
-    Remounting(PausedWriters),
     Starting { mounted: Box<MountedFilesystem>, paused: PausedWriters },
 }
 

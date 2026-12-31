@@ -1,100 +1,76 @@
 use core::{assert_matches, num::NonZero};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use http::StatusCode;
-use itertools::Itertools;
+use proptest::array::uniform2;
 use proptest::prelude::{Strategy, any};
 use proptest::sample::{select, subsequence};
-use proptest::{option, prop_assert, prop_assert_eq, property_test, test_runner::TestCaseError};
+use proptest::{option, property_test};
 use rstest::rstest;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::{Lookup, Observation, ProviderError, Refusal, Resource, Scope, Supplier, SyncStatus, cloudflare::Client, http::parse};
-use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Request, online, reply};
+use zirbana_accounts::{Lookup, Observation, ProviderError, Refusal, Resource, Scope, Supplier, SyncStatus, cloudflare::Account};
+use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Request, Shelf, Suppliers, online};
 use zirbana_faults::block_on;
 use zirbana_object_storage::buckets::{Bucket, BucketSpec, PublicAccessBlock, Versions, backblaze, cloudflare};
 use zirbana_object_storage::{Endpoint, REGION};
 
-use crate::documents::{BucketStore, NATIVE};
-use crate::{B2, BUCKET, KEY, R2};
+use crate::store::{Contents, Store};
+use crate::{B2, BUCKET, KEY, R2, STORE};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const SHOP: &str = "https://shop.example";
 const PARTNER: &str = "https://partner.example";
-const LONGEST: u16 = 36_500;
+const DAYS: NonZero<u16> = NonZero::new(30).unwrap();
+const R2_BUCKET: &str = "accounts/0a1b/r2/buckets/files";
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-// --- [DOCUMENTS]
+// --- [SETTINGS]
 
-fn statement(sid: &str, effect: &str, field: &str, principal: &Value) -> Value {
-    json!({ "Sid": sid, "Effect": effect, (field): principal, "Action": "s3:GetObject", "Resource": "arn:aws:s3:::files/a/*" })
+fn element(name: &str, contents: &str) -> String { format!("<{name}>{contents}</{name}>") }
+
+fn versioning(status: &str) -> (String, String) { ("versioning".to_owned(), element("VersioningConfiguration", &element("Status", status))) }
+
+fn policy(sid: &str, decision: &str) -> (String, String) {
+    let statement = format!(r#"{{"Sid":"{sid}",{decision},"Action":"s3:GetObject","Resource":"arn:aws:s3:::files/a/*"}}"#);
+    ("policy".to_owned(), format!(r#"{{"Version":"2012-10-17","Statement":[{statement}]}}"#))
 }
 
-fn policy(statements: &[Value]) -> String { json!({ "Version": "2012-10-17", "Statement": statements }).to_string() }
-
-fn analytics() -> Value { json!({ "AWS": "arn:aws:iam::111122223333:role/analytics" }) }
-
-fn access_block(is_closed: bool) -> String {
-    let flags = [("BlockPublicAcls", true), ("BlockPublicPolicy", is_closed), ("RestrictPublicBuckets", is_closed)];
-    format!("<PublicAccessBlockConfiguration>{}</PublicAccessBlockConfiguration>", flags.map(|(flag, is_set)| format!("<{flag}>{is_set}</{flag}>")).concat())
+fn object_lock(retention: &str) -> (String, String) {
+    let rule = if retention.is_empty() { String::new() } else { element("Rule", &element("DefaultRetention", retention)) };
+    ("object-lock".to_owned(), element("ObjectLockConfiguration", &["<ObjectLockEnabled>Enabled</ObjectLockEnabled>", &rule].concat()))
 }
 
-fn versioning(status: &str) -> String { format!("<VersioningConfiguration><Status>{status}</Status></VersioningConfiguration>") }
-
-fn lifecycle(rules: &[(&str, &str, u16)]) -> String {
-    let rules =
-        rules.iter().map(|(id, prefix, days)| format!("<Rule><ID>{id}</ID><Filter><Prefix>{prefix}</Prefix></Filter><Status>Enabled</Status><Expiration><Days>{days}</Days></Expiration></Rule>"));
-    format!("<LifecycleConfiguration>{}</LifecycleConfiguration>", rules.collect::<String>())
-}
-
-fn ending_uploads(days: u16) -> (&'static str, String) {
-    let action = format!("<AbortIncompleteMultipartUpload><DaysAfterInitiation>{days}</DaysAfterInitiation></AbortIncompleteMultipartUpload>");
-    let rule = format!("<Rule><ID>uploads</ID><Filter><Prefix></Prefix></Filter><Status>Enabled</Status>{action}</Rule>");
-    ("lifecycle", format!("<LifecycleConfiguration>{rule}</LifecycleConfiguration>"))
-}
-
-fn cors(rules: &[(&str, &str)]) -> String {
-    let rules = rules.iter().map(|(id, origin)| format!("<CORSRule><ID>{id}</ID><AllowedMethod>GET</AllowedMethod><AllowedOrigin>{origin}</AllowedOrigin></CORSRule>"));
-    format!("<CORSConfiguration>{}</CORSConfiguration>", rules.collect::<String>())
-}
-
-fn object_lock(retention: &str) -> String {
-    let rule = if retention.is_empty() { String::new() } else { format!("<Rule><DefaultRetention>{retention}</DefaultRetention></Rule>") };
-    format!("<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled>{rule}</ObjectLockConfiguration>")
-}
-
-fn tags(tags: &[(&str, &str)]) -> String {
-    let tags = tags.iter().format_with("", |(key, value), write| write(&format_args!("<Tag><Key>{key}</Key><Value>{value}</Value></Tag>")));
-    format!("<Tagging><TagSet>{tags}</TagSet></Tagging>")
-}
-
-// --- [BUCKETS]
-
-fn drawn_documents() -> impl Strategy<Value = Vec<(&'static str, String)>> {
-    let [private, former] = [statement("Analytics", "Allow", "Principal", &analytics()), statement("PublicRead", "Allow", "Principal", &json!("*"))];
-    let policies = option::of(subsequence(vec![private, former], 1..=2).prop_map(|statements| ("policy", policy(&statements))));
-    let blocks = option::of(any::<bool>().prop_map(|is_closed| ("publicAccessBlock", access_block(is_closed))));
-    let lifecycles = option::of(subsequence(vec![("archive", "archive/", 90), ("expiration", "", 30)], 1..=2).prop_map(|rules| ("lifecycle", lifecycle(&rules))));
-    let pages = option::of(subsequence(vec![("partner", PARTNER), ("browser-access", SHOP)], 1..=2).prop_map(|rules| ("cors", cors(&rules))));
-    let ours = "<Mode>GOVERNANCE</Mode><Days>30</Days>";
-    let [team, lock, holds] = [("team", "media"), ("object-lock-default-days", "30"), ("object-lock-retained-days", "30")];
-    let history = select(vec![
+fn foreign_settings() -> impl Strategy<Value = BTreeMap<String, String>> {
+    let blocks = option::of(any::<bool>().prop_map(|is_closed| {
+        let flags = [("BlockPublicAcls", true), ("BlockPublicPolicy", is_closed), ("RestrictPublicBuckets", is_closed)];
+        ("publicAccessBlock".to_owned(), element("PublicAccessBlockConfiguration", &flags.map(|(flag, is_set)| element(flag, &is_set.to_string())).concat()))
+    }));
+    let rule = |id: &str, prefix: &str, action: &str| format!("<Rule><ID>{id}</ID><Filter><Prefix>{prefix}</Prefix></Filter><Status>Enabled</Status>{action}</Rule>");
+    let ending = |days: u8| element("AbortIncompleteMultipartUpload", &element("DaysAfterInitiation", &days.to_string()));
+    let rules = vec![rule("archive", "archive/", "<Expiration><Days>90</Days></Expiration>"), rule("late", "", &ending(30)), rule("in-time", "", &ending(7))];
+    let lifecycles = subsequence(rules, 0..=3).prop_map(|rules| (!rules.is_empty()).then(|| ("lifecycle".to_owned(), element("LifecycleConfiguration", &rules.concat()))));
+    let page = format!("<CORSRule><ID>partner</ID><AllowedMethod>GET</AllowedMethod><AllowedOrigin>{PARTNER}</AllowedOrigin></CORSRule>");
+    let others = vec![
+        policy("Analytics", r#""Effect":"Allow","Principal":{"AWS":"arn:aws:iam::111122223333:role/analytics"}"#),
+        ("cors".to_owned(), element("CORSConfiguration", &page)),
+        ("tagging".to_owned(), element("Tagging", "<TagSet><Tag><Key>team</Key><Value>media</Value></Tag></TagSet>")),
+    ];
+    let histories = select(vec![
         vec![],
-        vec![("versioning", versioning("Suspended"))],
-        vec![("versioning", versioning("Enabled")), ("tagging", tags(&[("team", "media")]))],
-        vec![("versioning", versioning("Enabled")), ("object-lock", object_lock(ours)), ("tagging", tags(&[team, lock, holds]))],
-        vec![("versioning", versioning("Enabled")), ("object-lock", object_lock(ours)), ("tagging", tags(&[team, lock]))],
-        vec![("versioning", versioning("Enabled")), ("object-lock", object_lock("<Mode>COMPLIANCE</Mode><Years>1</Years>"))],
-        vec![("versioning", versioning("Enabled")), ("object-lock", object_lock("<DefaultEventHold><Days>30</Days></DefaultEventHold>"))],
-        vec![("versioning", versioning("Enabled")), ("object-lock", object_lock(""))],
+        vec![versioning("Suspended")],
+        vec![versioning("Enabled")],
+        vec![versioning("Enabled"), object_lock("<Mode>COMPLIANCE</Mode><Years>1</Years>")],
+        vec![versioning("Enabled"), object_lock("<DefaultEventHold><Days>30</Days></DefaultEventHold>")],
+        vec![versioning("Enabled"), object_lock("")],
     ]);
-    (policies, blocks, lifecycles, pages, history).prop_map(|(policy, block, lifecycle, cors, history)| [policy, block, lifecycle, cors].into_iter().flatten().chain(history).collect())
+    (blocks, lifecycles, subsequence(others, 0..=3), histories).prop_map(|(block, lifecycle, others, history)| block.into_iter().chain(lifecycle).chain(others).chain(history).collect())
 }
 
 fn specs() -> impl Strategy<Value = BucketSpec> {
-    let days = option::of(select(vec![1, 30, 366, LONGEST, u16::MAX]).prop_map(NonZero::new)).prop_map(Option::flatten);
+    let days = select(vec![None, Some(1), Some(30), Some(366), Some(36_500), Some(u16::MAX)]).prop_map(|days| days.and_then(NonZero::new));
     let origins = subsequence(vec![SHOP, "http://localhost:5173"], 0..=2).prop_map(|origins| origins.into_iter().map(str::to_owned).collect::<BTreeSet<_>>());
     let versions = select(vec![Versions::Unchanged, Versions::Enabled, Versions::Suspended, Versions::Locked]);
     let unfinished = select(vec![None, NonZero::new(7)]);
@@ -107,179 +83,169 @@ fn specs() -> impl Strategy<Value = BucketSpec> {
     })
 }
 
-async fn observed(supplier: &dyn Supplier<Bucket>) -> Result<Observation<Bucket>, ProviderError> {
-    supplier.read(Lookup::Id(BUCKET)).await?.ok_or_else(|| supplier.provider().refuse(BUCKET, Refusal::Absent))
+// --- [BUCKETS]
+
+async fn observed(buckets: &dyn Supplier<Bucket>) -> Result<Observation<Bucket>, ProviderError> {
+    buckets.read(Lookup::Id(BUCKET)).await?.ok_or_else(|| buckets.provider().refuse(BUCKET, Refusal::Absent))
 }
 
-fn native() -> Value {
-    json!({
-        "bucketId": "b1", "bucketName": BUCKET, "bucketType": "allPrivate", "bucketInfo": { "team": "media" }, "revision": 1,
-        "lifecycleRules": [{ "fileNamePrefix": "archive/", "daysFromUploadingToHiding": 90, "daysFromHidingToDeleting": null, "daysFromStartingToCancelingUnfinishedLargeFiles": null }],
-        "corsRules": [], "defaultServerSideEncryption": { "value": { "algorithm": null } },
-        "fileLockConfiguration": { "value": { "isFileLockEnabled": false, "defaultRetention": { "mode": null, "period": null } } }
-    })
-}
-
-async fn r2() -> Result<cloudflare::Buckets, ProviderError> { cloudflare::Buckets::at(Client::connect("token")?, R2, KEY).await }
-
-async fn assert_refused(store: &BucketStore, supplier: &dyn Supplier<Bucket>, spec: &BucketSpec) -> Result<Observation<Bucket>, ProviderError> {
-    let (before, bucket) = (store.documents(), observed(supplier).await?);
-    let refused = supplier.apply(&bucket, spec, Uuid::nil()).await.err().and_then(|error| error.refusal());
-    assert_matches!(refused, Some(Refusal::State(_)), "{spec:?} over {before:?}");
-    assert_eq!(store.documents(), before, "nothing is written");
+async fn ends_as_declared(buckets: &dyn Supplier<Bucket>, spec: &BucketSpec) -> Result<Observation<Bucket>, ProviderError> {
+    buckets.apply(&observed(buckets).await?, spec, Uuid::nil()).await?;
+    let bucket = observed(buckets).await?;
+    let left = Bucket::compare(&bucket, spec, buckets.capabilities());
+    assert_eq!(left.status(), SyncStatus::Synced, "{:?} is left to change", left.differences);
+    let settings = bucket.observed.settings();
+    let days = spec.expiration_days.map(NonZero::get).map(u32::from).into_iter().collect::<BTreeSet<_>>();
+    assert_eq!((settings.public, &settings.expiration_days), (Some(spec.public), &Some(days)), "who reads the bucket, and when all of its objects expire");
+    let answered = settings.origins.unwrap_or_default();
+    assert!(spec.origins.iter().all(|origin| answered.contains(origin.as_str())), "{answered:?} lack a page of {spec:?}");
+    let longest = buckets.capabilities().longest_retention_days;
+    let retained = spec.expiration_days.map(NonZero::get).min(longest).or(longest).map(i32::from).filter(|_| spec.versions == Versions::Locked);
+    assert!(settings.object_lock.and_then(|lock| lock.days) >= retained, "{:?} holds for less than {retained:?} days", settings.object_lock);
     Ok(bucket)
 }
 
+async fn refused(buckets: &dyn Supplier<Bucket>, spec: &BucketSpec) -> Result<Observation<Bucket>, ProviderError> {
+    let bucket = observed(buckets).await?;
+    let refusal = buckets.apply(&bucket, spec, Uuid::nil()).await.err().and_then(|error| error.refusal());
+    assert_matches!(refusal, Some(Refusal::State(_)), "{spec:?}");
+    Ok(bucket)
+}
+
+fn at_r2(setting: &'static str, contents: Value) -> Arc<Shelf> {
+    let shelf = Shelf::cloudflare(move |objects| {
+        objects.stock(R2_BUCKET, &json!({}));
+        objects.stock(&format!("{R2_BUCKET}/{setting}"), &contents);
+    });
+    Arc::new(shelf)
+}
+
+fn r2(shelf: &Arc<Shelf>) -> Suppliers<2> { Suppliers([("cloudflare.com", Box::new(Arc::clone(shelf))), ("r2.cloudflarestorage.com", Box::new(Store::default()))]) }
+
+async fn r2_buckets() -> Result<cloudflare::Buckets, ProviderError> { cloudflare::Buckets::at(Account::connect("token")?, R2, KEY).await }
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
-// --- [S3]
+// --- [DECLARED]
 
 #[property_test]
 fn a_bucket_ends_as_declared_beside_what_others_put_there(
-    #[strategy = drawn_documents()] documents: Vec<(&'static str, String)>,
+    #[strategy = foreign_settings()] foreign: BTreeMap<String, String>,
+    #[strategy = specs()] former: BucketSpec,
     #[strategy = specs()] spec: BucketSpec,
-    #[strategy = option::of(0..12_usize)] stop: Option<usize>,
+    #[strategy = uniform2(option::of(0..12_usize))] cuts: [Option<usize>; 2],
 ) {
-    let store = BucketStore::with_documents(documents);
-    let (before, storage) = (store.documents(), store.storage());
-    let find = async || observed(&storage).await.map_err(|error| TestCaseError::fail(format!("{error:?}")));
-    let reconciled = async {
-        let bucket = find().await?;
-        store.stop_after(stop);
-        let interrupted = storage.apply(&bucket, &spec, Uuid::nil()).await;
-        store.stop_after(None);
+    let store = Store::from(Contents { settings: foreign, ..Contents::default() });
+    let storage = store.open(STORE);
+    let cut = async |spec: &BucketSpec, writes: Option<usize>| {
+        let bucket = observed(&storage).await?;
+        store.change(|contents| contents.writes_left = writes);
+        let applied = storage.apply(&bucket, spec, Uuid::nil()).await;
+        store.change(|contents| contents.writes_left = None);
+        Ok::<_, ProviderError>(applied)
+    };
+    block_on(async {
+        let [former_cut, next_cut] = cuts;
+        drop(cut(&former, former_cut).await?);
+        let before = store.settings();
+        let had = |setting: &str, text: &str| before.get(setting).is_some_and(|contents| contents.contains(text));
+        let interrupted = cut(&spec, next_cut).await?;
         if spec.versions == Versions::Suspended && before.contains_key("object-lock") {
-            prop_assert_eq!((interrupted.is_err(), store.documents()), (true, before.clone()), "a lock keeps its versions, and nothing is written");
+            assert_eq!((interrupted.is_err(), store.settings()), (true, before.clone()), "a lock keeps its versions, and nothing is written");
             return Ok(());
         }
-        storage.apply(&find().await?, &spec, Uuid::nil()).await.map_err(|error| TestCaseError::fail(format!("{error:?} after {interrupted:?}")))?;
-        let done = find().await?;
-        let left = Bucket::compare(&done, &spec, Supplier::<Bucket>::capabilities(&storage));
-        prop_assert_eq!(left.status(), SyncStatus::Synced, "{:?} is left to change", left.differences);
+        let bucket = ends_as_declared(&storage, &spec).await?;
+        let (settings, after) = (bucket.observed.settings(), store.settings());
+        let has = |setting: &str, text: &str| after.get(setting).is_some_and(|contents| contents.contains(text));
 
-        let settings = done.observed.settings();
-        prop_assert_eq!(settings.public, Some(spec.public));
-        let acls = settings.public_access_block.map(|block| (block.contains(&PublicAccessBlock::IgnorePublicAcls), block.contains(&PublicAccessBlock::BlockPublicAcls)));
-        prop_assert_eq!(acls, Some((true, before.contains_key("publicAccessBlock"))), "the policy alone decides who reads, and an upload with a public ACL is still taken");
-        let days = spec.expiration_days.map(|days| NonZero::<u32>::from(days).get()).into_iter().collect::<BTreeSet<_>>();
-        prop_assert_eq!(settings.expiration_days.as_ref(), Some(&days), "objects of the whole bucket expire as declared");
-        let has_partner = before.get("cors").is_some_and(|rules| rules.contains(PARTNER));
-        let origins = spec.origins.iter().map(String::as_str).chain(has_partner.then_some(PARTNER)).collect::<BTreeSet<_>>();
-        prop_assert_eq!(settings.origins, Some(origins));
-        for (document, foreign) in [("policy", "Analytics"), ("lifecycle", "<ID>archive</ID>"), ("tagging", "<Key>team</Key>")] {
-            let had_it = before.get(document).is_some_and(|text| text.contains(foreign));
-            prop_assert_eq!(store.document(document).contains(foreign), had_it, "`{}` of another owner in {}", foreign, document);
+        let flags = [PublicAccessBlock::IgnorePublicAcls, PublicAccessBlock::BlockPublicAcls, PublicAccessBlock::BlockPublicPolicy, PublicAccessBlock::RestrictPublicBuckets];
+        let blocked = settings.public_access_block.map(|block| flags.map(|flag| block.contains(&flag)));
+        let want = [true, had("publicAccessBlock", "<BlockPublicAcls>true"), !spec.public, !spec.public];
+        assert_eq!(blocked, Some(want), "the policy alone decides who reads, a private bucket takes none that opens it, and an upload with a public ACL is still taken");
+        let pages = spec.origins.iter().map(String::as_str).chain(had("cors", PARTNER).then_some(PARTNER)).collect::<BTreeSet<_>>();
+        assert_eq!(settings.origins, Some(pages), "pages that get an answer");
+        for (setting, foreign) in [("policy", "Analytics"), ("lifecycle", "<ID>archive</ID>"), ("lifecycle", "<ID>late</ID>"), ("lifecycle", "<ID>in-time</ID>"), ("tagging", "<Key>team</Key>")] {
+            assert_eq!(has(setting, foreign), had(setting, foreign), "`{foreign}` of another owner in {setting}");
         }
+        let is_released = spec.versions == Versions::Unchanged && had("tagging", "object-lock-default-days");
+        let ends_uploads = spec.unfinished_upload_days.is_some() && !had("lifecycle", "<ID>in-time</ID>");
+        assert_eq!(has("lifecycle", "<ID>expiration</ID>"), spec.expiration_days.is_some() || ends_uploads || is_released, "a rule of ours is there as long as something needs it");
+        assert!(spec.unfinished_upload_days.is_none() || has("lifecycle", "<DaysAfterInitiation>7<"), "an upload nobody finishes is paid for without end");
 
-        let lock = settings.object_lock.ok_or_else(|| TestCaseError::fail("the lock is readable"))?;
-        let retention_days = lock.days.max(lock.years.map(|years| years * 365));
-        let was_foreign = before.get("object-lock").is_some_and(|lock| lock.contains("COMPLIANCE") || lock.contains("DefaultEventHold"));
-        let declared_days = spec.expiration_days.map_or(LONGEST, |days| days.get().min(LONGEST));
-        prop_assert!(
-            spec.versions != Versions::Locked || retention_days >= Some(i32::from(declared_days)) && settings.versioning == Some("Enabled"),
-            "{:?} holds for less than {} days",
-            lock,
-            declared_days
-        );
-        prop_assert!(!was_foreign || retention_days >= Some(365) || lock.event_hold_days == Some(30), "{:?} shortens the lock of another owner", lock);
+        let lock = settings.object_lock.ok_or("the lock is readable")?;
+        assert!(spec.versions != Versions::Locked || settings.versioning == Some("Enabled"), "{lock:?} without versions");
+        let was_foreign = had("object-lock", "COMPLIANCE") || had("object-lock", "DefaultEventHold");
+        assert!(!was_foreign || lock.days >= Some(365) || lock.event_hold_days == Some(30), "{lock:?} is shorter than the lock of another owner");
         Ok(())
-    };
-    block_on(async { Ok(reconciled.await) })??;
+    })?;
 }
-
-#[rstest]
-#[case::another_public_statement(("policy", policy(&[statement("Partners", "Allow", "Principal", &json!({ "AWS": ["*"] }))])), BucketSpec::default())]
-#[case::a_denial_for_everybody(("policy", policy(&[statement("Closed", "Deny", "Principal", &json!("*"))])), BucketSpec { public: true, ..BucketSpec::default() })]
-#[case::a_denial_for_all_but_one_role(("policy", policy(&[statement("Closed", "Deny", "NotPrincipal", &analytics())])), BucketSpec { public: true, ..BucketSpec::default() })]
-#[case::versions_a_lock_needs(("object-lock", object_lock("")), BucketSpec { versions: Versions::Suspended, ..BucketSpec::default() })]
-#[tokio::test]
-async fn a_bucket_somebody_else_decides_about_is_refused(#[case] document: (&'static str, String), #[case] spec: BucketSpec) -> Result<(), ProviderError> {
-    let store = BucketStore::with_documents([document]);
-    assert_refused(&store, &store.storage(), &spec).await.map(drop)
-}
-
-#[rstest]
-#[case::policy("policy", BucketSpec { public: true, ..BucketSpec::default() })]
-#[case::access_block_of_a_private_bucket("publicAccessBlock", BucketSpec::default())]
-#[case::expiry("lifecycle", BucketSpec { expiration_days: NonZero::new(30), ..BucketSpec::default() })]
-#[case::origins("cors", BucketSpec { origins: [SHOP.to_owned()].into(), ..BucketSpec::default() })]
-#[case::lock("object-lock", BucketSpec { versions: Versions::Locked, ..BucketSpec::default() })]
-#[case::recorded_retention("tagging", BucketSpec { versions: Versions::Locked, ..BucketSpec::default() })]
-#[case::versions("versioning", BucketSpec { versions: Versions::Enabled, ..BucketSpec::default() })]
-#[tokio::test]
-async fn a_setting_nobody_could_read_is_named_and_not_overwritten(#[case] document: &str, #[case] spec: BucketSpec) -> Result<(), ProviderError> {
-    let store = BucketStore::with_documents([("versioning", versioning("Enabled"))]);
-    store.refuse(document, StatusCode::FORBIDDEN, "AccessDenied");
-    let bucket = assert_refused(&store, &store.storage(), &spec).await?;
-    assert_eq!(bucket.observed.settings().unresolved.len(), 1, "{:?}", bucket.observed.settings().unresolved);
-    Ok(())
-}
-
-#[rstest]
-#[case::nothing_ends_them(None, Some(Value::Null))]
-#[case::the_rule_of_another_owner_ends_them_later(Some(ending_uploads(30)), Some(Value::Null))]
-#[case::the_rule_of_another_owner_ends_them_in_time(Some(ending_uploads(7)), None)]
-#[tokio::test]
-async fn unfinished_uploads_end_where_that_is_stated_and_no_object_with_them(#[case] document: Option<(&'static str, String)>, #[case] observed_days: Option<Value>) -> Result<(), ProviderError> {
-    let store = BucketStore::with_documents(document);
-    let (before, storage) = (store.document("lifecycle"), store.storage());
-    let compared = async |spec: &BucketSpec| Ok::<_, ProviderError>(Bucket::compare(&observed(&storage).await?, spec, Supplier::<Bucket>::capabilities(&storage)));
-    assert!(compared(&BucketSpec::default()).await?.differences.iter().all(|difference| difference.field != "unfinishedUploadDays"), "a bucket somebody adopts keeps its rules");
-    let spec = BucketSpec { unfinished_upload_days: NonZero::new(7), ..BucketSpec::default() };
-    let days = compared(&spec)
-        .await?
-        .differences
-        .into_iter()
-        .filter(|difference| difference.field.ends_with("Days"))
-        .map(|difference| (difference.field.into_owned(), difference.desired, difference.observed));
-    assert_eq!(days.collect::<Vec<_>>(), observed_days.map(|days| ("unfinishedUploadDays".to_owned(), json!(7), days)).into_iter().collect::<Vec<_>>());
-    storage.apply(&observed(&storage).await?, &spec, Uuid::nil()).await?;
-    assert_eq!(compared(&spec).await?.status(), SyncStatus::Synced);
-    assert_eq!(store.document("lifecycle").contains("<ID>uploads</ID>"), before.contains("<ID>uploads</ID>"), "the rule of another owner stays");
-    storage.apply(&observed(&storage).await?, &BucketSpec::default(), Uuid::nil()).await?;
-    assert!(!store.document("lifecycle").contains("<ID>expiration</ID>"), "our rule goes with its statement");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_store_that_does_not_show_its_rules_refuses_no_bucket_for_unfinished_uploads() -> Result<(), ProviderError> {
-    let store = BucketStore::default();
-    store.refuse("lifecycle", StatusCode::FORBIDDEN, "AccessDenied");
-    let (storage, spec) = (store.storage(), BucketSpec { unfinished_upload_days: NonZero::new(7), ..BucketSpec::default() });
-    storage.apply(&observed(&storage).await?, &spec, Uuid::nil()).await?;
-    assert_eq!(store.document("lifecycle"), "", "a rule nobody could read is not written over");
-    Ok(())
-}
-
-#[rstest]
-#[case::versions_at_r2(R2, Versions::Enabled)]
-#[case::one_version_at_b2(B2, Versions::Suspended)]
-#[case::a_lock_at_spaces("https://fra1.digitaloceanspaces.com", Versions::Locked)]
-fn a_bucket_its_store_cannot_provide_is_refused_before_it_is_ordered(#[case] url: &str, #[case] versions: Versions) {
-    let storage = Endpoint::new(url, REGION).open(KEY);
-    let refused = Supplier::<Bucket>::check(&storage, &(BUCKET, &BucketSpec { versions, ..BucketSpec::default() }));
-    assert_matches!(refused.err().and_then(|error| error.refusal()), Some(Refusal::Unsupported(_)));
-}
-
-// --- [R2]
 
 #[test]
-fn an_r2_bucket_is_locked_opened_and_released_beside_the_rules_of_others() -> Outcome {
-    let logs = json!({ "id": "logs", "enabled": true, "prefix": "logs/", "condition": { "type": "Indefinite" }, "note": "audit" });
-    let store = BucketStore::with_documents([("lock", json!({ "rules": [logs] }).to_string())]);
-    online(store.clone(), async |_| {
-        let buckets = r2().await?;
+fn an_r2_bucket_ends_as_declared_and_is_released_beside_the_rules_of_others() -> Outcome {
+    let rules = json!({ "rules": [
+        { "id": "logs", "enabled": true, "prefix": "logs/", "condition": { "type": "Indefinite" }, "note": "audit" },
+        { "id": "campaign", "enabled": true, "prefix": "", "condition": { "type": "Date", "date": "2020-01-01T00:00:00Z" } },
+    ] });
+    let shelf = at_r2("lock", rules.clone());
+    online(r2(&shelf), async |_| {
+        let buckets = r2_buckets().await?;
         assert_eq!(buckets.account().await?.as_deref(), Some("0a1b"));
-        let spec = BucketSpec { public: true, versions: Versions::Locked, expiration_days: NonZero::new(30), ..BucketSpec::default() };
-        buckets.apply(&observed(&buckets).await?, &spec, Uuid::nil()).await?;
-        let bucket = observed(&buckets).await?;
-        assert_eq!(Bucket::compare(&bucket, &spec, Supplier::<Bucket>::capabilities(&buckets)).status(), SyncStatus::Synced);
-        let settings = bucket.observed.settings();
-        assert_eq!((settings.public, settings.object_lock.and_then(|lock| lock.days)), (Some(true), Some(30)));
-        buckets.apply(&bucket, &BucketSpec::default(), Uuid::nil()).await?;
-        assert_eq!(parse::<Value>(store.document("lock").as_bytes())?, json!({ "rules": [logs] }), "the rule of another owner outlasts ours with every field");
+        assert_eq!(observed(&buckets).await?.observed.settings().object_lock.map(|lock| lock.enabled), Some(false), "a rule that ended and one for a part of the bucket");
+        ends_as_declared(&buckets, &BucketSpec { public: true, versions: Versions::Locked, expiration_days: Some(DAYS), ..BucketSpec::default() }).await?;
+        ends_as_declared(&buckets, &BucketSpec::default()).await?;
+        assert_eq!(shelf.change(|objects| objects.get(&format!("{R2_BUCKET}/lock")).cloned()), Some(rules), "the rules of others outlast ours with every field");
         Ok(())
     })
+}
+
+#[test]
+fn a_b2_bucket_ends_as_declared_and_is_released_between_the_changes_of_others() -> Outcome {
+    let archive = json!({ "fileNamePrefix": "archive/", "daysFromUploadingToHiding": 90, "daysFromHidingToDeleting": null, "daysFromStartingToCancelingUnfinishedLargeFiles": null });
+    let rules = json!([archive]);
+    let shelf = Arc::new(Shelf::backblaze(move |objects| objects.stock("buckets/files", &json!({ "bucketInfo": { "team": "media" }, "lifecycleRules": rules }))));
+    let rival = |request: &Request<Bytes>| {
+        let marked = json!({ "bucketName": BUCKET, "bucketInfo": { "team": "media", "edition": "2" } }).to_string();
+        request.uri().path().ends_with("b2_update_bucket").then(|| request.clone().map(|_| marked.into()))
+    };
+    let native = Arc::clone(&shelf).preceded(3, rival);
+    online(Suppliers([("s3.us-west-004.backblazeb2.com", Box::new(Store::default())), ("backblazeb2.com", Box::new(native))]), async |_| {
+        let buckets = backblaze::Buckets::open(KEY).await?;
+        ends_as_declared(&buckets, &BucketSpec { public: true, versions: Versions::Locked, expiration_days: Some(DAYS), origins: [SHOP.to_owned()].into(), ..BucketSpec::default() }).await?;
+        ends_as_declared(&buckets, &BucketSpec { unfinished_upload_days: NonZero::new(5), ..BucketSpec::default() }).await?;
+        let bucket = shelf.change(|objects| objects.get("buckets/files").cloned()).ok_or("the bucket is gone")?;
+        let released = json!({ "fileNamePrefix": "", "daysFromUploadingToHiding": null, "daysFromHidingToDeleting": 1, "daysFromStartingToCancelingUnfinishedLargeFiles": 5 });
+        assert_eq!(bucket["lifecycleRules"], json!([archive, released]), "the rule of another owner stays beside ours, which deletes what the lock had kept");
+        assert_eq!((&bucket["bucketInfo"]["team"], &bucket["bucketInfo"]["edition"], &bucket["bucketInfo"]["object-lock-default-days"]), (&json!("media"), &json!("2"), &Value::Null), "{bucket}");
+        Ok(())
+    })
+}
+
+// --- [REFUSED]
+
+#[rstest]
+#[case::another_public_statement([policy("Partners", r#""Effect":"Allow","Principal":{"AWS":["*"]}"#)], None, BucketSpec::default())]
+#[case::a_denial_for_everybody([policy("Closed", r#""Effect":"Deny","Principal":"*""#)], None, BucketSpec { public: true, ..BucketSpec::default() })]
+#[case::a_denial_for_all_but_one_role([policy("Closed", r#""Effect":"Deny","NotPrincipal":{"AWS":"analytics"}"#)], None, BucketSpec { public: true, ..BucketSpec::default() })]
+#[case::versions_a_lock_needs([object_lock("")], None, BucketSpec { versions: Versions::Suspended, ..BucketSpec::default() })]
+#[case::an_unread_policy([versioning("Enabled")], Some("policy"), BucketSpec { public: true, ..BucketSpec::default() })]
+#[case::an_unread_access_block_of_a_private_bucket([versioning("Enabled")], Some("publicAccessBlock"), BucketSpec::default())]
+#[case::an_unread_expiry([versioning("Enabled")], Some("lifecycle"), BucketSpec { expiration_days: Some(DAYS), ..BucketSpec::default() })]
+#[case::unread_origins([versioning("Enabled")], Some("cors"), BucketSpec { origins: [SHOP.to_owned()].into(), ..BucketSpec::default() })]
+#[case::an_unread_lock([versioning("Enabled")], Some("object-lock"), BucketSpec { versions: Versions::Locked, ..BucketSpec::default() })]
+#[case::an_unread_record_of_the_retention([versioning("Enabled")], Some("tagging"), BucketSpec { versions: Versions::Locked, ..BucketSpec::default() })]
+#[case::unread_versions([versioning("Enabled")], Some("versioning"), BucketSpec { versions: Versions::Enabled, ..BucketSpec::default() })]
+#[tokio::test]
+async fn a_bucket_somebody_else_decides_about_or_nobody_could_read_is_left_as_it_is(
+    #[case] settings: [(String, String); 1],
+    #[case] unread: Option<&'static str>,
+    #[case] spec: BucketSpec,
+) -> Result<(), ProviderError> {
+    let before = BTreeMap::from(settings);
+    let store = Store::from(Contents { settings: before.clone(), unread: unread.into_iter().collect(), ..Contents::default() });
+    let bucket = refused(&store.open(STORE), &spec).await?;
+    let unresolved = bucket.observed.settings().unresolved;
+    assert_eq!((store.settings(), unresolved.len()), (before, usize::from(unread.is_some())), "what is left, and what the caller hears about {unread:?}: {unresolved:?}");
+    Ok(())
 }
 
 #[rstest]
@@ -289,44 +255,30 @@ fn an_r2_bucket_is_locked_opened_and_released_beside_the_rules_of_others() -> Ou
     BucketSpec { versions: Versions::Locked, ..BucketSpec::default() }
 )]
 #[case::custom_domain("domains/custom", json!({ "domains": [{ "domain": "media.example.com", "enabled": true }] }), BucketSpec::default())]
-fn an_r2_bucket_somebody_else_decides_about_is_refused(#[case] document: &'static str, #[case] contents: Value, #[case] spec: BucketSpec) -> Outcome {
-    let store = BucketStore::with_documents([(document, contents.to_string())]);
-    online(store.clone(), async |_| Ok(assert_refused(&store, &r2().await?, &spec).await.map(drop)?))
-}
-
-#[test]
-fn a_lock_rule_of_r2_that_ended_holds_nothing() -> Outcome {
-    let ended = json!({ "id": "campaign", "enabled": true, "prefix": "", "condition": { "type": "Date", "date": "2020-01-01T00:00:00Z" } });
-    online(BucketStore::with_documents([("lock", json!({ "rules": [ended] }).to_string())]), async |_| {
-        let bucket = observed(&r2().await?).await?;
-        assert_eq!(bucket.observed.settings().object_lock.map(|lock| lock.enabled), Some(false));
+fn an_r2_bucket_somebody_else_decides_about_is_left_as_it_is(#[case] setting: &'static str, #[case] contents: Value, #[case] spec: BucketSpec) -> Outcome {
+    online(r2(&at_r2(setting, contents)), async |internet| {
+        refused(&r2_buckets().await?, &spec).await?;
+        assert_eq!(internet.written(), 0, "requests that change something");
         Ok(())
     })
 }
 
-// --- [B2]
+#[tokio::test]
+async fn a_store_that_does_not_show_its_rules_refuses_no_bucket_for_unfinished_uploads() -> Result<(), ProviderError> {
+    let store = Store::from(Contents { unread: ["lifecycle"].into(), ..Contents::default() });
+    let (storage, spec) = (store.open(STORE), BucketSpec { unfinished_upload_days: NonZero::new(7), ..BucketSpec::default() });
+    storage.apply(&observed(&storage).await?, &spec, Uuid::nil()).await?;
+    assert_eq!(store.settings().get("lifecycle"), None, "a rule nobody could read is not written over");
+    Ok(())
+}
 
-#[test]
-fn a_b2_bucket_ends_as_declared_after_other_writers_and_keeps_their_rules() -> Outcome {
-    let store = BucketStore::with_documents([(NATIVE, native().to_string())]);
-    let refusal = json!({ "code": "conflict", "status": 409, "message": "another revision" }).to_string();
-    let contested = move |request: &Request<Bytes>| request.uri().path().ends_with("b2_update_bucket").then(|| reply(StatusCode::CONFLICT, refusal.clone()));
-    online(store.clone().answering(3, contested), async |_| {
-        let buckets = backblaze::Buckets::open(KEY).await?;
-        let spec = BucketSpec { public: true, versions: Versions::Locked, expiration_days: NonZero::new(30), origins: [SHOP.to_owned()].into(), ..BucketSpec::default() };
-        buckets.apply(&observed(&buckets).await?, &spec, Uuid::nil()).await?;
-        let bucket = observed(&buckets).await?;
-        let left = Bucket::compare(&bucket, &spec, Supplier::<Bucket>::capabilities(&buckets));
-        assert_eq!(left.status(), SyncStatus::Synced, "{:?} is left to change", left.differences);
-        let settings = bucket.observed.settings();
-        assert_eq!((settings.public, settings.expiration_days, settings.object_lock.and_then(|lock| lock.days)), (Some(true), Some([30].into()), Some(30)));
-
-        buckets.apply(&bucket, &BucketSpec { unfinished_upload_days: NonZero::new(5), ..BucketSpec::default() }, Uuid::nil()).await?;
-        let native = store.native();
-        assert_eq!(native.pointer("/lifecycleRules/1/daysFromStartingToCancelingUnfinishedLargeFiles"), Some(&json!(5)), "{native}");
-        assert_eq!((native.get("bucketType"), native.get("corsRules")), (Some(&json!("allPrivate")), Some(&json!([]))));
-        assert_eq!((native.pointer("/bucketInfo/team"), native.pointer("/bucketInfo/object-lock-default-days")), (Some(&json!("media")), None), "{native}");
-        assert_eq!(native.pointer("/lifecycleRules/0/fileNamePrefix"), Some(&json!("archive/")), "the rule of another owner stays: {native}");
-        Ok(())
-    })
+#[rstest]
+#[case::versions_at_r2(R2, Versions::Enabled)]
+#[case::one_version_at_b2(B2, Versions::Suspended)]
+#[case::a_lock_at_spaces("https://fra1.digitaloceanspaces.com", Versions::Locked)]
+fn a_bucket_its_store_cannot_provide_is_refused_before_it_is_ordered(#[case] url: &str, #[case] versions: Versions) -> Result<(), ProviderError> {
+    let buckets: &dyn Supplier<Bucket> = &Endpoint::new(url, REGION).open(KEY)?;
+    let refused = buckets.review(&(BUCKET, &BucketSpec { versions, ..BucketSpec::default() }));
+    assert_matches!(refused.err().and_then(|error| error.refusal()), Some(Refusal::Unsupported(_)));
+    Ok(())
 }

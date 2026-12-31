@@ -4,7 +4,8 @@ use rstest::rstest;
 use uuid::Uuid;
 use zirbana_accounts::{Location, Observation, Provider, Refusal, Supplier};
 use zirbana_accounts_tests::{Internet, Outcome, Shelf, Suppliers, accounts, bought, keeps_the_contract, online};
-use zirbana_volumes::filesystems::{ConnectMode, Connection, MountTarget, MountTargetRequest, Redundancy, Request, SharedFilesystem, Snapshot, Throughput};
+use zirbana_volumes::Throughput;
+use zirbana_volumes::filesystems::{ConnectMode, Connection, MountTarget, MountTargetRequest, Redundancy, Request, SharedFilesystem, Snapshot};
 use zirbana_volumes::offers::Offers;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -20,9 +21,15 @@ use azure::SUBNET;
 
 const TEBIBYTE: NonZero<u64> = NonZero::new(1 << 40).unwrap();
 
+const WITHIN: Duration = Duration::from_mins(10);
+
 const EFS: Request<'static> = Request { redundancy: Redundancy::Regional, throughput: Some(Throughput::Elastic), .. };
 const AZURE_FILES: Request<'static> = Request { redundancy: Redundancy::Regional, capacity: Some(TEBIBYTE), .. };
 const FILESTORE: Request<'static> = Request { redundancy: Redundancy::Zonal, connection: Some(peered("projects/shop/global/networks/default")), capacity: Some(TEBIBYTE), .. };
+
+const fn gibibytes(count: u64) -> Option<NonZero<u64>> { NonZero::new(count << 30) }
+
+fn rate(mebibytes: u32) -> Option<Throughput> { NonZero::new(mebibytes).map(Throughput::Provisioned) }
 
 const fn peered(network: &str) -> Connection<'_> { Connection { network, mode: ConnectMode::DirectPeering, .. } }
 
@@ -45,34 +52,32 @@ async fn ordered(filesystems: &dyn Supplier<SharedFilesystem>, request: Request<
     let owner = Uuid::new_v4();
     let made = bought(filesystems, request, owner).await?;
     let reference = filesystems.record(&made, Some(owner)).await?;
-    Ok(filesystems.settle(&reference, &request, Uuid::new_v4(), Duration::from_mins(10)).await?)
+    Ok(filesystems.settle(&reference, &request, Uuid::new_v4(), WITHIN).await?)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::efs(Provider::Aws, EFS)]
-#[case::azure_files(Provider::Azure, AZURE_FILES)]
-#[case::filestore(Provider::Google, FILESTORE)]
-fn a_filesystem_keeps_the_contract(#[case] provider: Provider, #[case] request: Request<'static>) -> Outcome {
-    supplied(provider, async |internet, files| keeps_the_contract::<SharedFilesystem, _>(internet, files, async || Ok(()), |()| request).await)
-}
-
-#[rstest]
-#[case::efs(Provider::Aws, EFS, "subnet-a")]
-#[case::azure_files(Provider::Azure, AZURE_FILES, SUBNET)]
-fn a_mount_target_keeps_the_contract(#[case] provider: Provider, #[case] request: Request<'static>, #[case] subnet: &'static str) -> Outcome {
+#[case::efs(Provider::Aws, EFS, Some("subnet-a"), false)]
+#[case::azure_files(Provider::Azure, AZURE_FILES, Some(SUBNET), true)]
+#[case::filestore(Provider::Google, FILESTORE, None, true)]
+fn a_filesystem_its_mount_targets_and_its_snapshots_keep_the_contract(
+    #[case] provider: Provider,
+    #[case] request: Request<'static>,
+    #[case] subnet: Option<&'static str>,
+    #[case] has_snapshots: bool,
+) -> Outcome {
     supplied(provider, async |internet, files| {
         let filesystem = async || ordered(files, request).await;
-        keeps_the_contract::<MountTarget, _>(internet, files, filesystem, |filesystem| MountTargetRequest { filesystem, subnet, security_groups: None }).await
+        keeps_the_contract::<SharedFilesystem, _>(internet, files, async || Ok(()), |()| request).await?;
+        if let Some(subnet) = subnet {
+            keeps_the_contract::<MountTarget, _>(internet, files, &filesystem, |filesystem| MountTargetRequest { filesystem, subnet, security_groups: None }).await?;
+        }
+        if has_snapshots {
+            keeps_the_contract::<Snapshot, _>(internet, files, &filesystem, |filesystem| filesystem).await?;
+        }
+        Ok(())
     })
-}
-
-#[rstest]
-#[case::azure_files(Provider::Azure, AZURE_FILES)]
-#[case::filestore(Provider::Google, FILESTORE)]
-fn a_snapshot_keeps_the_contract(#[case] provider: Provider, #[case] request: Request<'static>) -> Outcome {
-    supplied(provider, async |internet, files| keeps_the_contract::<Snapshot, _>(internet, files, async || ordered(files, request).await, |filesystem| filesystem).await)
 }
 
 #[rstest]
@@ -86,6 +91,39 @@ fn a_snapshot_is_read_below_the_mount_of_its_own_filesystem(#[case] provider: Pr
         bought(snapshots, &other, Uuid::from_u128(2)).await?;
         assert_eq!((snapshot.is_ready(), snapshot.observed.path.as_str()), (true, format!("{folder}/snapshot-00000000000000000000000000000001").as_str()));
         assert_eq!(files.snapshots(&filesystem).await?, [snapshot], "those of the other filesystem are not its own");
+        Ok(())
+    })
+}
+
+#[rstest]
+#[case::efs_to_a_rate(Provider::Aws, EFS, Request { throughput: rate(128), ..EFS }, &["throughput"])]
+#[case::efs_to_another_rate(Provider::Aws, Request { throughput: rate(64), ..EFS }, Request { throughput: rate(128), ..EFS }, &["throughput"])]
+#[case::efs_to_bursts(Provider::Aws, Request { throughput: rate(64), ..EFS }, Request { throughput: Some(Throughput::Bursting), ..EFS }, &["throughput"])]
+#[case::efs_to_elastic_throughput(Provider::Aws, Request { throughput: rate(64), ..EFS }, EFS, &["throughput"])]
+#[case::efs_with_backups(Provider::Aws, EFS, Request { automatic_backups: Some(true), ..EFS }, &["automaticBackups"])]
+#[case::efs_without_them(Provider::Aws, Request { automatic_backups: Some(true), ..EFS }, Request { automatic_backups: Some(false), ..EFS }, &["automaticBackups"])]
+#[case::efs_without_a_word_on_backups(Provider::Aws, Request { automatic_backups: Some(true), ..EFS }, EFS, &[])]
+#[case::azure_files_without_its_throughput(Provider::Azure, AZURE_FILES, Request { capacity: gibibytes(1_025), iops: NonZero::new(5_000), ..AZURE_FILES }, &["capacity", "iops"])]
+#[case::filestore_without_its_network(Provider::Google, FILESTORE, Request { capacity: gibibytes(1_280), iops: NonZero::new(5_000), connection: None, ..FILESTORE }, &["capacity", "iops"])]
+fn a_change_sets_what_it_states_and_leaves_the_rest_as_it_was(#[case] provider: Provider, #[case] request: Request<'static>, #[case] desired: Request<'static>, #[case] fields: &[&str]) -> Outcome {
+    supplied(provider, async |internet, files| {
+        let filesystems: &dyn Supplier<SharedFilesystem> = files;
+        let before = ordered(filesystems, request).await?;
+        let reference = filesystems.record(&before, before.owning_request()).await?;
+        let named = |found: &Observation<SharedFilesystem>| filesystems.compare(found, &desired).differences.into_iter().map(|difference| difference.field.into_owned()).collect::<Vec<_>>();
+        let settle = async || filesystems.settle(&reference, &desired, Uuid::new_v4(), WITHIN).await;
+        assert_eq!(named(&before), fields);
+        let settled = settle().await?;
+        let expected = SharedFilesystem {
+            capacity: desired.capacity.or(before.observed.capacity),
+            iops: desired.iops.or(before.observed.iops),
+            throughput: desired.throughput.or(before.observed.throughput),
+            automatic_backups: desired.automatic_backups.or(before.observed.automatic_backups),
+            ..before.observed
+        };
+        assert_eq!((named(&settled).len(), &settled.observed), (0, &expected));
+        internet.written();
+        assert_eq!((settle().await?.observed, internet.written()), (expected, 0), "a repeated change writes nothing");
         Ok(())
     })
 }

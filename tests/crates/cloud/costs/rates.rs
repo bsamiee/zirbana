@@ -1,109 +1,84 @@
-use core::cmp::Ordering;
-use core::num::NonZero;
-
+use proptest::prelude::{Strategy, prop_assert, prop_assert_eq};
+use proptest::{property_test, sample};
 use rstest::rstest;
 use rust_decimal::Decimal;
-use serde_json::{Value, json};
+use serde_json::json;
 use zirbana_accounts_tests::Outcome;
-use zirbana_costs::rates::{Currency, Period, Rate, Unrated};
+use zirbana_costs::rates::Period::{self, Day, Hour, Month, Week, Year};
+use zirbana_costs::rates::{Cost, Currency, Rate};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn dollars(hourly: &str) -> Outcome<Rate> { Ok(Rate::new(hourly.parse()?, Currency::USD, Period::Hour)?) }
+const PERIODS: [Period; 5] = [Hour, Day, Week, Month, Year];
 
-fn euros(hourly: &str) -> Outcome<Rate> { Ok(Rate::new(hourly.parse()?, "EUR".parse()?, Period::Hour)?) }
+pub(super) const fn dollars(amount: Decimal, per: Period) -> Rate { Rate { amount, currency: Currency::USD, per } }
+
+fn amounts() -> impl Strategy<Value = Decimal> { (1_i64..100_000, 0_u32..=4).prop_map(|(digits, scale)| Decimal::new(digits, scale)) }
+
+fn costs() -> impl Strategy<Value = Cost> { (amounts(), sample::select(&PERIODS)).prop_map(|(amount, per)| Cost::from(dollars(amount, per))) }
+
+fn is_near(left: Decimal, right: Decimal) -> bool { (left - right).abs() <= Decimal::new(1, 5) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[rstest]
-#[case::second("0.0000024801587302", Period::Second, "0.008928571")]
-#[case::day("0.6", Period::Day, "0.025")]
-#[case::month_of_730_hours("300", Period::Month, "0.410958904")]
-#[case::year("87.6", Period::Year, "0.01")]
-fn an_amount_over_any_period_is_a_rate_per_hour(#[case] amount: &str, #[case] per: Period, #[case] want: &str) -> Outcome {
-    assert_eq!(Rate::new(amount.parse()?, Currency::USD, per)?.hourly(), want.parse::<Decimal>()?, "{amount} per {per}");
-    Ok(())
+#[property_test]
+fn an_amount_costs_itself_over_its_own_period_and_adds_up_by_the_hours_of_any_other(#[strategy = amounts()] amount: Decimal, #[strategy = sample::select(&PERIODS)] per: Period) {
+    let cost = Cost::from(dollars(amount, per));
+    prop_assert!(is_near(cost.over(per), amount), "{cost} over a {per} is no {amount}");
+    prop_assert!(is_near(cost.over(Day), cost.over(Hour) * Decimal::from(24)) && is_near(cost.over(Year), cost.over(Month) * Decimal::from(12)), "{cost}");
+    prop_assert!(is_near(cost.over(Month), cost.over(Hour) * Decimal::from(730)), "{cost}");
+}
+
+#[property_test]
+fn a_cap_ends_what_a_month_costs_and_no_shorter_time(#[strategy = costs()] cost: Cost, #[strategy = amounts()] cap: Decimal) {
+    let capped = cost.capped(cap);
+    prop_assert_eq!([capped.over(Hour), capped.over(Month)], [cost.over(Hour), cost.over(Month).min(cap)]);
+    prop_assert!(is_near(capped.over(Year), capped.over(Month) * Decimal::from(12)), "{capped}");
+}
+
+#[property_test]
+fn a_total_costs_the_sum_of_its_parts_over_any_period(#[strategy = [costs(), costs(), costs()]] parts: [Cost; 3], #[strategy = amounts()] cap: Decimal) {
+    let [server, disk, address] = parts;
+    let parts = [server.capped(cap), disk, address];
+    let totals = Cost::totals(parts);
+    prop_assert_eq!(totals.len(), 1);
+    let sum = |period| (totals.iter().map(|total| total.over(period)).sum::<Decimal>(), parts.iter().map(|part| part.over(period)).sum::<Decimal>());
+    prop_assert!([Hour, Day, Month].into_iter().map(sum).all(|(total, sum)| is_near(total, sum)), "{totals:?} is not the sum of {parts:?}");
+}
+
+#[property_test]
+fn a_limit_pays_for_as_many_pieces_as_cost_that_much(#[strategy = costs()] piece: Cost, #[strategy = 1_u64..1_000] count: u64, #[strategy = sample::select(&PERIODS)] per: Period) {
+    let limit = dollars(piece.times(count.into()).over(per), per);
+    prop_assert_eq!(piece.count_within(limit), Some(count), "{} in {:?}", piece, limit);
+    prop_assert_eq!(piece.times(Decimal::from(count) + Decimal::ONE).count_within(limit), Some(0));
 }
 
 #[rstest]
-#[case::by_the_month(300.0, Period::Month)]
-#[case::by_the_week(10.0, Period::Week)]
-#[case::by_the_second(0.000_002_480_158_730_2, Period::Second)]
-fn a_declared_rate_is_written_as_somebody_declared_it(#[case] amount: f64, #[case] per: Period) -> Outcome {
-    let declared = json!({ "amount": amount, "currency": "USD", "per": per });
+#[case::price_of_its_month("96", Month, 1)]
+#[case::less_than_its_month("95.99", Month, 0)]
+#[case::twelve_months("1152", Year, 1)]
+#[case::price_of_its_hour("0.14286", Hour, 1)]
+#[case::day_at_the_price_of_its_month("3.2", Day, 0)]
+#[case::nothing("-1", Month, 0)]
+fn a_droplet_fits_a_limit_on_whole_months_at_its_monthly_cap_alone(#[case] limit: &str, #[case] per: Period, #[case] want: u64) -> Outcome {
+    let (droplet, limit) = (Cost::from(dollars("0.14286".parse()?, Hour)).capped(96.into()), dollars(limit.parse()?, per));
+    assert_eq!((droplet.count_within(limit), droplet.count_within(Rate { currency: "EUR".parse()?, ..limit })), (Some(want), None), "{droplet} in {limit:?}");
+    Ok(())
+}
+
+#[test]
+fn a_total_has_one_cost_for_each_currency_and_none_for_what_is_free_beside_it() -> Outcome {
+    let euros = Cost::from(Rate { currency: "EUR".parse()?, ..dollars(Decimal::TEN, Month) });
+    let (server, free) = (Cost::from(dollars(8.into(), Month)), Cost::from(dollars(Decimal::ZERO, Hour)));
+    assert_eq!(Cost::totals([server, euros, free, server]), [euros, server.times(2.into())]);
+    assert_eq!([Cost::totals([free, euros]), Cost::totals([free, free]), Cost::totals([])], [vec![euros], vec![free], vec![]]);
+    assert_eq!(free.count_within(dollars(Decimal::ONE, Month)), Some(u64::MAX), "nothing limits what is free");
+    Ok(())
+}
+
+#[test]
+fn a_declared_rate_is_written_as_somebody_declared_it() -> Outcome {
+    let declared = json!({ "amount": 0.000_002_480_158_730_2, "currency": "USD", "per": "second" });
     assert_eq!(json!(serde_path_to_error::deserialize::<_, Rate>(declared.clone())?), declared);
-    Ok(())
-}
-
-#[rstest]
-#[case::below_zero(json!({ "amount": -1, "currency": "USD", "per": "hour" }))]
-#[case::with_a_cap_below_zero(json!({ "amount": 1, "currency": "USD", "per": "hour", "monthly": -1 }))]
-#[case::currency_nobody_issues(json!({ "amount": 1, "currency": "FOO", "per": "hour" }))]
-#[case::currency_in_small_letters(json!({ "amount": 1, "currency": "usd", "per": "hour" }))]
-#[case::currency_by_its_sign(json!({ "amount": 1, "currency": "$", "per": "hour" }))]
-fn a_rate_nobody_can_compare_is_refused(#[case] declared: Value) {
-    let refused = serde_path_to_error::deserialize::<_, Rate>(declared.clone()).map_err(|error| error.inner().is_data());
-    assert_eq!(refused, Err(true), "{declared}");
-}
-
-#[rstest]
-#[case::whole(("0.1", Period::Hour), ("0.4", Period::Hour), 4)]
-#[case::with_a_rest(("0.15", Period::Hour), ("0.4", Period::Hour), 2)]
-#[case::dearer_than_the_limit(("0.41", Period::Hour), ("0.4", Period::Hour), 0)]
-#[case::free(("0", Period::Hour), ("0.4", Period::Hour), u64::MAX)]
-#[case::prices_and_budget_by_the_month(("50", Period::Month), ("200", Period::Month), 4)]
-#[case::price_by_the_hour_and_budget_by_the_month(("0.1", Period::Hour), ("292", Period::Month), 4)]
-#[case::price_by_the_week_and_budget_by_the_year(("7", Period::Week), ("3650", Period::Year), 10)]
-fn a_limit_holds_as_many_as_it_pays_for(#[case] (each, per): (&str, Period), #[case] (limit, within): (&str, Period), #[case] want: u64) -> Outcome {
-    let (amount, limit) = (each.parse()?, Rate::new(limit.parse()?, Currency::USD, within)?);
-    let [same, other] = [Currency::USD, "EUR".parse()?].map(|currency| Rate::new(amount, currency, per));
-    assert_eq!((same?.count_within(limit), other?.count_within(limit)), (Some(want), None), "{each} per {per}");
-    Ok(())
-}
-
-#[rstest]
-#[case::price_of_its_month("96", Period::Month, 1)]
-#[case::less_than_its_month("95.99", Period::Month, 0)]
-#[case::three_months_of_it("288", Period::Month, 3)]
-#[case::twelve_months("1152", Period::Year, 1)]
-#[case::price_of_its_hour("0.14286", Period::Hour, 1)]
-#[case::less_than_its_hour("0.14", Period::Hour, 0)]
-#[case::day_at_the_full_price("3.42864", Period::Day, 1)]
-#[case::day_at_the_price_of_its_month("3.2", Period::Day, 0)]
-fn a_cap_counts_for_a_limit_on_whole_months_alone(#[case] limit: &str, #[case] within: Period, #[case] want: u64) -> Outcome {
-    let server = dollars("0.14286")?.capped(96.into())?;
-    assert_eq!(server.count_within(Rate::new(limit.parse()?, Currency::USD, within)?), Some(want), "{server} in {limit} per {within}");
-    Ok(())
-}
-
-#[test]
-fn a_cap_stays_through_sums_and_multiples_and_is_written_beside_the_hour() -> Outcome {
-    let (server, disk) = (dollars("0.14286")?.capped(96.into())?, Rate::new(8.into(), Currency::USD, Period::Month)?);
-    let both = server.plus(disk)?;
-    let months = |amount: u32| Outcome::Ok(Rate::new(amount.into(), Currency::USD, Period::Month)?);
-    assert_eq!([both.count_within(months(104)?), both.count_within(months(103)?), both.times(3.into()).count_within(months(312)?)], [Some(1), Some(0), Some(1)], "{both}");
-    assert_eq!(json!(server), json!({ "amount": 0.142_86, "currency": "USD", "per": "hour", "monthly": 96.0 }));
-    assert_eq!(json!(dollars("0.1")?.capped(96.into())?), json!({ "amount": 0.1, "currency": "USD", "per": "hour" }), "73 a month never reach the cap");
-    Ok(())
-}
-
-#[test]
-fn rates_compare_and_add_up_within_one_currency() -> Outcome {
-    let (server, disk, address) = (dollars("0.0104")?, Rate::new(8.into(), Currency::USD, Period::Month)?, euros("0.005")?);
-    let monthly = |amount: &str| Outcome::Ok(Rate::new(amount.parse()?, Currency::USD, Period::Month)?);
-    assert_eq!(Rate::sum([Ok(server), Ok(disk)]), Ok(monthly("15.592")?));
-    assert_eq!(server.plus(disk)?.count_within(monthly("155.92")?), Some(10), "ten of both cost ten times their sum");
-    let (thirds, sevenths) = (disk.split(NonZero::new(3).ok_or("parts")?), disk.split(NonZero::new(7).ok_or("parts")?));
-    assert_eq!(
-        [thirds.count_within(disk), sevenths.count_within(disk), thirds.plus(sevenths)?.times(21.into()).count_within(disk.times(Decimal::TEN))],
-        [Some(3), Some(7), Some(1)],
-        "parts add up to the whole"
-    );
-    assert_eq!(Rate::sum([Ok(server), Ok(address)]), Err(Unrated::Currencies(Currency::USD, address.currency())));
-    assert_eq!(Rate::sum([Ok(server), Err(Unrated::Metered), Ok(disk)]), Err(Unrated::Metered));
-    assert_eq!(Rate::sum([Ok(Rate::free(Currency::USD)), Ok(address), Ok(Rate::free(Currency::USD))]), Ok(address), "nothing costs the same in every currency");
-    assert_eq!(Rate::sum([]), Err(Unrated::Unknown(Vec::new())));
-    assert_eq!(Rate::by_currency([server, address, disk.times(Decimal::TWO)]), [address, monthly("23.592")?]);
-    assert_eq!([server.partial_cmp(&disk), server.partial_cmp(&address)], [Some(Ordering::Less), None]);
     Ok(())
 }

@@ -48,8 +48,9 @@ const own = cluster('own', k3s('v1.37.4+k3s1', [a, b, c], { agents: [d] }));
 - `upkeep.firewall` opens a machine for the other members and the pods before its member starts
 - Members take Docker workloads only where a rule names them. What those need of CPU and memory is held back from the scheduler
 - K3s that somebody else installed stays as it is, and `apply` refuses the machine
+- Machines that you rename through `aliases` keep the name of their node. State records it with the token before K3s starts
 
-Plans note when one place takes the quorum with it, judged by `site` of a machine or the zone of its supplier. The engine draws the token of the cluster and keeps it in the state of the environment. `rotate` shows what another one changes. With `--apply`, it draws one and restarts the members in turn. Repeat the command after an interruption.
+Plans note when one place takes the quorum with it, judged by `site` of a machine or the zone of its supplier. The engine draws the token of the cluster and keeps it in the state of the environment. `rotate` shows what another one changes. With `--apply`, it draws one and restarts the members in turn. Repeat the command after an interruption. A [controller](releases.md#041-controllers) goes on with it too.
 
 ```sh
 zirbana cluster status production
@@ -61,7 +62,8 @@ zirbana cluster rotate production cluster:own --apply
 ### [02.1]-[MEMBERS]
 
 [Maintenance and replacement](machines.md#07-loss) of a machine include its part in the cluster:
-- Members are drained before their host restarts, and take pods again afterwards. They wait while the others would lose the quorum without them
+- Members are drained before their host restarts, and take pods again afterwards
+- Restarts wait while the other members would lose the quorum without this one, and while somebody else changes the cluster
 - Machines that leave the environment, or go to a new server on purpose, leave the cluster while their host still answers
 - Pods of a lost member start elsewhere once its supplier or a person says that its server has stopped, as for [other writers](machines.md#07-loss)
 - Services lead no visitor to these pods from then on
@@ -239,10 +241,13 @@ zirbana cluster recover production cluster:own <snapshot>
 2. K3s and all of its pods end on every member
 3. One server starts with the snapshot, and the others join it again
 
-If a member does not answer before the snapshot is restored, K3s starts again as it was. An interrupted recovery goes on with the same command, and `apply` refuses the cluster until it is over.
+If a member does not answer before the snapshot is restored, K3s starts again as it was. From then on there is no way back: the same command goes on after an interruption, and so do `apply` and a controller.
 
+- Repeat the command when somebody else finished. It restores nothing again, names the volumes and ends the recovery
+- After all servers were lost once more, the same command restores the snapshot again. Another snapshot is always a new recovery
+- Without `--apply`, `recover` says which of these it would do
 - Snapshots open only with the token of their time. State keeps former ones while a listed snapshot needs them, and `recover` takes the right one
-- Supply a token this state never had as `ZIRBANA_CLUSTER_OWN_TOKEN`
+- Supply a token this state never had as `ZIRBANA_CLUSTER_OWN_TOKEN`. It is kept from then on
 - Without a bucket, recovery needs a server whose disk still has the snapshot
 - Snapshots hold no data of volumes. `recover` names those to [restore](backup-and-movement.md) separately
 - Secrets are readable in a snapshot unless `settings` turns on `secrets-encryption`

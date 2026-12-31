@@ -54,13 +54,13 @@ New servers get `connection.user` as a login with your key, `sudo` and no passwo
 
 On `machine`, set `boot: { size: '80 GiB' }` for a new AWS, Azure, Google Cloud or Incus server. Add `boot.kind` for a provider disk type. AWS and Google Cloud accept provisioned rates where supported. Azure derives them from the type. Incus uses the storage pool's type. DigitalOcean and Hostinger set the boot disk from the plan.
 
-Unavailable catalogs or sizes hold up the order. A missing or ambiguous price permits it with `cost: unknown`, as do adopted zones, buckets at an account, addresses, snapshots, images, NAT gateways and [some disks](#05-disks_and_addresses). The last line of a plan names them. Networks, routes, peerings and tunnels cost nothing by themselves.
+Plans check the order of each new server by the rules of its supplier, such as a missing subnet at AWS, and refuse it before anything is bought. Networks and subnets that the same plan orders count as present there. Unavailable catalogs or sizes hold up the order. A missing or ambiguous price permits it with `cost: unknown`, as do adopted zones, buckets at an account, addresses, snapshots, images, NAT gateways and [some disks](#05-disks_and_addresses). The last line of a plan names them. Networks, routes, peerings and tunnels cost nothing by themselves.
 
 AWS, Azure and Google Cloud bill the boot disk and the public address beside the server, and the plan shows them with it. Without `boot` the disk takes the size of its image. Without `boot.kind` it has the kind its supplier picks for the size of the server. State `boot.kind` at Azure for a size without premium storage, whose kind Azure does not name. Allow for traffic beyond these prices.
 
 AWS prices include the license of Red Hat, SUSE and Ubuntu Pro images. Azure and Google Cloud name no fee for the license of an image, and the plan notes that. Marketplace software with a price of its own gives `cost: unknown`.
 
-Plans state prices per hour, so those of different suppliers add up. Prices per month are spread over 730 hours. DigitalOcean charges no more than its monthly cap for a server that runs on. A plan names the cap beside the hourly price and adds up only prices with the same cap, so servers of different sizes stand in separate totals. [`zirbana cost`](observability.md#05-cost) shows both and gives one total per hour for each currency, and a `spend` per month goes by the cap. Hostinger terms are paid ahead, so the plan states their amount and length.
+Plans name each product with what it costs by the hour and by the month, which has 730 hours. They end with one total for each currency. DigitalOcean charges no more than its monthly cap for a server that runs on, so the month of a plan and its total go by the caps of all servers. What follows from use stands beside the total with the price its supplier states for a unit. [`zirbana cost`](observability.md#05-cost) shows and adds up the same prices, and a `spend` per month goes by the cap. Hostinger terms are paid ahead, so the plan states their amount and length, and the total spreads it over the term.
 
 `apply` allows 15 minutes for a server to run and 15 more for SSH, cloud-init and Docker. What cloud-init reports as an error ends `apply` with its words, and warnings go to the log. If the server takes no login within that time, its console at the supplier shows them. A timeout can leave a billable server. Repeat `apply` to continue with it or [resolve an unanswered order](providers.md#04-lost_replies). Hostinger can require payment or setup in hPanel. After a cancellation or refund, `apply` can buy again.
 
@@ -69,6 +69,7 @@ Plans state prices per hour, so those of different suppliers add up. Prices per 
 New servers with their boot disk and public address, disks, snapshots, images and reserved addresses count together against the quotas of their account. A disk that grows counts with the space it gains. `plan` names any exceeded quota before purchase.
 
 - Free slots of a matching reservation at AWS or Google Cloud are used up first. At AWS, it has to be open to every matching server
+- Slots at Google Cloud hold vCPUs, GPUs and local disks. The server still counts against the quota for instances
 - AWS reservations count for the system of the image and the zone of the server or its subnet
 - If neither zone is known while slots are free, no reservation is counted, and a note says so
 - IOPS and throughput of a disk count at AWS, and at Google Cloud beyond the 3,000 IOPS and 140 MiB/s that come free
@@ -97,7 +98,7 @@ Google Cloud projects with `enable-oslogin` in their metadata ignore SSH keys in
 |  [03]   | Systemd units and timers                            | Daemons, message relay, supervisor, scheduled backups  |
 |  [04]   | Engine binary, data directory and cleanup timer     | Host services or expiring containers                   |
 |  [05]   | One file in `/etc/sysctl.d` that enables forwarding | Machine forwards a static route                        |
-|  [06]   | `insecure-registries` in `/etc/docker/daemon.json`  | Registry stated as `http`                              |
+|  [06]   | `/etc/docker/certs.d/<host>/hosts.toml`             | Registry stated as `http`                              |
 |  [07]   | `/etc/docker/certs.d/<host>/ca.crt`                 | Registry stated with an `authority`                    |
 |  [08]   | Persistent journal and collection service           | Continuous [collection](observability.md#03-collector) |
 |  [09]   | Monitoring service                                  | This machine evaluates alerts                          |
@@ -131,7 +132,7 @@ export const production = environment('production', web, {
 });
 ```
 
-Host files take absolute paths and plain text. `mode` is octal text such as `'0600'` and defaults to `'0644'`. Kernel values are single-line strings. Removing a package or path leaves it installed. Removing a kernel setting clears its boot entry and leaves its live value. Set `upkeep.firewall` for the [host firewall](networks.md#021-host_firewall).
+Host files take absolute paths and plain text. `mode` is octal text such as `'0600'` and defaults to `'0644'`. Kernel values are single-line strings. Removing a package or path leaves it installed. Removing a kernel setting clears its boot entry and leaves its live value. `apply` looks for that entry on the machine itself, so it also clears one that an interrupted run wrote before it could record it. Set `upkeep.firewall` for the [host firewall](networks.md#021-host_firewall).
 
 `opens` takes five cron fields, in UTC unless a zone follows in brackets. A controller or `zirbana maintain production` installs security and Docker updates one machine at a time. Maintenance needs systemd and supports Debian from version 12, Ubuntu from 22.04, Fedora, and RHEL, CentOS Stream, Rocky Linux, AlmaLinux and Oracle Linux from version 9. Ubuntu hosts with a Pro subscription get its updates too. CentOS Stream gets all updates, as it publishes no security advisories. A plan that observes an unsupported distribution reports it.
 
@@ -222,9 +223,13 @@ If somebody stops or suspends a server at its supplier, the next `apply` starts 
 - `--off` switches the server off once its work has left, and `machine return` starts it again. No `apply` starts it before that
 - Machines without a supplier are shut down over SSH. One that still answers after 15 minutes needs you, and `machine status` says so
 - Only you can switch machines without a supplier on again, and `machine return` waits for that
+- Copies of a process with `replicas: 'each'` end there, and no other machine gets one in their place
 - Without a machine that has room, copies stay where they are. A single container moves with the next `apply`, and a daemon stays with its machine
 - Programs that are still there stand in the report. With `--off`, they are down until the machine returns
+- Programs that did not run there and have no place elsewhere do not hold up the drain
 - Its declaration, addresses and recorded volumes stay
+- Machines that are still being installed or return from a loss are drained after that
+- Beside a [controller](releases.md#041-controllers), the command names the present change and ends. Repeat it once that change is over
 - Drains wait for programs that need a volume for one machine on a [shared filesystem](#054-shared_filesystems) until an `apply` has moved it
 - `--off` waits where it would erase local disks, where another environment uses the server, or where all hostnames lead to this machine alone
 
@@ -246,7 +251,7 @@ const primary = instance('postgres', 'primary', { serves: [shop], volume: data }
 export default backend('shop', shop, environment('production', web, storage, data, primary));
 ```
 
-`on` selects the machine, account and location. Where the offering omits the AWS or Azure zone or DigitalOcean region, an attached disk order waits for the machine's observed location. A new disk needs a size. Increase it to grow the disk and any declared filesystem. A disk cannot shrink or change type.
+`on` selects the machine, account and location. Where the offering omits the AWS or Azure zone or DigitalOcean region, the order of an attached disk waits for the machine's observed location. So does an attached address at DigitalOcean, and one with IPv6 at Google Cloud waits for the subnet of its machine. Plans refuse an order that breaks a rule of its supplier, such as an image of a running server. A new disk needs a size. Increase it to grow the disk and any declared filesystem. A disk cannot shrink or change type.
 
 At AWS, Azure and Google Cloud, pass a type such as `diskKind('io2', { iops: 4000 })` to `disk`. Some types also take `throughput`. Defaults are `gp3`, `Standard_LRS` and `pd-standard` respectively.
 
@@ -274,7 +279,7 @@ Give `owner` in numbers, as the same name has another number in each image. `doc
 
 Set `mounts: { '/uploads': uploads }` on a process or container. Each path must be absolute, with no empty, `.` or `..` components. All consumers run on the volume's machine, unless `access` opens it to [others](#054-shared_filesystems). At most one self-hosted instance can use a given `volume`. [Backups](backup-and-movement.md#01-coverage) capture that service's data through the service and other named volumes as files.
 
-Machine-local volumes stay on their machine. Disk-backed volumes can share a disk. Each has a directory of its own in `.volumes` at the root of the filesystem, and a record there of its name, owner and current files. [Its layout](../../crates/storage/volumes/README.md#031-files_on_the_mount) is in the volumes library. Keep this catalog with the disk. After a [move](#052-attachments), `apply` recreates missing Docker mounts on the destination and reopens the same directories. Repeat `apply` after an interruption to finish creating a volume.
+Machine-local volumes stay on their machine. Disk-backed volumes can share a disk. Each has a directory of its own in `.volumes` at the root of the filesystem, and beside it one record of its owner and current files. [Its layout](../../crates/storage/volumes/README.md#031-files_on_the_mount) is in the volumes library. Keep these records with the disk. After a [move](#052-attachments), `apply` recreates missing Docker mounts on the destination and reopens the same directories. Repeat `apply` after an interruption to finish creating a volume.
 
 [Drift](#032-host_drift) covers the Docker volume of each volume and, on a disk or shared filesystem, the folder with its current files or its published version. If the folder differs from the recorded one, the next `apply` records it and starts the programs on it. When a program changed the root directory, the report shows its `owner` and `mode` beside the declared ones and does not count them as drift. A volume whose record there cannot be read is under `unread`, with the file to repair.
 
@@ -306,7 +311,7 @@ Google Cloud regional disks and global addresses use resource paths such as `pro
 
 ### [05.3]-[COPIES]
 
-`diskSnapshot('before', storage)` captures a disk. Use `snapshot` on a new disk to start from that copy. A machine can stand in for the source disk to locate an existing snapshot in its account and location. Stop writers before taking a consistent copy. A copied volume catalog still identifies the original disk. Use a [volume transfer](backup-and-movement.md#06-moves) to move a named volume to a different disk.
+`diskSnapshot('before', storage)` captures a disk. Use `snapshot` on a new disk to start from that copy. A machine can stand in for the source disk to locate an existing snapshot in its account and location. Stop writers before taking a consistent copy. The records of volumes on a copied disk still identify the original one. Use a [volume transfer](backup-and-movement.md#06-moves) to move a named volume to a different disk.
 
 `machineImage('base', web)` captures the boot disk of a stopped server. Stop it first. The engine can restart a managed server after capture. At AWS, deleting an image also deletes its snapshots unless another image uses them.
 
@@ -337,11 +342,13 @@ const uploads = volume('uploads', { storage: assets, access: 'shared', owner: '1
 |  [04]   | `google.filestore`        | Filestore in the region or zone of `location`  | `size`               |
 |  [05]   | `azure.files`             | Azure Files with NFS                           | `size`               |
 
+Machines agree with a server outside the environment on the highest version of NFS 4 that both speak. All other servers are mounted in the version they are known to serve.
+
 State the `size` of a new Filestore instance or Azure share, and increase it to grow one. The supplier decides which sizes, tiers and `iops` go together, and a refused order carries its message. `aws.efs`, `google.filestore` and `azure.files` accept `existing` and `adopt`.
 
-Machines in a declared `vpc` need no network options. For others, name the existing network: `subnets` and `securityGroups` at AWS, `network` at Google Cloud and `subnet` at Azure. An EFS filesystem in one `zone` takes one subnet. For machines outside a declared `vpc`, the plan takes each one at the same supplier for reachable, so one in another network fails at its mount.
+Machines in a declared `vpc` need no network options. For others, name the existing network: `subnets` and `securityGroups` at AWS, `network` at Google Cloud and `subnet` at Azure. Plans refuse a new Filestore instance that is in no network. An EFS filesystem in one `zone` takes one subnet. For machines outside a declared `vpc`, the plan takes each one at the same supplier for reachable, so one in another network fails at its mount.
 
-Plans show the price of a hosted filesystem and refuse an order beyond a limit of the account. EFS gets a mount target in each zone where a machine mounts it, and Azure Files one in each network.
+Plans show the price of a hosted filesystem and refuse an order beyond a limit of the account. EFS gets a mount target in each zone where a machine mounts it, and Azure Files one in each network. If somebody else made one, machines use it, also on a filesystem the engine ordered, and the filesystem is not deleted before that target is gone.
 
 `access` on a volume says which programs can mount it at one time:
 - By default, programs on one machine. Service instances need such a volume
@@ -350,14 +357,14 @@ Plans show the price of a hosted filesystem and refuse an order beyond a limit o
 
 On machines, `'shared'` and `versions` need a shared filesystem as `storage`. In a Kubernetes cluster, its storage class decides about `'shared'`, and `volume publish` reaches no volume there yet. In `local`, one computer runs everything, so state `access` without `storage`.
 
-Each machine mounts a filesystem in a step of its own, so one can fail, wait or leave while the others keep theirs. Containers wait for the server and never start on an empty folder in its place. The data stays until `destroy --delete` names it and no machine has it mounted.
+Each machine mounts a filesystem in a step of its own, so one can fail, wait or leave while the others keep theirs. If a server is lost while a machine mounts from it, the next `apply` mounts the files from the machine that has the disk then. Containers wait for the server and never start on an empty folder in its place. The data stays until `destroy --delete` names it and no machine has it mounted.
 
 Volumes for programs on one machine move with `apply`. Their programs end on the former machine before they start on the next one. If the former one is lost, the server of the files shuts it out first. Until that machine is off, another one that got its address cannot mount them either, and the refusal names both. A machine that is replaced under its name gets these volumes back.
 
 - `access` changes from `'shared'` to one machine once a single machine has the volume, and is refused before
 - `destroy --delete volume:uploads` deletes the files through a machine that has the filesystem mounted. If none has, a whole `apply` mounts it first
 
-Disks of `nfs` serve their folder `shared`, and only the machines that mount the filesystem get in. When you give such a disk to another machine, programs on the filesystem stop on every machine before it leaves, and start again once its new machine serves it. If the former machine cannot let the disk go, it serves again in the same `apply`. Programs wait for a server that is lost, and start again on the new one that gets its disk.
+Disks of `nfs` serve their folder `shared`, and only the machines that mount the filesystem get in. If a line in `/etc/exports` of the server lets somebody else in, the plan shows the server as changed, and `apply` fails with that line until it is out. When you give such a disk to another machine, programs on the filesystem stop on every machine before it leaves, and start again once its new machine serves it. If the former machine cannot let the disk go, it serves again in the same `apply`. Programs wait for a server that is lost, and start again on the new one that gets its disk.
 
 Machines are not switched off or retired while others mount what they serve. A shared filesystem keeps its disk and its source. To change either, declare another one beside it. Volumes with versions move there with `volume move`. For files that programs write, declare new volumes, copy the files there and mount those.
 
@@ -458,6 +465,8 @@ Between deployments, the leading [controller](releases.md#041-controllers) follo
 - When a count falls, copies leave the members beyond the `min` of a pool first
 - Once per `stabilization` of a pool, the controller also looks whether the other machines have room for its copies by now
 - Members go back to their supplier once nothing has needed them for the `stabilization` of the pool, 10 minutes by default
+- Programs that do not start keep a member only while a copy of them has its place there
+- `machine status` names what does not run on a new member. Due updates of that host go first, and what did not run is tried again after them
 - Containers, daemons, servers, volumes and entrances keep a member, as do visitors who are still led there and a build that runs on it
 - Orders that nothing needs any more are withdrawn, and a member that drains to be given back is taken back before another is ordered
 - `spend` per month or year counts whole months, with the monthly cap of DigitalOcean. Per hour, day or week it counts the full price
@@ -495,7 +504,7 @@ Once a machine is lost, a [controller](releases.md#041-controllers) works throug
 
 Copies that find no place at the first try, or whose app is being changed, are tried again every ten seconds while the machine is away, also while its supplier starts the server.
 
-Workloads that do not start there keep no machine from returning. They get no requests, and the machine serves with the others. The change stays open until they run, and `machine status` names them. No other host is updated meanwhile.
+Workloads that do not start there keep no machine from returning. They get no requests, and the machine serves with the others. The change stays open until they run or a newer one takes its place, and `machine status` names them. Copies have `keep.ready.within` to get ready. What failed is tried again after as long as the return has lasted by then, at most five minutes, and at once when you repeat `machine return`. No other host is updated meanwhile.
 
 If the machine was being drained or retired when it was lost, that goes on once it is back, and no visitor is led to it in between.
 
@@ -569,9 +578,9 @@ For machine-local storage, keep the original Docker volumes and the server's rec
 
 Without a machine record, `apply` matches the Docker name against the declaration and its aliases. Restore the record before reusing a former name. Recovery stops if more than one volume matches or if Docker disagrees with the record. If no volume matches, `apply` can create empty storage. Locate the original data or a recovery copy before starting writers.
 
-Run `zirbana apply production`. Even if Docker lost its mounts, the engine looks up the current volume name and its [aliases](definition.md#021-aliases) in the disk's `.volumes` catalog for this project. The provider, location, account, disk identity and filesystem UUID must match the catalog. A missing or replaced directory blocks reuse. To move data to another disk, use a [volume transfer](backup-and-movement.md#06-moves).
+Run `zirbana apply production`. Even if Docker lost its mounts, the engine looks up the current volume name and its [aliases](definition.md#021-aliases) in the records of this project in `.volumes` on the disk. The provider, location, account, disk identity and filesystem UUID must match them. Records stand beside the directories, so a volume whose directory is missing is refused and never made again empty. To move data to another disk, use a [volume transfer](backup-and-movement.md#06-moves).
 
-When both deployment state and the catalog lack a record, `apply` looks for a surviving Docker volume from this project under the current name or an alias. Recovery stops if more than one volume matches or ownership conflicts. If an unclaimed volume directory remains on disk, recover its catalog entry or original Docker mount before creating another volume. If deployment state still records the directory, restore its catalog entry.
+Without a record on the disk, `apply` opens and creates nothing there under a name that the deployment state or a surviving Docker volume of this project still has. While any directory on the disk has no readable record, no other volume is created on it either, as those files could be the ones you look for. The [volumes library](../../crates/storage/volumes/README.md#031-files_on_the_mount) says how to choose a record by hand.
 
 Keep each service's address, engine and any surviving container in place. For a self-hosted service, `apply` can recover server access from the volume's access file or, when the file is absent, a matching container that mounts the volume. Follow [database recovery](backup-and-movement.md#051-databases) to reconnect clients.
 
@@ -617,7 +626,7 @@ For a direct SSH machine, remove its declaration and apply the new placement. Ke
 
 1. Remove environment containers, networks and release images after cached DNS answers pointing there expire
 2. Remove the environment's units, its [firewall rules](networks.md#021-host_firewall) and boot entries for kernel settings
-3. Remove the engine and cleanup timer unless another environment's units or expiring containers need them
+3. Remove the engine, its records of the environment and the cleanup timer unless another environment's units or expiring containers need them
 4. Remove Docker only if the engine installed it and no container, volume or unit remains
 
 Declared or protected workloads, active routes and retained [volumes](#051-volumes) can prevent cleanup. Docker stays with its volumes. Files and packages from upkeep, daemon data in `/var/lib/zirbana` and unrelated images under `/var/lib/docker` or `/var/lib/containerd` stay. Repeat `destroy` after a failure to remove what remains. That also finishes a removal of Docker's packages that stopped after its daemon was gone, for example when the server restarted.

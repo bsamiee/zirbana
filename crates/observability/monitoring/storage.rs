@@ -40,13 +40,10 @@ impl FromStr for RetentionSubject {
 pub struct MonitoringStore {
     pub(crate) database: Database,
     telemetry: TelemetryStore,
-    pub(crate) peer_delay: Duration,
 }
 
 impl MonitoringStore {
-    pub fn new(path: &Path) -> Self { Self { database: Database::new(path, include_str!("storage.sql")), telemetry: TelemetryStore::new(path), peer_delay: Duration::ZERO } }
-
-    pub fn with_peer_position(self, position: u32, timeout: Duration) -> Self { Self { peer_delay: timeout.saturating_mul(position), ..self } }
+    pub fn new(path: &Path) -> Self { Self { database: Database::new(path, include_str!("storage.sql")), telemetry: TelemetryStore::new(path) } }
 
     pub(crate) async fn begin(&self) -> Result<Transaction<'static, Sqlite>, StoreError> { Ok(self.database.writer().await?.begin_with("BEGIN IMMEDIATE").await?) }
 

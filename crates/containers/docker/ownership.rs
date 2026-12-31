@@ -1,6 +1,6 @@
 use core::{fmt, hash::BuildHasher, num::NonZero};
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use bollard::models::NetworkCreateRequest;
 use itertools::Itertools;
@@ -34,12 +34,6 @@ impl Namespace {
         (!drawn.is_empty()).then(|| (self.key(Label::DrawnPorts), drawn))
     }
 
-    pub(crate) fn durable_project<'held>(&self, labels: Option<&'held HashMap<String, String>>) -> Option<&'held str> {
-        self.value(labels, Label::Project).filter(|_| Owner::read(self, labels).is_none() && self.value(labels, Label::Invocation).is_none())
-    }
-
-    pub(crate) fn is_helper(&self, labels: Option<&HashMap<String, String>>) -> bool { self.durable_project(labels) == Some(Project::HELPER) }
-
     pub(crate) fn conflict(&self, requested: Option<&HashMap<String, String>>, held: Option<&HashMap<String, String>>, id: Option<&str>) -> Option<ConflictReason> {
         let (is_ours, of_owner) = (self.value(held, Label::Project) == self.value(requested, Label::Project), Owner::LABELS.map(|label| self.key(label)));
         let agrees = || requested.into_iter().flatten().filter(|(key, _)| !of_owner.contains(key)).all(|(key, value)| held.and_then(|held| held.get(key)) == Some(value));
@@ -57,26 +51,22 @@ pub enum Label {
     Project,
     Name,
     ConfigHash,
-    Inherited,
     Invocation,
     Readiness,
     Liveness,
     Contents,
-    Revision,
     Manager,
     Replacement,
     Time,
     Renew,
     Deadline,
     Drain,
-    Network,
     Endpoint,
     DrawnPorts,
     Home,
     Session,
     Engine,
     Folder,
-    Ipv4Only,
 }
 
 // --- [PROJECTS]
@@ -91,7 +81,7 @@ pub struct Owner {
 impl Owner {
     const LABELS: [Label; 3] = [Label::Home, Label::Session, Label::Engine];
 
-    pub(crate) fn read<S>(namespace: &Namespace, labels: Option<&HashMap<String, String, S>>) -> Option<Self>
+    pub fn read<S>(namespace: &Namespace, labels: Option<&HashMap<String, String, S>>) -> Option<Self>
     where S: BuildHasher {
         let [home, session, engine] = Self::LABELS.map(|label| namespace.value(labels, label).map(str::to_owned));
         Some(Self { home: home?, session: session?, engine: engine? })
@@ -108,16 +98,13 @@ pub struct Project {
     pub owner: Option<Owner>,
     pub folder: Option<String>,
     pub journal: Option<Vec<String>>,
-    pub network_peers: BTreeSet<String>,
     pub external_network: Option<String>,
 }
 
 impl Project {
     const HELPER: &str = "helper";
 
-    pub fn new(namespace: Namespace, name: impl Into<String>) -> Self {
-        Self { namespace, name: name.into(), owner: None, folder: None, journal: None, network_peers: BTreeSet::new(), external_network: None }
-    }
+    pub fn new(namespace: Namespace, name: impl Into<String>) -> Self { Self { namespace, name: name.into(), owner: None, folder: None, journal: None, external_network: None } }
 
     pub fn owned_by(self, owner: Owner) -> Self { Self { owner: Some(owner), ..self } }
 
@@ -156,14 +143,7 @@ impl Project {
 
     pub(crate) fn manages(&self, labels: Option<&HashMap<String, String>>) -> bool { self.owns(labels) && self.namespace.value(labels, Label::Invocation).is_none() }
 
-    pub(crate) fn is_network_peer(&self, labels: Option<&HashMap<String, String>>) -> bool {
-        match (Owner::read(&self.namespace, labels), &self.owner) {
-            (Some(held), Some(owner)) => owner.home == held.home && owner.engine == held.engine,
-            (Some(_) | None, _) => self.namespace.durable_project(labels).is_some_and(|name| self.network_peers.contains(name)),
-        }
-    }
-
-    pub(crate) fn matches<S>(&self, labels: Option<&HashMap<String, String, S>>) -> bool
+    pub fn matches<S>(&self, labels: Option<&HashMap<String, String, S>>) -> bool
     where S: BuildHasher {
         self.owns(labels) && Owner::read(&self.namespace, labels) == self.owner
     }
@@ -193,17 +173,17 @@ pub enum Resource {
     Image(String),
     #[display("network `{_0}`")]
     Network(String),
-    #[display("the replacement of container `{_0}`")]
-    Replacement(String),
     #[display("volume `{_0}`")]
     Volume(String),
 }
 
 impl Resource {
     pub fn name(&self) -> &str {
-        let (Self::Container(name) | Self::Image(name) | Self::Network(name) | Self::Replacement(name) | Self::Volume(name)) = self;
+        let (Self::Container(name) | Self::Image(name) | Self::Network(name) | Self::Volume(name)) = self;
         name
     }
+
+    pub fn container(&self) -> Option<&str> { if let Self::Container(name) = self { Some(name) } else { None } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

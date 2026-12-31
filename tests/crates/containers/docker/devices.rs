@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use proptest::collection::{btree_map, btree_set};
 use proptest::prelude::{Strategy, prop_assert, prop_assert_eq, prop_oneof};
 use proptest::{property_test, sample::select};
-use zirbana_docker::devices::{Accelerators, DeviceError, Holder};
+use zirbana_docker::devices::{Accelerators, Holder};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -24,11 +24,11 @@ fn gpu_claims_are_exclusive_and_preserve_existing_assignments(
 ) {
     let (available, wanted) = (held.available(&requests), requests.values().map(|count| u32::from(count.get())).sum::<u32>());
     let claims = match held.claim(&requests) {
-        Err(DeviceError::Capacity { .. }) => {
-            prop_assert!(available < wanted, "{} of {} are available", available, wanted);
+        Err(shortage) => {
+            prop_assert!(available < wanted, "{}", shortage);
             return Ok(());
         }
-        claimed => claimed?,
+        Ok(claims) => claims,
     };
     prop_assert!(available >= wanted, "{} of {} are available", available, wanted);
     let mut assigned = BTreeSet::new();

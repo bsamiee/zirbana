@@ -208,19 +208,18 @@ def owned(rows: Mapping[str, object] | None, /) -> object:
     return None if rows is None else Owned(rows)
 
 
-def linked(rows: Mapping[str, object] | None, tag: str, part: type[Declaration], /) -> object:
-    """Return the rows with a reference under its tag wherever a row names a part of another declaration."""
-    return rows and Owned({key: {tag: target} if type(target := sole(row)) is part else target for key, row in rows.items()})
-
-
-def recorded(rows: Mapping[str, object] | None, tag: str, /) -> object:
-    """Return the rows with an object of another environment under its tag."""
-    return rows and {key: {tag: row} if isinstance(row, Recorded) else row for key, row in rows.items()}
+def linked(rows: Mapping[str, object] | None, tag: str, /) -> object:
+    """Return the rows with a reference under its tag wherever a row names a part of another declaration, or an object of another environment."""
+    return rows and Owned({key: {tag: target} if _is_reference(target := sole(row)) else target for key, row in rows.items()})
 
 
 def copied(value: object, dropped: Sequence[str], /) -> object:
     """Return the record of a declaration without the fields its holder states again."""
     return {field: held for field, held in value._record.items() if field not in dropped} if isinstance(value, Declaration) else value
+
+
+def _is_reference(value: object, /) -> bool:
+    return isinstance(value, Declaration) and (value._call is None or isinstance(value, Recorded))
 
 
 def _snake_case(name: str, /) -> str:

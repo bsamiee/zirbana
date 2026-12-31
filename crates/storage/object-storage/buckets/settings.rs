@@ -1,15 +1,15 @@
 use core::fmt;
 use std::{collections::BTreeSet, error::Report};
 
-use aws_sdk_s3::types::{BucketVersioningStatus, CorsRule, DefaultRetention, ObjectLockRetentionMode, PublicAccessBlockConfiguration};
+use aws_sdk_s3::types::{BucketVersioningStatus, CorsRule};
 use itertools::Itertools;
 use serde::{Serialize, Serializer};
-use zirbana_accounts::aws_sdk::policies::Policy;
+use zirbana_accounts::{Status, aws_sdk::policies::Policy};
 
-use super::access::Access;
+use super::Bucket;
+use super::access::{PublicAccess, PublicAccessBlock};
 use super::retention::ObjectLock;
 use super::rules::Lifecycle;
-use super::{Bucket, Reading};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -20,57 +20,10 @@ pub struct BucketSettings<'bucket> {
     pub public: Option<bool>,
     pub expiration_days: Option<BTreeSet<u32>>,
     pub origins: Option<BTreeSet<&'bucket str>>,
-    pub object_lock: Option<ObjectLockSettings<'bucket>>,
+    pub object_lock: Option<&'bucket ObjectLock>,
     pub public_access_block: Option<BTreeSet<PublicAccessBlock>>,
     pub encryption: Option<&'bucket BTreeSet<String>>,
     pub unresolved: Vec<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ObjectLockSettings<'bucket> {
-    pub enabled: bool,
-    pub mode: Option<&'bucket str>,
-    pub days: Option<i32>,
-    pub years: Option<i32>,
-    pub event_hold_days: Option<i32>,
-    pub event_hold_years: Option<i32>,
-}
-
-impl<'bucket> From<&'bucket ObjectLock> for ObjectLockSettings<'bucket> {
-    fn from(lock: &'bucket ObjectLock) -> Self {
-        let retention = lock.default_retention.as_ref();
-        let event_hold = retention.and_then(DefaultRetention::default_event_hold);
-        Self {
-            enabled: true,
-            mode: retention.and_then(DefaultRetention::mode).map(ObjectLockRetentionMode::as_str),
-            days: retention.and_then(DefaultRetention::days),
-            years: retention.and_then(DefaultRetention::years),
-            event_hold_days: event_hold.and_then(|hold| hold.days),
-            event_hold_years: event_hold.and_then(|hold| hold.years),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum PublicAccessBlock {
-    BlockPublicAcls,
-    BlockPublicPolicy,
-    IgnorePublicAcls,
-    RestrictPublicBuckets,
-}
-
-impl PublicAccessBlock {
-    fn among(block: &PublicAccessBlockConfiguration) -> impl Iterator<Item = Self> {
-        let flags = [
-            (Self::BlockPublicAcls, block.block_public_acls),
-            (Self::BlockPublicPolicy, block.block_public_policy),
-            (Self::IgnorePublicAcls, block.ignore_public_acls),
-            (Self::RestrictPublicBuckets, block.restrict_public_buckets),
-        ];
-        flags.into_iter().filter(|(_, is_set)| *is_set == Some(true)).map(|(flag, _)| flag)
-    }
 }
 
 impl fmt::Display for BucketSettings<'_> {
@@ -90,31 +43,32 @@ impl fmt::Display for BucketSettings<'_> {
 
 impl Bucket {
     pub fn settings(&self) -> BucketSettings<'_> {
-        let Self { access, public_access_block, versioning, lifecycle, cors, object_lock, retention, encryption } = self;
-        let failures = [access.failure(), public_access_block.failure(), versioning.failure(), lifecycle.failure(), cors.failure(), object_lock.failure(), retention.failure(), encryption.failure()];
-        let unread = failures.into_iter().flatten().map(|error| Report::new(error).to_string());
-        let (expiration_days, unscoped) = lifecycle.known().map(Lifecycle::expiration_days).unzip();
+        let Self { access, public_access_block, versioning, lifecycle, cors, retention, encryption } = self;
+        let failures =
+            [access.as_ref().err(), public_access_block.as_ref().err(), versioning.as_ref().err(), lifecycle.as_ref().err(), cors.as_ref().err(), retention.as_ref().err(), encryption.as_ref().err()];
+        let unread = failures.into_iter().flatten().filter(|error| error.status() != Status::Unsupported).map(|error| Report::new(error).to_string());
+        let (expiration_days, unscoped) = lifecycle.as_ref().ok().map(Lifecycle::expiration_days).unzip();
         BucketSettings {
-            versioning: versioning.known().map(|status| status.as_ref().map_or("Unversioned", BucketVersioningStatus::as_str)),
+            versioning: versioning.as_ref().ok().map(|status| status.as_ref().map_or("Unversioned", BucketVersioningStatus::as_str)),
             public: self.is_public(),
             expiration_days,
-            origins: cors.known().map(|rules| rules.iter().flat_map(CorsRule::allowed_origins).map(String::as_str).collect()),
-            object_lock: object_lock.known().map(|lock| lock.as_ref().map_or_default(ObjectLockSettings::from)),
-            public_access_block: public_access_block.known().map(|block| block.iter().flat_map(PublicAccessBlock::among).collect()),
-            encryption: encryption.known(),
+            origins: cors.as_ref().ok().map(|rules| rules.iter().flat_map(CorsRule::allowed_origins).map(String::as_str).collect()),
+            object_lock: retention.as_ref().ok().map(|retention| &retention.lock),
+            public_access_block: public_access_block.as_ref().ok().map(|block| PublicAccessBlock::among(block.as_ref())),
+            encryption: encryption.as_ref().ok(),
             unresolved: unread.chain(unscoped.into_iter().flatten().map(str::to_owned)).collect(),
         }
     }
 
     fn is_public(&self) -> Option<bool> {
-        let admits_everyone = match self.access.known()? {
-            Access::Switch(is_public) => return Some(*is_public),
-            Access::Served(_) => return Some(true),
-            Access::Policy(policy) => policy.as_ref().is_some_and(Policy::admits_everyone),
+        let admits_everyone = match self.access.as_ref().ok()? {
+            PublicAccess::Switch(is_public) => return Some(*is_public),
+            PublicAccess::Served(_) => return Some(true),
+            PublicAccess::Policy(policy) => policy.as_ref().is_some_and(Policy::admits_everyone),
         };
         match &self.public_access_block {
-            Reading::Unread(_) if admits_everyone => None,
-            block => Some(admits_everyone && block.known().and_then(Option::as_ref).and_then(|block| block.restrict_public_buckets) != Some(true)),
+            Err(error) if admits_everyone && error.status() != Status::Unsupported => None,
+            block => Some(admits_everyone && !block.as_ref().is_ok_and(|block| PublicAccessBlock::among(block.as_ref()).contains(&PublicAccessBlock::RestrictPublicBuckets))),
         }
     }
 }

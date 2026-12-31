@@ -96,7 +96,7 @@
         }
     ],
     "local": {
-        "containers": [{ "id": "container:told", "image": "busybox:1.37.0", "env": { "admitted": { "MODE": "x" }, "excluded": [{ "TOKEN=hush": "" }] }, "keep": { "ready": { "admitted": { "exec": ["true"] }, "excluded": ["notify"] }, "live": { "admitted": { "exec": ["true"], "every": "30s", "within": "5s", "failures": 5 }, "excluded": [{ "notify": "30s" }, { "every": "30s" }, { "exec": ["true"], "failures": 0 }] } } }],
+        "containers": [{ "id": "container:told", "image": { "admitted": "ghcr.io/acme/shop:1.2", "excluded": ["", "ghcr.io/Acme/shop:1.2", "localhost:0/shop:1", "ghcr.io/acme/shop:"] }, "env": { "admitted": { "MODE": "x" }, "excluded": [{ "TOKEN=hush": "" }] }, "keep": { "ready": { "admitted": { "exec": ["true"] }, "excluded": ["notify"] }, "live": { "admitted": { "exec": ["true"], "every": "30s", "within": "5s", "failures": 5 }, "excluded": [{ "notify": "30s" }, { "every": "30s" }, { "exec": ["true"], "failures": 0 }] } } }],
         "daemons": [
             { "id": "daemon:net", "command": { "admitted": ["net"], "excluded": [[], ["TOKEN=hush /srv/net"]] }, "keep": { "live": { "admitted": { "notify": "30s" }, "excluded": ["notify", { "notify": "30s", "tcp": 7000 }] } } },
             { "id": "daemon:sync", "command": ["sync"], "after": ["daemon:net"] }

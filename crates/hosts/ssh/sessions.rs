@@ -1,15 +1,17 @@
-use core::{mem::DropGuard, ops::ControlFlow, time::Duration};
-use std::{ffi::OsStr, io, sync::Arc};
+use core::{iter, mem::DropGuard, time::Duration};
+use std::ffi::{OsStr, OsString};
+use std::{io, sync::Arc};
 
-use futures::future::Either;
 use nix::sys::signal::Signal;
 use russh::client::{Config, Msg};
 use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Pty, Sig};
+use rustix::termios::{InputModes, LocalModes, OutputModes, SpecialCodeIndex, Winsize};
 use tokio::io::{AsyncRead, sink};
 use tokio::{runtime::Handle, sync::OwnedSemaphorePermit, time::timeout};
 use tokio_util::io::simplex;
-use zirbana_terminal::process::{CommandOutput, ExitStatus, Process, line};
-use zirbana_terminal::{TerminalError, capture::Capture, console::Console};
+use zirbana_terminal::console::{Console, OutputStream};
+use zirbana_terminal::process::{CommandOutput, ExitStatus, Process, is_closed, line};
+use zirbana_terminal::{TerminalError, capture::Capture, raw_mode::Terminal};
 
 use crate::client::Client;
 use crate::errors::{NoExitStatus, SshError};
@@ -17,7 +19,7 @@ use crate::errors::{NoExitStatus, SshError};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(derive_more::Display)]
-pub(crate) enum Program {
+enum Program {
     #[display("login shell")]
     Shell,
     #[display("{}", String::from_utf8_lossy(_0))]
@@ -27,7 +29,7 @@ pub(crate) enum Program {
 }
 
 impl Program {
-    pub(crate) fn command(words: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<Self, SshError> {
+    fn command(words: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<Self, SshError> {
         let words = words.into_iter().collect::<Vec<_>>();
         let quoted = shlex::bytes::try_join(words.iter().map(|word| word.as_ref().as_encoded_bytes()));
         let has_name = words.first().is_some_and(|name| !name.as_ref().is_empty());
@@ -35,9 +37,9 @@ impl Program {
     }
 }
 
-pub(crate) struct Session {
+struct Session {
     read: ChannelReadHalf,
-    pub(crate) write: Arc<ChannelWriteHalf<Msg>>,
+    write: Arc<ChannelWriteHalf<Msg>>,
     is_running: bool,
     client: Client,
     runtime: Handle,
@@ -45,7 +47,7 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(crate) async fn request_terminal(&mut self, name: &str, [columns, rows, width, height]: [u32; 4], modes: &[(Pty, u32)]) -> Result<(), NoExitStatus> {
+    async fn request_terminal(&mut self, name: &str, [columns, rows, width, height]: [u32; 4], modes: &[(Pty, u32)]) -> Result<(), NoExitStatus> {
         drop(self.write.request_pty(true, name, columns, rows, width, height, modes).await);
         loop {
             match self.read.wait().await {
@@ -57,7 +59,7 @@ impl Session {
         }
     }
 
-    pub(crate) async fn start(&mut self, program: &Program) -> Result<(), SshError> {
+    async fn start(&mut self, program: &Program) -> Result<(), SshError> {
         let requested = match program {
             Program::Shell => self.write.request_shell(true).await,
             Program::Command(line) => self.write.exec(true, line.as_slice()).await,
@@ -67,16 +69,16 @@ impl Session {
         self.client.0.transport.check(requested).await
     }
 
-    pub(crate) async fn relay(&mut self, console: &mut Console<'_>, broken_pipe: Option<ExitStatus>) -> Result<Result<ExitStatus, NoExitStatus>, TerminalError> {
-        let relayed = relay(&mut self.read, console, broken_pipe).await?;
-        self.is_running = relayed.is_break();
-        match relayed {
-            ControlFlow::Break(left) => Ok(Ok(left)),
-            ControlFlow::Continue(ended) => Ok(ended),
-        }
+    async fn relay(&mut self, console: &mut Console<'_>) -> Result<Result<ExitStatus, NoExitStatus>, TerminalError> {
+        let ended = match relay(&mut self.read, console).await {
+            Err(left) if is_closed(&left.source) => return Ok(Ok(ExitStatus::Signalled(Signal::SIGPIPE as i32))),
+            ended => ended?,
+        };
+        self.is_running = false;
+        Ok(ended)
     }
 
-    pub(crate) fn failure(&self, program: &Program, reason: NoExitStatus, stderr: &[u8]) -> SshError {
+    fn failure(&self, program: &Program, reason: NoExitStatus, stderr: &[u8]) -> SshError {
         let transport = &self.client.0.transport;
         let source = (reason == NoExitStatus::Missing && transport.ended.is_cancelled()).then(|| Box::new(transport.disconnection()));
         SshError::NoExitStatus { host: transport.host.to_string(), command: program.to_string(), reason, stderr: String::from_utf8_lossy(stderr.trim_ascii_end()).into_owned(), source }
@@ -94,7 +96,7 @@ impl Session {
             if self.is_running {
                 drop(self.write.signal(Sig::TERM).await);
                 drop(self.write.eof().await);
-                drop(timeout(TERMINATION_GRACE, self.relay(&mut Console::new(sink(), sink()), None)).await);
+                drop(timeout(TERMINATION_GRACE, self.relay(&mut Console::new(sink(), sink()))).await);
             }
             drop(self.write.close().await);
             drop(self.client.0.handle.send_ping().await);
@@ -129,6 +131,22 @@ impl Client {
     }
 
     pub async fn subsystem(&self, name: &str) -> Result<Process<SshError>, SshError> { launch(self.session().await?, Program::Subsystem(name.to_owned())).await }
+
+    pub async fn attach(&self, command: Option<&[OsString]>, console: Console<'_>, terminal_name: &str) -> Result<ExitStatus, SshError> {
+        let program = command.map_or(Ok(Program::Shell), Program::command)?;
+        let terminal = console.terminal.as_ref().map(|terminal| terminal.size().map(|size| (dimensions(size), terminal_modes(terminal)))).transpose()?;
+        let mut session = self.session().await?;
+        if let Some((size, modes)) = terminal {
+            session.request_terminal(terminal_name, size, &modes).await.map_err(|reason| session.failure(&program, reason, &[]))?;
+        }
+        session.start(&program).await?;
+        let write = session.write.clone();
+        let resize = async |window| {
+            let [columns, rows, width, height] = dimensions(window);
+            drop(write.window_change(columns, rows, width, height).await);
+        };
+        console.interact(write.make_writer(), async |console| session.relay(console).await?.map_err(|reason| session.failure(&program, reason, &[])), resize).await
+    }
 }
 
 async fn launch(mut session: DropGuard<Session, fn(Session)>, program: Program) -> Result<Process<SshError>, SshError> {
@@ -137,8 +155,8 @@ async fn launch(mut session: DropGuard<Session, fn(Session)>, program: Program) 
     let (sink, output) = simplex::new(Config::default().maximum_packet_size as usize);
     let ending = async move {
         let mut stderr = Capture::default();
-        let relayed = session.relay(&mut Console::new(sink, &mut stderr), None).await;
-        match relayed.map_err(|source| SshError::ShellIo { host: session.client.config().host.to_string(), source })? {
+        let relayed = session.relay(&mut Console::new(sink, &mut stderr)).await?;
+        match relayed {
             Ok(status) => Ok((status, stderr)),
             Err(reason) => Err(session.failure(&program, reason, &Vec::<u8>::from(stderr.finish()))),
         }
@@ -154,36 +172,54 @@ fn signalled(signal: Sig) -> Result<ExitStatus, NoExitStatus> {
     format!("SIG{name}").parse::<Signal>().map(|native| ExitStatus::Signalled(native as i32)).map_err(|_| NoExitStatus::Signal(name))
 }
 
+// --- [TERMINALS]
+
+fn dimensions(Winsize { ws_row, ws_col, ws_xpixel, ws_ypixel }: Winsize) -> [u32; 4] { [ws_col, ws_row, ws_xpixel, ws_ypixel].map(u32::from) }
+
+fn terminal_modes(terminal: &Terminal) -> Vec<(Pty, u32)> {
+    macro_rules! modes {
+        ($value:expr, $modes:ident: $($name:ident)+) => {
+            [$((Pty::$name, $value($modes::$name))),+]
+        };
+    }
+    let settings = &terminal.settings;
+    let special = modes!(
+        |index| u32::from(terminal.special_code(index).unwrap_or(u8::MAX)), SpecialCodeIndex: VINTR VQUIT VERASE VKILL VEOF VEOL VEOL2 VSTART VSTOP VSUSP VREPRINT VWERASE VLNEXT VDISCARD
+    );
+    let input = modes!(|mode| u32::from(settings.input_modes.contains(mode)), InputModes: IGNPAR PARMRK INPCK ISTRIP INLCR IGNCR ICRNL IXON IXANY IXOFF IMAXBEL IUTF8);
+    let local = modes!(|mode| u32::from(settings.local_modes.contains(mode)), LocalModes: ISIG ICANON ECHO ECHOE ECHOK ECHONL NOFLSH TOSTOP IEXTEN ECHOCTL ECHOKE);
+    let output = modes!(|mode| u32::from(settings.output_modes.contains(mode)), OutputModes: OPOST ONLCR OCRNL ONOCR ONLRET);
+    let speed = [(Pty::TTY_OP_ISPEED, settings.input_speed()), (Pty::TTY_OP_OSPEED, settings.output_speed())];
+    iter::chain(special, input).chain(local).chain(output).chain(speed).collect()
+}
+
 // --- [CHANNELS]
 
-pub(crate) async fn relay(read: &mut ChannelReadHalf, console: &mut Console<'_>, broken_pipe: Option<ExitStatus>) -> Result<ControlFlow<ExitStatus, Result<ExitStatus, NoExitStatus>>, TerminalError> {
+pub(crate) async fn relay(read: &mut ChannelReadHalf, console: &mut Console<'_>) -> Result<Result<ExitStatus, NoExitStatus>, TerminalError> {
     let (mut status, mut is_drained) = (Err(NoExitStatus::Missing), false);
     loop {
         match read.wait().await {
-            Some(ChannelMsg::Data { data }) => console.write(Either::Left(data)).await?,
-            Some(ChannelMsg::ExtendedData { data, ext: 1 }) => console.write(Either::Right(data)).await?,
+            Some(ChannelMsg::Data { data }) => console.write(OutputStream::Stdout, data).await?,
+            Some(ChannelMsg::ExtendedData { data, ext: 1 }) => console.write(OutputStream::Stderr, data).await?,
             Some(ChannelMsg::ExitStatus { exit_status }) => status = Ok(ExitStatus::Exited(exit_status)),
             Some(ChannelMsg::ExitSignal { signal_name, error_message, .. }) => {
-                console.write(Either::Right(error_message)).await?;
+                console.write(OutputStream::Stderr, error_message).await.or_else(|left| is_closed(&left.source).ok_or(left))?;
                 status = signalled(signal_name);
             }
             Some(ChannelMsg::Eof) => {
                 console.stdout = None;
                 is_drained = true;
             }
-            Some(ChannelMsg::Failure) => break Ok(ControlFlow::Continue(Err(NoExitStatus::Refused))),
-            Some(ChannelMsg::Close) => break Ok(ControlFlow::Continue(status)),
-            None => break Ok(ControlFlow::Continue(is_drained.ok_or(NoExitStatus::Missing).and(status))),
+            Some(ChannelMsg::Failure) => break Ok(Err(NoExitStatus::Refused)),
+            Some(ChannelMsg::Close) => break Ok(status),
+            None => break Ok(is_drained.ok_or(NoExitStatus::Missing).and(status)),
             Some(_) => (),
-        }
-        if let Some(ending) = broken_pipe.filter(|_| !is_drained && console.has_closed_stream()) {
-            break Ok(ControlFlow::Break(ending));
         }
     }
 }
 
 impl Client {
-    pub(crate) async fn session(&self) -> Result<DropGuard<Session, fn(Session)>, SshError> {
+    async fn session(&self) -> Result<DropGuard<Session, fn(Session)>, SshError> {
         match self.0.transport.ended.run_until_cancelled(self.0.session_slots.clone().acquire_owned()).await {
             Some(Ok(slot)) => self.open_session(slot).await,
             Some(Err(_)) | None => Err(self.0.transport.disconnected().await),

@@ -1,21 +1,21 @@
 use core::cmp::Reverse;
-use std::error::Report;
 use std::ffi::OsString;
 
 use bollard::models::ExecConfig;
 use itertools::Itertools;
 use secrecy::ExposeSecret;
 use zirbana::machine::Machine;
-use zirbana::reference::{Address, Segment};
+use zirbana::reference::Address;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_postgres::Connection;
 use zirbana_postgres::installation::{ADMINISTRATOR, PORT};
 use zirbana_terminal::console::Console;
 use zirbana_terminal::process::ExitStatus;
 
-use super::{Container, Lookup, Runtime, Service, unavailable};
+use super::{Container, Lookup, Runtime, Service};
 use crate::host::Run;
 use crate::operator::Context;
+use crate::state::logins::PasswordLogin;
 use crate::state::record::Record;
 use crate::{Cancel, DeploymentError, FailureClass};
 
@@ -35,15 +35,15 @@ impl Destination {
             }
             Self::Container { runtime, command, env } => match *runtime {
                 Runtime::Docker { docker, id } => {
-                    let execution = ExecConfig { cmd: Some(command), env, ..ExecConfig::default() };
-                    let ended = run.bounded(async || Ok::<_, DeploymentError>(docker.interact(&id, execution, console).await?)).await;
+                    let commands = docker.commands(&id).with(ExecConfig { env, ..ExecConfig::default() });
+                    let ended = run.bounded(async || Ok::<_, DeploymentError>(commands.interact(command, console).await?)).await;
                     tokio::select! {
                         () = docker.finished() => (),
                         () = run.signalled() => (),
                     }
                     ended
                 }
-                Runtime::Pod { namespace, name, .. } => run.bounded(async || Ok(namespace.interact(&name, None, &command, console).await?.unwrap_or(ExitStatus::Exited(0)))).await,
+                Runtime::Pod { namespace, name, .. } => run.bounded(async || Ok(namespace.commands(&name).interact(&command, console).await?.unwrap_or(ExitStatus::Exited(0)))).await,
             },
         }
     }
@@ -54,25 +54,24 @@ impl Destination {
 impl Service {
     fn client(&self, record: &Record) -> Result<(Vec<String>, Option<Vec<String>>), DeploymentError> {
         let Self { instance, engine, account } = self;
-        let login = |bootstrap| {
+        let login = || {
             let stored = record.stored(instance)?;
             match account {
                 Some((logical, _)) => stored.login(logical),
-                None => stored.administrator(bootstrap),
+                None => stored.administrator(),
             }
-            .map_err(DeploymentError::from)
         };
         let (command, variable, password) = match engine {
             ServiceEngine::Postgres => {
-                let (user, password) = login(ADMINISTRATOR)?;
+                let PasswordLogin { user, password } = login()?;
                 let database = account.as_ref().map_or(ADMINISTRATOR, |(_, database)| database.as_str());
-                let (command, (variable, secret)) = Connection { port: PORT, user, password, database, .. }.psql("").map_err(|source| DeploymentError::foreign(FailureClass::Defect, source))?;
+                let (command, (variable, secret)) = Connection { port: PORT, user, password, database, .. }.psql("").map_err(|source| DeploymentError::reported(FailureClass::Defect, source))?;
                 (command, variable, secret)
             }
             ServiceEngine::Valkey | ServiceEngine::Redis => {
-                let (user, password) = login(zirbana_valkey::ADMINISTRATOR)?;
-                let command = vec![format!("{engine}-cli"), "--user".to_owned(), user.to_owned()];
-                (command, zirbana_valkey::Engine::PASSWORD_VARIABLE, password)
+                let PasswordLogin { user, password } = login()?;
+                let command = vec![format!("{engine}-cli"), "--user".to_owned(), user.clone()];
+                (command, zirbana_valkey::Engine::PASSWORD_VARIABLE, &**password)
             }
             ServiceEngine::Seaweedfs | ServiceEngine::Rustfs | ServiceEngine::Traefik | ServiceEngine::Zitadel | ServiceEngine::Cloudflared => return Ok((vec!["sh".to_owned()], None)),
         };
@@ -83,16 +82,15 @@ impl Service {
 impl Lookup<'_> {
     async fn destination(&self, command: &[OsString]) -> Result<Destination, DeploymentError> {
         let Self { context, address, host, subject, state, machines, .. } = self;
-        match (subject, context.to_operator(), machines.as_slice()) {
-            ([], ..) if matches!(host, Some(Segment::Cluster(_))) => return Err(unavailable(address, "choose a process in the cluster")),
-            ([], Some(operator), [machine]) => return Ok(Destination::Machine(operator.client(operator.require::<Machine>(machine)?, state).await?)),
-            ([], ..) => return Err(unavailable(address, "it is this computer, where a shell is open already")),
-            _ => (),
-        }
+        let [_, ..] = subject else {
+            let &[machine] = machines.as_slice() else { return Err(DeploymentError::refused(address, "choose a process in the cluster")) };
+            let operator = context.to_operator().ok_or_else(|| DeploymentError::refused(address, "it is this computer, where a shell is open already"))?;
+            return Ok(Destination::Machine(operator.client(operator.require::<Machine>(machine)?, state).await?));
+        };
         let (found, unread) = self.containers().await?;
-        let writes = |container: &Container| match (&container.service, container.address.on_machine().0) {
-            (Some(service), Some(on)) if host.is_none() => state.replication(&service.instance).is_none_or(|replication| replication.writer.name() == on),
-            _ => true,
+        let writes = |container: &Container| {
+            let server = container.service.as_ref().filter(|_| host.is_none()).zip(container.address.on_machine().0);
+            server.is_none_or(|(service, on)| state.replication(&service.instance).is_none_or(|replication| replication.writer.name() == on))
         };
         let running = found.into_iter().filter(|container| container.is_running && writes(container)).sorted_by_key(|container| Reverse(container.created));
         let chosen = running.unique_by(|container| container.address.clone()).exactly_one();
@@ -101,17 +99,17 @@ impl Lookup<'_> {
             Err(others) => {
                 let addresses = others.map(|container| container.address).sorted().collect::<Vec<_>>();
                 return Err(match addresses.as_slice() {
-                    [] => DeploymentError::all(unread).err().unwrap_or_else(|| unavailable(address, "none of its containers runs. `logs` reads what they printed")),
-                    several => unavailable(address, format!("choose one of {}", several.iter().format(", "))),
+                    [] => DeploymentError::all(unread).err().unwrap_or_else(|| DeploymentError::refused(address, "none of its containers runs. `logs` reads what they printed")),
+                    several => DeploymentError::refused(address, format!("choose one of {}", several.iter().format(", "))),
                 });
             }
         };
-        unread.into_iter().for_each(|error| tracing::warn!(error = %Report::new(error), "could not look for other matches"));
+        unread.into_iter().for_each(|error| tracing::warn!(%error, "could not look for other matches"));
         let (command, env) = match (command, service) {
             ([], Some(service)) => service.client(&state.services)?,
             ([], None) => (vec!["sh".to_owned()], None),
             (words, _) => {
-                let words = words.iter().map(|word| word.to_str().map(str::to_owned).ok_or_else(|| unavailable(address, "a command in a container takes UTF-8 arguments alone")));
+                let words = words.iter().map(|word| word.to_str().map(str::to_owned).ok_or_else(|| DeploymentError::refused(address, "a command in a container takes UTF-8 arguments alone")));
                 (words.collect::<Result<_, _>>()?, None)
             }
         };

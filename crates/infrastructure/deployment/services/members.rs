@@ -6,6 +6,7 @@ use std::error::Report;
 use std::path::{Path, PathBuf};
 
 use itertools::Itertools;
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use zirbana::daemon::MEMBER;
 use zirbana::declaration::Lookup;
@@ -14,18 +15,18 @@ use zirbana::hosting::{Failover, Standbys};
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind};
 use zirbana_docker::hosts::SYSTEM_SOCKET;
-use zirbana_docker::{Docker, Host, Project, ProjectClient};
+use zirbana_docker::{Docker, Host, Project};
 use zirbana_machine::Machine;
 use zirbana_machine::files::Content;
 use zirbana_placement::connection::DatabaseEndpoint;
-use zirbana_placement::inventory::{Availability, Evidence, FailureDomain};
+use zirbana_placement::inventory::FailureDomain;
 use zirbana_placement::placement::Placement;
 use zirbana_placement::services::{Hosting, Instance};
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::connection::Tls;
 use zirbana_postgres::docker::{ReplicatedServer, Turn};
 use zirbana_postgres::pgbackrest::Stanza;
-use zirbana_postgres::replication::{self, MemberName, Membership, Nonvoter, Policy, StandbyLogin};
+use zirbana_postgres::replication::{self, MemberName, Membership, Nonvoter, Policy};
 use zirbana_reachability::paths::Namespace;
 use zirbana_service_manager::supervision::Scope;
 use zirbana_service_manager::{Control, Service};
@@ -35,12 +36,12 @@ use crate::accounts::compute::provider;
 use crate::errors::refused;
 use crate::host::Run;
 use crate::host::duty::{Duty, Output};
-use crate::host::paths::{EngineHome, Location};
-use crate::machines::daemons::{UnitName, lasting, manager, services_on, settings_path};
-use crate::network::connectivity::{Connectivity, Position};
+use crate::machines::daemons::{UnitName, manager, services_on, settings_path};
+use crate::network::connectivity::Connectivity;
 use crate::plan::notes::{DatabaseMember, DatabaseRole, Note};
 use crate::state::Snapshot;
-use crate::state::record::Login;
+use crate::state::logins::PasswordLogin;
+use crate::state::volumes::VolumeEntry;
 use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -65,7 +66,7 @@ impl<'run> Members<'run> {
     pub(crate) fn name(&self, on: &Name) -> Result<MemberName, DeploymentError> {
         let taken = self.state().services.members(self.instance.name()).filter_map(|server| server.member.slot.as_deref()).collect::<BTreeSet<_>>();
         let name = self.slot(on).map_or_else(|| MemberName::unused(on.as_ref(), |name| taken.contains(name.to_string().as_str())), str::parse);
-        name.map_err(|error| DeploymentError::foreign(FailureClass::Defect, error))
+        name.map_err(|error| DeploymentError::reported(FailureClass::Defect, error))
     }
 
     // --- [POLICIES]
@@ -75,14 +76,14 @@ impl<'run> Members<'run> {
     }
 
     pub(crate) fn policy_with_data(&self, writer: &Id<{ Kind::Machine }>) -> Result<Policy, DeploymentError> {
-        let policy = Policy::new(self.voters(writer, |on| self.has_data(on))?, self.synchronous());
-        policy.or_else(|_| Policy::new(BTreeSet::new(), 0)).map_err(|error| DeploymentError::foreign(FailureClass::Defect, error))
+        Ok(Policy::new(self.voters(writer, |on| self.has_data(on))?, self.synchronous()).unwrap_or_default())
     }
 
-    pub(crate) fn votes(&self, on: &Id<{ Kind::Machine }>, writer: &Id<{ Kind::Machine }>) -> Result<bool, DeploymentError> {
+    pub(crate) fn nonvoter(&self, on: &Id<{ Kind::Machine }>, writer: &Id<{ Kind::Machine }>) -> Result<Option<Nonvoter>, DeploymentError> {
         let (name, policy) = (self.name(on.name())?, self.policy(writer)?);
         let recorded = self.state().replication(self.instance.name()).and_then(|replication| replication.quorum.as_ref());
-        Ok(Nonvoter::new(&name, recorded).is_err() || self.has_data(on.name()) && policy.synchronous() > 0 && policy.voters().contains(&name))
+        let will_vote = self.has_data(on.name()) && policy.relies_on(&name);
+        Ok(Nonvoter::new(name, recorded).ok().filter(|_| !will_vote))
     }
 
     fn synchronous(&self) -> usize { declared(self.connectivity.environment, self.instance).map_or(0, |standbys| standbys.synchronous.into()) }
@@ -107,8 +108,9 @@ impl<'run> Members<'run> {
         namespace: Namespace,
         is_dialed: impl Fn(&Id<{ Kind::Machine }>) -> bool,
     ) -> Result<Vec<(&'run Id<{ Kind::Machine }>, DatabaseEndpoint)>, DeploymentError> {
-        let from = Position { host: on.into(), namespace };
-        let dialed = self.instance.hosting.machines().filter(|member| is_dialed(member) && self.has_data(member.name())).collect::<Vec<_>>();
+        let from = self.connectivity.caller(on.into(), namespace);
+        let writer = self.state().writer_of(self.instance);
+        let dialed = self.instance.hosting.machines().filter(|member| is_dialed(member) && (self.has_data(member.name()) || writer == Some(*member))).collect::<Vec<_>>();
         let offered = dialed.iter().map(|member| self.connectivity.member_endpoints(self.instance, &from, member)).collect::<Result<Vec<_>, _>>()?;
         let endpoints = DatabaseEndpoint::alike(offered).ok_or_else(|| {
             let lacking = self.instance.hosting.machines().filter(|member| self.lacks_certificate(member)).format(", ");
@@ -123,9 +125,9 @@ impl<'run> Members<'run> {
         let tls = others.first().map_or(Tls::Disabled, |(_, endpoint)| endpoint.tls.clone());
         let others = others.into_iter().map(|(other, DatabaseEndpoint { host, port, .. })| Ok((self.name(other.name())?, replication::Address { host, port, .. })));
         let stored = self.state().services.stored(self.instance.name())?;
-        let Login { user, password, .. } = stored.instance.credentials.replication.as_ref().ok_or_else(|| stored.missing("login of its standbys".to_owned()))?;
-        let login = StandbyLogin { user: user.clone(), password: password.clone() };
-        Ok(Membership { name: self.name(on.name())?, others: others.collect::<Result<_, DeploymentError>>()?, login, tls, policy, stanza, .. })
+        let PasswordLogin { user, password } = &stored.member_logins()?.replication;
+        let (user, password) = (user.clone(), SecretString::clone(password));
+        Ok(Membership { name: self.name(on.name())?, others: others.collect::<Result<_, DeploymentError>>()?, user, password, tls, policy, stanza, .. })
     }
 }
 
@@ -135,7 +137,7 @@ impl<'run> Members<'run> {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Attendance {
     pub(crate) server: ReplicatedServer,
-    pub(crate) is_replaceable: bool,
+    pub(crate) nonvoter: Option<Nonvoter>,
 }
 
 impl Attendance {
@@ -154,20 +156,11 @@ impl Attendance {
         Ok(manager.control(&id, Control::Start).await?)
     }
 
-    pub(crate) fn service(&self, version: &str) -> Result<Service, DeploymentError> {
-        Ok(lasting(self.unit(self.unit_name().place(&self.server.project), &EngineHome::System.path(Location::Engine { version }))?))
-    }
+    pub(crate) fn service(&self, version: &str) -> Result<Service, DeploymentError> { self.unit_name().lasting(self, &self.server.project, version) }
 
     pub(crate) async fn install(&self, machine: Machine, home: &Path, version: &str) -> Result<Fingerprint, DeploymentError> {
         manager(machine, home).install(&self.service(version)?).await?;
         Ok(Fingerprint::of(self)?)
-    }
-
-    async fn copy(&self, docker: &ProjectClient) -> Result<(), DeploymentError> {
-        const SETTLING: Duration = Duration::from_mins(10);
-        let nonvoter = Nonvoter::new(&self.server.membership.name, None).map_err(|error| DeploymentError::foreign(FailureClass::Defect, error))?;
-        let copying = self.server.join(docker, nonvoter, SETTLING, async |_, _| Err::<(), _>(DeploymentError::reported(FailureClass::Refused, "it has commits that no other member has")));
-        copying.await.map(drop)
     }
 }
 
@@ -176,28 +169,19 @@ impl Duty for Attendance {
 
     async fn perform(self, run: &Run, _: &mut Output<'_>) -> Result<(), DeploymentError> {
         const INTERVAL: Duration = Duration::from_secs(5);
-        let (docker, settings) = (&Docker::connect(Host::socket(SYSTEM_SOCKET.as_ref()))?.project(&self.server.project, NonZero::<usize>::MIN), Fingerprint::of(&self)?);
-        let mut last = None;
-        let mut note = async |turn: Result<Turn, String>| {
-            let attended = Attended { settings, turn };
-            if last.as_ref() != Some(&attended) {
-                let placed = attended.record(&self.server.project, &self.server.name).await;
-                placed.unwrap_or_else(|error| tracing::warn!(error = %Report::new(error), "could not note how the member is"));
-                last = Some(attended);
-            }
-        };
+        let Self { server, nonvoter } = &self;
+        let (docker, settings) = (&Docker::connect(Host::socket(SYSTEM_SOCKET.as_ref()))?.project(&server.project, NonZero::<usize>::MIN), Fingerprint::of(&self)?);
         let attending = async || -> Result<(), DeploymentError> {
+            let mut last = None;
             let report = async |turn: Result<Turn, PostgresError>| {
-                let lacks_data = turn.as_ref().is_ok_and(Turn::lacks_data);
-                note(turn.map_err(|error| Report::new(error).to_string())).await;
-                if lacks_data
-                    && self.is_replaceable
-                    && let Err(error) = self.copy(docker).await
-                {
-                    note(Err(Report::new(error).to_string())).await;
+                let attended = Attended { settings, turn: turn.map_err(|error| Report::new(error).to_string()) };
+                if last.as_ref() != Some(&attended) {
+                    let placed = attended.record(&server.project, &server.name).await;
+                    placed.unwrap_or_else(|error| tracing::warn!(%error, "could not note how the member is"));
+                    last = Some(attended);
                 }
             };
-            self.server.attend(docker, INTERVAL, report).await
+            server.attend(docker, INTERVAL, nonvoter.as_ref(), report).await
         };
         run.serve(attending).await
     }
@@ -272,25 +256,11 @@ pub(crate) fn review(environment: &Environment, placement: &Placement, state: Op
     (notes.into_iter().flatten().collect(), exposed.into_iter().flatten().collect())
 }
 
-pub(crate) fn retained(environment: &Environment, state: &Snapshot, stored: BTreeMap<Address, BTreeSet<Name>>) -> BTreeMap<Address, BTreeSet<Name>> {
-    let kept = |(server, machines): (Address, BTreeSet<Name>)| {
-        let declared = environment.instances.iter().find(|declared| Address::from(&declared.id) == server);
-        let servers = declared.map_or(machines.len(), |declared| declared.standbys.map_or(1, |standbys| standbys.servers().get()));
-        let Some((instance, _)) = state.services.server(&server).filter(|_| servers < machines.len()) else { return (server, machines) };
-        let writer = state.writer(instance).ok().and_then(|server| server.machine).map(Id::name);
-        let first = machines.into_iter().sorted_by_key(|on| (writer != Some(on), !state.services.has_data(instance, on), state.is_down(on))).take(servers);
-        (server, first.collect())
-    };
-    stored.into_iter().map(kept).collect()
-}
-
-pub(crate) fn away(environment: &Environment, Evidence { machines, retained, .. }: &Evidence) -> BTreeMap<Address, Vec<Id<{ Kind::Machine }>>> {
-    let is_lost = |on: &Name| machines.get(on).is_some_and(|limits| limits.availability == Availability::Lost);
-    let replicated = environment.instances.iter().filter(|instance| instance.standbys.is_some()).map(|instance| Address::from(&instance.id));
-    let away = replicated.filter_map(|server| {
-        let stored = retained.get(&server)?;
-        let members = environment.machines.iter().map(|machine| &machine.id).filter(|on| stored.contains(on.name()) && is_lost(on.name()));
-        Some((server, members.cloned().collect()))
-    });
-    away.collect()
+pub(crate) fn stored(environment: &Environment, state: &Snapshot, instance: &Name) -> BTreeSet<Id<{ Kind::Machine }>> {
+    let declared = environment.instances.find(&state.services.address(instance));
+    let servers = declared.map_or(usize::MAX, |declared| declared.standbys.map_or(1, |standbys| standbys.servers().get()));
+    let writer = state.writing_machine(instance).map(Id::name);
+    let machines = state.service_volumes(instance).filter_map(VolumeEntry::local_machine).unique();
+    let first = machines.sorted_by_key(|&on| (writer != Some(on), !state.services.has_data(instance, on), state.target(on).is_down(), on)).take(servers);
+    first.map(|on| on.clone().into()).collect()
 }

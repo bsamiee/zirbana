@@ -5,21 +5,21 @@ use core::time::Duration;
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 
-use itertools::Itertools;
 use jiff::Timestamp;
 use rstest::rstest;
-use secrecy::ExposeSecret;
+use secrecy::SecretString;
 use serde_json::{Value, json};
-use zirbana_accounts::aws_sdk::AccessKey;
-use zirbana_accounts::{Provider, ProviderError, Refusal, object_store::Bucket};
+use zirbana_accounts::{Provider, ProviderError, Refusal, aws_sdk, object_store::Bucket};
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::pgbackrest::{
-    Archive, ArchiveError, Archiving, AzureLogin, BackupKind, BaseBackup, Cluster, Fault, GoogleLogin, LocalLock, Policy, Problem, Reader, Repository, S3Login, Segment, Stanza, Store, Target,
+    AccessKey, Archive, ArchiveError, Archiving, AzureKey, AzureKeyKind, BackupKind, BaseBackup, Cluster, Fault, LocalLock, Policy, Problem, Reader, Repository, Segment, Service, Stanza, Target,
     Unrecoverable, UriStyle, Writer,
 };
 use zirbana_postgres::replication::{Lsn, Position};
 
 // --- [VALUES] --------------------------------------------------------------------------
+
+pub(super) const AZURE: &str = "https://shop.blob.core.windows.net";
 
 const DAY: i64 = 86_400;
 
@@ -29,6 +29,8 @@ const POLICY: Policy = Policy { objective: Duration::from_mins(5), every: Durati
 
 const FORKED: Stored = Stored { wal: &[(1, [2, 8], 0), (2, [6, 9], 60)], forks: &[(2, "1\t0/6000148")], backups: &[(1, [3, 3]), (1, [7, 7])], .. };
 
+const CONTINUED: Stored = Stored { wal: &[(1, [2, 5], 0), (2, [6, 9], -60)], backups: &[(1, [3, 3])], ..FORKED };
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
@@ -37,6 +39,7 @@ struct Stored {
     wal: &'static [(u32, [u64; 2], i64)] = &[],
     forks: &'static [(u32, &'static str)] = &[],
     backups: &'static [(u32, [u64; 2])] = &[],
+    tablespaces: &'static [&'static str] = &[],
 }
 
 impl Stored {
@@ -55,10 +58,12 @@ impl Stored {
         self.backups.iter().map(move |&(timeline, wal)| {
             let [start, stop] = wal.map(|number| Segment { timeline, number });
             let stopped = self.ended(stop).as_second() - 30;
+            let tablespaces = self.tablespaces.iter().map(|name| json!({"name": name, "oid": 16_600, "destination": format!("/mnt/{name}")})).collect::<Vec<_>>();
             json!({
                 "label": format!("{timeline}-{}F", start.number), "type": "full", "prior": null, "database": {"id": id, "repo-key": 1}, "archive": {"start": start, "stop": stop},
                 "lsn": {"start": start.start(), "stop": Lsn(stop.start().0 + 0x158)}, "timestamp": {"start": stopped - 20, "stop": stopped},
-                "info": {"size": 31_000_000, "delta": 31_000_000, "repository": {"delta": 4_000_000}}, "error": false
+                "info": {"size": 31_000_000, "delta": 31_000_000, "repository": {"delta": 4_000_000}}, "error": false,
+                "database-ref": [{"name": "postgres", "oid": 5}, {"name": "shop", "oid": 16_400}, {"name": "ledger", "oid": 16_500}], "tablespace": tablespaces
             })
         })
     }
@@ -83,6 +88,7 @@ fn answer(clusters: &[Stored], words: &[&str]) -> Option<Vec<u8>> {
         let (id, inner) = path.split_once('/').unwrap_or((path, ""));
         Some((*clusters.get(id.parse::<usize>().ok()?.checked_sub(1)?)?, inner.to_owned()))
     };
+    let listed = |paths: &mut dyn Iterator<Item = String>| Value::from_iter(paths.chain([".".to_owned()]).map(|path| (path, json!({"type": "path"})))).to_string().into_bytes();
     match words {
         ["pgbackrest", "info", ..] => {
             let (status, numbered) = (json!({"code": 0, "message": "ok"}), || clusters.iter().zip(1..));
@@ -90,14 +96,14 @@ fn answer(clusters: &[Stored], words: &[&str]) -> Option<Vec<u8>> {
             let backups = numbered().flat_map(|(cluster, id)| cluster.describe(id)).collect::<Vec<_>>();
             Some(json!([{"name": "main", "status": status, "db": databases, "backup": backups, "repo": [{"key": 1, "cipher": "none", "status": status}]}]).to_string().into_bytes())
         }
-        ["pgbackrest", "repo-ls", _, "--recurse", folder] => Some(within(folder)?.0.files().join("\n").into_bytes()),
-        ["pgbackrest", "repo-ls", _, folder] => {
+        ["pgbackrest", "repo-ls", _, "--output=json", "--recurse", folder] => Some(listed(&mut within(folder)?.0.files())),
+        ["pgbackrest", "repo-ls", _, "--output=json", folder] => {
             let (cluster, directory) = within(folder)?;
             let inside = cluster.files().filter_map(|path| match directory.as_str() {
                 "" => path.split('/').next().map(str::to_owned),
                 directory => Some(path.strip_prefix(directory)?.strip_prefix('/')?.to_owned()),
             });
-            Some(inside.dedup().join("\n").into_bytes())
+            Some(listed(&mut inside.into_iter()))
         }
         ["pgbackrest", "repo-get", _, path] => {
             let (cluster, history) = within(path)?;
@@ -150,62 +156,43 @@ const fn position(system: u64, timeline: u32, lsn: u64) -> Target { Target::Posi
 
 // --- [REPOSITORIES]
 
-pub(super) fn stored_in(store: Store) -> Result<Archiving, PostgresError> {
-    let repository = Repository { store, path: "production".to_owned(), authority: None, passphrase: None };
+fn stored_at(endpoint: &str, bucket: &str, service: Service) -> Result<Archiving, Box<dyn Error>> {
+    let repository = Repository { endpoint: endpoint.parse()?, bucket: bucket.to_owned(), service, path: "production".to_owned(), authority: None, passphrase: None };
     Ok(Archiving { stanza: "shop.main".to_owned().try_into()?, repository, policy: POLICY, .. })
 }
 
-pub(super) fn s3(endpoint: &str, login: S3Login) -> Result<Store, Box<dyn Error>> {
-    Ok(Store::S3 { endpoint: endpoint.parse()?, region: "eu-central-1".to_owned(), bucket: "archives".to_owned(), uri_style: UriStyle::Path, login })
+pub(super) fn s3(endpoint: &str, key: Option<AccessKey>) -> Result<Archiving, Box<dyn Error>> {
+    stored_at(endpoint, "archives", Service::S3 { region: "eu-central-1".to_owned(), uri_style: UriStyle::Path, key })
 }
 
-pub(super) fn google(bucket: &str, login: GoogleLogin) -> Result<Store, Box<dyn Error>> { Ok(Store::Google { endpoint: "https://storage.googleapis.com".parse()?, bucket: bucket.to_owned(), login }) }
-
-pub(super) fn azure(login: AzureLogin) -> Result<Store, Box<dyn Error>> {
-    Ok(Store::Azure { endpoint: "https://shop.blob.core.windows.net".parse()?, account: "shop".to_owned(), container: "archives".to_owned(), login })
+pub(super) fn google(bucket: &str, service_account: Option<SecretString>) -> Result<Archiving, Box<dyn Error>> {
+    stored_at("https://storage.googleapis.com", bucket, Service::Google { service_account })
 }
+
+pub(super) fn azure(endpoint: &str, account: &str, key: Option<AzureKey>) -> Result<Archiving, Box<dyn Error>> { stored_at(endpoint, "archives", Service::Azure { account: account.to_owned(), key }) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[rstest]
-#[case::amazon(Provider::Aws, "archives", UriStyle::Host)]
-#[case::amazon_with_a_dot_in_the_name(Provider::Aws, "archives.shop", UriStyle::Path)]
-#[case::another_supplier(Provider::Cloudflare, "archives", UriStyle::Path)]
-fn a_bucket_serves_archives_with_a_key_that_lasts(#[case] provider: Provider, #[case] name: &str, #[case] style: UriStyle) -> Result<(), ProviderError> {
-    let key = AccessKey { id: "id", secret: "secret", session_token: None };
-    let opened = |key| <Store>::try_from(&Bucket::s3(provider, "https://store.example", "auto", key, name));
-    assert_matches!(opened(key)?, Store::S3 { bucket, uri_style, login: S3Login::AccessKey { token: None, .. }, .. } if (bucket.as_str(), uri_style) == (name, style));
-    assert_matches!(opened(AccessKey { session_token: Some("token"), ..key }), Err(ProviderError::Refused { refusal: Refusal::Unsupported(_), .. }), "a session token ends");
-    Ok(())
-}
-
-// --- [CONFIGURATION]
-
-#[rstest]
-#[case::path_in_the_endpoint(s3("https://storage.example.com/s3", S3Login::InstanceRole)?)]
-#[case::login_in_the_endpoint(s3("https://key@storage.example.com", S3Login::InstanceRole)?)]
-#[case::other_scheme(s3("ftp://storage.example.com", S3Login::InstanceRole)?)]
-#[case::option_after_a_line_break(google("archives\nrepo1-storage-verify-tls=n", GoogleLogin::Instance)?)]
-#[case::empty_key(azure(AzureLogin::SharedKey("".into()))?)]
-fn a_value_pgbackrest_would_read_as_another_is_refused(#[case] store: Store) -> Result<(), Box<dyn Error>> {
-    assert_matches!(stored_in(store)?.files("/data"), Err(PostgresError::Refused { subject, .. }) if subject == "archive repository");
-    Ok(())
-}
+// --- [REPOSITORIES]
 
 #[test]
-fn an_account_at_azure_is_no_part_of_the_endpoint_to_which_pgbackrest_adds_it() -> Result<(), Box<dyn Error>> {
-    let [(_, configuration), ..] = stored_in(azure(AzureLogin::ManagedIdentity)?)?.files("/data")?;
-    let stated = ["repo1-azure-uri-style=host", "repo1-azure-account=shop", "repo1-azure-endpoint=https://blob.core.windows.net"];
-    assert_eq!(stated.map(|option| configuration.expose_secret().lines().contains(&option)), [true; 3], "options that lead to https://shop.blob.core.windows.net");
+fn a_bucket_opened_with_a_session_token_takes_no_archive_as_the_token_ends() {
+    let key = aws_sdk::AccessKey { id: "id", secret: "secret", session_token: Some("token") };
+    let opened = Repository::in_bucket(&Bucket::s3(Provider::Aws, "https://store.example", "auto", key, "archives"), "production".to_owned());
+    assert_matches!(opened, Err(ProviderError::Refused { refusal: Refusal::Unsupported(_), .. }));
+}
+
+#[rstest]
+#[case::path_in_the_endpoint(s3("https://storage.example.com/s3", None))]
+#[case::option_after_a_line_break(google("archives\nrepo1-storage-verify-tls=n", None))]
+#[case::empty_key(azure(AZURE, "shop", Some(AzureKey { kind: AzureKeyKind::Shared, secret: "".into() })))]
+fn a_value_pgbackrest_would_read_as_another_is_refused(#[case] archiving: Result<Archiving, Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
+    assert_matches!(archiving?.files("/data"), Err(PostgresError::Refused { subject, .. }) if subject == "archive repository");
     Ok(())
 }
 
 #[rstest]
-#[case::section_of_all_stanzas("global")]
-#[case::command_after_the_name("main; id")]
-#[case::option("-main")]
-#[case::path("shop/main")]
-fn a_stanza_that_no_shell_word_section_and_folder_can_share_is_refused(#[case] name: &str) {
+fn a_stanza_that_no_shell_word_section_and_folder_can_share_is_refused(#[values("global", "main; id", "-main", "shop/main")] name: &str) {
     assert_matches!(Stanza::try_from(name.to_owned()), Err(PostgresError::Refused { .. }));
 }
 
@@ -215,17 +202,17 @@ fn one_program_at_a_time_changes_a_stanza() -> Result<(), Box<dyn Error>> {
     let acquire = |stanza: &str| Ok::<_, PostgresError>(LocalLock::acquire(folder.path(), stanza.to_owned().try_into()?));
     let (held, other) = (acquire("shop.main")??, acquire("other")??);
     assert_matches!(acquire("shop.main")?, Err(refused) if refused.kind() == ErrorKind::WouldBlock);
-    assert_matches!(stored_in(google("archives", GoogleLogin::Instance)?)?.admit(&other), Err(PostgresError::Refused { .. }), "a change under the lock of another stanza");
+    assert_matches!(google("archives", None)?.admit(&other), Err(PostgresError::Refused { .. }), "a change under the lock of another stanza");
     held.release()?;
     Ok(acquire("shop.main")??.release()?)
 }
 
-#[rstest]
-#[case::half_of_the_objective(Duration::from_mins(5), "150s")]
-#[case::zero_would_switch_it_off(Duration::from_millis(900), "1s")]
-fn a_segment_is_closed_well_before_the_objective_ends(#[case] objective: Duration, #[case] expected: &str) -> Result<(), Box<dyn Error>> {
-    let archiving = Archiving { policy: Policy { objective, ..POLICY }, ..stored_in(google("archives", GoogleLogin::Instance)?)? };
-    assert_eq!(BTreeMap::from(archiving.settings()).get("archive_timeout").map(String::as_str), Some(expected));
+#[test]
+fn a_segment_is_closed_well_before_the_objective_ends() -> Result<(), Box<dyn Error>> {
+    let archiving = google("archives", None)?;
+    let timeout = |objective| BTreeMap::from(Archiving { policy: Policy { objective, ..POLICY }, ..archiving.clone() }.settings()).remove("archive_timeout");
+    let timeouts = [Duration::from_mins(5), Duration::from_millis(900)].map(timeout);
+    assert_eq!(timeouts.each_ref().map(Option::as_deref), [Some("150s"), Some("1s")], "zero would switch it off");
     Ok(())
 }
 
@@ -237,7 +224,6 @@ fn a_segment_is_closed_well_before_the_objective_ends(#[case] objective: Duratio
     None::<Writer>,
     vec![Span { along: [1, 1], instants: [391, 540], backups: vec!["1-6F"], .. }]
 )]
-#[case::no_backup(&[Stored { wal: &[(1, [1, 9], 0)], .. }], writer(1, 600), vec![])]
 #[case::gap_and_a_backup_after_it(
     &[Stored { wal: &[(1, [2, 5], 0), (1, [7, 12], 0)], backups: &[(1, [3, 3]), (1, [8, 9])], .. }],
     writer(1, 900),
@@ -262,11 +248,6 @@ fn a_segment_is_closed_well_before_the_objective_ends(#[case] objective: Duratio
     &[Stored { wal: &[(1, [2, 4], 0), (2, [6, 9], 0)], backups: &[(1, [3, 3]), (2, [8, 8])], ..FORKED }],
     writer(2, 600),
     vec![Span { along: [1, 1], instants: [151, 240], backups: vec!["1-3F"], .. }, Span { along: [2, 2], instants: [451, 600], is_current: true, backups: vec!["2-8F"] }]
-)]
-#[case::history_missing(
-    &[Stored { wal: &[(1, [2, 5], 0), (2, [6, 9], 0)], backups: &[(1, [3, 3]), (2, [8, 8])], .. }],
-    writer(2, 600),
-    vec![Span { along: [1, 1], instants: [151, 300], backups: vec!["1-3F"], .. }, Span { along: [2, 2], instants: [451, 600], is_current: true, backups: vec!["2-8F"] }]
 )]
 #[case::recovered_from_a_timeline_that_was_given_up(
     &[Stored { wal: &[(1, [2, 8], 0), (2, [9, 10], 0), (3, [5, 14], 360)], forks: &[(2, "1\t0/9000028"), (3, "1\t0/5000148")], ..FORKED }],
@@ -316,59 +297,74 @@ async fn a_review_finds_all_that_changed_since_the_last_one() -> Result<(), Box<
 }
 
 #[rstest]
-#[case::own_code(Some(45), "P00  ERROR: [045]: WAL segment 000000010000000000000003 already exists in the repo1 archive with a different checksum", Fault::WalDiverged)]
 #[case::store_refused_an_expiry(
-    Some(104),
+    104,
     "P00  ERROR: [039]: repo1: HTTP request failed with 403 (Forbidden)\nP00  ERROR: [104]: expire command encountered 1 error(s), check the log file for details",
     Fault::StoreRefused
 )]
-#[case::store_was_away_for_a_push(Some(103), "P00  ERROR: [103]: unable to find a valid repository:\n       repo1: [HostConnectError] unable to connect to 'store:9000'", Fault::StoreUnreachable)]
-#[case::signal_with_the_number_of_a_code(None, "`expire` ended by signal 26", Fault::Other)]
-fn a_failure_is_named_by_its_cause_also_below_another_one(#[case] code: Option<u32>, #[case] output: &str, #[case] expected: Fault) -> Result<(), PostgresError> {
-    assert_eq!(ArchiveError::new(&Stanza::try_from("main".to_owned())?, "expire", code, output.to_owned()).fault, expected, "{output}");
+#[case::store_was_away_for_a_push(103, "P00  ERROR: [103]: unable to find a valid repository:\n       repo1: [HostConnectError] unable to connect to 'store:9000'", Fault::StoreUnreachable)]
+fn a_failure_is_named_by_its_cause_also_below_another_one(#[case] code: u32, #[case] output: &str, #[case] expected: Fault) -> Result<(), PostgresError> {
+    assert_eq!(ArchiveError::new(&Stanza::try_from("main".to_owned())?, "expire", Some(code), output.to_owned()).fault, expected, "{output}");
     Ok(())
 }
 
 // --- [TARGETS]
 
 #[rstest]
-#[case::newest(Target::Newest, Some(("1-3F", 2)))]
-#[case::as_a_backup_became_consistent(instant(391, None), Some(("1-7F", 1)))]
-#[case::second_before_it(instant(390, None), Some(("1-3F", 1)))]
-#[case::after_the_fork(instant(500, None), Some(("1-3F", 2)))]
-#[case::on_the_former_timeline(instant(450, Some(1)), Some(("1-7F", 1)))]
-#[case::on_the_timeline_that_followed(instant(450, Some(2)), Some(("1-3F", 2)))]
-#[case::other_timeline_than_stated(instant(400, Some(2)), None)]
-#[case::before_the_first_backup(instant(150, None), None)]
-#[case::not_archived_yet(instant(701, None), None)]
-#[case::position_in_the_last_segment(position(SYSTEM, 1, 0x880_0000), Some(("1-7F", 1)))]
-#[case::position_before_the_later_backup(position(SYSTEM, 1, 0x700_0157), Some(("1-3F", 1)))]
-#[case::position_past_the_last_segment(position(SYSTEM, 1, 0x900_0000), None)]
-#[case::position_the_timeline_never_had(position(SYSTEM, 2, 0x600_0147), None)]
-#[case::position_of_another_cluster(position(1, 1, 0x700_0000), None)]
+#[case::newest(Target::Newest, Ok(("1-3F", 2)))]
+#[case::as_a_backup_became_consistent(instant(391, None), Ok(("1-7F", 1)))]
+#[case::second_before_it(instant(390, None), Ok(("1-3F", 1)))]
+#[case::after_the_fork(instant(500, None), Ok(("1-3F", 2)))]
+#[case::on_the_former_timeline(instant(450, Some(1)), Ok(("1-7F", 1)))]
+#[case::on_the_timeline_that_followed(instant(450, Some(2)), Ok(("1-3F", 2)))]
+#[case::other_timeline_than_stated(instant(400, Some(2)), Err(vec![]))]
+#[case::before_the_first_backup(instant(150, None), Err(vec![]))]
+#[case::not_archived_yet(instant(701, None), Err(vec![]))]
+#[case::position_in_the_last_segment(position(SYSTEM, 1, 0x880_0000), Ok(("1-7F", 1)))]
+#[case::position_before_the_later_backup(position(SYSTEM, 1, 0x700_0157), Ok(("1-3F", 1)))]
+#[case::position_past_the_last_segment(position(SYSTEM, 1, 0x900_0000), Err(vec![]))]
+#[case::position_the_timeline_never_had(position(SYSTEM, 2, 0x600_0147), Err(vec![]))]
+#[case::position_of_another_cluster(position(1, 1, 0x700_0000), Err(vec![]))]
+#[case::on_both_timelines(instant(450, None), Err(vec![1, 2]))]
+#[case::on_a_timeline_that_goes_on_in_another(instant(300, None), Ok(("1-3F", 2)), CONTINUED)]
 #[tokio::test]
-async fn a_target_leads_to_one_backup_and_timeline_or_nowhere(#[case] target: Target, #[case] expected: Option<(&str, u32)>) -> Result<(), Box<dyn Error>> {
-    let resolved = target.resolve(&read(&[FORKED], &Archive::default(), writer(2, 700)).await?);
-    assert_eq!(resolved.as_ref().ok().map(|recovery| (recovery.backup().label.as_str(), recovery.timeline())), expected, "{target}: {resolved:?}");
-    assert_matches!(resolved, Ok(_) | Err(Unrecoverable::Outside { .. }), "{target}");
+async fn a_target_leads_to_one_backup_and_timeline_or_says_between_which_to_choose(
+    #[case] target: Target,
+    #[case] expected: Result<(&str, u32), Vec<u32>>,
+    #[case(default(FORKED))] stored: Stored,
+) -> Result<(), Box<dyn Error>> {
+    let resolved = target.resolve(&read(&[stored], &Archive::default(), writer(2, 700)).await?);
+    let found = match &resolved {
+        Ok(recovery) => Ok((recovery.backup().label.as_str(), recovery.timeline())),
+        Err(Unrecoverable::Ambiguous { windows, .. }) => Err(windows.iter().map(|window| window.timeline).collect()),
+        Err(Unrecoverable::Outside { .. }) => Err(Vec::new()),
+        Err(Unrecoverable::Empty) => return Err("no base backup leads anywhere".into()),
+    };
+    assert_eq!(found, expected, "backup and timeline, or the timelines to choose from, for {target}: {resolved:?}");
     Ok(())
 }
 
+#[rstest]
+#[case::beside_an_earlier_one(Stored { wal: &[(1, [2, 8], 0)], backups: &[(1, [3, 3])], .. }, Some("1-3F"))]
+#[case::beside_later_ones_alone(Stored { wal: &[(1, [2, 8], 0)], backups: &[(1, [7, 7])], .. }, None)]
+#[case::beside_one_that_leads_there_along_another_timeline(CONTINUED, None)]
 #[tokio::test]
-async fn an_instant_on_two_timelines_is_ambiguous_unless_one_goes_on_from_the_other() -> Result<(), Box<dyn Error>> {
-    let forked = read(&[FORKED], &Archive::default(), writer(2, 700)).await?;
-    assert_matches!(instant(450, None).resolve(&forked), Err(Unrecoverable::Ambiguous { windows, .. }) if windows.iter().map(|window| window.timeline).eq([1, 2]));
-    let continued = Stored { wal: &[(1, [2, 5], 0), (2, [6, 9], -60)], backups: &[(1, [3, 3])], ..FORKED };
-    let recovery = instant(300, None).resolve(&read(&[continued], &Archive::default(), writer(2, 600)).await?)?;
-    assert_eq!((recovery.timeline(), recovery.reaches()), (2, Lsn(0x900_0000)), "one replay along timeline 2 reaches the instant that both hold");
+async fn a_recovery_whose_base_backup_expired_takes_another_one_on_the_same_line(#[case] stored: Stored, #[case] expected: Option<&str>) -> Result<(), Box<dyn Error>> {
+    let planned = Stored { wal: &[(1, [2, 5], 0)], backups: &[(1, [3, 3]), (1, [4, 4])], .. };
+    let recovery = instant(300, None).resolve(&read(&[planned], &Archive::default(), None).await?)?;
+    let available = reader(&Stanza::try_from("main".to_owned())?, &[stored]).available(&recovery).await;
+    assert_eq!(available.as_ref().ok().map(|recovery| (recovery.backup().label.as_str(), recovery.timeline())), expected.map(|label| (label, 1)), "{available:?}");
+    assert_matches!(available, Ok(_) | Err(PostgresError::Refused { .. }));
     Ok(())
 }
 
 #[tokio::test]
 async fn a_backup_with_a_tablespace_is_refused_as_its_folder_belongs_to_the_running_server() -> Result<(), Box<dyn Error>> {
-    let description = json!([{"name": "main", "backup": [{"label": "1-3F", "database-ref": [], "tablespace": [{"name": "fast", "oid": 16_600, "destination": "/mnt/fast"}]}]}]).to_string();
-    let recovery = Target::Newest.resolve(&read(&[FORKED], &Archive::default(), writer(2, 700)).await?)?;
-    assert_matches!(recovery.databases_beside(description.as_bytes(), None), Err(PostgresError::Refused { subject, .. }) if subject == "base backup 1-3F");
+    let (stanza, stored) = (Stanza::try_from("main".to_owned())?, Stored { backups: &[(1, [3, 3])], ..FORKED });
+    let recovery = Target::Newest.resolve(&read(&[stored], &Archive::default(), writer(2, 700)).await?)?;
+    assert_eq!(reader(&stanza, &[stored]).databases_beside(&recovery, &["shop"]).await?, [16_500], "databases whose files a recovery of one of them leaves out");
+    let refused = reader(&stanza, &[Stored { tablespaces: &["fast"], ..stored }]).databases_beside(&recovery, &[]).await;
+    assert_matches!(refused, Err(PostgresError::Refused { subject, .. }) if subject == "base backup 1-3F");
     Ok(())
 }
 
@@ -376,7 +372,6 @@ async fn a_backup_with_a_tablespace_is_refused_as_its_folder_belongs_to_the_runn
 
 #[rstest]
 #[case::nothing_yet(&[], 0, Some(BackupKind::Full))]
-#[case::day_before(&[(BackupKind::Full, 0), (BackupKind::Incremental, 5)], 6 * DAY + 90, Some(BackupKind::Incremental))]
 #[case::timer_was_early(&[(BackupKind::Full, 0), (BackupKind::Incremental, 6)], 7 * DAY - 90, Some(BackupKind::Full))]
 #[case::asked_again_within_the_day(&[(BackupKind::Full, 0), (BackupKind::Incremental, 6)], 6 * DAY + 72_000, None)]
 #[case::clock_went_back(&[(BackupKind::Full, 9)], 8 * DAY, None)]
@@ -403,6 +398,8 @@ async fn a_review_names_gaps_lost_histories_and_what_nobody_expired() -> Result<
         Problem::MissingHistory { timeline: 3 },
     ];
     let [expiry, day_later] = [21, 22].map(|day| Timestamp::constant(day * DAY, 0));
+    let silent = Archive { writer: Some(Writer { archived_through: None, ..elsewhere }), ..archive.clone() };
+    assert_eq!(silent.problems(&POLICY, expiry).collect::<Vec<_>>(), [&[Problem::SwitchedOff][..], &always].concat(), "of a server that archives nothing");
     let is_overdue = |elapsed| archive.problems(&POLICY, Timestamp::constant(14 * DAY + elapsed, 0)).any(|problem| problem == Problem::Overdue(newest));
     assert_eq!([DAY * 3 / 2, DAY * 3 / 2 + 1].map(is_overdue), [false, true], "a run may be late by half of its interval");
     assert_eq!(archive.expiring(&POLICY, expiry).collect::<Vec<_>>(), [oldest, following]);

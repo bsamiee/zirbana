@@ -16,7 +16,6 @@ use zirbana::values::View;
 use zirbana_state::{Claim, Holder, Readers, Scope, StateFailure};
 
 use super::recipients;
-use crate::DeploymentError;
 use crate::accounts::Secrets;
 use crate::definition::disclosure::Withheld;
 use crate::observation::monitoring;
@@ -24,6 +23,7 @@ use crate::operator::Context;
 use crate::releases::delivery::preview::{self, Active};
 use crate::state::ClaimStore;
 use crate::state::controllers::leadership;
+use crate::{DeploymentError, during};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -97,22 +97,18 @@ impl fmt::Display for Rewritten {
 
 // --- [REWRITING]
 
-enum Operation {
-    Move(Box<Document>),
-    Share(Readers),
-}
-
 struct Rewriting<'run> {
     context: &'run Context<'run>,
     holder: Holder,
-    operation: Operation,
+    target: &'run Document,
+    rewrite: Rewrite,
 }
 
 impl Rewriting<'_> {
     async fn finish(self) -> Result<(Rewritten, Option<DeploymentError>), DeploymentError> {
         let run = self.context.run;
         let document = self.context.document;
-        let source = |environment| View { document, environment }.secret_sources().state;
+        let source = |environment| View::new(document, environment).secret_sources().state;
         let (stores, mut names, claim) = run
             .bounded(async || {
                 let stores = self.open(source(preview::index_environment(document))).await?;
@@ -124,8 +120,8 @@ impl Rewriting<'_> {
             .await?;
         let previews = claim.as_ref().map_or_default(|claim| preview::environments(claim.found()));
         names.extend(document.environments.iter().map(|environment| environment.id.name().clone()));
-        let environments = names.into_iter().map(|name| (source(document.environments.find(&name)), Partition::Environment(name)));
-        let partitions = environments.chain(previews.iter().map(|(name, environment)| (source(Some(environment)), Partition::Preview(name.clone())))).collect::<Vec<_>>();
+        let environments = names.into_iter().map(|name| (source(document.environments.find(&name).unwrap_or(&document.local.environment)), Partition::Environment(name)));
+        let partitions = environments.chain(previews.iter().map(|(name, environment)| (source(environment), Partition::Preview(name.clone())))).collect::<Vec<_>>();
         let known = partitions.iter().map(|(_, partition)| partition.clone()).chain([Partition::PreviewIndex]).collect::<BTreeSet<_>>();
         let (mut completed, mut failures) = self.apply_each(partitions).await;
         let ended = run.interrupted().now_or_never().map(|cancel| run.ended(cancel));
@@ -140,20 +136,16 @@ impl Rewriting<'_> {
             }
         }
         let remaining = &known - &completed;
-        let rewrite = match self.operation {
-            Operation::Move(target) => Rewrite::Moved { from: document.state.clone().map(Box::new).into(), to: target.state.map(Box::new).into() },
-            Operation::Share(readers) => Rewrite::Shared { readers },
-        };
-        Ok((Rewritten { backend: document.backend.clone(), rewrite, completed, remaining }, DeploymentError::all(failures.into_iter().chain(ended)).err()))
+        Ok((Rewritten { backend: document.backend.clone(), rewrite: self.rewrite, completed, remaining }, DeploymentError::all(failures.into_iter().chain(ended)).err()))
     }
 
     async fn open(&self, source: &Source) -> Result<[ClaimStore; 2], DeploymentError> {
         let host = self.context.host;
-        let secrets = Secrets::read(source, host).await?;
+        let secrets = Secrets::read(source, &self.context.run.reads, host).await?;
         let origin = ClaimStore::declared_with(self.context.document, host, &secrets).await?;
-        let destination = match &self.operation {
-            Operation::Move(target) => ClaimStore::declared_with(target, host, &secrets).await?,
-            Operation::Share(_) => origin.clone(),
+        let destination = match &self.rewrite {
+            Rewrite::Moved { .. } => ClaimStore::declared_with(self.target, host, &secrets).await?,
+            Rewrite::Shared { .. } => origin.clone(),
         };
         Ok([origin, destination])
     }
@@ -175,24 +167,29 @@ impl Rewriting<'_> {
     }
 
     async fn apply(&self, stores: &[ClaimStore; 2], partition: &Partition) -> Result<(), DeploymentError> {
-        let Self { context, holder, operation } = self;
+        let Self { context, holder, target, rewrite } = self;
         let [from, to] = stores.each_ref().map(|store| partition.stored_in(store));
         let displaced = if *partition == Partition::PreviewIndex { from.clone() } else { leadership(&from) };
         let applying = async {
-            match operation {
-                Operation::Move(_) => from.transfer(&to, holder, slice::from_ref(&displaced)).await?,
-                Operation::Share(readers) => from.share(readers, holder, slice::from_ref(&displaced)).await?,
-            }
-            match (operation, partition.declared(context.document)) {
-                (Operation::Move(target), _) if *partition != Partition::PreviewIndex => {
-                    let is_preview = matches!(partition, Partition::Preview(_));
-                    monitoring::moved(&Context::new(context.run, context.host, target), &to, is_preview).await
+            match rewrite {
+                Rewrite::Moved { .. } => {
+                    from.transfer(&to, holder, slice::from_ref(&displaced)).await?;
+                    match partition {
+                        Partition::PreviewIndex => Ok(()),
+                        Partition::Environment(_) | Partition::Preview(_) => {
+                            let is_preview = matches!(partition, Partition::Preview(_));
+                            monitoring::moved(&Context::new(context.run, context.host, target), &to, is_preview).await
+                        }
+                    }
                 }
-                (Operation::Share(_), Some(named)) => context.operator(named.id.name())?.share_exchange().await,
-                (Operation::Move(_) | Operation::Share(_), _) => Ok(()),
+                Rewrite::Shared { readers } => {
+                    from.share(readers, holder, slice::from_ref(&displaced)).await?;
+                    let sharing = partition.declared(context.document).map(async |named| context.operator(named.id.name())?.share_exchange().await);
+                    OptionFuture::from(sharing).await.unwrap_or(Ok(()))
+                }
             }
         };
-        applying.await.map_err(|error| error.during(format!("rewrite state of {partition}")))
+        applying.await.map_err(during(format_args!("rewrite state of {partition}")))
     }
 }
 
@@ -204,17 +201,18 @@ impl Context<'_> {
     pub async fn move_state(&self, to: Option<Store>) -> Result<(Rewritten, Option<DeploymentError>), DeploymentError> {
         let present = || {
             let reason = "the definition already keeps its state there. Move with the definition that names the previous store".to_owned();
-            DeploymentError::Destination { name: location(to.as_ref()), reason }
+            DeploymentError::refused(location(to.as_ref()), reason)
         };
         (self.document.state != to).ok_or_else(present)?;
         let target = Document { state: to, ..self.document.clone() }.compile()?.into_document();
-        Box::pin(Rewriting { context: self, holder: self.host.claimant("state move"), operation: Operation::Move(Box::new(target)) }.finish()).await
+        let rewrite = Rewrite::Moved { from: self.document.state.clone().map(Box::new).into(), to: target.state.clone().map(Box::new).into() };
+        Box::pin(Rewriting { context: self, holder: self.host.claimant("state move"), target: &target, rewrite }.finish()).await
     }
 
     pub async fn share_state(&self, readers: Readers) -> Result<(Rewritten, Option<DeploymentError>), DeploymentError> {
-        let local = || DeploymentError::Destination { name: location(None), reason: "its files are open to this user alone. Move the state to a shared store first".to_owned() };
+        let local = || DeploymentError::refused(location(None), "its files are open to this user alone. Move the state to a shared store first");
         self.document.state.as_ref().ok_or_else(local)?;
-        Box::pin(Rewriting { context: self, holder: self.host.claimant("state share"), operation: Operation::Share(readers) }.finish()).await
+        Box::pin(Rewriting { context: self, holder: self.host.claimant("state share"), target: self.document, rewrite: Rewrite::Shared { readers } }.finish()).await
     }
 }
 

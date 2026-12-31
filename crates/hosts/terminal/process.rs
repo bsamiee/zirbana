@@ -1,27 +1,25 @@
 use core::fmt::Display;
 use core::mem::DropGuard;
 use core::pin::{Pin, pin};
-use core::{future::ready, time::Duration};
+use core::time::Duration;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, ErrorKind};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::AsFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::{os::unix::process::ExitStatusExt, process::Stdio};
 
-use rustix::fs::{Mode, OFlags, open};
-use rustix::io::Errno;
-use rustix::process::{Signal, getpgrp, getpid, getsid};
-use rustix::termios::tcgetpgrp;
+use futures::FutureExt;
+use rustix::process::Signal;
 use shlex::bytes::Quoter;
 use tokio::io::sink;
 use tokio::process::{Child, Command};
 use tokio::signal::unix::SignalKind;
 use tokio::time::timeout;
 
-use self::pipes::{receive, relay_input_until};
+use self::pipes::receive;
 use self::supervisor::{Reach, Supervisor};
 use crate::capture::Capture;
-use crate::console::Console;
+use crate::console::{Console, while_sending};
 use crate::raw_mode::{Terminal, log_restore_failure};
 use crate::signals::{Signals, disposition};
 use crate::{TerminalError, during};
@@ -105,17 +103,15 @@ impl CommandError {
 
 pub async fn run<Stop>(mut command: Command, console: Option<Console<'_>>, grace: Duration, stopped: impl Future<Output = Stop>) -> Result<Result<ExitStatus, Stop>, TerminalError> {
     let mut stopped = pin!(stopped);
-    tokio::select! {
-        biased;
-        reason = &mut stopped => return Ok(Err(reason)),
-        () = ready(()) => (),
+    if let Some(reason) = stopped.as_mut().now_or_never() {
+        return Ok(Err(reason));
     }
     let Some(Console { input, stdout, stderr, .. }) = console else { return run_in_foreground(command, grace, stopped).await };
     let [stdout, stderr] = [stdout, stderr].map(|stream| stream.unwrap_or_else(|| Box::new(sink())));
     command.process_group(0).stdin(input.as_ref().map_or_else(Stdio::null, |_| Stdio::piped())).stdout(Stdio::piped()).stderr(Stdio::piped());
     let attend = async |program: &mut Child, supervisor: &Supervisor| {
         let sent = input.zip(program.stdin.take());
-        relay_input_until(sent, receive(program, supervisor, stdout, stderr)).await
+        while_sending(sent, receive(program, supervisor, stdout, stderr)).await.map_err(|failure| failure.source).flatten()
     };
     supervise(command, grace, stopped, attend).await.map_err(during("run the command"))
 }
@@ -123,7 +119,6 @@ pub async fn run<Stop>(mut command: Command, console: Option<Console<'_>>, grace
 async fn run_in_foreground<Stop>(command: Command, grace: Duration, stopped: Pin<&mut impl Future<Output = Stop>>) -> Result<Result<ExitStatus, Stop>, TerminalError> {
     let hangup = (disposition(SignalKind::hangup(), None).map_err(during("read the hangup signal disposition"))? != libc::SIG_IGN).then(SignalKind::hangup);
     let mut signals = Signals::listen([SignalKind::terminate(), SignalKind::interrupt(), SignalKind::quit()].into_iter().chain(hangup))?;
-    let controlling = open("/dev/tty", OFlags::RDONLY | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty()).ok();
     let (stdin, stdout, stderr) = (io::stdin(), io::stdout(), io::stderr());
     let terminal = [stdout.as_fd(), stderr.as_fd(), stdin.as_fd()].into_iter().find_map(|fd| Terminal::open(fd, fd).transpose()).transpose()?;
     let recovering = DropGuard::new(terminal, |terminal| terminal.iter().for_each(|terminal| terminal.reset().unwrap_or_else(log_restore_failure)));
@@ -131,7 +126,7 @@ async fn run_in_foreground<Stop>(command: Command, grace: Duration, stopped: Pin
         tokio::select! {
             biased;
             status = supervisor.wait(program) => break status,
-            kind = &mut signals => Signal::from_named_raw(kind.as_raw_value()).into_iter().for_each(|signal| supervisor.forward(signal, is_typed(kind, controlling.as_ref()))),
+            kind = &mut signals => Signal::from_named_raw(kind.as_raw_value()).into_iter().for_each(|signal| supervisor.forward(signal)),
         }
     };
     let ended = supervise(command, grace, stopped, attend).await.map_err(during("run the command"))?;
@@ -140,14 +135,6 @@ async fn run_in_foreground<Stop>(command: Command, grace: Duration, stopped: Pin
         Ok(ExitStatus::Signalled(_)) | Err(_) => drop(recovering),
     }
     Ok(ended)
-}
-
-fn is_typed(kind: SignalKind, controlling: Option<&OwnedFd>) -> bool {
-    match controlling.map(tcgetpgrp) {
-        Some(Ok(foreground)) => foreground == getpgrp() && [SignalKind::interrupt(), SignalKind::quit()].contains(&kind),
-        Some(Err(Errno::IO)) => kind == SignalKind::hangup() && getsid(None) != Ok(getpid()),
-        Some(Err(_)) | None => false,
-    }
 }
 
 async fn supervise<Stop>(

@@ -1,4 +1,4 @@
-#![feature(default_field_values, nonpoison_mutex, sync_nonpoison)]
+#![feature(array_try_map, default_field_values, nonpoison_mutex, sync_nonpoison)]
 
 use core::{fmt, future::pending};
 use std::sync::Arc;
@@ -14,16 +14,12 @@ use zirbana_object_storage::{Endpoint, ObjectStorage, REGION};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod archives;
-mod authorities;
 mod buckets;
-mod container;
-mod documents;
-mod emptying;
-mod holders;
+mod endpoints;
 mod host;
-mod multipart_uploads;
+mod objects;
 mod servers;
+mod store;
 mod transfers;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -65,7 +61,7 @@ fn client(answer: impl Fn(&Request<Bytes>) -> Option<Reply> + Send + Sync + 'sta
 }
 
 fn storage(url: &str, answer: impl Fn(&Request<Bytes>) -> Option<Reply> + Send + Sync + 'static) -> ObjectStorage {
-    Endpoint::new(url, REGION).open(KEY).configured(|config| config.http_client(client(answer)))
+    ObjectStorage::open(Endpoint::new(url, REGION).provider(), &KEY.config(url, REGION).http_client(client(answer)).build())
 }
 
 fn asked<'request>(request: &'request Request<Bytes>, name: &str) -> Option<&'request str> {

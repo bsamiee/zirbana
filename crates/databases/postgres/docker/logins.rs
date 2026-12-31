@@ -2,13 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Itertools, chain};
 
-use super::{Instance, administration::administrator, programs::Session, router};
+use super::{Instance, programs::Session};
 use crate::databases::Claim;
 use crate::errors::PostgresError;
 use crate::installation::ADMINISTRATOR;
 use crate::ownership::{Verifier, lock_names, unowned};
-use crate::replication::StandbyLogin;
-use crate::roles::{ClientLogin, Login, RoleEntry, ValidLogins, login_statement};
+use crate::roles::{ClientLogin, Login, RoleEntry, Service, ServiceLogin, ValidLogins, login_statement};
 use crate::server::{DRAIN, LOCAL_COMMIT, identifier, literal, milliseconds};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -34,16 +33,19 @@ impl ValidLogins<'_> {
         let lost = lost.into_iter().map(|login| (login.user.to_owned(), login.user.to_owned()));
         let withheld = lost.chain(orphaned.into_iter().map(|client| (client.login.user.to_owned(), client.principal.to_string()))).collect();
 
-        let write = |login: &Login<'_>| written(login, observed.get(login.user), owner);
-        let administrators = chain!([&self.administrator], &self.former_administrator).map(|Login { user, password }| match *user {
-            ADMINISTRATOR => format!("ALTER ROLE {ADMINISTRATOR} LOGIN PASSWORD {} VALID UNTIL 'infinity'", Verifier::new(user, password).literal()),
-            user => administrator(observed.get(user).map_or("CREATE", |_| "ALTER"), user, password, owner),
+        let is_current = |&Login { user, password }: &Login<'_>| {
+            let entry = observed.get(user).filter(|entry| entry.role.login.is_admitted() && entry.claim == Claim::Own);
+            entry.is_some_and(|entry| entry.password.is_of(user, password))
+        };
+        let write = |login: &Login<'_>| (!is_current(login)).then(|| login_statement(observed.get(login.user).map_or("CREATE", |_| "ALTER"), login.user, login.password, owner));
+        let administrators = chain!([&self.administrator], &self.former_administrator).map(|&login| match login {
+            Login { user: ADMINISTRATOR, password } => format!("ALTER ROLE {ADMINISTRATOR} LOGIN PASSWORD {} VALID UNTIL 'infinity'", Verifier::new(ADMINISTRATOR, password).literal()),
+            _ => ServiceLogin { service: Service::Administration, login }.statement(observed.get(login.user), owner),
         });
         let built_in = (!valid.contains(ADMINISTRATOR)).then(|| format!("ALTER ROLE {ADMINISTRATOR} PASSWORD NULL"));
-        let replication = self.replication.iter().filter_map(|login| Some(format!("{}; {}", write(login)?, StandbyLogin::privileges(login.user))));
-        let routers = self.router.iter().filter_map(|login| Some(format!("{}; {}", write(login)?, router::privileges(login.user))));
-        let logins = chain!(administrators, built_in, roles.iter().filter_map(|login| write(login)), replication, routers, clients.iter().filter_map(|client| write(&client.login)));
-        let renewed = chain!(roles.iter().copied(), clients.iter().map(|client| &client.login)).filter(|login| observed.contains_key(login.user) && write(login).is_some());
+        let services = self.services.iter().filter(|service| !is_current(&service.login)).map(|service| service.statement(observed.get(service.login.user), owner));
+        let logins = chain!(administrators, built_in, roles.iter().filter_map(|login| write(login)), services, clients.iter().filter_map(|client| write(&client.login)));
+        let renewed = chain!(roles.iter().copied(), clients.iter().map(|client| &client.login)).filter(|login| observed.contains_key(login.user) && !is_current(login));
         let endings = ended.iter().map(|role| format!("ALTER ROLE {} NOLOGIN NOSUPERUSER PASSWORD NULL", identifier(role)));
         let locks = lock_names(chain!(valid.iter().copied(), ended.iter().map(String::as_str)));
         let changes = chain!(["BEGIN".to_owned(), LOCAL_COMMIT.to_owned(), locks], logins, endings).format_with("", |statement, write| write(&format_args!("{statement};\n"))).to_string();
@@ -63,15 +65,10 @@ impl ValidLogins<'_> {
 impl Instance<'_> {
     pub async fn restore_logins(&self, valid: &ValidLogins<'_>) -> Result<BTreeSet<String>, PostgresError> {
         let name = self.container.primary_name();
-        let RestoredLogins { ended, withheld, .. } = valid.restore(Session { docker: self.container.docker, container: &name, .. }, self.owner).await?;
+        let RestoredLogins { ended, withheld, .. } = valid.restore(Session { commands: &self.container.docker.commands(&name), .. }, self.owner).await?;
         let absent = withheld.iter().map(|(user, principal)| format!("lacks role `{principal}`, which login `{user}` needs. Apply the database of that role again"));
         PostgresError::unless("server", absent).map(|()| ended)
     }
-}
-
-fn written(Login { user, password }: &Login<'_>, entry: Option<&RoleEntry>, owner: &str) -> Option<String> {
-    let is_current = entry.is_some_and(|entry| entry.role.login.is_admitted() && entry.claim == Claim::Own && entry.password.is_of(user, password));
-    (!is_current).then(|| login_statement(entry.map_or("CREATE", |_| "ALTER"), user, password, owner))
 }
 
 fn configured(ClientLogin { login: Login { user, .. }, principal, acts_as_principal }: &ClientLogin<'_>, observed: &BTreeMap<String, RoleEntry>) -> String {

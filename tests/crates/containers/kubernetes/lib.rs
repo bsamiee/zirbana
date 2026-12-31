@@ -28,6 +28,7 @@ use zirbana_docker_tests::{Launch, Network, SystemContainer, machine_image, prep
 use zirbana_kubernetes::nodes::Readiness;
 use zirbana_kubernetes::objects::Object;
 use zirbana_kubernetes::program::{Listener, Program, Workload};
+use zirbana_kubernetes::versions::Version;
 use zirbana_kubernetes::{Access, Cluster, KubernetesError, Namespace, Owner};
 use zirbana_registry::PinnedImage;
 use zirbana_service_manager::supervision::Stop;
@@ -134,7 +135,7 @@ async fn connect(kubeconfig: &Kubeconfig) -> Result<Cluster, Box<dyn Error + Sen
 pub fn unique(purpose: &str) -> String { format!("{purpose}-{:08x}", Uuid::new_v4().as_fields().0) }
 
 fn fenced(namespace: &Namespace, fence: impl Fn() -> BoxFuture<'static, Result<(), Box<dyn Error + Send + Sync>>> + Send + Sync + 'static) -> Namespace {
-    namespace.cluster().clone().fenced(fence).namespace(namespace.name(), namespace.owner().clone())
+    namespace.cluster.clone().fenced(fence).namespace(&namespace.name, namespace.owner.clone())
 }
 
 pub async fn before_first_change<Late, First>(namespace: &Namespace, work: impl AsyncFnOnce(Namespace) -> Late, rival: impl AsyncFnOnce() -> First) -> (Late, First) {
@@ -181,6 +182,11 @@ pub fn program(image: &PinnedImage, script: &str) -> Program {
 pub fn web(image: &PinnedImage, page: &str) -> Program {
     let script = format!("mkdir /www; echo {page} >/www/index.html; trap 'exit 0' TERM; httpd -f -p {PORT} -h /www & wait");
     Program { listener: Some(Listener { port: PORT, drain: Duration::from_secs(1), .. }), ..program(image, &script) }
+}
+
+pub async fn start(version: &Version, workload: Workload, copies: u16) -> Result<(), KubernetesError> {
+    version.apply(workload, copies).await?;
+    version.wait_ready(deadline()).await
 }
 
 pub async fn get_page(mut connection: impl AsyncRead + AsyncWrite + Unpin) -> io::Result<String> {

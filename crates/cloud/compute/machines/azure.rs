@@ -7,12 +7,11 @@ use bytesize::GIB;
 use futures::TryStreamExt;
 use futures::future::{OptionFuture, join, join_all, join3};
 use jiff::Timestamp;
-use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{COMPUTE_API, DeleteOption, InterfaceSettings, NetworkProfile, Reference, Resource, ResourceId, ResourceIndex, ResourceType, Subscription, VIRTUAL_MACHINES};
-use zirbana_accounts::{Condition, Guarantees, Idempotency, Kind, Mutations, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Scope, Submission};
+use zirbana_accounts::azure::{DeleteOption, InterfaceSettings, NetworkProfile, PROVIDER, Reference, Resource, ResourceId, ResourceIndex, ResourceType, Subscription, VIRTUAL_MACHINES};
+use zirbana_accounts::{Condition, Kind, Location, Observation, Operation, Owner, ProviderError, Refusal, Scope, Status, Submission};
 
 use self::interfaces::{Interfaces, check_interface, network};
 use super::{Change, DiskRetention, Lifecycle, LocalStorage, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request};
@@ -21,14 +20,13 @@ use crate::disks;
 use crate::hardware::azure::{ResourceSku, sku};
 use crate::hardware::{DiskKind, Hardware, machine_types};
 use crate::health::{Event, EventKind, Health, Report};
+use crate::logins::ssh_port_script;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub(crate) mod interfaces;
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-pub(crate) const PROVIDER: Provider = Provider::Azure;
 
 pub(crate) const IMAGES: ResourceType = ResourceType { name: "images", ..VIRTUAL_MACHINES };
 const IMAGE_DEFINITIONS: ResourceType = ResourceType { name: "galleries/images", version: "2025-12-03", ..VIRTUAL_MACHINES };
@@ -41,9 +39,16 @@ pub(crate) const DISKS: ResourceType = ResourceType { name: "disks", version: "2
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
     pub image: Image,
-    pub network_interface: Option<String>,
-    pub private: bool,
+    pub interface: Interface,
+    pub subnet: Option<String> = None,
+    pub ip_forwarding: bool = false,
     pub security: Option<Security> = None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Interface {
+    Existing(String),
+    New { public_ip: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +80,7 @@ impl Image {
         let parts = match self {
             Self::Id(id) => {
                 let id = id.as_str();
-                let holder = id.split('/').nth(2).map_or_else(|| subscription.clone(), |holder| subscription.with_id(holder));
+                let holder = id.split('/').nth(2).map_or_else(|| subscription.clone(), |holder| Subscription::new(client.clone(), holder, None, Location::default()));
                 let definition = ResourceId::parse(id).and_then(|version| version.parent("images", "versions")).unwrap_or(id);
                 let paths = [(IMAGES, id), (IMAGE_VERSIONS, id), (IMAGE_DEFINITIONS, definition)].into_iter().filter(|(_, path)| path.starts_with('/'));
                 let urls = paths.filter_map(|(kind, path)| holder.url(kind, path).ok());
@@ -84,16 +89,16 @@ impl Image {
             }
             Self::Marketplace { publisher, offer, sku, version } => {
                 let region = subscription.region()?;
-                let versions: [&str; _] = ["providers", VIRTUAL_MACHINES.namespace, "locations", region, "publishers", publisher, "artifacttypes", "vmimage", "offers", offer, "skus", sku, "versions"];
+                let versions: [&str; _] = ["locations", region, "publishers", publisher, "artifacttypes", "vmimage", "offers", offer, "skus", sku, "versions"];
                 if version == "latest" {
-                    let newest = queried(subscription.resource_url(versions, COMPUTE_API)?, [("$expand", "properties"), ("$top", "1"), ("$orderby", "name desc")]);
+                    let newest = queried(subscription.provider_url(VIRTUAL_MACHINES, versions)?, [("$expand", "properties"), ("$top", "1"), ("$orderby", "name desc")]);
                     client.find::<Vec<Resource<ImageProperties>>>(&newest).await?.unwrap_or_default()
                 } else {
-                    Vec::from_iter(client.find::<Resource<ImageProperties>>(&subscription.resource_url(versions.into_iter().chain([version.as_str()]), COMPUTE_API)?).await?)
+                    Vec::from_iter(client.find::<Resource<ImageProperties>>(&subscription.provider_url(VIRTUAL_MACHINES, versions.into_iter().chain([version.as_str()]))?).await?)
                 }
             }
         };
-        Ok(parts.into_iter().filter_map(|part| part.properties).collect())
+        Ok(parts.into_iter().map(|part| part.properties).collect())
     }
 }
 
@@ -134,7 +139,7 @@ struct ImageDisk {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VirtualMachine {
-    vm_id: Option<String>,
+    pub(crate) vm_id: Option<String>,
     #[serde(default)]
     pub(crate) security_profile: Value,
     #[serde(default)]
@@ -207,7 +212,7 @@ impl InstanceView {
     pub(crate) fn has(&self, code: &str) -> bool { self.statuses.iter().any(|status| status.code == code) }
 
     fn power(&self) -> &str {
-        let reported = self.statuses.iter().find_map(|status| status.code.strip_prefix("PowerState/")).unwrap_or_default();
+        let reported = self.statuses.iter().find_map(|status| status.code.strip_prefix("PowerState/")).unwrap_or("unknown");
         if self.has("HibernationState/Hibernated") { "hibernated" } else { reported }
     }
 }
@@ -255,13 +260,11 @@ struct AvailabilityStatus {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[async_trait]
 impl Kind<Subscription> for Machine {
     type Native = Resource<VirtualMachine>;
     type Related = Shared;
 
     const ENDPOINT: ResourceType = VIRTUAL_MACHINES;
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
 
     async fn fetch(subscription: &Subscription, id: &str) -> Result<Option<Self::Native>, ProviderError> {
         let url = queried(subscription.url(VIRTUAL_MACHINES, id)?, [("$expand", "instanceView")]);
@@ -269,23 +272,22 @@ impl Kind<Subscription> for Machine {
     }
 
     async fn related(subscription: &Subscription, natives: &[Self::Native]) -> Result<Shared, ProviderError> {
-        let machines = natives.iter().filter_map(|native| Some((native.location.as_ref(), native.properties.as_ref()?))).collect::<Vec<_>>();
-        let cards = machines.iter().flat_map(|(_, machine)| machine.cards()).map(|(id, _)| id.to_owned()).collect();
-        let sizes = machines.iter().filter_map(|(location, machine)| Some([location.cloned()?, machine.hardware_profile.size.clone()?]));
+        let cards = natives.iter().flat_map(|native| native.properties.cards()).map(|(id, _)| id.to_owned()).collect();
+        let sizes = natives.iter().filter_map(|native| Some([native.location.clone()?, native.properties.hardware_profile.size.clone()?]));
         let views = async {
-            let url = queried(subscription.resource_url(["providers", VIRTUAL_MACHINES.namespace, VIRTUAL_MACHINES.name], VIRTUAL_MACHINES.version)?, [("statusOnly", "true")]);
+            let url = queried(subscription.provider_url(VIRTUAL_MACHINES, [VIRTUAL_MACHINES.name])?, [("statusOnly", "true")]);
             subscription.client.rows::<Resource<VirtualMachine>>(url).try_collect().await
         };
-        let views = OptionFuture::from(machines.iter().any(|(_, machine)| machine.instance_view.is_none()).then_some(views));
-        let sizes = machine_types(PROVIDER, sizes, async |[location, size]: [String; 2]| sku(subscription, &location, &size).await.map(Some));
+        let views = OptionFuture::from(natives.iter().any(|native| native.properties.instance_view.is_none()).then_some(views));
+        let sizes = machine_types(sizes, async |[location, size]: [String; 2]| sku(subscription, &location, &size).await);
         let (views, interfaces, sizes) = join3(views, Interfaces::read(subscription, cards), sizes).await;
         Ok(Shared { views: views.transpose()?.unwrap_or_default(), interfaces: interfaces?, sizes })
     }
 
     fn observe(_: &Subscription, native: Self::Native, shared: &Shared) -> Result<Observation<Self>, ProviderError> {
-        let (native, machine) = native.into_parts()?;
-        let view = machine.instance_view.as_ref().or_else(|| shared.views.properties(native.id.as_deref()?)?.instance_view.as_ref());
-        let state = view.map_or("", InstanceView::power);
+        let (native, machine) = native.into_parts();
+        let view = machine.instance_view.as_ref().or_else(|| shared.views.get(native.id.as_deref()?)?.properties.instance_view.as_ref());
+        let state = view.map_or("unknown", InstanceView::power);
         let provisioned = native.condition();
         let power = match (&provisioned, state) {
             (Condition::Leaving, _) => PowerState::Deleting,
@@ -326,12 +328,12 @@ impl Kind<Subscription> for Machine {
 
     fn check(_: &Subscription, request: &Request<'_>) -> Result<(), ProviderError> {
         network(request, Owner::NOBODY)?;
-        (!request.boot.kind.is_some_and(DiskKind::has_rates))
+        (!request.order.boot.kind.as_ref().is_some_and(DiskKind::has_rates))
             .ok_or_else(|| PROVIDER.refuse(request.name, Refusal::Unsupported("Azure creates a boot disk without IOPS or throughput of its own. Leave both out")))?;
-        request.size.name(PROVIDER).map(drop)
+        request.order.size.name(PROVIDER).map(drop)
     }
 
-    async fn create(subscription: &Subscription, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(subscription: &Subscription, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let (launch, network) = (request.launch::<Launch>(PROVIDER)?, network(&request, owner)?);
         let image = match &launch.image {
             Image::Id(id) => match id.split('/').nth(1).unwrap_or_default().to_ascii_lowercase().as_str() {
@@ -345,15 +347,14 @@ impl Kind<Subscription> for Machine {
             Security::Standard => json!({ "securityType": "Standard" }),
             Security::TrustedLaunch { secure_boot } => json!({ "securityType": "TrustedLaunch", "uefiSettings": { "secureBootEnabled": secure_boot, "vTpmEnabled": true } }),
         });
-        let joined = launch.network_interface.as_deref().zip(request.network).map(|(id, attachment)| check_interface(subscription, id, attachment));
-        let (joined, source) = join(OptionFuture::from(joined), launch.image.boot(subscription)).await;
-        joined.transpose()?;
+        let (joined, source) = join(check_interface(subscription, launch), launch.image.boot(subscription)).await;
+        joined?;
         let body = json!({
             "tags": { (Owner::KEY): owner, "Name": request.name },
             "zones": subscription.zones(),
             "plan": source?.plan,
             "properties": {
-                "hardwareProfile": { "vmSize": request.size.name(PROVIDER)? },
+                "hardwareProfile": { "vmSize": request.order.size.name(PROVIDER)? },
                 "networkProfile": network,
                 "securityProfile": security,
                 "storageProfile": {
@@ -362,17 +363,17 @@ impl Kind<Subscription> for Machine {
                         "name": Owner::name("boot", owner),
                         "createOption": "FromImage",
                         "deleteOption": "Detach",
-                        "diskSizeGB": request.boot.bytes.map(|bytes| PROVIDER.gibibytes::<u32>(bytes)).transpose()?,
-                        "managedDisk": request.boot.kind.map(|kind| json!({ "storageAccountType": kind.name })),
+                        "diskSizeGB": request.order.boot.bytes.map(|bytes| PROVIDER.gibibytes::<u32>(bytes)).transpose()?,
+                        "managedDisk": request.order.boot.kind.as_ref().map(|kind| json!({ "storageAccountType": kind.name })),
                     }
                 },
                 "osProfile": {
                     "computerName": Owner::name("vm", owner),
-                    "adminUsername": request.user,
-                    "customData": request.ssh_port_script().map(|script| base64::encode(format!("#!/bin/sh\n{script}\n"))),
+                    "adminUsername": request.login.user,
+                    "customData": request.port.map(|port| base64::encode(format!("#!/bin/sh\n{}\n", ssh_port_script(port)))),
                     "linuxConfiguration": {
                         "disablePasswordAuthentication": true,
-                        "ssh": { "publicKeys": [{ "path": format!("/home/{}/.ssh/authorized_keys", request.user), "keyData": request.public_key }] }
+                        "ssh": { "publicKeys": [{ "path": format!("/home/{}/.ssh/authorized_keys", request.login.user), "keyData": request.login.public }] }
                     }
                 }
             }
@@ -381,16 +382,16 @@ impl Kind<Subscription> for Machine {
     }
 
     async fn mark(subscription: &Subscription, machine: &Observation<Self>, owner: Uuid) -> Result<Operation, ProviderError> {
-        let (disks, interfaces) = join(disks::owned(subscription, machine), Interfaces::of(subscription, machine)).await;
-        let (disks, interfaces) = (disks?, interfaces?);
+        let (disks, interfaces) = join(disks::mark(subscription, machine, owner), Interfaces::of(subscription, machine)).await;
+        let interfaces = interfaces?;
         let connected = machine.observed.interfaces.iter().flat_map(|interface| interfaces.marked(&interface.id));
         let own = connected.filter(|(.., mark)| machine.owner.as_ref() == Some(mark)).map(|(kind, id, _)| (kind, id));
-        let parts = disks.iter().map(|disk| (DISKS, disk.identity.id.as_str())).chain(own).chain([(VIRTUAL_MACHINES, machine.identity.id.as_str())]);
+        let parts = own.chain([(VIRTUAL_MACHINES, machine.identity.id.as_str())]);
         let mark = json!({ (Owner::KEY): owner });
-        Mutations::new().then_each(parts.map(|(kind, id)| subscription.merge_tags(kind, id, &mark, owner))).await
+        disks?.then_each(parts.map(|(kind, id)| subscription.merge_tags(kind, id, &mark, owner))).await
     }
 
-    async fn apply(subscription: &Subscription, machine: &Observation<Self>, change: &Change<'_>, request: Uuid) -> Result<Operation, ProviderError> {
+    async fn apply(subscription: &Subscription, machine: &Observation<Self>, change: &Self::Change<'_>, request: Uuid) -> Result<Operation, ProviderError> {
         let id = &machine.identity.id;
         match change {
             Change::Power(power) => {
@@ -402,7 +403,7 @@ impl Kind<Subscription> for Machine {
                 };
                 let sent = subscription.act::<Self>(id, step, query, request, None).await;
                 sent.map_err(|error| match (power, error.status()) {
-                    (Power::Cut, Some(StatusCode::CONFLICT)) => PROVIDER.refuse(id, Refusal::State("Azure cuts no machine while another operation runs on it")),
+                    (Power::Cut, Status::Conflict | Status::Locked) => PROVIDER.refuse(id, Refusal::State("Azure cuts no machine while another operation runs on it")),
                     _ => error,
                 })
             }
@@ -431,7 +432,7 @@ impl Kind<Subscription> for Machine {
 }
 
 async fn with_disks(subscription: &Subscription, machine: &Observation<Machine>) -> Result<VirtualMachine, ProviderError> {
-    let (_, live) = Machine::current(subscription, machine).await?.into_parts()?;
+    let live = Machine::current(subscription, machine).await?.properties;
     live.disks().eq(machine.observed.disks.iter().cloned()).ok_or_else(|| PROVIDER.refuse(&machine.identity.id, Refusal::State("the machine's disks changed")))?;
     Ok(live)
 }
@@ -448,11 +449,10 @@ impl Compute for Subscription {
     fn suppliers(&self) -> Suppliers<'_> { Suppliers { disks: Some(self), snapshots: Some(self), images: Some(self), addresses: Some(self) } }
 
     async fn health(&self, machine: &Observation<Machine>) -> Result<Report, ProviderError> {
-        let url = self.below(VIRTUAL_MACHINES, &machine.identity.id, &["providers", "Microsoft.ResourceHealth", "availabilityStatuses", "current"], "2026-07-01")?;
+        let url = self.below(ResourceType { version: "2026-07-01", ..VIRTUAL_MACHINES }, &machine.identity.id, &["providers", "Microsoft.ResourceHealth", "availabilityStatuses", "current"])?;
         let (current, availability) = join(Machine::current(self, machine), self.client.find::<Resource<AvailabilityStatus>>(&url)).await;
-        let (_, VirtualMachine { instance_view, .. }) = current?.into_parts()?;
-        let InstanceView { vm_agent, maintenance_redeploy_status, .. } = instance_view.ok_or_else(|| ProviderError::incomplete(PROVIDER, &machine.identity.id))?;
-        let AvailabilityStatus { availability_state: state, context, summary, since } = availability?.and_then(|resource| resource.properties).unwrap_or_default();
+        let InstanceView { vm_agent, maintenance_redeploy_status, .. } = current?.properties.instance_view.ok_or_else(|| ProviderError::incomplete(PROVIDER, &machine.identity.id))?;
+        let AvailabilityStatus { availability_state: state, context, summary, since } = availability?.map_or_default(|resource| resource.properties);
         let impaired = || Health::Impaired { since, reason: summary.clone() };
         let (host, crash) = match (state.as_deref(), context.as_deref()) {
             (None, _) => (Health::Unreported, None),

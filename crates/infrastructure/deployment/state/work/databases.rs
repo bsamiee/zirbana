@@ -1,12 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 use zirbana::overrides::DataOwner;
 use zirbana::provider::ProviderName;
 use zirbana::reference::Address;
-use zirbana::resource::postgres::{Extension, Structure};
-use zirbana::values::SettingValue;
-use zirbana_placement::services::{self, Delivery};
+use zirbana_placement::services::{self, DatabaseShare, Delivery};
 use zirbana_provisioning::procedure::{Cause, Undo};
 
 use super::stored;
@@ -65,14 +63,7 @@ pub struct Endpoint {
     pub connection: Option<EndpointConnection> = None,
     pub owner: DataOwner,
     pub account: Option<ProviderName> = None,
-    pub declared: Option<DeclaredDatabase> = None,
-}
-
-#[stored]
-pub struct DeclaredDatabase {
-    pub extensions: BTreeSet<Extension> = BTreeSet::new(),
-    pub settings: BTreeMap<String, SettingValue> = BTreeMap::new(),
-    pub structure: Option<Structure> = None,
+    pub declared: Option<DatabaseShare> = None,
     pub schema: Option<String> = None,
 }
 

@@ -86,7 +86,7 @@ create or replace function jobs.deliver_signal(queue text, name text, payload js
             on conflict do nothing returning queue, name, sent_at
     ), waiting as (
         select j.id from delivered d join jobs.workflow_step o on o.name = d.name and o.kind = 'wait' and o.result is null and o.deadline >= d.sent_at join jobs.job j on j.id = o.job
-            where j.queue = d.queue and j.finished_at is null and j.delivery is null and j.visible_at > d.sent_at order by j.id for update of j
+            where j.queue = d.queue and j.outcome is null and j.delivery is null and j.visible_at > d.sent_at order by j.id for update of j
     ), woken as (
         update jobs.job j set visible_at = jobs.now() from waiting w where j.id = w.id returning jobs.notify_workers(j.queue)
     )

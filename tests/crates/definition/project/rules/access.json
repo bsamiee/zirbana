@@ -56,7 +56,8 @@
             "ingress": { "related": { "entrances": "machine:edge" } },
             "machines": [
                 { "id": "machine:edge", "existing": "10", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": { "refused": 80 } } },
-                { "id": "machine:shared", "existing": "11", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": 80 } }
+                { "id": "machine:shared", "existing": "11", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": 80 } },
+                { "id": "machine:shut", "capacity": { "ssh": { "host": "shut.internal" } }, "upkeep": { "firewall": { "refused": true } } }
             ],
             "networks": [
                 {
@@ -90,7 +91,10 @@
             "backup": { "store": { "refused": { "s3Compatible": { "bucket": "studio", "endpoint": "https://0a1b.r2.cloudflarestorage.com", "region": "auto" } } } },
             "zone": { "externalZone": { "id": "zone:example.com" } },
             "ingress": { "entrances": "machine:plain" },
+            "operators": ["198.51.100.0/24", { "refused": "198.51.100.7/24" }],
             "machines": [
+                { "id": "machine:guarded", "capacity": { "ssh": { "host": "guarded.internal" } }, "upkeep": { "firewall": true } },
+                { "id": "machine:heir", "existing": "12", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } } },
                 { "id": "machine:plain", "existing": "8", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": 443 } },
                 { "id": "machine:web80", "existing": "9", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": { "refused": 80 } } }
             ],
@@ -101,7 +105,8 @@
                     "blocks": ["10.20.0.0/16"],
                     "operators": ["192.0.2.0/24"],
                     "subnets": [{ "cidr": "10.20.0.0/24", "machines": ["machine:plain", "machine:web80"] }]
-                }
+                },
+                { "id": "network:heir", "provider": { "digitalocean.vpc": { "region": "sfo3" } }, "blocks": ["10.21.0.0/16"], "subnets": [{ "cidr": "10.21.0.0/24", "machines": ["machine:heir"] }] }
             ],
             "routes": [{ "target": "app:site/process:web", "visibility": "private" }, { "target": "app:site/process:web", "subdomain": "www" }]
         }

@@ -1,3 +1,4 @@
+use core::future::ready;
 use core::{iter, slice};
 
 use async_trait::async_trait;
@@ -8,35 +9,48 @@ use uuid::Uuid;
 use crate::errors::{ProviderError, Refusal};
 use crate::operations::Operation;
 use crate::orders::{Guarantees, Submission};
-use crate::resource::{Discovery, Lookup, Observation, Ownership, Resource};
+use crate::resource::{Discovery, Lookup, Observation, Resource};
 use crate::supplier::{Scope, Supplier};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[async_trait]
+pub trait Endpoint: Copy + Send + Sync + 'static {
+    const ONLY: Option<Self> = None;
+}
+
+impl Endpoint for () {
+    const ONLY: Option<Self> = Some(());
+}
+
+impl Endpoint for &'static str {}
+
 pub trait Natives<Native: Send>: Scope {
-    type Endpoint: Copy + Send + Sync + 'static;
+    type Endpoint: Endpoint = ();
+
+    fn guarantees(_: Self::Endpoint) -> Guarantees { Guarantees { .. } }
 
     fn rows(&self, endpoint: Self::Endpoint, lookup: Option<Lookup<'_>>) -> BoxStream<'_, Result<Native, ProviderError>>;
 
-    async fn fetch(&self, endpoint: Self::Endpoint, id: &str) -> Result<Option<Native>, ProviderError>;
+    fn fetch(&self, endpoint: Self::Endpoint, id: &str) -> impl Future<Output = Result<Option<Native>, ProviderError>> + Send;
 
     fn id(&self, _: Self::Endpoint, _: Uuid) -> Result<Option<String>, ProviderError> { Ok(None) }
 
-    async fn tag<T: Sync>(&self, _: Self::Endpoint, found: &Observation<T>, _: Uuid) -> Result<Operation, ProviderError> { Err(self.provider().unmarkable(&found.identity.id)) }
+    fn tag<T: Sync>(&self, _: Self::Endpoint, found: &Observation<T>, _: Uuid) -> impl Future<Output = Result<Operation, ProviderError>> + Send {
+        ready(Err(self.provider().unmarkable(&found.identity.id)))
+    }
 
-    async fn erase<T: Sync>(&self, endpoint: Self::Endpoint, found: &Observation<T>, request: Uuid) -> Result<Operation, ProviderError>;
+    fn erase<T: Sync>(&self, endpoint: Self::Endpoint, found: &Observation<T>, request: Uuid) -> impl Future<Output = Result<Operation, ProviderError>> + Send;
 }
 
-#[async_trait]
 pub trait Kind<Account>: Resource
 where Account: Natives<Self::Native>
 {
     type Native: Clone + Send + Sync + 'static;
     type Related: Default + Send + Sync = ();
 
-    const ENDPOINT: <Account as Natives<Self::Native>>::Endpoint;
-    const GUARANTEES: Guarantees;
+    const ENDPOINT: <Account as Natives<Self::Native>>::Endpoint = <Account as Natives<Self::Native>>::Endpoint::ONLY.expect("each kind of this account states its endpoint");
+
+    fn guarantees() -> Guarantees { <Account as Natives<Self::Native>>::guarantees(Self::ENDPOINT) }
 
     fn capabilities() -> Self::Capabilities { Self::Capabilities::default() }
 
@@ -44,44 +58,49 @@ where Account: Natives<Self::Native>
 
     fn rows<'scope>(account: &'scope Account, lookup: Option<Lookup<'_>>) -> BoxStream<'scope, Result<Self::Native, ProviderError>> { account.rows(Self::ENDPOINT, lookup) }
 
-    async fn fetch(account: &Account, id: &str) -> Result<Option<Self::Native>, ProviderError> { account.fetch(Self::ENDPOINT, id).await }
+    fn fetch(account: &Account, id: &str) -> impl Future<Output = Result<Option<Self::Native>, ProviderError>> + Send { account.fetch(Self::ENDPOINT, id) }
 
-    async fn complete(_: &Account, native: Self::Native) -> Result<Self::Native, ProviderError> { Ok(native) }
+    fn complete(_: &Account, native: Self::Native) -> impl Future<Output = Result<Self::Native, ProviderError>> + Send { ready(Ok(native)) }
 
-    async fn related(_: &Account, _: &[Self::Native]) -> Result<Self::Related, ProviderError> { Ok(Self::Related::default()) }
+    fn related(_: &Account, _: &[Self::Native]) -> impl Future<Output = Result<Self::Related, ProviderError>> + Send { ready(Ok(Self::Related::default())) }
 
     fn observe(account: &Account, native: Self::Native, related: &Self::Related) -> Result<Observation<Self>, ProviderError>;
 
-    async fn current(account: &Account, found: &Observation<Self>) -> Result<Self::Native, ProviderError> {
-        let native = Self::fetch(account, &found.identity.id).await?.ok_or_else(|| account.provider().refuse(&found.identity.id, Refusal::Absent))?;
-        found.confirm(account.provider(), Some(Self::observe(account, native.clone(), &Self::Related::default())?)).map(|_| native)
+    fn current(account: &Account, found: &Observation<Self>) -> impl Future<Output = Result<Self::Native, ProviderError>> + Send {
+        async move {
+            let native = Self::fetch(account, &found.identity.id).await?.ok_or_else(|| account.provider().refuse(&found.identity.id, Refusal::Absent))?;
+            found.confirm(account.provider(), Some(Self::observe(account, native.clone(), &Self::Related::default())?)).map(|_| native)
+        }
     }
 
     // --- [ORDERS]
 
     fn check(_: &Account, _: &Self::Request<'_>) -> Result<(), ProviderError> { Ok(()) }
 
-    fn id(account: &Account, _: &Self::Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { account.id(Self::ENDPOINT, owner) }
+    fn id(account: &Account, request: &Self::Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> {
+        Self::name(request).map_or_else(|| account.id(Self::ENDPOINT, owner), |name| Ok(Some(name.to_owned())))
+    }
 
-    async fn find_order(account: &Account, request: &Self::Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
-        match (Self::id(account, request, owner)?.as_deref(), Self::GUARANTEES.ownership) {
-            (Some(id), _) => account.find(Lookup::Id(id)).await,
-            (None, Ownership::Writable | Ownership::ReadOnly) => account.find(Lookup::Owner(owner)).await,
-            (None, Ownership::Unrecorded) => Ok(None),
+    fn find_order(account: &Account, request: &Self::Request<'_>, owner: Uuid) -> impl Future<Output = Result<Option<Observation<Self>>, ProviderError>> + Send {
+        async move {
+            let id = Self::id(account, request, owner)?;
+            account.find(id.as_deref().map_or(Lookup::Owner(owner), Lookup::Id)).await
         }
     }
 
-    async fn create(account: &Account, _: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> { Err(account.provider().uncreatable(owner)) }
+    fn create(account: &Account, _: Self::Request<'_>, owner: Uuid) -> impl Future<Output = Result<Submission, ProviderError>> + Send { ready(Err(account.provider().uncreatable(owner))) }
 
     // --- [CHANGES]
 
-    async fn mark(account: &Account, found: &Observation<Self>, owner: Uuid) -> Result<Operation, ProviderError> { account.tag(Self::ENDPOINT, found, owner).await }
+    fn mark(account: &Account, found: &Observation<Self>, owner: Uuid) -> impl Future<Output = Result<Operation, ProviderError>> + Send { account.tag(Self::ENDPOINT, found, owner) }
 
-    async fn apply(account: &Account, found: &Observation<Self>, _: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> { Err(account.provider().unchangeable(&found.identity.id)) }
+    fn apply(account: &Account, found: &Observation<Self>, _: &Self::Change<'_>, _: Uuid) -> impl Future<Output = Result<Operation, ProviderError>> + Send {
+        ready(Err(account.provider().unchangeable(&found.identity.id)))
+    }
 
-    async fn check_removal(_: &Account, _: &Observation<Self>) -> Result<(), ProviderError> { Ok(()) }
+    fn check_removal(_: &Account, _: &Observation<Self>) -> impl Future<Output = Result<(), ProviderError>> + Send { ready(Ok(())) }
 
-    async fn delete(account: &Account, found: &Observation<Self>, request: Uuid) -> Result<Operation, ProviderError> { account.erase(Self::ENDPOINT, found, request).await }
+    fn delete(account: &Account, found: &Observation<Self>, request: Uuid) -> impl Future<Output = Result<Operation, ProviderError>> + Send { account.erase(Self::ENDPOINT, found, request) }
 }
 
 #[async_trait]
@@ -90,14 +109,15 @@ where
     Account: Natives<T::Native>,
     T: Kind<Account>,
 {
-    fn guarantees(&self) -> Guarantees { T::GUARANTEES }
+    fn guarantees(&self) -> Guarantees { T::guarantees() }
 
     fn capabilities(&self) -> T::Capabilities { T::capabilities() }
 
     fn list(&self) -> Discovery<'_, T> { discovery(self, None) }
 
-    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<T>>, ProviderError> {
-        let Lookup::Id(id) = lookup else { return lookup.select(self.provider(), discovery(self, Some(lookup))).await };
+    fn list_owned(&self, owner: Uuid) -> Discovery<'_, T> { discovery(self, Some(Lookup::Owner(owner))) }
+
+    async fn find_by_id(&self, id: &str) -> Result<Option<Observation<T>>, ProviderError> {
         let Some(native) = T::fetch(self, id).await? else { return Ok(None) };
         let native = T::complete(self, native).await?;
         let related = T::related(self, slice::from_ref(&native)).await?;

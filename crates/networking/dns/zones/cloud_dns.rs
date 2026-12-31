@@ -9,8 +9,8 @@ use google_cloud_gax::options::RequestOptionsBuilder;
 use hickory_resolver::proto::rr::{Name, RecordType};
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::google::{Project, Service, items, optional, write_error};
-use zirbana_accounts::{Condition, Discovery, Guarantees, Idempotency, Lookup, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Scope, Submission, Supplier};
+use zirbana_accounts::google::{PROVIDER, Project, Service, items, optional, write_error};
+use zirbana_accounts::{Condition, Discovery, Guarantees, Idempotency, Observation, Operation, Owner, Ownership, ProviderError, Refusal, Scope, Submission, Supplier};
 
 use super::{Content, Record, Visibility, Zone, ZoneProvider, check_unused, create_once, list_record_sets, own_zone, policies};
 use crate::capabilities::{Capabilities, Capacity, RequestLimits};
@@ -19,8 +19,6 @@ use crate::errors::DnsError;
 use crate::records::{RecordKey, RecordSet, presentation::PresentationFormat};
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-const PROVIDER: Provider = Provider::Google;
 
 const CAPABILITIES: Capabilities = Capabilities { transaction: Some(RequestLimits { .. }), .. };
 
@@ -36,10 +34,7 @@ impl Supplier<Zone> for Project {
 
     fn list(&self) -> Discovery<'_, Zone> { zones(self, None) }
 
-    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Zone>>, ProviderError> {
-        let Lookup::Id(name) = lookup else { return lookup.select(PROVIDER, self.list()).await };
-        read_zone(self, name).await?.map(|native| observed(self, &native)).transpose()
-    }
+    async fn find_by_id(&self, name: &str) -> Result<Option<Observation<Zone>>, ProviderError> { read_zone(self, name).await?.map(|native| observed(self, &native)).transpose() }
 
     async fn find_order(&self, domain: &&str, owner: Uuid) -> Result<Option<Observation<Zone>>, ProviderError> { own_zone(self, domain, owner).await }
 

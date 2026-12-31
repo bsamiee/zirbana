@@ -13,7 +13,7 @@ use zirbana_build::{Application, Build, BuildError, Builder, Capture, Content, D
 use zirbana_docker::{Docker, Host, Label, Namespace, Project};
 use zirbana_docker_tests::{Catalog, Object, engine_socket, own, pull, unique_name};
 use zirbana_filesystem::Cache;
-use zirbana_registry::{AuthConfig, Client, PinnedImage};
+use zirbana_registry::{Client, PinnedImage};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -70,7 +70,7 @@ fn repository() -> io::Result<Reference> {
 }
 
 async fn loaded(docker: &Docker, capture: &Capture, repository: &Reference) -> Result<PinnedImage, BuildError> {
-    let (registry, builders) = (Client::new(AuthConfig::default()), [Builder::docker(docker).await?]);
+    let (registry, builders) = (Client::default(), [Builder::docker(docker).await?]);
     capture.build(Destination::Engines(repository, &nev![docker]), &Build { builders: &builders, registry: &registry, .. }).await
 }
 

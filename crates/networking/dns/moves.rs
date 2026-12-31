@@ -2,22 +2,23 @@ use core::{iter, slice, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::{io::ErrorKind, sync::Arc};
 
-use futures::future::{OptionFuture, join, join3};
+use futures::future::{join, join3};
 use hickory_resolver::TokioResolver;
 use hickory_resolver::proto::rr::rdata::NS;
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use zirbana_accounts::{Lookup, Observation, Refusal};
+use tokio::time::sleep;
+use zirbana_accounts::{Limits, Lookup, Observation, PollingBackoff, Refusal};
 
 use crate::capabilities::Capabilities;
 use crate::changes::RecordChange;
-use crate::delegation::{Delegation, Share};
+use crate::delegation::{Delegation, Referrals, Share};
 use crate::errors::DnsError;
 use crate::name_servers::{Servers, resolver};
 use crate::propagation::Expectation;
-use crate::publications::{self, Progress, Publication};
+use crate::publications::Progress;
 use crate::records::{RecordKey, RecordSet};
 use crate::zones::{Content, Record, SIGNED, Zone, ZoneClient, ZoneProvider};
 
@@ -25,7 +26,7 @@ use crate::zones::{Content, Record, SIGNED, Zone, ZoneClient, ZoneProvider};
 
 // --- [COPIES]
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Copies<T> {
     pub source: T,
@@ -33,15 +34,9 @@ pub struct Copies<T> {
 }
 
 impl<T> Copies<T> {
-    pub(crate) const fn each_ref(&self) -> Copies<&T> { Copies { source: &self.source, destination: &self.destination } }
-
     pub fn map<U>(self, mut change: impl FnMut(T) -> U) -> Copies<U> { Copies { source: change(self.source), destination: change(self.destination) } }
 
     fn swapped(self) -> Self { Self { source: self.destination, destination: self.source } }
-}
-
-impl<T, E> Copies<Result<T, E>> {
-    pub(crate) fn transpose(self) -> Result<Copies<T>, E> { Ok(Copies { source: self.source?, destination: self.destination? }) }
 }
 
 // --- [SIGNATURES]
@@ -61,8 +56,7 @@ pub enum DelegationSigner {
 
 impl DelegationSigner {
     fn observe(self, delegation: &Delegation, now: Timestamp) -> Result<Self, DnsError> {
-        let Delegation { apex, ds_ttl, .. } = delegation;
-        let ttl = ds_ttl.as_ref().map_err(|reason| DnsError::protocol(format_args!("read whether a DS record signs {apex}"))(reason.clone()))?;
+        let ttl = delegation.ds_ttl.as_ref().map_err(|reason| DnsError::protocol(format_args!("read whether a DS record signs {}", delegation.referrals.apex))(reason.clone()))?;
         Ok(match (self, *ttl) {
             (_, Some(ttl)) => Self::Present { ttl },
             (Self::Present { ttl }, None) => Self::Expiring { until: now + Duration::from_secs(ttl.into()) },
@@ -71,7 +65,7 @@ impl DelegationSigner {
         })
     }
 
-    fn obstacle(self, Delegation { apex, parent, .. }: &Delegation, is_signed: bool) -> Option<DnsError> {
+    fn obstacle(self, Referrals { apex, parent, .. }: &Referrals, is_signed: bool) -> Option<DnsError> {
         match self {
             Self::Present { ttl } => Some(DnsError::refused(format_args!("{apex} with a DS record in {parent} (TTL {ttl})"), SIGNED)),
             Self::Expiring { until } => Some(DnsError::Held { zone: apex.to_string(), kind: RecordType::DS, until }),
@@ -104,65 +98,73 @@ impl Stage {
 #[serde(deny_unknown_fields)]
 pub struct Move {
     pub zones: Copies<Observation<Zone>>,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub is_returning: bool,
     pub was_delegated: bool,
     pub signer: DelegationSigner,
     pub records: BTreeSet<RecordSet>,
-    pub attempted: Copies<BTreeSet<RecordSet>>,
+    pub attempted: BTreeSet<RecordSet>,
     pub lifetime: Duration,
     pub stage: Stage,
 }
 
 impl Move {
     pub fn new(source: &ZoneClient, destination: &ZoneClient) -> Result<Self, DnsError> {
-        let zones = Copies { source, destination };
-        let Copies { source: former, destination: next } = zones.map(|copy| &copy.zone.observed);
+        let [former, next] = [source, destination].map(|copy| &copy.zone.observed);
         next.serves(&former.domain).ok_or_else(|| DnsError::refused(next, "the copy to move to serves another domain"))?;
-        zones.map(ZoneClient::managed).transpose()?;
+        [source, destination].into_iter().try_for_each(|copy| copy.managed().map(drop))?;
         let reason = "both copies have a name server in common, so its parent zone cannot tell them apart";
         former.servers()?.is_disjoint(&next.servers()?).ok_or_else(|| DnsError::refused(&former.domain, reason))?;
-        let zones = zones.map(|copy| copy.zone.clone());
-        Ok(Self { zones, was_delegated: false, signer: DelegationSigner::Absent, records: BTreeSet::new(), attempted: Copies::default(), lifetime: Duration::ZERO, stage: Stage::Staging })
+        let zones = Copies { source, destination }.map(|copy| copy.zone.clone());
+        let (records, attempted) = (BTreeSet::new(), BTreeSet::new());
+        Ok(Self { zones, is_returning: false, was_delegated: false, signer: DelegationSigner::Absent, records, attempted, lifetime: Duration::ZERO, stage: Stage::Staging })
     }
+
+    pub const fn home(&self) -> &Observation<Zone> { if self.is_returning { &self.zones.destination } else { &self.zones.source } }
 
     fn domain(&self) -> &str { &self.zones.source.observed.domain }
 
     fn undelegated(&self, delegation: Delegation) -> DnsError {
         let own = self.zones.source.observed.servers().unwrap_or_default();
-        if delegation.referrals.values().flatten().any(|referral| referral.serves_zone && !referral.servers.is_disjoint(&own)) {
+        if delegation.referrals.by_server.values().flatten().any(|referral| referral.serves_zone && !referral.servers.is_disjoint(&own)) {
             let reason = "the name servers of its parent zone hold the source too and answer from it, whatever the parent zone delegates. Delete the source once the parent zone names the destination";
             return DnsError::refused(self.domain(), reason);
         }
         DnsError::Undelegated { servers: self.zones.destination.observed.name_servers.clone(), delegation: Box::new(delegation) }
     }
 
-    async fn compare(&self, zones: Copies<&ZoneClient>, keeps_deleted: bool) -> Result<Comparison, DnsError> {
-        let stage = self.stage;
-        let Copies { source: leading, destination: following } = stage.directed(zones);
+    async fn compare(&self, source: Option<&ZoneClient>, destination: &ZoneClient, visited: Share) -> Result<Comparison, DnsError> {
+        let Some(source) = source else {
+            let held = by_key(destination.contents().await?).into_values().filter_map(|rows| whole(&rows).ok()?).collect::<BTreeSet<_>>();
+            let records = if held.is_empty() { self.records.clone() } else { held };
+            return Ok(Comparison { record: Self { records, attempted: BTreeSet::new(), ..self.clone() }, due: Vec::new(), obstacles: Vec::new() });
+        };
+        let Copies { source: leading, destination: following } = self.stage.directed(Copies { source, destination });
         let (origin, target) = join(leading.contents(), following.contents()).await;
         let (origin, target) = (by_key(origin?), by_key(target?));
         let agreed = self.records.iter().map(|set| (set.key(), set)).collect::<BTreeMap<_, _>>();
-        let attempted = stage.directed(self.attempted.each_ref()).destination;
         let is_emptied = origin.is_empty() && !agreed.is_empty();
+        let keeps_deleted = is_emptied || visited != Share::None && matches!(self.stage, Stage::Staging | Stage::Delegating);
         let keys = iter::chain(origin.keys(), target.keys()).chain(agreed.keys().copied()).collect::<BTreeSet<_>>();
         let (equal, different): (Vec<_>, BTreeMap<_, _>) = keys.into_iter().partition_map(|key| {
             let [desired, held] = [&origin, &target].map(|rows| rows.get(key).map_or_default(Vec::as_slice));
-            let ours = attempted.iter().filter(|set| set.key() == key).collect_vec();
+            let ours = self.attempted.iter().filter(|set| set.key() == key).collect_vec();
             let is_ours = !ours.is_empty() && held.iter().all(|row| row.observed.content.set().is_some_and(|set| set.is_part_of(ours.iter().copied())));
             let follows = |held: &Option<RecordSet>| is_ours || held.as_ref() == agreed.get(key).copied();
             match (whole(desired), whole(held)) {
                 (Ok(desired), Ok(held)) if desired == held => Either::Left(desired),
-                (Ok(desired), Ok(current)) if follows(&current) && (desired.is_some() || !is_emptied) => Either::Right((key, Ok(RecordChange { key: key.clone(), previous: held.to_vec(), desired }))),
+                (Ok(desired), Ok(current)) if follows(&current) && (desired.is_some() || !keeps_deleted) =>
+                    Either::Right((key, Ok(RecordChange { key: key.clone(), previous: held.to_vec(), desired }))),
                 (Err(content), Ok(current)) if follows(&current) => Either::Right((key, Err(content.bound(key)))),
                 (desired, held) => {
                     let copies = Copies { source: desired, destination: held }.map(|whole| whole.map_or_else(Some, |set| set.map(Content::Set)));
-                    Either::Right((key, Err(DnsError::Diverged { key: key.clone(), copies: Box::new(stage.directed(copies)) })))
+                    Either::Right((key, Err(DnsError::Diverged { key: key.clone(), copies: Box::new(self.stage.directed(copies)) })))
                 }
             }
         });
         let records = equal.into_iter().flatten().chain(different.keys().filter_map(|key| agreed.get(key).copied().cloned())).collect();
-        let unsettled = attempted.iter().filter(|set| different.contains_key(set.key())).cloned().collect::<BTreeSet<_>>();
-        let is_written = |difference: &Result<RecordChange, DnsError>| difference.as_ref().is_ok_and(|change| change.desired.is_some() || !keeps_deleted);
-        let blocked = different.iter().filter(|(_, difference)| !is_written(difference)).map(|(key, _)| &key.name).collect::<BTreeSet<_>>();
+        let unsettled = self.attempted.iter().filter(|set| different.contains_key(set.key())).cloned().collect::<BTreeSet<_>>();
+        let blocked = different.iter().filter(|(_, difference)| difference.is_err()).map(|(key, _)| &key.name).collect::<BTreeSet<_>>();
         let (due, obstacles): (Vec<RecordChange>, Vec<_>) = different.into_values().partition_result();
 
         let due = due.into_iter().filter(|change| !blocked.contains(&change.key.name)).collect_vec();
@@ -170,8 +172,7 @@ impl Move {
         let refused = refusals.iter().map(|refusal| if let DnsError::Unsupported { key, .. } = refusal { Some(&key.name) } else { None }).collect::<Option<BTreeSet<_>>>();
         let due = due.into_iter().filter(|change| refused.as_ref().is_some_and(|names| !names.contains(&change.key.name))).collect_vec();
         let sent = due.iter().flat_map(|change| change.previous.iter().filter_map(|row| row.observed.content.set()).chain(&change.desired));
-        let sent = sent.filter(|set| !set.is_part_of(&unsettled)).cloned().collect_vec();
-        let attempted = stage.directed(Copies { source: BTreeSet::new(), destination: unsettled.into_iter().chain(sent).collect() });
+        let attempted = unsettled.into_iter().chain(sent.cloned()).collect();
         Ok(Comparison { record: Self { records, attempted, ..self.clone() }, due, obstacles: obstacles.into_iter().chain(refusals).collect() })
     }
 }
@@ -185,32 +186,16 @@ pub struct Comparison {
     pub obstacles: Vec<DnsError>,
 }
 
-// --- [TURNS]
+// --- [OBSERVATIONS]
 
 struct Observed<'client> {
-    at: Timestamp,
+    is_over: bool,
     source: Option<ZoneClient>,
     destination: ZoneClient,
-    delegation: Delegation,
-    shares: Copies<Result<Share, DnsError>>,
-    signer: Result<DelegationSigner, DnsError>,
+    visited: Share,
+    signature: Option<DnsError>,
     referral: Result<Option<(&'client ZoneClient, RecordChange)>, DnsError>,
-}
-
-impl Observed<'_> {
-    const fn is_reached(&self) -> bool { !matches!(self.shares.destination, Ok(Share::None)) }
-
-    const fn is_former(&self) -> bool { matches!(self.shares.source, Ok(Share::Whole)) }
-
-    fn stage(&self, record: &Move) -> Stage {
-        let Stage::Draining { until } = record.stage else { return record.stage };
-        let until = match (&self.referral, until, &self.shares.source, &self.shares.destination) {
-            (Ok(Some(_)) | Err(DnsError::Refused { .. }), ..) | (Ok(None), Some(_), Ok(Share::Part | Share::Whole), _) | (Ok(None), Some(_), _, Ok(Share::None)) => None,
-            (Ok(None), None, Ok(Share::None) | Err(_), Ok(Share::Whole)) => Some(self.at + record.lifetime),
-            (Ok(None) | Err(_), until, ..) => until,
-        };
-        Stage::Draining { until }
-    }
+    next: Result<Stage, DnsError>,
 }
 
 // --- [CLIENTS]
@@ -227,110 +212,89 @@ impl MoveClient {
 
     pub fn with_resolver(self, resolver: TokioResolver) -> Self { Self { resolver, ..self } }
 
-    pub fn reversed(self) -> Self { Self { accounts: self.accounts.swapped(), ..self } }
-
-    fn zone_client(&self, provider: &Arc<dyn ZoneProvider>, zone: Observation<Zone>) -> ZoneClient {
-        ZoneClient { zone, provider: Some(Arc::clone(provider)), servers: Servers::Listed, resolver: self.resolver.clone(), mirror: None }
-    }
-
-    fn zone_clients(&self, Copies { source, destination }: &Copies<Observation<Zone>>) -> Copies<ZoneClient> {
-        Copies { source: self.zone_client(&self.accounts.source, source.clone()), destination: self.zone_client(&self.accounts.destination, destination.clone()) }
+    fn zone_clients(&self, record: &Move) -> Copies<ZoneClient> {
+        let accounts = if record.is_returning { self.accounts.clone().swapped() } else { self.accounts.clone() };
+        let client = |provider, zone: &Observation<Zone>| ZoneClient { zone: zone.clone(), provider: Some(provider), servers: Servers::Listed, resolver: self.resolver.clone(), beside: None };
+        Copies { source: client(accounts.source, &record.zones.source), destination: client(accounts.destination, &record.zones.destination) }
     }
 
     // --- [STAGES]
+
+    pub async fn begin(&self, domain: &str, ids: Copies<Option<&str>>) -> Result<Move, DnsError> {
+        let open = |account: &Arc<dyn ZoneProvider>, id| ZoneClient::open(Arc::clone(account), domain, id);
+        let (source, destination) = join(open(&self.accounts.source, ids.source), open(&self.accounts.destination, ids.destination)).await;
+        Move::new(&source?, &destination?)
+    }
+
+    pub async fn lead<E: From<DnsError>>(&self, mut current: Move, pause: Duration, mut record: impl AsyncFnMut(&Move, &Progress) -> Result<(), E>) -> Result<Move, E> {
+        loop {
+            let (next, progress) = self.advance(current).await?;
+            record(&next, &progress).await?;
+            match progress {
+                Progress::Stage => (),
+                Progress::Wait { after, .. } => sleep(after.unwrap_or(pause)).await,
+                Progress::Done => return Ok(next),
+            }
+            current = next;
+        }
+    }
 
     pub async fn advance(&self, record: Move) -> Result<(Move, Progress), DnsError> {
         if record.stage == Stage::Left {
             return Ok((record, Progress::Done));
         }
-        let observed = self.observe(&record).await?;
-        let stage = observed.stage(&record);
-        if let (Stage::Draining { .. }, Ok(Some((parent, change)))) = (stage, &observed.referral) {
+        let (record, Observed { is_over, source, destination, visited, signature, referral, next }) = self.observe(record).await?;
+        if let (Stage::Draining { .. }, Ok(Some((parent, change)))) = (record.stage, &referral) {
             parent.send(slice::from_ref(change), None).await?;
         }
-        if stage != record.stage {
-            return Ok((Move { stage, ..record }, Progress::Stage));
-        }
-
-        let Observed { at, source, delegation, signer, .. } = &observed;
-        let lifetime = match stage {
-            Stage::Delegating if !observed.is_reached() => lifetime(delegation, observed.is_former(), source.as_ref()).await.map_or(record.lifetime, |present| present.max(record.lifetime)),
-            Stage::Staging | Stage::Delegating | Stage::Draining { .. } | Stage::Left => record.lifetime,
+        let comparison = record.compare(source.as_ref(), &destination, visited).await?;
+        let is_ready = record.stage != Stage::Staging || visited != Share::None || next.is_ok() && signature.is_none() && comparison.obstacles.is_empty();
+        let (record, obstacles) = match comparison {
+            Comparison { obstacles, .. } if is_over || !is_ready => (record, obstacles),
+            Comparison { record, due, obstacles } if due.is_empty() => (record, obstacles),
+            comparison if comparison.record != record => return Ok((comparison.record, Progress::Stage)),
+            comparison => match self.apply(&comparison).await {
+                Ok(()) => {
+                    let after = Some(PollingBackoff::from(Limits::default().pauses).within(None, Duration::MAX));
+                    return Ok((record, Progress::Wait { after, reason: destination.unconfirmed(Vec::new(), None), is_blocked: false }));
+                }
+                Err(rejection) if rejection.is_rejected() => (record, comparison.obstacles.into_iter().chain([rejection]).collect()),
+                Err(failure) => return Err(failure),
+            },
         };
-        let capacity = OptionFuture::from(source.as_ref().filter(|_| stage == Stage::Staging).map(ZoneClient::capacity)).await.transpose()?;
-        let signature = signer.as_ref().ok().and_then(|signer| signer.obstacle(delegation, capacity.is_some_and(|capacity| capacity.is_signed)));
-        let record = Move { signer: signer.as_ref().copied().unwrap_or(record.signer), lifetime, ..record };
-        let Comparison { record, due, obstacles } = self.follow(&record, &observed, signer.is_ok() && signature.is_none()).await?;
-        if !due.is_empty() {
-            return Ok((record, Progress::Stage));
-        }
-
-        let until = if let Stage::Draining { until } = stage { until } else { None };
-        let is_lasting = |obstacle: &DnsError| until.is_none_or(|until| until > *at) || matches!(obstacle, DnsError::Diverged { copies, .. } if copies.source.is_some());
-        let obstacles = signature.into_iter().chain(obstacles).filter(is_lasting).collect_vec();
-        let after = until.and_then(|until| Duration::try_from(until.duration_since(*at)).ok()).filter(|left| !left.is_zero());
-        let (is_reached, is_missing) = (observed.is_reached(), source.is_none());
-        let reason = match self.next(&record, observed, obstacles).await {
-            Ok(next) if next.stage == Stage::Left => return Ok((next, Progress::Done)),
-            Ok(next) => return Ok((next, Progress::Stage)),
+        let is_entered = record.stage == Stage::Delegating && visited != Share::None;
+        let is_lasting = |obstacle: &DnsError| !is_entered && (!is_over || matches!(obstacle, DnsError::Diverged { copies, .. } if copies.source.is_some()));
+        let reasons = signature.into_iter().chain(obstacles).filter(is_lasting).collect_vec();
+        let entering = async {
+            reasons.is_empty().ok_or_else(|| DnsError::Unmovable { zone: record.domain().to_owned(), reasons })?;
+            let referral = referral?.filter(|_| record.stage == Stage::Delegating);
+            if referral.is_some() || matches!(next, Ok(Stage::Delegating)) {
+                prove(&destination, &record).await?;
+            }
+            if let Some((parent, change)) = referral {
+                parent.send(&[change], None).await?;
+            }
+            next
+        };
+        let reason = match entering.await {
+            Ok(stage) => return Ok((Move { attempted: BTreeSet::new(), stage, ..record }, Progress::Stage)),
             Err(reason) => reason,
         };
         let is_blocked = match &reason {
-            DnsError::Protocol { .. } | DnsError::Unconfirmed { .. } | DnsError::Held { .. } => false,
-            DnsError::Refused { .. } => true,
-            DnsError::Unmovable { reasons, .. } => reasons.iter().any(|reason| !matches!(reason.kind(), ErrorKind::ResourceBusy | ErrorKind::TimedOut)),
-            DnsError::Undelegated { .. } => self.parent.is_none() && !is_reached,
+            DnsError::Undelegated { .. } => self.parent.is_none() && visited == Share::None,
+            DnsError::Protocol { .. } | DnsError::Unconfirmed { .. } | DnsError::Held { .. } | DnsError::Refused { .. } | DnsError::Unmovable { .. } => reason.kind() == ErrorKind::InvalidInput,
             DnsError::Provider(_) | DnsError::Unsupported { .. } | DnsError::Partial { .. } | DnsError::Diverged { .. } | DnsError::Missing { .. } => return Err(reason),
         };
-        let reason = if is_missing { DnsError::Missing { zone: record.domain().to_owned(), source: Box::new(reason) } } else { reason };
-        Ok((record, Progress::Wait { after, reason, is_blocked }))
-    }
-
-    async fn next(&self, record: &Move, observed: Observed<'_>, obstacles: Vec<DnsError>) -> Result<Move, DnsError> {
-        let is_former = observed.is_former();
-        let Observed { at, source, destination, delegation, shares, signer, referral } = observed;
-        let movable = || obstacles.is_empty().ok_or_else(|| DnsError::Unmovable { zone: record.domain().to_owned(), reasons: obstacles });
-        match record.stage {
-            Stage::Staging => {
-                signer?;
-                movable()?;
-                prove(&destination, record).await?;
-                let lifetime = lifetime(&delegation, is_former, source.as_ref()).await?;
-                Ok(Move { lifetime, stage: Stage::Delegating, ..record.clone() })
-            }
-            Stage::Delegating => match shares.destination? {
-                Share::Part | Share::Whole => Ok(Move { stage: Stage::Draining { until: None }, ..record.clone() }),
-                Share::None => {
-                    signer?;
-                    movable()?;
-                    if let Some((parent, change)) = referral? {
-                        prove(&destination, record).await?;
-                        parent.send(&[change], None).await?;
-                    }
-                    Err(record.undelegated(delegation))
-                }
-            },
-            Stage::Draining { until } => {
-                referral?;
-                movable()?;
-                match (until, shares.destination?) {
-                    (Some(until), Share::Whole) if until <= at => Ok(Move { attempted: Copies::default(), stage: Stage::Left, ..record.clone() }),
-                    (Some(until), Share::Whole) => Err(DnsError::Held { zone: record.domain().to_owned(), kind: RecordType::NS, until }),
-                    (None, Share::Whole) | (_, Share::Part | Share::None) => Err(record.undelegated(delegation)),
-                }
-            }
-            Stage::Left => Ok(record.clone()),
-        }
+        let reason = if source.is_none() { DnsError::Missing { zone: record.domain().to_owned(), source: Box::new(reason) } } else { reason };
+        Ok((record, Progress::Wait { after: None, reason, is_blocked }))
     }
 
     pub async fn withdraw(&self, record: Move) -> Result<Move, DnsError> {
         let (delegation, shares) = self.delegation(&record.zones).await?;
-        let is_delegated = match record.stage {
-            Stage::Draining { .. } | Stage::Left => true,
-            Stage::Staging | Stage::Delegating => record.was_delegated || self.names_destination(&record).await? || shares.destination? != Share::None,
-        };
-        let (stage, lifetime) = if is_delegated {
-            match (shares.source, self.find(&self.accounts.destination, &record.zones.destination).await?) {
+        let is_draining = matches!(record.stage, Stage::Draining { .. } | Stage::Left);
+        let was_delegated = is_draining || record.was_delegated || self.names_destination(&record).await? || shares.destination? != Share::None;
+        let (stage, lifetime) = if was_delegated {
+            match (shares.source, self.zone_clients(&record).destination.found().await?) {
                 (_, None) => (Stage::Delegating, delegation.referral_lifetime().unwrap_or(record.lifetime)),
                 (Ok(Share::Whole), former @ Some(_)) => (Stage::Delegating, lifetime(&delegation, true, former.as_ref()).await?),
                 (Ok(Share::Part | Share::None) | Err(_), Some(_)) => (Stage::Staging, Duration::ZERO),
@@ -338,7 +302,8 @@ impl MoveClient {
         } else {
             (Stage::Left, record.lifetime)
         };
-        Ok(Move { zones: record.zones.swapped(), was_delegated: is_delegated, attempted: record.attempted.swapped(), lifetime, stage, ..record })
+        let attempted = if is_draining { record.attempted } else { BTreeSet::new() };
+        Ok(Move { zones: record.zones.swapped(), is_returning: !record.is_returning, was_delegated, attempted, lifetime, stage, ..record })
     }
 
     async fn names_destination(&self, record: &Move) -> Result<bool, DnsError> {
@@ -350,94 +315,74 @@ impl MoveClient {
     // --- [RECORDS]
 
     pub async fn compare(&self, record: &Move) -> Result<Comparison, DnsError> {
-        let (source, destination) = join(self.find(&self.accounts.source, &record.zones.source), self.find(&self.accounts.destination, &record.zones.destination)).await;
-        let source = source?.ok_or_else(|| absent(&*self.accounts.source, &record.zones.source))?;
-        let destination = destination?.ok_or_else(|| absent(&*self.accounts.destination, &record.zones.destination))?;
-        record.compare(Copies { source: &source, destination: &destination }, false).await
+        let zones = self.zone_clients(record);
+        let (source, destination) = join(zones.source.present(), zones.destination.present()).await;
+        record.compare(Some(&source?), &destination?, Share::None).await
     }
 
-    pub async fn apply(&self, Comparison { record, due, .. }: &Comparison) -> Result<(), DnsError> {
-        record.stage.directed(self.zone_clients(&record.zones)).destination.send(due, None).await.map(drop)
-    }
-
-    async fn difference(&self, record: &Move, observed: &Observed<'_>) -> Result<Comparison, DnsError> {
-        let destination = &observed.destination;
-        if let Some(source) = &observed.source {
-            let keeps_deleted = observed.is_reached() && matches!(record.stage, Stage::Staging | Stage::Delegating);
-            return record.compare(Copies { source, destination }, keeps_deleted).await;
-        }
-        let held = by_key(destination.contents().await?).into_values().filter_map(|rows| whole(&rows).ok()?).collect::<BTreeSet<_>>();
-        let records = if held.is_empty() { record.records.clone() } else { held };
-        Ok(Comparison { record: Move { records, attempted: Copies::default(), ..record.clone() }, due: Vec::new(), obstacles: Vec::new() })
-    }
-
-    async fn follow(&self, record: &Move, observed: &Observed<'_>, is_unsigned: bool) -> Result<Comparison, DnsError> {
-        let comparison = self.difference(record, observed).await?;
-        let is_due = match record.stage {
-            Stage::Staging => observed.is_reached() || is_unsigned && comparison.obstacles.is_empty(),
-            Stage::Delegating | Stage::Left => true,
-            Stage::Draining { until } => until.is_none_or(|until| until > observed.at),
-        };
-        if !is_due {
-            return Ok(Comparison { record: record.clone(), due: Vec::new(), ..comparison });
-        }
-        if comparison.due.is_empty() || comparison.record != *record {
-            return Ok(comparison);
-        }
-        let rejection = match self.apply(&comparison).await {
-            Ok(()) => None,
-            Err(failure) if failure.is_rejected() => Some(failure),
-            Err(failure) => return Err(failure),
-        };
-        let latest = self.difference(record, observed).await?;
-        if latest.due != comparison.due {
-            return Ok(latest);
-        }
-        let provider = record.stage.directed(self.accounts.each_ref()).destination.provider();
-        let unlisted = || provider.refuse(latest.due.iter().map(|change| &change.key).format(", "), Refusal::State("it accepted the change and still lists what stood there before")).into();
-        let refusal = rejection.unwrap_or_else(unlisted);
-        Ok(Comparison { due: Vec::new(), obstacles: latest.obstacles.into_iter().chain([refusal]).collect(), ..latest })
-    }
+    pub async fn apply(&self, Comparison { record, due, .. }: &Comparison) -> Result<(), DnsError> { record.stage.directed(self.zone_clients(record)).destination.send(due, None).await.map(drop) }
 
     // --- [OBSERVATIONS]
 
-    async fn observe(&self, record: &Move) -> Result<Observed<'_>, DnsError> {
-        let Copies { source: former, destination: next } = record.zones.each_ref();
-        let (source, destination, delegation) = join3(self.find(&self.accounts.source, former), self.find(&self.accounts.destination, next), self.delegation(&record.zones)).await;
-        let destination = destination?.ok_or_else(|| absent(&*self.accounts.destination, next))?;
-        let (delegation, shares) = delegation?;
-        let source = match source? {
-            None if record.stage == Stage::Staging => return Err(absent(&*self.accounts.source, former)),
-            source => source,
+    async fn observe(&self, record: Move) -> Result<(Move, Observed<'_>), DnsError> {
+        let zones = self.zone_clients(&record);
+        let (source, destination, delegation) = join3(zones.source.found(), zones.destination.present(), self.delegation(&record.zones)).await;
+        let ((source, destination), (delegation, shares), at) = ((source?, destination?), delegation?, Timestamp::now());
+        let is_signed = match (record.stage, &source) {
+            (Stage::Staging, None) => return zones.source.absent(),
+            (Stage::Staging, Some(source)) => source.capacity().await?.is_signed,
+            (Stage::Delegating | Stage::Draining { .. } | Stage::Left, _) => false,
         };
-        let referral = match record.stage {
-            Stage::Staging | Stage::Left => Ok(None),
-            Stage::Delegating | Stage::Draining { .. } => self.redelegation(record, &delegation.parent).await,
-        };
-        let at = Timestamp::now();
-        let signer = record.signer.observe(&delegation, at);
-        Ok(Observed { at, source, destination, delegation, shares, signer, referral })
-    }
+        let (visited, is_former) = (shares.destination.as_ref().copied().unwrap_or(Share::Part), matches!(shares.source, Ok(Share::Whole)));
+        let read = record.signer.observe(&delegation, at);
+        let signer = read.as_ref().copied().unwrap_or(record.signer);
+        let signature = signer.obstacle(&delegation.referrals, is_signed);
 
-    async fn find(&self, provider: &Arc<dyn ZoneProvider>, zone: &Observation<Zone>) -> Result<Option<ZoneClient>, DnsError> {
-        let id = &zone.identity.id;
-        match provider.find(Lookup::Id(id)).await?.filter(|found| found.identity == zone.identity) {
-            Some(found) => Ok(Some(self.zone_client(provider, found))),
-            None => Ok(provider.verify_scope(id, zone.observed.account.as_deref(), None).await.map(|()| None)?),
-        }
+        let (stage, lifetime, referral, next) = match record.stage {
+            Stage::Staging => {
+                let present = lifetime(&delegation, is_former, source.as_ref()).await;
+                (record.stage, present.as_ref().copied().unwrap_or(record.lifetime), Ok(None), read.and(present).map(|_| Stage::Delegating))
+            }
+            Stage::Delegating if visited == Share::None => {
+                let present = lifetime(&delegation, is_former, source.as_ref()).await.map_or(record.lifetime, |present| present.max(record.lifetime));
+                let (referral, reason) = match read {
+                    Ok(_) => (self.redelegation(&record, &delegation.referrals.parent).await, record.undelegated(delegation)),
+                    Err(unread) => (Ok(None), unread),
+                };
+                (record.stage, present, referral, Err(reason))
+            }
+            Stage::Delegating => (record.stage, record.lifetime, Ok(None), shares.destination.map(|_| Stage::Draining { until: None })),
+            Stage::Draining { until } => {
+                let referral = self.redelegation(&record, &delegation.referrals.parent).await;
+                let until = match (&referral, &shares.source, &shares.destination) {
+                    (Ok(Some(_)) | Err(DnsError::Refused { .. }), ..) | (Ok(None), Ok(Share::Part | Share::Whole), _) | (Ok(None), _, Ok(Share::None)) => None,
+                    (Ok(None), _, Ok(Share::Whole)) => until.or(Some(at + record.lifetime)),
+                    (Ok(None), _, Ok(Share::Part) | Err(_)) | (Err(_), ..) => until,
+                };
+                let next = shares.destination.and_then(|share| match until.filter(|_| share == Share::Whole) {
+                    Some(until) if until <= at => Ok(Stage::Left),
+                    Some(until) => Err(DnsError::Held { zone: record.domain().to_owned(), kind: RecordType::NS, until }),
+                    None => Err(record.undelegated(delegation)),
+                });
+                (Stage::Draining { until }, record.lifetime, referral, next)
+            }
+            Stage::Left => (record.stage, record.lifetime, Ok(None), Ok(record.stage)),
+        };
+        let is_over = matches!(stage, Stage::Draining { until: Some(until) } if until <= at);
+        Ok((Move { signer, lifetime, stage, ..record }, Observed { is_over, source, destination, visited, signature, referral, next }))
     }
 
     async fn delegation(&self, zones: &Copies<Observation<Zone>>) -> Result<(Delegation, Copies<Result<Share, DnsError>>), DnsError> {
-        let zones = zones.each_ref().map(|zone| &zone.observed);
-        zones.map(Zone::require_public).transpose()?;
-        let delegation = Delegation::read(&self.resolver, &zones.source.domain).await?;
-        let (source, destination) = join(delegation.share(&self.resolver, zones.source), delegation.share(&self.resolver, zones.destination)).await;
+        let [source, destination] = [&zones.source, &zones.destination].map(|zone| &zone.observed);
+        [source, destination].into_iter().try_for_each(Zone::require_public)?;
+        let delegation = Delegation::read(&self.resolver, &source.domain).await?;
+        let (source, destination) = join(delegation.share(&self.resolver, source), delegation.share(&self.resolver, destination)).await;
         Ok((delegation, Copies { source, destination }))
     }
 
     async fn redelegation(&self, record: &Move, enclosing: &Name) -> Result<Option<(&ZoneClient, RecordChange)>, DnsError> {
         let Some(parent) = &self.parent else { return Ok(None) };
-        let Copies { source, destination } = record.zones.each_ref().map(|zone| &zone.observed);
+        let [source, destination] = [&record.zones.source, &record.zones.destination].map(|zone| &zone.observed);
         let (previous, next) = (referral(parent, record).await?, destination.servers()?);
         let is_enclosing = parent.zone.observed.apex()? == *enclosing;
         let own = &source.servers()? | &next;
@@ -458,17 +403,10 @@ impl MoveClient {
 
     // --- [PUBLICATIONS]
 
-    pub fn publisher(&self, record: &Move, zone: &Observation<Zone>) -> Result<ZoneClient, DnsError> {
-        let Copies { source, destination } = self.zone_clients(&record.zones);
-        let (own, mirror) = if source.is(zone) { (source, destination) } else { (destination, source) };
-        own.is(zone).ok_or_else(|| DnsError::refused(&zone.observed, "it is neither copy of the moving zone"))?;
-        Ok(ZoneClient { mirror: Some(Box::new(mirror)), ..own })
-    }
-
-    pub fn arrived(&self, record: &Move, publication: &Publication) -> Result<Publication, DnsError> {
-        let publication = Publication { mirror: None, ..self.publisher(record, &record.zones.destination)?.aligned(publication)? };
-        let is_copied = publication.stage == publications::Stage::Unsent && publication.attempted.is_none() && publication.former == publication.records;
-        Ok(if is_copied { Publication { stage: publications::Stage::Served, ..publication } } else { publication })
+    pub fn publisher(&self, record: &Move) -> ZoneClient {
+        let Copies { source, destination } = self.zone_clients(record);
+        let (home, beside) = if record.is_returning { (destination, source) } else { (source, destination) };
+        ZoneClient { beside: Some(Box::new(beside)), ..home }
     }
 }
 
@@ -485,15 +423,26 @@ impl ZoneClient {
             Err(content) => Err(content.bound(key)),
         };
         let refused = by_key(rows).into_iter().filter_map(|(key, rows)| check(&key, &rows).err());
-        let signature = DelegationSigner::Absent.observe(&delegation, Timestamp::now())?.obstacle(&delegation, capacity.is_signed);
+        let signature = DelegationSigner::Absent.observe(&delegation, Timestamp::now())?.obstacle(&delegation.referrals, capacity.is_signed);
         Ok(signature.into_iter().chain(refused).collect())
     }
-}
 
-// --- [ABSENCE]
+    // --- [ZONES]
 
-fn absent(provider: &dyn ZoneProvider, zone: &Observation<Zone>) -> DnsError {
-    provider.provider().refuse(format_args!("zone {} of {}", zone.identity.id, zone.observed.domain), Refusal::Absent).into()
+    async fn found(&self) -> Result<Option<Self>, DnsError> {
+        let (provider, id) = (self.managed()?, &self.zone.identity.id);
+        match provider.find(Lookup::Id(id)).await?.filter(|found| found.identity == self.zone.identity) {
+            Some(zone) => Ok(Some(Self { zone, ..self.clone() })),
+            None => Ok(provider.verify_scope(id, self.zone.observed.account.as_deref(), None).await.map(|()| None)?),
+        }
+    }
+
+    async fn present(&self) -> Result<Self, DnsError> { self.found().await?.map_or_else(|| self.absent(), Ok) }
+
+    fn absent<T>(&self) -> Result<T, DnsError> {
+        let Observation { identity, observed: Zone { domain, .. }, .. } = &self.zone;
+        Err(self.managed()?.provider().refuse(format_args!("zone {} of {domain}", identity.id), Refusal::Absent).into())
+    }
 }
 
 // --- [PROOFS]
@@ -502,8 +451,8 @@ async fn prove(destination: &ZoneClient, record: &Move) -> Result<(), DnsError> 
     let cuts = record.records.iter().map(RecordSet::key).filter(|key| key.kind == RecordType::NS).map(|key| &key.name).collect_vec();
     let is_answered = |key: &RecordKey| cuts.iter().all(|cut| !cut.zone_of(&key.name) || **cut == key.name && [RecordType::DS, RecordType::NS].contains(&key.kind));
     let expected = record.records.iter().filter(|set| is_answered(set.key())).cloned().map(Expectation::Published).collect();
-    let unproven = destination.propagation(expected).await?.into_iter().filter(|proof| !proof.is_proven()).collect_vec();
-    unproven.is_empty().ok_or_else(|| DnsError::Unconfirmed { zone: destination.zone.observed.domain.clone(), unproven, source: None })
+    let unproven = destination.unproven(expected).await?;
+    unproven.is_empty().ok_or_else(|| destination.unconfirmed(unproven, None))
 }
 
 async fn lifetime(delegation: &Delegation, is_whole: bool, former: Option<&ZoneClient>) -> Result<Duration, DnsError> {

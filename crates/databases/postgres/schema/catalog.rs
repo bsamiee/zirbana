@@ -1,5 +1,5 @@
 use core::{fmt::Display, iter, str::FromStr};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use itertools::{Itertools, chain};
 use nonempty_collections::NEVec;
@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use sqlx::{Connection, PgConnection, types::Json};
 
-use super::{SCHEMAS, digest};
-use crate::hazards::split_path;
+use super::{SCHEMAS, changes::Step, digest};
+use crate::hazards::{HazardKind, split_path};
 use crate::server::{execute, literal, rolled_back};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -64,6 +64,10 @@ impl FromStr for Id {
     }
 }
 
+impl Id {
+    fn column(&self, name: &str) -> Self { Self { kind: Kind::Column, path: format!("{}.{name}", self.path) } }
+}
+
 // --- [OBJECTS]
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display)]
@@ -87,7 +91,7 @@ pub enum Work {
 pub(crate) enum Origin {
     #[default]
     Declared,
-    Inherited(BTreeSet<Id>),
+    Inherited(BTreeMap<Id, Id>),
     Managed,
 }
 
@@ -103,20 +107,32 @@ pub(crate) struct Object {
     #[serde(default)]
     pub(crate) is_unfinished: bool,
     #[serde(default)]
-    pub(crate) is_barrier: bool,
+    pub(crate) is_reset: bool,
     #[serde(default)]
     pub(crate) ordinal: i16,
+    pub(crate) name: Option<String>,
+    pub(crate) role: Option<String>,
+    pub(crate) loss: Option<HazardKind>,
     pub(crate) definition: String,
-    pub(crate) create: String,
+    pub(crate) create: Option<String>,
     #[serde(default)]
     pub(crate) work: Work,
-    pub(crate) following: Option<String>,
+    pub(crate) following: Option<Alteration>,
+    pub(crate) online: Option<Step>,
+    pub(crate) completion: Option<Step>,
+    pub(crate) beside: Option<Beside>,
+    pub(crate) retirement: Option<Retirement>,
     pub(crate) privileges: Option<String>,
     pub(crate) alter: Option<Alteration>,
     pub(crate) drop: Option<String>,
     pub(crate) rename: Option<Rename>,
-    pub(crate) rule: Option<Rule>,
+    #[serde(skip)]
+    pub(crate) renaming: Option<String>,
     pub(crate) rights: Option<Rights>,
+    #[serde(default)]
+    pub(crate) opens: BTreeSet<String>,
+    #[serde(default)]
+    pub(crate) hides: BTreeSet<String>,
     #[serde(default)]
     pub(crate) detail: Detail,
 }
@@ -127,15 +143,34 @@ impl Object {
     fn signature(&self, id: &Id) -> String { format!("{id}\0{}\0{}", self.definition, self.is_unfinished) }
 
     pub(crate) const fn column(&self) -> Option<&Column> { if let Detail::Column(column) = &self.detail { Some(column) } else { None } }
+
+    pub(crate) const fn rule(&self) -> Option<&Rule> { if let Detail::Rule(rule) = &self.detail { Some(rule) } else { None } }
+
+    pub(crate) fn view_columns(&self) -> &[ViewColumn] { if let Detail::View(view) = &self.detail { &view.columns } else { &[] } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct Alteration {
     #[serde(default)]
-    pub(crate) within: String,
+    pub(crate) within: Vec<String>,
     pub(crate) statement: String,
     #[serde(default)]
     pub(crate) work: Work,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct Beside {
+    pub(crate) place: Id,
+    pub(crate) definition: String,
+    pub(crate) build: Step,
+    pub(crate) install: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct Retirement {
+    pub(crate) rename: String,
+    pub(crate) former: Step,
+    pub(crate) drop: Step,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -166,10 +201,21 @@ pub(crate) enum RuleClass {
     Restrictive,
 }
 
+impl RuleClass {
+    const fn reasons(self) -> [Option<Reason>; 2] {
+        match self {
+            Self::NotNull | Self::Check | Self::Key | Self::Exclusion | Self::ForeignKey => [Some(Reason::Restricts), Some(Reason::Widens)],
+            Self::Trigger | Self::Rewrite | Self::RowSecurity | Self::Restrictive => [Some(Reason::Restricts), None],
+            Self::Permissive => [None, Some(Reason::Restricts)],
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct Rule {
     pub(crate) class: RuleClass,
-    enforcement: Enforcement,
+    #[serde(default)]
+    is_deferrable: bool,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) columns: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -183,17 +229,7 @@ pub(crate) struct Rule {
 }
 
 impl Rule {
-    pub(crate) fn is_enforced(&self) -> bool { self.enforcement > Enforcement::None }
-
     fn refuses(&self) -> &BTreeSet<ReferencedChange> { self.references.as_ref().map_or(const { &BTreeSet::new() }, |reference| &reference.refuses) }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-enum Enforcement {
-    None,
-    Deferrable,
-    Immediate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -220,10 +256,8 @@ pub(crate) enum Detail {
         has_children: bool,
     },
     Column(Column),
-    Constraint(Constraint),
-    Index(Index),
-    Policy(Policy),
     Routine(Routine),
+    Rule(Rule),
     Sequence(Sequence),
     Type(Type),
     View(View),
@@ -234,6 +268,8 @@ pub(crate) struct Column {
     pub(crate) name: String,
     pub(crate) data_type: String,
     pub(crate) is_not_null: bool,
+    #[serde(default, skip_serializing)]
+    is_typed_not_null: bool,
     #[serde(default)]
     pub(crate) value: ColumnValue,
     #[serde(default, skip_serializing)]
@@ -243,7 +279,7 @@ pub(crate) struct Column {
 impl Column {
     pub(crate) const fn is_computed(&self) -> bool { matches!(self.value, ColumnValue::Stored | ColumnValue::Virtual) }
 
-    fn obstacle(&self, current: &Self) -> Option<Reason> {
+    fn reason(&self, current: &Self) -> Option<Reason> {
         let is_generated = |column: &Self| column.is_computed() || column.value == ColumnValue::IdentityAlways;
         let is_refused = is_generated(current) && !is_generated(self);
         let is_withdrawn = current.is_not_null && current.value == ColumnValue::Absent && self.value != ColumnValue::Absent;
@@ -283,44 +319,6 @@ pub(crate) enum Key {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub(crate) struct Constraint {
-    pub(crate) is_online: bool,
-    pub(crate) validate: String,
-    pub(crate) key: Option<IndexedKey>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub(crate) struct IndexedKey {
-    pub(crate) index: Index,
-    pub(crate) attach: [String; 2],
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub(crate) struct Index {
-    pub(crate) schema: String,
-    pub(crate) name: String,
-    pub(crate) path: String,
-    pub(crate) relation: String,
-    pub(crate) keyword: String,
-    pub(crate) body: String,
-    pub(crate) is_online: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub(crate) struct Policy {
-    pub(crate) is_permissive: bool,
-    pub(crate) accesses: Vec<Access>,
-    pub(crate) rows: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum Access {
-    Read,
-    Update,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct Routine {
     #[serde(flatten)]
     pub(crate) call: Call,
@@ -330,7 +328,6 @@ pub(crate) struct Routine {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct Sequence {
-    pub(crate) name: String,
     #[serde(default)]
     pub(crate) is_unused: bool,
     pub(crate) position: Option<i64>,
@@ -348,10 +345,9 @@ pub(crate) enum Type {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct View {
+    #[serde(default)]
     pub(crate) columns: Vec<ViewColumn>,
     pub(crate) is_updatable: bool,
-    #[serde(default)]
-    pub(crate) is_online: bool,
     pub(crate) is_populated: bool,
     pub(crate) base: Option<Id>,
 }
@@ -414,7 +410,7 @@ impl Catalog {
     pub fn digest(&self) -> String { digest(self.definitions()) }
 
     pub(crate) fn stage(&self, excluded: &BTreeSet<Id>) -> String {
-        let is_ours = |id: &Id| !lineage(&self.objects, id).any(|held| excluded.contains(held));
+        let is_ours = |id: &Id| !lineage(|id| self.objects.get(id), id).any(|held| excluded.contains(held));
         let is_reached = |id: &Id, object: &Object| object.origin == Origin::Declared && (id.kind != Kind::Index || !object.is_unfinished) && is_ours(id);
         digest(self.objects.iter().filter(|(id, object)| is_reached(id, object)).map(|(id, object)| object.signature(id)))
     }
@@ -435,8 +431,8 @@ impl Catalog {
     pub fn interface(&self) -> Interface { Interface::new(self.objects.iter()) }
 }
 
-pub(super) fn lineage<'schema>(objects: &'schema BTreeMap<Id, Object>, id: &'schema Id) -> impl Iterator<Item = &'schema Id> {
-    iter::successors(Some(id), move |held| objects.get(*held)?.parent.as_ref())
+pub(super) fn lineage<'schema>(object: impl Fn(&Id) -> Option<&'schema Object>, id: &'schema Id) -> impl Iterator<Item = &'schema Id> {
+    iter::successors(Some(id), move |held| object(held)?.parent.as_ref())
 }
 
 // --- [COMPATIBILITY]
@@ -470,31 +466,17 @@ pub enum Compatibility {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-pub struct Interface(BTreeMap<Id, Named>);
+pub struct Interface(BTreeMap<Id, Term>);
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
-enum Named {
-    Relation(Relation),
+enum Term {
+    Relation { table: Id, is_updatable: bool },
+    Column { table: Id, column: Column },
+    Rule { table: Id, definition: String, rule: Rule },
     Routine(Call),
-    Type { form: Type, rules: BTreeMap<Id, DeclaredRule> },
     Sequence { is_owned: bool },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-struct Relation {
-    is_updatable: bool,
-    columns: BTreeMap<String, Column>,
-    hidden: BTreeMap<String, Column>,
-    rules: BTreeMap<Id, DeclaredRule>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-struct DeclaredRule {
-    definition: String,
-    is_renamed: bool,
-    #[serde(flatten)]
-    rule: Rule,
+    Type(Type),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -504,48 +486,115 @@ pub(crate) struct Call {
 }
 
 impl Interface {
-    pub(super) fn new<'schema>(objects: impl Iterator<Item = (&'schema Id, &'schema Object)> + Clone) -> Self {
-        let parts = objects.clone().filter_map(|(id, object)| Some((object.parent.as_ref()?, (id, object)))).into_group_map();
-        let parts_of = |id: &Id| parts.get(id).map_or_default(Vec::as_slice);
-        let named = objects.filter(|(_, object)| object.origin != Origin::Managed).filter_map(|(id, object)| {
-            let named = match &object.detail {
-                Detail::Table { .. } => Named::Relation(Relation::of_table(parts_of(id))),
-                Detail::View(view) => Named::Relation(Relation::of_view(view, parts_of(id), view.base.as_ref().map(|base| (base.path.as_str(), Relation::of_table(parts_of(base)))))),
-                Detail::Routine(routine) => Named::Routine(routine.call.clone()),
-                Detail::Type(form) => Named::Type { form: form.clone(), rules: declared_rules(parts_of(id)).collect() },
-                Detail::Sequence(sequence) if id.kind == Kind::Sequence => Named::Sequence { is_owned: sequence.owner.is_some() },
-                Detail::Plain | Detail::Column(_) | Detail::Constraint(_) | Detail::Index(_) | Detail::Policy(_) | Detail::Sequence(_) => return None,
+    pub(super) fn new<'schema>(objects: impl Iterator<Item = (&'schema Id, &'schema Object)>) -> Self {
+        let objects = objects.filter(|(_, object)| object.origin != Origin::Managed).collect::<BTreeMap<_, _>>();
+        let refusing = objects.values().filter(|object| object.rule().is_some_and(|rule| rule.class == RuleClass::NotNull)).filter_map(|object| object.parent.as_ref()).collect::<BTreeSet<_>>();
+        let column = |id: &Id| {
+            let column = objects.get(id)?.column()?;
+            Some(Column { is_not_null: column.is_typed_not_null || refusing.contains(id), ..column.clone() })
+        };
+        let shown = |view: &Id, base: Option<&Id>, ViewColumn { name, data_type, base: source, .. }: &ViewColumn| {
+            let source = base.zip(source.as_ref()).and_then(|(table, source)| Some(Term::Column { table: table.clone(), column: column(&table.column(source))? }));
+            let computed = || Column { name: name.clone(), data_type: data_type.clone(), is_not_null: false, is_typed_not_null: false, value: ColumnValue::Virtual, keys: BTreeSet::new() };
+            (view.column(name), source.unwrap_or_else(|| Term::Column { table: view.clone(), column: computed() }))
+        };
+        let terms = objects.iter().flat_map(|(&id, &object)| {
+            let base = if let Detail::View(view) = &object.detail { view.base.as_ref() } else { None };
+            let term = match &object.detail {
+                Detail::Table { .. } => Some(Term::Relation { table: id.clone(), is_updatable: true }),
+                Detail::View(view) => Some(Term::Relation { table: base.unwrap_or(id).clone(), is_updatable: view.is_updatable }),
+                Detail::Column(_) => object.parent.clone().zip(column(id)).map(|(table, column)| Term::Column { table, column }),
+                Detail::Routine(routine) => Some(Term::Routine(routine.call.clone())),
+                Detail::Sequence(sequence) => (id.kind == Kind::Sequence).then_some(Term::Sequence { is_owned: sequence.owner.is_some() }),
+                Detail::Type(form) => Some(Term::Type(form.clone())),
+                Detail::Rule(Rule { class: RuleClass::NotNull, columns, .. }) if !columns.is_empty() => None,
+                Detail::Rule(rule) => object.parent.clone().map(|table| Term::Rule { table, definition: object.definition.clone(), rule: rule.clone() }),
+                Detail::Plain => None,
             };
-            Some((id.clone(), named))
+            chain!(term.map(|term| (id.clone(), term)), object.view_columns().iter().map(move |column| shown(id, base, column)))
         });
-        Self(named.collect())
+        Self(terms.collect())
     }
 
-    pub fn names(&self, id: &Id) -> bool {
-        match id.kind {
-            Kind::Table | Kind::View | Kind::MaterializedView => self.relation(&id.path).is_some(),
-            Kind::Column => split_path(&id.path).and_then(|[relation, name, _]| self.relation(relation)?.1.columns.get(name)).is_some(),
-            _ => self.0.get(id).is_some_and(|named| !matches!(named, Named::Sequence { is_owned: true })),
-        }
-    }
+    pub fn names(&self, id: &Id) -> bool { self.entry(id).is_some_and(|(_, term)| !matches!(term, Term::Rule { .. } | Term::Sequence { is_owned: true })) }
 
     pub(super) fn holds(&self, id: &Id) -> bool { self.0.contains_key(id) }
 
-    fn relation(&self, path: &str) -> Option<(&Id, &Relation)> {
-        [Kind::Table, Kind::View, Kind::MaterializedView].into_iter().find_map(|kind| match self.0.get_key_value(&Id { kind, path: path.to_owned() }) {
-            Some((id, Named::Relation(relation))) => Some((id, relation)),
-            Some(_) | None => None,
-        })
+    fn entry(&self, id: &Id) -> Option<(&Id, &Term)> {
+        const RELATIONS: [Kind; 3] = [Kind::Table, Kind::View, Kind::MaterializedView];
+        let others = RELATIONS.into_iter().filter(|_| RELATIONS.contains(&id.kind));
+        iter::once(id.kind).chain(others).find_map(|kind| self.0.get_key_value(&Id { kind, path: id.path.clone() }))
     }
 
     pub fn compatibility(&self, database: &Self, renamed: &BTreeSet<Id>) -> Compatibility {
-        let known = self.0.iter().flat_map(|(id, named)| named.obstacles(id, database, renamed));
-        let added = database.0.iter().filter_map(|(id, named)| if let Named::Relation(relation) = named { self.relation(&id.path).is_none().then_some(&relation.rules) } else { None });
-        let is_referenced = |rule: &Rule| rule.is_enforced() && rule.references.as_ref().is_some_and(|reference| self.relation(&reference.table.path).is_some());
-        let referencing = added.flatten().filter(|(_, declared)| is_referenced(&declared.rule)).map(|(id, _)| Obstacle { object: id.clone(), reason: Reason::Widens });
-        let is_widened = |Obstacle { object, reason }: &Obstacle| *reason == Reason::Widens || self.0.get(object) == Some(&Named::Sequence { is_owned: true });
-        let (widened, blocking) = known.chain(referencing).filter(|obstacle| !renamed.contains(&obstacle.object)).unique().partition::<Vec<_>, _>(is_widened);
+        let reached = self.0.keys().filter_map(|id| database.entry(id)).flat_map(|(id, term)| iter::once(id.clone()).chain(term.source())).collect::<BTreeSet<_>>();
+        let is_held = |id: &Id| id.kind != Kind::Column || split_path(&id.path).is_some_and(|[relation, ..]| database.entry(&Id { kind: Kind::Table, path: relation.to_owned() }).is_some());
+        let changed = self.0.iter().filter(|(id, _)| is_held(id)).filter_map(|(id, known)| Some((id, known.reason(database.entry(id).map(|(_, term)| term))?)));
+
+        let (former, current) = (self.judgements(database, renamed), database.judgements(database, renamed));
+        let is_omitted = |id: &Id| !reached.contains(id) && matches!(database.0.get(id), Some(Term::Column { column: Column { is_not_null: false, value: ColumnValue::Absent, .. }, .. }));
+        let added = lacking(&current, &former).filter_map(|(table, &Judgement { id, rule, .. })| {
+            let is_concerned = rule.columns.is_empty() && reached.contains(table) || rule.columns.iter().any(|column| reached.contains(&table.column(column)));
+            let passes = !rule.rejects_null && rule.keys.iter().any(|column| is_omitted(&table.column(column)));
+            let refers = rule.references.as_ref().is_some_and(|reference| reached.contains(&reference.table));
+            let [reason, _] = rule.class.reasons();
+            Some((id, reason.filter(|_| is_concerned && !passes).or_else(|| refers.then_some(Reason::Widens))?))
+        });
+        let withdrawn = lacking(&former, &current).filter_map(|(table, &Judgement { id, rule, .. })| {
+            let is_missed = rule.class != RuleClass::Permissive || database.0.contains_key(&Id { kind: Kind::RowSecurity, path: table.path.clone() });
+            let [_, reason] = rule.class.reasons();
+            Some((id, reason.filter(|_| is_missed)?))
+        });
+        let required = database.0.iter().filter_map(|(id, term)| {
+            let Term::Column { table, column: Column { name, is_not_null: true, value: ColumnValue::Absent, .. } } = term else { return None };
+            (*id == table.column(name) && reached.contains(table) && !reached.contains(id)).then_some((id, Reason::Restricts))
+        });
+
+        let obstacles = chain!(changed, added, withdrawn, required).filter(|(object, _)| !renamed.contains(*object)).sorted_by_key(|(object, _)| *object);
+        let obstacles = obstacles.map(|(object, reason)| Obstacle { object: object.clone(), reason });
+        let is_widened = |Obstacle { object, reason }: &Obstacle| *reason == Reason::Widens || self.0.get(object) == Some(&Term::Sequence { is_owned: true });
+        let (widened, blocking) = obstacles.partition::<Vec<_>, _>(is_widened);
         NEVec::try_from_vec(blocking).map_or(Compatibility::Compatible { widened }, Compatibility::Incompatible)
+    }
+
+    fn judgements<'schema>(&'schema self, database: &Self, renamed: &BTreeSet<Id>) -> HashMap<Id, Vec<Judgement<'schema>>> {
+        let source = |column: &Id| {
+            let Some(Term::Column { table, column }) = database.0.get(column) else { return None };
+            let source = table.column(&column.name);
+            Some(if renamed.contains(&source) { table.clone() } else { source })
+        };
+        let judgements = self.0.iter().filter_map(|(id, term)| {
+            let Term::Rule { table, definition, rule } = term else { return None };
+            let sources = |names: &BTreeSet<String>| names.iter().map(|name| source(&table.column(name))).collect::<Option<BTreeSet<_>>>();
+            let (columns, keys) = (sources(&rule.columns)?, sources(&rule.keys)?);
+            let (held, current) = database.entry(table)?;
+            let table = if held == table { table.clone() } else { current.source()? };
+            let is_literal = rule.class != RuleClass::ForeignKey && rule.columns.iter().all(|name| columns.contains(&table.column(name)));
+            Some((table, Judgement { id, rule, definition: is_literal.then_some(definition), columns, keys }))
+        });
+        judgements.into_group_map()
+    }
+}
+
+impl Term {
+    fn source(&self) -> Option<Id> {
+        match self {
+            Self::Relation { table, .. } => Some(table.clone()),
+            Self::Column { table, column } => Some(table.column(&column.name)),
+            Self::Rule { .. } | Self::Routine(_) | Self::Sequence { .. } | Self::Type(_) => None,
+        }
+    }
+
+    fn reason(&self, current: Option<&Self>) -> Option<Reason> {
+        match (self, current) {
+            (Self::Relation { is_updatable: true, .. }, Some(Self::Relation { is_updatable: false, .. })) => Some(Reason::Changed { from: "updatable".to_owned(), to: "read-only".to_owned() }),
+            (Self::Relation { .. }, Some(Self::Relation { .. })) | (Self::Sequence { .. }, Some(Self::Sequence { .. })) | (Self::Rule { .. }, _) => None,
+            (Self::Column { column, .. }, Some(Self::Column { column: current, .. })) => column.reason(current),
+            (Self::Routine(known), Some(Self::Routine(current))) => known.reason(current),
+            (Self::Type(Type::Enum(known)), Some(Self::Type(Type::Enum(labels)))) if known.iter().all(|label| labels.contains(label)) => (labels.len() > known.len()).then_some(Reason::Widens),
+            (Self::Type(known), Some(Self::Type(current))) => Reason::changed(known, current),
+            (Self::Relation { .. } | Self::Column { .. } | Self::Routine(_) | Self::Sequence { .. } | Self::Type(_), _) => Some(Reason::Missing),
+        }
     }
 }
 
@@ -556,128 +605,33 @@ impl Reason {
     }
 }
 
-impl Named {
-    fn obstacles(&self, id: &Id, database: &Interface, renamed: &BTreeSet<Id>) -> Vec<Obstacle> {
-        let obstacle = |(id, reason): (&Id, Reason)| Obstacle { object: id.clone(), reason };
-        let reason = match (self, database.0.get(id)) {
-            (Self::Relation(known), _) if let Some((held, current)) = database.relation(&id.path) => return known.obstacles(held, current, renamed).collect(),
-            (Self::Routine(known), Some(Self::Routine(current))) => known.obstacle(current),
-            (Self::Type { form, rules }, Some(Self::Type { form: current, rules: held })) => {
-                let changed = match (form, current) {
-                    (Type::Enum(known), Type::Enum(labels)) if known.iter().all(|label| labels.contains(label)) => (labels.len() > known.len()).then_some(Reason::Widens),
-                    (known, form) => Reason::changed(known, form),
-                };
-                let added = held.iter().filter(|(_, held)| held.rule.is_enforced() && !rules.values().any(|known| known.definition == held.definition));
-                return changed.map(|reason| (id, reason)).into_iter().chain(added.map(|(id, _)| (id, Reason::Restricts))).map(obstacle).collect();
-            }
-            (Self::Sequence { .. }, Some(_)) => None,
-            (Self::Relation(_) | Self::Routine(_) | Self::Type { .. } | Self::Sequence { .. }, _) => Some(Reason::Missing),
-        };
-        reason.map(|reason| obstacle((id, reason))).into_iter().collect()
-    }
-}
-
 impl Call {
-    fn obstacle(&self, current: &Self) -> Option<Reason> {
+    fn reason(&self, current: &Self) -> Option<Reason> {
         let omissible = |call: &Self| format!("with {} defaults", call.defaults);
         Reason::changed(&self.signature, &current.signature).or_else(|| (current.defaults < self.defaults).then(|| Reason::Changed { from: omissible(self), to: omissible(current) }))
     }
 }
 
-fn declared_rules<'schema>(parts: &[(&'schema Id, &'schema Object)]) -> impl Iterator<Item = (Id, DeclaredRule)> {
-    parts.iter().filter_map(|&(id, part)| Some((id.clone(), DeclaredRule { definition: part.definition.clone(), is_renamed: false, rule: part.rule.clone()? })))
+struct Judgement<'schema> {
+    id: &'schema Id,
+    rule: &'schema Rule,
+    definition: Option<&'schema String>,
+    columns: BTreeSet<Id>,
+    keys: BTreeSet<Id>,
 }
 
-impl Relation {
-    fn of_table(parts: &[(&Id, &Object)]) -> Self {
-        let columns = parts.iter().filter_map(|(_, part)| part.column()).map(|column| (column.name.clone(), column.clone()));
-        Self { is_updatable: true, columns: columns.collect(), hidden: BTreeMap::new(), rules: declared_rules(parts).collect() }
-    }
-
-    fn of_view(view: &View, parts: &[(&Id, &Object)], base: Option<(&str, Self)>) -> Self {
-        let (path, columns, rules) = base.map_or_default(|(path, relation)| (path, relation.columns, relation.rules));
-        let shown = view.columns.iter().filter_map(|column| Some((column.base.as_deref()?, column.name.as_str()))).collect::<BTreeMap<_, _>>();
-        let named = |column: &String| shown.get(column.as_str()).map_or_else(|| format!("{path}.{column}"), |name| (*name).to_owned());
-        let all_named = |columns: &BTreeSet<String>| columns.iter().map(named).collect::<BTreeSet<_>>();
-        let shown_columns = view.columns.iter().map(|ViewColumn { name, data_type, base, .. }| {
-            let column = base.as_ref().and_then(|base| columns.get(base)).cloned();
-            (name.clone(), column.unwrap_or_else(|| Column { name: name.clone(), data_type: data_type.clone(), is_not_null: false, value: ColumnValue::Virtual, keys: BTreeSet::new() }))
-        });
-        let renamed = rules.iter().map(|(id, DeclaredRule { definition, rule, .. })| {
-            let is_renamed = rule.columns.iter().any(|column| shown.get(column.as_str()).is_some_and(|name| *name != column));
-            let rule = Rule { columns: all_named(&rule.columns), keys: all_named(&rule.keys), ..rule.clone() };
-            (id.clone(), DeclaredRule { definition: definition.clone(), is_renamed, rule })
-        });
-        Self {
-            is_updatable: view.is_updatable,
-            columns: shown_columns.collect(),
-            hidden: columns.iter().filter(|(name, _)| !shown.contains_key(name.as_str())).map(|(name, column)| (named(name), column.clone())).collect(),
-            rules: renamed.chain(declared_rules(parts)).collect(),
-        }
-    }
-
-    fn obstacles<'schema>(&'schema self, held: &'schema Id, current: &'schema Self, renamed: &'schema BTreeSet<Id>) -> impl Iterator<Item = Obstacle> {
-        let column_id = move |name: &String| Id { kind: Kind::Column, path: format!("{}.{name}", held.path) };
-        let read_only = (self.is_updatable && !current.is_updatable).then(|| (held.clone(), Reason::Changed { from: "updatable".to_owned(), to: "read-only".to_owned() }));
-        let columns = self.columns.iter().filter_map(move |(name, known)| {
-            let reason = current.columns.get(name).map_or(Some(Reason::Missing), |current| known.obstacle(current))?;
-            Some((column_id(name), reason))
-        });
-        let is_required = move |(name, column): &(&String, &Column)| column.is_not_null && column.value == ColumnValue::Absent && !self.columns.contains_key(*name);
-        let own = current.columns.iter().filter(move |_| held.kind == Kind::Table).filter(is_required).map(move |(name, _)| column_id(name));
-        let hidden = current.hidden.iter().filter(is_required).map(|(path, _)| Id { kind: Kind::Column, path: path.clone() });
-        let is_renamed = move |column: &String| renamed.contains(&column_id(column));
-        let added = current.rules.iter().filter(move |(_, rule)| !self.declares(rule) && !self.declares_renamed(rule, is_renamed) && current.restricts(rule, self)).map(|(id, _)| id.clone());
-        let is_protected = current.rules.values().any(|held| held.rule.is_enforced() && held.rule.class == RuleClass::RowSecurity);
-        let narrowed = self.rules.iter().filter(move |(_, rule)| is_protected && rule.rule.is_enforced() && rule.rule.class == RuleClass::Permissive && !current.declares(rule));
-        let narrowed = narrowed.map(|(id, _)| id.clone());
-        let withdrawn = self.rules.iter().filter(move |(_, rule)| rule.limits_values() && rule.rule.columns.iter().all(|column| current.columns.contains_key(column)));
-        let withdrawn = withdrawn.filter(move |(_, rule)| current.counterparts(rule).next().is_none() && !current.implies(rule)).map(|(id, _)| (id.clone(), Reason::Widens));
-        chain!(read_only, columns, chain!(own, hidden, added, narrowed).map(|id| (id, Reason::Restricts)), withdrawn).map(|(object, reason)| Obstacle { object, reason })
-    }
-
-    fn counterparts(&self, rule: &DeclaredRule) -> impl Iterator<Item = &Rule> {
-        let held = self.rules.values().filter(move |held| held.rule.is_enforced() && held.rule.class == rule.rule.class);
-        let equal = held.filter(move |held| match rule.rule.class {
-            RuleClass::ForeignKey => held.rule.columns == rule.rule.columns,
-            _ if rule.is_renamed || held.is_renamed => held.rule.columns == rule.rule.columns,
-            _ => held.definition == rule.definition,
-        });
-        equal.map(|held| &held.rule)
-    }
-
-    fn declares(&self, rule: &DeclaredRule) -> bool { self.counterparts(rule).any(|held| rule.rule.enforcement <= held.enforcement && held.refuses().is_superset(rule.rule.refuses())) }
-
-    fn declares_renamed(&self, DeclaredRule { rule, .. }: &DeclaredRule, is_renamed: impl Fn(&String) -> bool) -> bool {
-        let names_renamed = |held: &Rule| held.columns.iter().any(&is_renamed);
-        let others = |held: &Rule| [&held.columns, &held.keys].map(|names| names.iter().filter(|name| !is_renamed(name)).cloned().collect::<BTreeSet<_>>());
-        let is_same = |held: &Rule| held.class == rule.class && rule.enforcement <= held.enforcement && names_renamed(held) && others(held) == others(rule);
-        names_renamed(rule) && self.rules.values().any(|held| is_same(&held.rule))
-    }
-
-    fn implies(&self, DeclaredRule { rule, .. }: &DeclaredRule) -> bool {
-        let is_stricter = |held: &Rule| held.is_total && held.keys.is_subset(&rule.keys) && rule.enforcement <= held.enforcement && (held.rejects_null || !rule.rejects_null);
-        self.rules.values().any(|held| held.rule.is_enforced() && held.rule.class == RuleClass::Key && is_stricter(&held.rule))
-    }
-
-    fn restricts(&self, declared: &DeclaredRule, known: &Self) -> bool {
-        let Rule { class, columns, keys, rejects_null, .. } = &declared.rule;
-        let is_named = |column: &String| known.columns.contains_key(column);
-        let is_concerned = columns.iter().any(is_named);
-        let stays_null = |column: &String| self.columns.get(column).or_else(|| self.hidden.get(column)).is_some_and(|column| !column.is_not_null && column.value == ColumnValue::Absent);
-        let passes_null = |compared: &BTreeSet<String>| !rejects_null && compared.intersection(columns).any(|column| !is_named(column) && stays_null(column));
-        declared.rule.is_enforced()
-            && match class {
-                RuleClass::NotNull | RuleClass::Permissive => false,
-                RuleClass::Rewrite | RuleClass::RowSecurity | RuleClass::Restrictive => true,
-                RuleClass::Check | RuleClass::Trigger => columns.is_empty() || is_concerned,
-                RuleClass::ForeignKey => is_concerned && !passes_null(columns),
-                RuleClass::Exclusion => is_concerned && !passes_null(keys),
-                RuleClass::Key => is_concerned && !passes_null(keys) && !known.implies(declared),
-            }
+impl Judgement<'_> {
+    fn covers(&self, other: &Self) -> bool {
+        let is_same = || self.columns == other.columns && self.definition.zip(other.definition).is_none_or(|(one, other)| one == other) && self.rule.refuses().is_superset(other.rule.refuses());
+        let is_stricter = || self.rule.class == RuleClass::Key && self.rule.is_total && self.keys.is_subset(&other.keys) && (self.rule.rejects_null || !other.rule.rejects_null);
+        self.rule.class == other.rule.class && (!self.rule.is_deferrable || other.rule.is_deferrable) && (is_same() || is_stricter())
     }
 }
 
-impl DeclaredRule {
-    fn limits_values(&self) -> bool { self.rule.is_enforced() && matches!(self.rule.class, RuleClass::Check | RuleClass::Key | RuleClass::Exclusion | RuleClass::ForeignKey) }
+fn lacking<'rules, 'schema>(
+    rules: &'rules HashMap<Id, Vec<Judgement<'schema>>>,
+    others: &'rules HashMap<Id, Vec<Judgement<'schema>>>,
+) -> impl Iterator<Item = (&'rules Id, &'rules Judgement<'schema>)> {
+    let is_lacking = |table: &Id, rule: &Judgement<'schema>| !others.get(table).into_iter().flatten().any(|held| held.covers(rule));
+    rules.iter().flat_map(|(table, rules)| rules.iter().map(move |rule| (table, rule))).filter(move |(table, rule)| is_lacking(table, rule))
 }

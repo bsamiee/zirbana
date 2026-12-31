@@ -25,17 +25,18 @@ itertools.workspace = true
 jiff = { workspace = true, features = ["serde"] }
 nonempty-collections.workspace = true
 petgraph.workspace = true
-rust_decimal.workspace = true
 schemars = { workspace = true, features = ["uuid1"] }
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 serde_with.workspace = true
+strum.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "sync", "time"] }
 tokio-util.workspace = true
 uuid = { workspace = true, features = ["serde", "v4", "v5"] }
 zirbana-accounts = { workspace = true, optional = true }
+zirbana-costs.workspace = true
 zirbana-state = { workspace = true, optional = true }
 
 [lints]

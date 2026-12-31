@@ -44,4 +44,4 @@ impl Snapshot {
     }
 }
 
-fn is_declared(named: &Environment, policy: &Backups) -> bool { named.backup.as_ref().is_some_and(|declared| declared.store.shares_bucket(&policy.store)) }
+pub(crate) fn is_declared(named: &Environment, policy: &Backups) -> bool { named.backup.as_ref().is_some_and(|declared| declared.store.shares_bucket(&policy.store)) }

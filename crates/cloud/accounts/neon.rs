@@ -2,14 +2,14 @@ use core::time::Duration;
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
-use derive_more::{Deref, Display};
+use derive_more::Display;
 use reqwest::StatusCode;
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::Value;
 use uuid::Uuid;
 
-use crate::errors::ProviderError;
-use crate::http::{self, Protocol, Response};
+use crate::errors::{ProviderError, Status};
+use crate::http::{Client, Protocol, Response};
 use crate::operations::{Operation, Progress};
 use crate::polling::Limits;
 use crate::provider::Provider;
@@ -18,28 +18,9 @@ use crate::supplier::Scope;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const PROVIDER: Provider = Provider::Neon;
-
-const LIMITS: Limits = Limits { pauses: Limits { .. }.pauses.with_min_delay(Duration::from_millis(100)), .. };
+pub const PROVIDER: Provider = Provider::Neon;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [CLIENTS]
-
-#[derive(Debug, Clone, Deref)]
-pub struct Client(http::Client);
-
-impl From<http::Client> for Client {
-    fn from(api: http::Client) -> Self { Self(api.with_protocol(Protocol { open, is_contended: Some(|error| error.status() == Some(StatusCode::LOCKED)), limits: LIMITS, .. })) }
-}
-
-impl Client {
-    pub fn connect(key: &str) -> Result<Self, ProviderError> { http::Client::hosted(PROVIDER, "https://console.neon.tech/api/v2/")?.authorized("Bearer", key).map(Self::from) }
-
-    async fn organizations(&self) -> Result<Vec<Organization>, ProviderError> {
-        self.cache.get("organizations", async || self.get::<Organizations>(["users", "me", "organizations"], &[]).await.map(|listed| listed.organizations)).await
-    }
-}
 
 // --- [ANSWERS]
 
@@ -58,7 +39,10 @@ fn open(answer: Response) -> Result<Response, ProviderError> {
         next: Option<String>,
         cursor: Option<String>,
     }
-    let answer = answer.accepted()?;
+    let answer = answer.accepted_or(|answer| match answer.status {
+        StatusCode::PRECONDITION_FAILED => Status::Unsupported.into(),
+        _ => answer.answer(),
+    })?;
     if answer.body.is_empty() {
         return Ok(answer);
     }
@@ -70,12 +54,6 @@ fn open(answer: Response) -> Result<Response, ProviderError> {
 }
 
 // --- [PROGRESS]
-
-#[derive(Serialize, Deserialize)]
-struct Receipt {
-    project: String,
-    id: Uuid,
-}
 
 #[derive(Deserialize)]
 struct OperationState {
@@ -109,11 +87,11 @@ enum OperationStatus {
 }
 
 impl From<OperationState> for Operation {
-    fn from(OperationState { id, project_id, .. }: OperationState) -> Self { Self::new(json!(Receipt { project: project_id, id })) }
+    fn from(OperationState { id, project_id, .. }: OperationState) -> Self { Self::new(format!("projects/{project_id}/operations/{id}")) }
 }
 
-impl From<OperationState> for Progress {
-    fn from(OperationState { id, action, status, error, .. }: OperationState) -> Self {
+impl From<OperationAnswer> for Progress {
+    fn from(OperationAnswer { operation: OperationState { id, action, status, error, .. } }: OperationAnswer) -> Self {
         match status {
             OperationStatus::Scheduling | OperationStatus::Running | OperationStatus::Cancelling => Self::Pending { after: None },
             OperationStatus::Finished | OperationStatus::Skipped => Self::Finished,
@@ -158,11 +136,26 @@ pub struct Account {
     pub location: Location,
 }
 
+impl From<Client> for Account {
+    fn from(client: Client) -> Self {
+        let limits = Limits { pauses: Limits { .. }.pauses.with_min_delay(Duration::from_millis(100)), .. };
+        Self { client: client.with_protocol(Protocol { open, limits, .. }), id: None, location: Location { .. } }
+    }
+}
+
 impl Account {
-    pub const fn new(client: Client, id: Option<String>, region: Option<String>) -> Self { Self { client, id, location: Location { region, zone: None } } }
+    pub fn connect(key: &str, region: Option<&str>) -> Result<Self, ProviderError> {
+        let client = Client::hosted(PROVIDER, "https://console.neon.tech/api/v2/")?.authorized("Bearer", key)?;
+        Ok(Self { location: Location { region: region.map(str::to_owned), .. }, ..client.into() })
+    }
+
+    async fn organizations(&self) -> Result<Vec<Organization>, ProviderError> {
+        let list = async || self.client.get::<Organizations>(["users", "me", "organizations"], &[]).await.map(|listed| listed.organizations);
+        self.client.cache.get("organizations", list).await
+    }
 
     pub async fn organization(&self) -> Result<Organization, ProviderError> {
-        let listed = self.client.organizations().await?;
+        let listed = self.organizations().await?;
         PROVIDER.sole("the organizations of the API key", listed, |organization| self.id.as_ref().is_none_or(|id| *id == organization.id))
     }
 }
@@ -173,17 +166,13 @@ impl Scope for Account {
 
     fn location(&self) -> &Location { &self.location }
 
-    fn limits(&self) -> Limits { LIMITS }
+    fn limits(&self) -> Limits { self.client.limits() }
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { self.organization().await.map(|organization| Some(organization.id)) }
 
     async fn reaches(&self, account: &str) -> Result<bool, ProviderError> {
-        Ok(self.id.as_deref().is_none_or(|declared| declared == account) && self.client.organizations().await?.iter().any(|organization| organization.id == account))
+        Ok(self.id.as_deref().is_none_or(|declared| declared == account) && self.organizations().await?.iter().any(|organization| organization.id == account))
     }
 
-    async fn progress(&self, receipt: &Value) -> Result<Progress, ProviderError> {
-        let Receipt { project, id } = PROVIDER.decode(receipt)?;
-        let answer = self.client.find::<OperationAnswer>(["projects", &project, "operations", &id.to_string()]).await?;
-        Ok(answer.map_or(Progress::Expired, |answer| answer.operation.into()))
-    }
+    async fn progress(&self, receipt: &Value) -> Result<Progress, ProviderError> { self.client.progress::<OperationAnswer>(receipt).await }
 }

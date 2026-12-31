@@ -1,11 +1,9 @@
-use core::iter;
 use core::net::{IpAddr, Ipv4Addr};
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 
-use futures::TryStreamExt;
-use futures::future::OptionFuture;
+use futures::future::{OptionFuture, join_all};
 use ipnet::{IpNet, Ipv4Net};
 use itertools::Itertools;
 use nonempty_collections::{NEBTreeSet, NonEmptyIterator, nebts};
@@ -16,24 +14,23 @@ use zirbana::names::Name;
 use zirbana::network;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_docker::ports::LASTING;
-use zirbana_firewall::{Admission, Manager};
-use zirbana_mesh_networks::access::{Caller, Connection, ExternalPolicy, Protocol, Rules};
+use zirbana_firewall::{HostPolicy, Manager};
+use zirbana_mesh_networks::access::{Caller, Connection, ExternalPolicy, Rules};
 use zirbana_mesh_networks::wireguard::{self, Evidence, Member, Network, PublicKey, Settings};
-use zirbana_mesh_networks::{Departure, Detachment, Membership, Mesh, MeshError};
+use zirbana_mesh_networks::{Detachment, Membership, Mesh, MeshError};
 use zirbana_provisioning::desired::ObservedState;
 use zirbana_reachability::networks::{Host, NetworkIdentity};
+use zirbana_reachability::rules::{IngressRule, Ports, Protocol};
 use zirbana_ssh::Client;
 use zirbana_ssh::keys::HashAlg;
 
-use crate::errors::unsupported_by;
 use crate::host::each;
 use crate::host::ownership;
-use crate::network::connectivity::Connectivity;
-use crate::operator::Operator;
+use crate::operator::{Claimed, Context, Operator};
 use crate::plan::notes::Note;
 use crate::state::Snapshot;
 use crate::state::availability::Availability;
-use crate::state::work::meshes::{ConnectedMesh, JoinedMesh, MembershipRequest, MeshConfiguration, MeshHost, MeshOpening, RecordedMesh, WireguardNetwork};
+use crate::state::work::meshes::{JoinedMesh, MembershipRequest, MeshConfiguration, MeshHost, RecordedMesh, WireguardNetwork};
 use crate::state::work::steps::StepKind;
 use crate::{DeploymentError, FailureClass};
 
@@ -59,9 +56,9 @@ impl Operator<'_> {
     ) -> Result<Option<DeclaredMesh>, DeploymentError> {
         let Some(mesh) = self.mesh() else { return Ok(None) };
         let name = mesh.to_string();
-        let recorded = state.membership_requests().find_map(|(_, id, request)| (request.mesh().to_string() == name).then_some(id));
+        let recorded = state.membership_requests().find_map(|(_, id, request)| (request.mesh.to_string() == name).then_some(id));
         let id = recorded.unwrap_or_else(|| Uuid::new_v5(&ownership::owner(&self.project), name.as_bytes()));
-        let belongs = |machine: &Machine| match state.availability(machine) {
+        let belongs = |machine: &Machine| match state.target(machine).availability {
             Availability::Absent => false,
             Availability::Off { .. } | Availability::Lost { .. } => state.enrollments(machine.id.name()).any(|enrollment| enrollment.mesh == id),
             Availability::Ordered { .. } | Availability::Active | Availability::Cordoned { .. } => true,
@@ -70,9 +67,9 @@ impl Operator<'_> {
         let configuration = match mesh {
             network::Mesh::Netbird(_) | network::Mesh::Tailscale(_) => MeshConfiguration::Account(mesh.clone()),
             network::Mesh::Wireguard(declared) =>
-                MeshConfiguration::Wireguard(self.wireguard_network(state.mesh(id), declared, &members, reported).map_err(|reason| unsupported_by(self.name(), reason))?),
+                MeshConfiguration::Wireguard(self.wireguard_network(state.mesh(id), declared, &members, reported).map_err(|reason| DeploymentError::refused(self.name(), reason))?),
         };
-        let joining = members.iter().filter(|machine| is_changed(machine) && !state.is_down(machine.name())).cloned().collect();
+        let joining = members.iter().filter(|machine| is_changed(machine) && !state.target(machine.name()).is_down()).cloned().collect();
         Ok(Some(DeclaredMesh { id, mesh: mesh.clone(), configuration, members, joining }))
     }
 
@@ -86,7 +83,7 @@ impl Operator<'_> {
         let networks = self.environment.networks.iter().flat_map(|network| network.prefixes().chain(network.subnets.iter().flat_map(|subnet| &subnet.routes).map(|route| route.to)));
         let clusters = self.environment.clusters.iter().filter_map(Cluster::k3s).flat_map(|k3s| [k3s.pods, k3s.services]).map(IpNet::from);
         let occupied = networks.chain(clusters).filter(|range| range.prefix_len() > 0).collect::<BTreeSet<_>>();
-        let requested = mesh.requests().filter_map(|(_, request)| if let MembershipRequest::Wireguard { range, .. } = request { Some(*range) } else { None });
+        let requested = mesh.requests().filter_map(|(_, request)| if let network::Mesh::Wireguard(network::Wireguard { range, .. }) = request.mesh { range } else { None });
         let current = mesh.wireguard().map(|peers| peers.declared.range).into_iter().chain(requested).collect_vec();
         let is_free = |range: &Ipv4Net| occupied.iter().all(|other| !network::overlap(other, &IpNet::V4(*range)));
         let range = declared.range.or_else(|| current.iter().copied().find(is_free));
@@ -101,17 +98,13 @@ impl Operator<'_> {
 }
 
 impl DeclaredMesh {
-    pub(crate) fn widens(&self, connectivity: &Connectivity<'_>) -> bool {
-        match (&self.configuration, connectivity.state.mesh(self.id).openings()) {
-            (MeshConfiguration::Account(mesh), Some(recorded)) => widened(recorded.clone(), &connectivity.mesh_openings(self.id, mesh)) != *recorded,
-            (MeshConfiguration::Account(_) | MeshConfiguration::Wireguard(_), _) => false,
-        }
-    }
-
     pub(crate) fn request(&self, machine: &Id<{ Kind::Machine }>) -> Option<MembershipRequest> {
         match &self.configuration {
-            MeshConfiguration::Account(mesh) => self.members.contains(machine).then(|| MembershipRequest::Account(mesh.clone())),
-            MeshConfiguration::Wireguard(network) => network.members.get(machine).map(|&address| MembershipRequest::Wireguard { range: network.range, address }),
+            MeshConfiguration::Account(mesh) => self.members.contains(machine).then(|| MembershipRequest { mesh: mesh.clone(), .. }),
+            MeshConfiguration::Wireguard(WireguardNetwork { range, members, .. }) => {
+                let mesh = network::Wireguard { range: Some(*range), .. }.into();
+                members.get(machine).map(|&address| MembershipRequest { mesh, address: Some(address) })
+            }
         }
     }
 
@@ -128,12 +121,9 @@ impl DeclaredMesh {
         }
     }
 
-    async fn observe_rules(&self, network: Mesh, mesh: RecordedMesh<'_>) -> Result<ObservedNetwork, DeploymentError> {
-        let rules = match mesh.openings() {
-            Some(openings) => network.compare(mesh.id, &mesh.connections(&network, openings).await?).await?,
-            None => Rules::default(),
-        };
-        let differences = (!rules.missing.is_empty() || !rules.obsolete.is_empty()).then_some("rules").into_iter().collect();
+    async fn observe_rules(&self, network: Mesh, connections: Option<BTreeSet<Connection>>) -> Result<ObservedNetwork, DeploymentError> {
+        let rules = OptionFuture::from(connections.as_ref().map(|connections| network.compare(self.id, connections))).await.transpose()?.unwrap_or_default();
+        let differences = (!rules.is_current()).then_some("rules").into_iter().collect();
         let wider = (!rules.wider.is_empty()).then(|| Note::WiderRules { mesh: self.mesh.to_string(), rules: rules.wider.clone() });
         let notes = self.prerequisites(&network).await?.into_iter().chain(external(&self.mesh, rules)).chain(wider).collect();
         Ok(ObservedNetwork { network, differences, notes })
@@ -180,36 +170,40 @@ impl Peers<'_> {
                 machine: machines.get(machine).cloned(),
                 relays: relay.as_ref() == Some(machine),
                 public: known.map_or_default(|known| known.public.clone()),
-                host: known.map_or_else(|| Host::new(name), |known| known.host.clone().identified(named)),
+                host: known.map_or(Host { id: name, .. }, |known| known.host.clone().identified(named)),
             }
         })
     }
 
-    pub(crate) fn admissions(&self) -> BTreeMap<String, BTreeSet<Admission>> { wireguard::admissions(self.members(&BTreeMap::new()), self.declared.port) }
+    pub(crate) fn policies(&self) -> BTreeMap<String, HostPolicy> {
+        let admitted = wireguard::admissions(self.members(&BTreeMap::new()), self.declared.port);
+        admitted.into_iter().map(|(name, admissions)| (name, HostPolicy { admissions, ..HostPolicy::default() })).collect()
+    }
 
     pub(crate) fn network(&self) -> Result<Network, DeploymentError> {
         let Self { mesh, declared: WireguardNetwork { port, mtu, .. }, ranges, .. } = self;
         let settings = Settings { id: mesh.id, ranges: ranges.clone(), port: *port, mtu: *mtu };
-        Network::new(settings, self.members(&mesh.keys()?), &mesh.assigned_addresses()).map_err(|full| DeploymentError::foreign(FailureClass::Refused, full))
+        Network::new(settings, self.members(&mesh.keys()?), &mesh.assigned_addresses()).map_err(|full| DeploymentError::reported(FailureClass::Refused, full))
     }
 }
 
 impl<'state> RecordedMesh<'state> {
     pub(crate) fn peers(self, declared: WireguardNetwork, hosts: BTreeMap<Id<{ Kind::Machine }>, MeshHost>) -> Peers<'state> {
-        let former = self.present().flat_map(|(_, joined)| &joined.membership.ranges).filter_map(|range| if let IpNet::V4(range) = range { Some(*range) } else { None });
+        let held = self.present().chain(self.behind(declared.range.into()));
+        let former = held.flat_map(|(_, joined)| &joined.membership.ranges).filter_map(|range| if let IpNet::V4(range) = range { Some(*range) } else { None });
         let ranges = nonempty_collections::iter::once(declared.range).chain(former).collect();
         Peers { mesh: self, declared, ranges, hosts, machines: BTreeMap::new() }
     }
 
     pub(crate) fn wireguard(self) -> Option<Peers<'state>> {
         match self.connected()? {
-            (MeshConfiguration::Wireguard(network), ConnectedMesh::Peers(hosts)) => Some(self.peers(network.clone(), hosts.clone())),
-            (MeshConfiguration::Account(_) | MeshConfiguration::Wireguard(_), ConnectedMesh::Rules(_) | ConnectedMesh::Peers(_)) => None,
+            (MeshConfiguration::Wireguard(network), hosts) => Some(self.peers(network.clone(), hosts.clone())),
+            (MeshConfiguration::Account(_), _) => None,
         }
     }
 
     fn keys(self) -> Result<BTreeMap<&'state str, PublicKey>, DeploymentError> {
-        self.members().map(|(machine, joined)| Ok((machine.as_ref(), PublicKey::try_from(&joined.membership).map_err(|error| DeploymentError::foreign(FailureClass::Defect, error))?))).collect()
+        self.members().map(|(machine, joined)| Ok((machine.as_ref(), PublicKey::try_from(&joined.membership).map_err(|error| DeploymentError::reported(FailureClass::Defect, error))?))).collect()
     }
 }
 
@@ -227,7 +221,7 @@ impl Operator<'_> {
     ) -> Result<(Vec<(Address, ObservedState)>, Vec<Note>), DeploymentError> {
         let mesh = state.mesh(declared.id);
         let ObservedNetwork { network, differences, notes } = match &declared.configuration {
-            MeshConfiguration::Account(account) => declared.observe_rules(self.accounts.mesh(account).await?, mesh).await?,
+            MeshConfiguration::Account(account) => declared.observe_rules(self.accounts.mesh(account).await?, mesh.connected().map(|_| self.connections(mesh, |_| true))).await?,
             MeshConfiguration::Wireguard(network) => {
                 let machines = reached.iter().map(|(machine, client)| (machine.clone(), client.clone().into())).collect();
                 self.observe_peers(declared, Peers { machines, ..mesh.peers(network.clone(), hosts.clone()) }).await?
@@ -251,8 +245,6 @@ impl Operator<'_> {
         let network = peers.network()?;
         let Evidence { outdated, unreached } = network.evidence(Duration::ZERO).await;
         let differences = [("hosts", is_moved), ("peers", !outdated.is_empty()), ("connections", !unreached.is_empty())].into_iter().filter(|(_, differs)| *differs).map(|(field, _)| field);
-
-        // --- [NOTES]
 
         let located = peers.clone().among(|machine| peers.hosts.contains_key(machine));
         let addressed = located.network()?;
@@ -292,24 +284,22 @@ impl MeshHost {
 }
 
 impl Snapshot {
-    pub(crate) fn admissions(&self, machine: &Id<{ Kind::Machine }>) -> BTreeSet<Admission> {
-        let (name, networks): (&str, _) = (machine.name().as_ref(), self.left_meshes(None).filter_map(|(id, _)| self.mesh(id).wireguard()));
-        networks.filter_map(|peers| peers.admissions().remove(name)).flatten().collect()
+    pub(crate) fn mesh_policies(&self, machine: &Name) -> impl Iterator<Item = HostPolicy> {
+        self.connected_meshes().filter_map(move |(id, _)| self.mesh(id).wireguard()?.policies().remove::<str>(machine.as_ref()))
     }
 
-    pub(crate) fn left_meshes(&self, declared: Option<&DeclaredMesh>) -> impl Iterator<Item = (Uuid, &MeshConfiguration)> {
-        let meshes = self.records.keys().filter_map(|address| if let [Segment::Mesh(mesh)] = address.segments() { Some(*mesh) } else { None });
-        meshes.filter(move |mesh| declared.is_none_or(|declared| declared.id != *mesh)).filter_map(|mesh| Some((mesh, self.mesh(mesh).connected()?.0)))
+    pub(crate) fn connected_meshes(&self) -> impl Iterator<Item = (Uuid, &MeshConfiguration)> {
+        self.records.keys().filter_map(|address| if let [Segment::Mesh(mesh)] = address.segments() { Some((*mesh, self.mesh(*mesh).connected()?.0)) } else { None })
     }
 
     pub(crate) fn mesh_accounts(&self) -> BTreeMap<Uuid, &network::Mesh> {
-        let requested = self.membership_requests().filter_map(|(_, id, request)| if let MembershipRequest::Account(mesh) = request { Some((id, mesh)) } else { None });
-        let connected = self.left_meshes(None).filter_map(|(id, configuration)| if let MeshConfiguration::Account(mesh) = configuration { Some((id, mesh)) } else { None });
+        let requested = self.membership_requests().filter(|(.., request)| request.address.is_none()).map(|(_, id, request)| (id, &request.mesh));
+        let connected = self.connected_meshes().filter_map(|(id, configuration)| if let MeshConfiguration::Account(mesh) = configuration { Some((id, mesh)) } else { None });
         requested.chain(connected).collect()
     }
 
     pub(crate) fn callers_through(&self, is_left: impl Fn(&Address, &IpAddr) -> bool) -> BTreeSet<&Address> {
-        self.running_paths().filter(|(_, host, path)| path.route.opening().is_some_and(|opening| is_left(host, &opening.address))).map(|(caller, ..)| caller).collect()
+        self.running_paths().filter(|(_, host, path)| path.route.opening().is_some_and(|(address, _)| is_left(host, &address))).map(|(caller, ..)| caller).collect()
     }
 }
 
@@ -339,17 +329,6 @@ impl RecordedMesh<'_> {
     }
 }
 
-pub(crate) async fn leave(mesh: &Mesh, request: Uuid, membership: Option<&Membership>, client: Option<&Client>, needs_word: impl Fn(&str) -> bool) -> Result<BTreeSet<Uuid>, DeploymentError> {
-    let machine = client.cloned().map(zirbana_machine::Machine::from);
-    let Departure { unheard, shared_by } = match mesh.leave(request, membership, machine.as_ref()).await {
-        Err(_) if client.is_some_and(Client::is_closed) => mesh.leave(request, membership, None).await?,
-        departure => departure?,
-    };
-    let admitting = unheard.into_iter().filter(|(member, _)| membership.is_some() && needs_word(member));
-    DeploymentError::all(admitting.map(|(member, error)| DeploymentError::from(error).during(format!("tell `{member}`, which still admits it, that a machine left their mesh"))))?;
-    Ok(shared_by)
-}
-
 pub(crate) fn require_told(unheard: BTreeMap<String, MeshError>, changed: Option<&Name>) -> Result<BTreeSet<String>, DeploymentError> {
     let is_required = |(member, error): &(String, MeshError)| match changed {
         Some(changed) => changed.as_ref() == member.as_str(),
@@ -363,53 +342,67 @@ pub(crate) fn require_told(unheard: BTreeMap<String, MeshError>, changed: Option
 
 // --- [ACCESS]
 
-impl Connectivity<'_> {
-    pub(crate) fn mesh_openings(&self, id: Uuid, mesh: &network::Mesh) -> BTreeMap<Id<{ Kind::Machine }>, MeshOpening> {
-        let identity = NetworkIdentity::Mesh(mesh.identity(&self.own_address()));
-        let consumers = |machine: &Name| {
-            let lent = self.placement.resources.instances.iter().filter(|instance| instance.hosting.runs_on(machine)).flat_map(|instance| self.state.leases_on(instance.name()));
-            let interfaces = lent.flat_map(|(_, lease)| lease.sources()).flat_map(|(_, host)| &host.interfaces);
-            interfaces.filter(|interface| interface.network.identity.as_ref() == Some(&identity)).filter_map(|interface| interface.attachment.address).collect()
-        };
-        let members = self.environment.machines.iter().filter_map(|machine| Some((machine, &self.state.mesh(id).member(machine.id.name())?.membership.addresses)));
-        let opened = members.map(|(machine, addresses)| {
-            let ssh = machine.reach().login().map(|login| login.port);
-            let published = self.openings(&machine.id).into_iter().filter(|(opened, sources)| addresses.contains(&opened.ip()) && !sources.is_empty() && !LASTING.contains(&opened.port()));
-            (machine.id.clone(), MeshOpening { ports: ssh.into_iter().chain(published.filter_map(|(opened, _)| opened.port().try_into().ok())).collect(), consumers: consumers(machine.id.name()) })
-        });
-        opened.collect()
-    }
-}
-
-impl RecordedMesh<'_> {
-    pub(crate) async fn admit(self, network: &Mesh, declared: &network::Mesh, openings: &BTreeMap<Id<{ Kind::Machine }>, MeshOpening>) -> Result<Option<Note>, DeploymentError> {
-        Ok(external(declared, network.reconcile(self.id, &self.connections(network, openings).await?).await?))
-    }
-
-    async fn connections(self, network: &Mesh, openings: &BTreeMap<Id<{ Kind::Machine }>, MeshOpening>) -> Result<BTreeSet<Connection<Caller>>, DeploymentError> {
-        let is_shared = openings.values().any(|opening| !opening.consumers.is_empty());
-        let peers = OptionFuture::from(network.peers().filter(|_| is_shared).map(|peers| peers.discover().try_collect::<Vec<_>>())).await.transpose()?.unwrap_or_default();
-        let peers = peers.iter().flat_map(|peer| peer.observed.addresses.iter().map(move |address| (address, &peer.identity))).collect::<BTreeMap<_, _>>();
-        let members = openings.iter().filter(|(machine, _)| self.is_member(machine.name()));
-        let members = members.filter_map(|(machine, opening)| Some((&self.member(machine.name())?.membership.member.identity, opening))).collect_vec();
-        let connections = members.iter().flat_map(|&(to, opening)| {
-            let ports = iter::once(LASTING).chain(opening.ports.iter().map(|port| port.get()..=port.get())).collect_vec();
-            let own = members.iter().map(|&(from, _)| from).filter(|from| *from != to).cartesian_product(ports).collect_vec();
-            let consumers = opening.consumers.iter().filter_map(|address| peers.get(address).copied()).map(|from| (from, LASTING));
-            let admitted = own.into_iter().chain(consumers).map(|(from, ports)| {
-                let (first_port, last_port) = ports.into_inner();
-                Connection { from: from.clone().into(), to: to.clone(), protocol: Protocol::Tcp, first_port, last_port }
+impl Operator<'_> {
+    pub(crate) fn connections(&self, mesh: RecordedMesh<'_>, stays: impl Fn(&Name) -> bool) -> BTreeSet<Connection> {
+        const COPIES: Protocol = Protocol::Tcp(Ports::new(*LASTING.start(), *LASTING.end()).unwrap());
+        let own = mesh.members().flat_map(|(_, joined)| joined.membership.addresses.iter().copied()).collect::<BTreeSet<_>>();
+        let members = mesh.members().filter(|(name, _)| stays(name) && mesh.is_member(name)).map(|(name, joined)| (name, &joined.membership)).collect_vec();
+        let admitted = members.iter().flat_map(|&(name, Membership { member, addresses, .. })| {
+            let published = mesh.state.rules_on(name).flat_map(|(_, rules)| &rules.policy.published).filter(|(socket, sources)| addresses.contains(&socket.ip()) && !sources.is_empty());
+            let (ports, sources): (Vec<_>, Vec<_>) = published.map(|(socket, sources)| (socket.port(), sources)).unzip();
+            let machine = self.declared_machine(name, mesh.state);
+            let login = machine.and_then(|machine| Some(machine.reach().login()?.port.get()));
+            let ports = ports.into_iter().chain(login).map(|port| Protocol::Tcp(port.into())).filter(|protocol| !COPIES.covers(*protocol)).chain([COPIES]).collect_vec();
+            let others = members.iter().map(|(_, other)| &other.member.identity).filter(|other| **other != member.identity).cloned().map(Caller::Member);
+            let foreign = sources.into_iter().flatten().map(|source| (source.range, source.range.addr())).filter(|(range, address)| *range == IpNet::from(*address) && !own.contains(address));
+            let called = others.cartesian_product(ports).chain(foreign.map(|(_, address)| (Caller::At(address), COPIES)));
+            let clusters = machine.into_iter().flat_map(|machine| mesh.state.node_policies(&self.environment.clusters, &machine.id));
+            let nodes = clusters.flat_map(|(policy, nodes)| {
+                let fixed = policy.admissions.into_iter().filter(|rule| !COPIES.covers(rule.protocol));
+                let caller = |rule: &IngressRule| members.iter().find(|(name, _)| nodes.get(*name).is_some_and(|node| node.address == rule.source.addr()));
+                fixed.filter_map(|rule| Some((Caller::Member(caller(&rule)?.1.member.identity.clone()), rule.protocol))).collect_vec()
             });
-            admitted.collect_vec()
+            called.chain(nodes).map(|(from, protocol)| Connection { from, to: member.identity.clone(), protocol }).collect_vec()
         });
-        Ok(connections.collect())
+        admitted.collect()
     }
 }
 
-pub(crate) fn widened(recorded: BTreeMap<Id<{ Kind::Machine }>, MeshOpening>, current: &BTreeMap<Id<{ Kind::Machine }>, MeshOpening>) -> BTreeMap<Id<{ Kind::Machine }>, MeshOpening> {
-    let joined = current.iter().map(|(machine, opening)| (machine.clone(), recorded.get(machine).map_or_else(|| opening.clone(), |known| known.joined(opening))));
-    let joined = joined.collect_vec();
-    recorded.into_iter().chain(joined).collect()
+impl Claimed<'_> {
+    pub(crate) async fn settle_connections(&self, machine: &Name) -> Result<(), DeploymentError> {
+        let state = self.state();
+        for (id, connected) in state.connected_meshes().filter(|(id, _)| state.mesh(*id).is_member(machine)) {
+            let MeshConfiguration::Account(connected) = connected else { continue };
+            let mesh = self.mesh().filter(|declared| declared.to_string() == connected.to_string()).unwrap_or(connected);
+            let mut admitted = self.shared.meshes.lock().await;
+            let connections = self.connections(self.state().mesh(id), |_| true);
+            if admitted.get(&id).is_none_or(|(known, _)| *known != connections) {
+                let admitting = self.beside([Address::from(Segment::Mesh(id))], async |claimed| claimed.admit_members(id, mesh, |_| true).await);
+                let external = Box::pin(admitting).await?;
+                admitted.insert(id, (connections, external));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn admit_members(&self, id: Uuid, declared: &network::Mesh, stays: impl Fn(&Name) -> bool) -> Result<Option<Note>, DeploymentError> {
+        let (account, state) = (self.accounts.mesh(declared).await?, Context::state(self).await?);
+        self.claim.admit().await?;
+        Ok(external(declared, account.reconcile(id, &self.connections(state.mesh(id), stays)).await?))
+    }
+
+    pub(crate) async fn close_deserted_meshes(&self) -> Vec<DeploymentError> {
+        let state = self.state();
+        let joined = state.membership_requests().map(|(_, mesh, _)| mesh).collect::<BTreeSet<_>>();
+        let deserted = state.connected_meshes().filter(|(id, _)| !joined.contains(id)).map(|(id, configuration)| (id, Address::from(Segment::Mesh(id)), configuration));
+        let closing = deserted.filter(|(_, address, _)| self.claim.writes(address)).map(async |(id, address, configuration)| {
+            if let MeshConfiguration::Account(declared) = configuration {
+                self.admit_members(id, declared, |_| false).await?;
+            }
+            Ok::<_, DeploymentError>(self.claim.forget(&address).await?)
+        });
+        join_all(closing).await.into_iter().filter_map(Result::err).collect()
+    }
 }
 
 fn external(mesh: &network::Mesh, Rules { missing, external, .. }: Rules) -> Option<Note> {

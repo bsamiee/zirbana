@@ -5,6 +5,8 @@ use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::process::{Pid, getpid};
 
+use super::Observed;
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [DESCENDANTS]
@@ -30,13 +32,13 @@ pub(super) fn count(mut is_counted: impl FnMut(Pid) -> bool) -> usize {
     processes.filter_map(Pid::from_raw).filter(|&process| is_counted(process)).count()
 }
 
-pub(super) fn parent(process: Pid, requests: RawFd) -> Option<Pid> {
-    #[expect(unsafe_code, reason = "The kernel writes one `proc_bsdshortinfo` of 64 bytes, which starts with the process and its parent")]
-    let mut information = read::<c_int, 16>(|buffer, size| unsafe { libc::proc_pidinfo(process.as_raw_pid(), libc::PROC_PIDT_SHORTBSDINFO, 0, buffer, size) });
-    match information.nth(1).and_then(Pid::from_raw)? {
-        Pid::INIT if socket(process, requests).is_some_and(|inherited| socket(getpid(), libc::STDIN_FILENO) == Some(inherited)) => Some(getpid()),
-        parent => Some(parent),
-    }
+pub(super) fn observe(process: Pid, requests: RawFd) -> Option<Observed> {
+    #[expect(unsafe_code, reason = "The kernel writes one `proc_bsdshortinfo` of 64 bytes, which starts with the process, its parent and its group")]
+    let information = read::<c_int, 16>(|buffer, size| unsafe { libc::proc_pidinfo(process.as_raw_pid(), libc::PROC_PIDT_SHORTBSDINFO, 0, buffer, size) });
+    let [parent, group] = information.skip(1).next_chunk().ok()?.map(Pid::from_raw);
+    let is_marked = || socket(process, requests).is_some_and(|inherited| socket(getpid(), libc::STDIN_FILENO) == Some(inherited));
+    let parent = if parent == Some(Pid::INIT) && is_marked() { Some(getpid()) } else { parent };
+    Some(Observed { parent, group, is_ended: false })
 }
 
 fn socket(process: Pid, descriptor: RawFd) -> Option<u64> {

@@ -5,9 +5,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use base64::prelude::BASE64_STANDARD;
 use bytesize::{GB, GIB, MIB};
-use futures::{StreamExt, TryStreamExt, future::join, stream};
+use futures::{StreamExt, TryStreamExt, future::join};
 use ipnet::IpNet;
-use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use reqwest::Method;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
@@ -16,24 +15,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Host;
 use uuid::Uuid;
-use zirbana_accounts::digitalocean::{self, Team, marked, marks, owner_tag};
+use zirbana_accounts::digitalocean::{self, PROVIDER, Team, marked, marks, owner_tag};
 use zirbana_accounts::{
-    Condition, Discovery, Guarantees, Idempotency, Identity, Kind, Location, Lookup, Mutations, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Resource, Scope,
-    Submission, Supplier, http::omit_nulls,
+    Condition, Discovery, Guarantees, Idempotency, Kind, Location, Mutations, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Scope, Submission, Supplier,
 };
-use zirbana_costs::prices::{Estimate, PriceList, Product, Query};
+use zirbana_costs::Partial;
+use zirbana_costs::prices::{Price, PriceList, Product, Quantity, Query};
 
 use super::{DatabaseService, Trust, nonempty};
 use crate::offers::{Offer, Terms};
-use crate::pools::{self, MODE, Pool};
+use crate::pools::{self, Pool};
 use crate::servers::{
-    AdministratorLogin, AdministratorSource, Backup, Billing, Capabilities, Capacity, Change, CopyMethod, Copying, Endpoint, Engine, Firewall, Login, Missing, Network, Origin, Point, Request, Role,
-    Server, Software, Source,
+    AdministratorLogin, AdministratorSource, Backup, Billing, Capabilities, Capacity, CopyMethod, Copying, Endpoint, Engine, Firewall, Network, Origin, Point, Request, Role, Server, Setting,
+    Software, Source,
 };
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-const PROVIDER: Provider = Provider::Digitalocean;
 
 const CAPABILITIES: Capabilities = Capabilities {
     engines: &[Engine::Postgres, Engine::Valkey],
@@ -45,7 +42,8 @@ const CAPABILITIES: Capabilities = Capabilities {
 };
 
 const ADVANCED: &str = "advanced_pg";
-const EXPIRY: &str = "expires-at";
+
+const POOL_MODE: &str = "transaction";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -148,15 +146,15 @@ struct ConnectionPool {
 }
 
 impl ConnectionPool {
-    fn observe(self, server: &str) -> Result<Observation<Pool>, ProviderError> {
-        let name = self.name.ok_or_else(|| ProviderError::incomplete(PROVIDER, format_args!("a pool of {server}")))?;
+    fn observe(self) -> Result<Observation<Pool>, ProviderError> {
+        let name = self.name.ok_or_else(|| ProviderError::incomplete(PROVIDER, "a connection pool"))?;
         let connections = [(&self.connection, false), (&self.private_connection, true)];
         let endpoints = connections.into_iter().filter_map(|(access, private)| access.as_ref()?.endpoint(Role::Primary, private)).collect();
         let connection_name = self.connection.and_then(|access| access.database).unwrap_or_else(|| name.clone());
-        let Identity { id, immutable } = Pool::identity(server, &name, &self.mode, self.user.as_deref());
-        let condition = if self.mode == MODE { Condition::Ready } else { Condition::Failed(format!("it pools by {}", self.mode)) };
-        let (owner, pool) = (Owner::named("pool", &name), Pool { server: server.to_owned(), database: self.db, user: self.user, size: self.size, endpoints, connection_name });
-        Ok(Observation { name: Some(name), ..Observation::new(id, immutable, owner, condition, pool) })
+        let login = self.user.clone().unwrap_or_default();
+        let immutable = if self.mode == POOL_MODE { login } else { format!("{login} by {}", self.mode) };
+        let pool = Pool { user: self.user, database: self.db, size: self.size, endpoints, connection_name };
+        Ok(Observation { name: Some(name.clone()), ..Observation::new(&name, immutable, Owner::named("pool", &name), Condition::Ready, pool) })
     }
 }
 
@@ -193,12 +191,12 @@ struct VersionAvailability {
 
 // --- [CLUSTERS]
 
-#[async_trait]
 impl Kind<Team> for Server {
     type Native = Cluster;
 
-    const ENDPOINT: digitalocean::Endpoint = digitalocean::Endpoint { collection: |_| "databases", listings: &[("databases", &[])], tagged_as: Some("database") };
-    const GUARANTEES: Guarantees = Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name };
+    const ENDPOINT: digitalocean::Endpoint = digitalocean::Endpoint { collections: &["databases"], tagged_as: Some("database"), .. };
+
+    fn guarantees() -> Guarantees { Guarantees { idempotency: Idempotency::Name, .. } }
 
     fn capabilities() -> Capabilities { CAPABILITIES }
 
@@ -221,8 +219,7 @@ impl Kind<Team> for Server {
         ];
         let endpoints = connections.into_iter().filter_map(|(access, role, private)| access.as_ref()?.endpoint(role, private)).collect();
         let storage_bytes = cluster.storage_size_mib.and_then(|mib| mib.checked_mul(MIB)).and_then(NonZero::new);
-        let expiries = marks(cluster.tags.iter().flatten()).filter(|(key, _)| *key == EXPIRY);
-        let expires_at = expiries.filter_map(|(_, at)| Timestamp::from_second(at.split(':').next()?.parse().ok()?).ok()).all_equal_value().ok();
+        let expires_at = marks(cluster.tags.iter().flatten()).find(|(key, _)| *key == Self::EXPIRY).and_then(|(_, at)| Timestamp::from_second(at.split(':').next()?.parse().ok()?).ok());
         let (owner, condition) = (marked(cluster.tags.iter().flatten()), Condition::from(cluster.status.as_deref() == Some("online")));
         let first_database = (cluster.engine.as_deref() == Some(slug(Engine::Valkey))).then(|| "0".to_owned());
         let observed = Self {
@@ -251,7 +248,6 @@ impl Kind<Team> for Server {
     // --- [ORDERS]
 
     fn check(_: &Team, request: &Request<'_>) -> Result<(), ProviderError> {
-        request.check(PROVIDER, CAPABILITIES)?;
         match (request.origin, request.sources) {
             (_, Some(sources)) => rules(sources).map(drop),
             (Origin::Restored { .. }, None) => Ok(()),
@@ -262,7 +258,7 @@ impl Kind<Team> for Server {
         }
     }
 
-    async fn create(team: &Team, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(team: &Team, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let Request { name, origin, capacity, network, sources, expires_at } = request;
         let (region, firewall) = (team.region()?, sources.map(rules).transpose()?);
         let (engine, version, firewall, restore) = match origin {
@@ -285,7 +281,7 @@ impl Kind<Team> for Server {
             "region": region,
             "private_network_uuid": network.map(|network| &network.id),
             "rules": firewall,
-            "tags": iter::chain([owner_tag(owner)], expires_at.map(|at| expiry_tag(at, &owner.to_string()))).collect::<Vec<_>>(),
+            "tags": iter::chain([owner_tag(owner)], expires_at.map(|at| expiry_tag(at, name))).collect::<Vec<_>>(),
             "backup_restore": restore,
         });
         team.post(&["databases"], body).await
@@ -293,28 +289,26 @@ impl Kind<Team> for Server {
 
     // --- [CHANGES]
 
-    async fn apply(team: &Team, server: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
+    async fn apply(team: &Team, server: &Observation<Self>, change: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
         let id = &*server.identity.id;
-        let update = async |setting: &str, body: Value| team.client.submit(Method::PUT, ["databases", id, setting], Some(&omit_nulls(body))).await;
-        match change.missing(Some(&server.observed)) {
-            Missing { expires_at: Some(at), .. } => {
-                let tag = expiry_tag(at, id);
-                let former = expiry_tags(team, id).await?.into_iter().filter(|former| *former != tag).collect::<Vec<_>>();
-                Mutations::new().then([team.client.tag(&tag, "database", [id])]).then(former.iter().map(|tag| team.client.delete(["tags", tag]))).await
+        let update = async |setting: &str, body: Value| team.client.submit(Method::PUT, ["databases", id, setting], Some(&body)).await;
+        match change.lacking(Some(&server.observed)).first() {
+            Some(Setting::ExpiresAt(at)) => {
+                let tag = expiry_tag(*at, server.name.as_deref().unwrap_or(id));
+                Mutations::new().then(expiry_of(server).iter().map(|former| team.client.delete(["tags", former]))).then([team.tag_resources(&tag, "database", [id])]).await
             }
-            Missing { sources: Some(sources), .. } => update("firewall", json!({ "rules": rules(&sources)? })).await,
-            Missing { capacity: Some(Capacity { size, nodes, storage_bytes, .. }), .. } => {
+            Some(Setting::Sources(sources)) => update("firewall", json!({ "rules": rules(sources)? })).await,
+            Some(Setting::Capacity(Capacity { size, nodes, storage_bytes, .. })) => {
                 let nodes = nodes.or_else(|| server.observed.capacity.as_ref()?.nodes);
                 update("resize", json!({ "size": size, "num_nodes": nodes, "storage_size_mib": storage_bytes.map(|bytes| bytes.get().div_ceil(MIB)) })).await
             }
-            Missing { .. } => Ok(Operation::default()),
+            Some(Setting::Administrator(_)) | None => Ok(Operation::default()),
         }
     }
 
     async fn delete(team: &Team, server: &Observation<Self>, _: Uuid) -> Result<Operation, ProviderError> {
-        let (id, tags) = (&*server.identity.id, expiry_tags(team, &server.identity.id).await?);
-        Mutations::new().then(tags.iter().map(|tag| team.client.delete(["tags", tag]))).await?;
-        team.client.delete(["databases", id]).await
+        Mutations::new().then(expiry_of(server).iter().map(|tag| team.client.delete(["tags", tag]))).await?;
+        team.client.delete(["databases", &server.identity.id]).await
     }
 }
 
@@ -322,12 +316,8 @@ impl Kind<Team> for Server {
 impl DatabaseService for Team {
     // --- [CONNECTIONS]
 
-    async fn administrator_login(&self, server: &Observation<Server>, endpoint: &Endpoint) -> Result<Option<Login>, ProviderError> {
-        let id = &server.identity.id;
-        let cluster = self.client.find::<Cluster>(["databases", id]).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
-        let selected = if endpoint.private == Some(true) { cluster.private_connection } else { cluster.connection };
-        let Credentials { user, password, .. } = selected.ok_or_else(|| PROVIDER.refuse(id, Refusal::State("the selected connection is not available")))?;
-        Ok(user.zip(password).map(|(user, password)| Login { user, password }))
+    async fn administrator_password(&self, server: &Observation<Server>) -> Result<Option<SecretString>, ProviderError> {
+        Ok(self.client.get::<Cluster>(["databases", &server.identity.id], &[]).await?.connection.and_then(|connection| connection.password))
     }
 
     async fn trust(&self, server: &Observation<Server>) -> Result<Trust, ProviderError> {
@@ -350,10 +340,8 @@ impl DatabaseService for Team {
 
     // --- [POOLS]
 
-    fn pools(&self) -> Option<&dyn Supplier<Pool>> { Some(self) }
-
-    async fn pools_of(&self, server: &str) -> Result<Vec<Observation<Pool>>, ProviderError> {
-        self.client.rows::<ConnectionPool>(["databases", server, "pools"], []).and_then(|pool| ready(pool.observe(server))).try_collect().await
+    fn pools<'server>(&'server self, server: &'server Observation<Server>) -> Option<Box<dyn Supplier<Pool> + 'server>> {
+        server.observed.runs(Engine::Postgres).then(|| Box::new(ClusterPools { team: self, cluster: &server.identity.id }) as Box<dyn Supplier<Pool> + 'server>)
     }
 
     // --- [COPIES]
@@ -384,7 +372,7 @@ impl DatabaseService for Team {
     async fn find_offer(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError> {
         let (region, size, engine) = (self.region()?, terms.size, slug(terms.engine));
         let answer = self.client.cache.get("database-options", async || self.client.get::<DatabaseOptions>(["databases", "options"], &[]).await.map(Arc::new));
-        let (answer, products) = join(answer, self.client.products(Query { service: engine, .. }, terms.at)).await;
+        let (answer, products) = join(answer, self.products(Query { service: engine, .. }, terms.at)).await;
         let answer = answer?;
         let service = answer.options.get(engine).filter(|service| service.regions.contains(region));
         Ok(service.and_then(|service| {
@@ -398,7 +386,7 @@ impl DatabaseService for Team {
                 high_availability: Some(nodes > 1),
                 memory_bytes: count("gb").parse::<u64>().ok().and_then(|memory| memory.checked_mul(GIB)),
                 vcpus: count("vcpu").parse().ok(),
-                estimate: products.as_ref().map_or_else(Estimate::unknown, |products| estimate(size, [count("vcpu"), count("gb")], products)),
+                estimate: products.as_ref().map(|products| estimate(size, [count("vcpu"), count("gb")], products)).into(),
                 ..
             })
         }))
@@ -412,12 +400,9 @@ const fn slug(engine: Engine) -> &'static str {
     }
 }
 
-fn expiry_tag(at: Timestamp, server: &str) -> String { format!("{EXPIRY}:{}:{server}", at.as_second()) }
+fn expiry_tag(at: Timestamp, name: &str) -> String { format!("{}:{}:{name}", Server::EXPIRY, at.as_second()) }
 
-async fn expiry_tags(team: &Team, id: &str) -> Result<Vec<String>, ProviderError> {
-    let tags = team.client.find::<Cluster>(["databases", id]).await?.and_then(|cluster| cluster.tags);
-    Ok(tags.into_iter().flatten().filter(|tag| tag.split_once(':').is_some_and(|(key, _)| key == EXPIRY)).collect())
-}
+fn expiry_of(server: &Observation<Server>) -> Option<String> { Some(expiry_tag(server.observed.expires_at?, server.name.as_deref()?)) }
 
 fn rules(sources: &BTreeSet<Source>) -> Result<Vec<FirewallRule>, ProviderError> {
     let requirement = "DigitalOcean admits IPv4 networks, Droplets, tags, Kubernetes clusters and apps";
@@ -426,7 +411,7 @@ fn rules(sources: &BTreeSet<Source>) -> Result<Vec<FirewallRule>, ProviderError>
 
 // --- [OFFERS]
 
-fn estimate(size: &str, [vcpus, gibibytes]: [&str; 2], products: &[Product]) -> Estimate {
+fn estimate(size: &str, [vcpus, gibibytes]: [&str; 2], products: &[Product]) -> Partial<Price> {
     let (class, family) = match size.split('-').next() {
         Some("db") => ("Shared", "General Purpose"),
         Some(family) if family.starts_with("so") => ("Dedicated", "Storage Optimized"),
@@ -442,8 +427,8 @@ fn estimate(size: &str, [vcpus, gibibytes]: [&str; 2], products: &[Product]) -> 
     let (plans, storage): (Vec<_>, Vec<_>) = products.iter().filter(is_primary).partition(|product| product.attribute("vcpu").is_some());
     let (growing, fixed): (Vec<_>, Vec<_>) = plans.into_iter().filter(is_plan).partition(|plan| plan.attribute("storage_max_gib").is_some());
     match growing.as_slice() {
-        [] => Estimate::of(size, fixed),
-        _ => [Estimate::of(size, growing), Estimate::of(&format!("the storage of {size}"), storage)].into_iter().sum(),
+        [] => Partial::of(size, fixed, Quantity::ONE),
+        _ => [Partial::of(size, growing, Quantity::ONE), Partial::of(&format!("the storage of {size}"), storage, Quantity::Metered)].into_iter().collect(),
     }
 }
 
@@ -454,64 +439,40 @@ fn processor(name: &str) -> Option<String> {
 
 // --- [POOLS]
 
+#[derive(Debug)]
+struct ClusterPools<'team> {
+    team: &'team Team,
+    cluster: &'team str,
+}
+
 #[async_trait]
-impl Supplier<Pool> for Team {
+impl Scope for ClusterPools<'_> {
+    fn provider(&self) -> Provider { PROVIDER }
+
+    async fn account(&self) -> Result<Option<String>, ProviderError> { self.team.account().await }
+}
+
+#[async_trait]
+impl Supplier<Pool> for ClusterPools<'_> {
     fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name } }
 
-    fn list(&self) -> Discovery<'_, Pool> {
-        let is_selected = move |cluster: &Cluster| {
-            let is_near = self.location().region.as_ref().is_none_or(|region| cluster.region.as_ref() == Some(region));
-            ready(is_near && cluster.engine.as_deref() == Some(slug(Engine::Postgres)))
-        };
-        let pools = self.client.rows::<Cluster>(["databases"], []).try_filter(is_selected).map_ok(async |Cluster { id, region, .. }| {
-            let pools = self.pools_of(&id).await?;
-            Ok(pools.into_iter().map(move |pool| Observation { location: Location { region: region.clone(), zone: None }, ..pool }))
-        });
-        pools.try_buffered(self.limits().concurrency.get()).map_ok(|pools| stream::iter(pools).map(Ok)).try_flatten().boxed()
-    }
+    fn list(&self) -> Discovery<'_, Pool> { self.team.client.rows::<ConnectionPool>(["databases", self.cluster, "pools"], []).and_then(|pool| ready(pool.observe())).boxed() }
 
-    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Pool>>, ProviderError> {
-        let Lookup::Id(id) = lookup else { return lookup.select(PROVIDER, self.list()).await };
-        let path @ [_, server, ..] = pool_path(id)?;
-        self.client.find::<ConnectionPool>(path).await?.map(|pool| pool.observe(server)).transpose()
-    }
-
-    // --- [ORDERS]
-
-    fn check(&self, request: &pools::Request<'_>) -> Result<(), ProviderError> {
-        let server = &request.server.identity.id;
-        self.location.contains(&request.server.location).ok_or_else(|| PROVIDER.refuse(server, Refusal::State("the cluster is outside the selected region")))?;
-        request.server.is_ready().ok_or_else(|| PROVIDER.refuse(server, Refusal::State("the cluster is not ready")))?;
-        request.server.observed.runs(Engine::Postgres).ok_or_else(|| PROVIDER.refuse(server, Refusal::Unsupported("connection pools require a PostgreSQL cluster")))
-    }
-
-    async fn find_order(&self, request: &pools::Request<'_>, owner: Uuid) -> Result<Option<Observation<Pool>>, ProviderError> {
-        let id = format!("{}/{}", request.server.identity.id, Owner::name("pool", owner));
-        let Some(pool) = Supplier::<Pool>::find(self, Lookup::Id(&id)).await? else { return Ok(None) };
-        match Pool::compare(&pool, request, ()).refusal {
-            Some(refusal) => Err(PROVIDER.refuse(id, refusal)),
-            None => Ok(Some(Observation { location: request.server.location.clone(), ..pool })),
-        }
+    async fn find_by_id(&self, name: &str) -> Result<Option<Observation<Pool>>, ProviderError> {
+        self.team.client.find::<ConnectionPool>(["databases", self.cluster, "pools", name]).await?.map(ConnectionPool::observe).transpose()
     }
 
     async fn create(&self, request: pools::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let pools::Request { server, database, user, size, .. } = request;
-        let (id, name) = (&server.identity.id, Owner::name("pool", owner));
-        let body = json!({ "name": name, "mode": MODE, "db": database, "user": user, "size": size });
-        self.client.submit(Method::POST, ["databases", id, "pools"], Some(&body)).await.map(|operation| Submission::new(format!("{id}/{name}"), operation))
+        let (pools::Request { user, database, size }, name) = (request, Owner::name("pool", owner));
+        let body = json!({ "name": name, "mode": POOL_MODE, "db": database, "user": user, "size": size });
+        self.team.client.submit(Method::POST, ["databases", self.cluster, "pools"], Some(&body)).await.map(|operation| Submission::new(name, operation))
     }
-
-    // --- [CHANGES]
 
     async fn apply(&self, pool: &Observation<Pool>, request: &pools::Request<'_>, _: Uuid) -> Result<Operation, ProviderError> {
-        let pools::Request { database, user, size, .. } = request;
-        self.client.submit(Method::PUT, pool_path(&pool.identity.id)?, Some(&json!({ "mode": MODE, "db": database, "user": user, "size": size }))).await
+        let pools::Request { user, database, size } = request;
+        let body = json!({ "mode": POOL_MODE, "db": database, "user": user, "size": size });
+        self.team.client.submit(Method::PUT, ["databases", self.cluster, "pools", &pool.identity.id], Some(&body)).await
     }
 
-    async fn delete(&self, pool: &Observation<Pool>, _: Uuid) -> Result<Operation, ProviderError> { self.client.delete(pool_path(&pool.identity.id)?).await }
-}
-
-fn pool_path(id: &str) -> Result<[&str; 4], ProviderError> {
-    let (server, name) = id.split_once('/').ok_or_else(|| PROVIDER.refuse(id, "its ID names its cluster, then the pool"))?;
-    Ok(["databases", server, "pools", name])
+    async fn delete(&self, pool: &Observation<Pool>, _: Uuid) -> Result<Operation, ProviderError> { self.team.client.delete(["databases", self.cluster, "pools", &pool.identity.id]).await }
 }

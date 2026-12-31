@@ -11,10 +11,11 @@ pub mod fencing;
 pub mod hardware;
 pub mod health;
 pub mod inventory;
+mod logins;
 pub mod machines;
 pub mod offers;
-pub mod quotas;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use accounts::{Compute, KeyAuthority, KeyChange, LoginKey, Orphan, Suppliers};
+pub use accounts::{Compute, Orphan, Suppliers};
+pub use logins::{KeyAuthority, KeyChange, LoginKey};

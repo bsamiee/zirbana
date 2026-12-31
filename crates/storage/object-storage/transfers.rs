@@ -1,4 +1,4 @@
-use core::{error, mem, pin::pin, time::Duration};
+use core::{error, mem, ops::Range, pin::pin, time::Duration};
 use std::error::Report;
 use std::sync::{Arc, LazyLock, nonpoison::Mutex};
 use std::{collections::BTreeMap, fs::File, path::Path};
@@ -30,10 +30,10 @@ use tokio::{sync::OnceCell, time::sleep};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use url::form_urlencoded;
-use zirbana_accounts::{Answer, ProviderError, Refusal, aws_sdk, present};
+use zirbana_accounts::{Answer, ProviderError, Refusal, Status, aws_sdk, present};
 
 use crate::capabilities::{Capabilities, ObjectProperty};
-use crate::objects::{is_missing_object, unique_version};
+use crate::objects::{Object, unique_version};
 use crate::s3::ObjectStorage;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -58,9 +58,10 @@ macro_rules! properties {
         }
 
         impl Properties {
-            pub fn of(head: HeadObjectOutput) -> Result<Self, BoxError> {
-                let expires = head.expires_string.as_deref().map(|expires| Ok::<_, BoxError>(DateTime::from_str(expires, DateTimeFormat::HttpDate)?.to_jiff()?)).transpose()?;
-                Ok(Self { $($header: head.$header,)+ expires, metadata: head.metadata.into_iter().flatten().collect(), tags: None })
+            pub fn of(object: ObjectMetadata) -> Result<Self, BoxError> {
+                (object.missing_meta.unwrap_or_default() == 0).ok_or("the store left out metadata that no header can hold")?;
+                let expires = object.expires_string.as_deref().map(|expires| Ok::<_, BoxError>(DateTime::from_str(expires, DateTimeFormat::HttpDate)?.to_jiff()?)).transpose()?;
+                Ok(Self { $($header: object.$header,)+ expires, metadata: object.metadata.into_iter().flatten().collect(), tags: None })
             }
 
             fn set_on(self, request: UploadFluentBuilder) -> UploadFluentBuilder {
@@ -113,6 +114,7 @@ impl Condition {
 
 #[derive(Debug, Clone, Default)]
 pub struct Upload {
+    pub section: Option<Range<u64>>,
     pub properties: Properties,
     pub condition: Condition,
     pub checksum: Option<String>,
@@ -123,12 +125,6 @@ pub struct Upload {
 pub enum Uploaded {
     Stored { version: Option<String> },
     PreconditionFailed,
-}
-
-pub(crate) struct Contents<'file> {
-    pub(crate) path: &'file Path,
-    pub(crate) offset: u64,
-    pub(crate) length: u64,
 }
 
 #[derive(Debug)]
@@ -189,73 +185,99 @@ pub(crate) struct Transfers {
     open: Arc<Mutex<Vec<OpenUpload>>>,
 }
 
-impl Transfers {
-    pub(crate) fn with_new_client(&self) -> Self { Self { client: Arc::default(), ..self.clone() } }
-
-    #[cfg(feature = "servers")]
-    pub(crate) fn with_own_uploads(&self) -> Self { Self { client: Arc::clone(&self.client), ..Self::default() } }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl ObjectStorage {
+impl Object<'_> {
     // --- [UPLOADS]
 
-    pub async fn upload(&self, bucket: &str, key: &str, file: &Path, upload: Upload) -> Result<Uploaded, ProviderError> {
-        let length = fs_err::metadata(file).map_err(ProviderError::NotSent)?.len();
-        let is_locked = upload.lock.is_some();
-        let Some(object) = self.put(bucket, key, &Contents { path: file, offset: 0, length }, upload).await? else { return Ok(Uploaded::PreconditionFailed) };
-        let version = unique_version(object.version_id()).filter(|_| self.capabilities.keeps_versions()).map(str::to_owned);
-        (version.is_some() || !is_locked).then_some(Uploaded::Stored { version }).ok_or_else(|| ProviderError::incomplete(self.provider, key).unconfirmed())
-    }
-
-    pub(crate) async fn put(&self, bucket: &str, key: &str, contents: &Contents<'_>, Upload { properties, condition, checksum, lock }: Upload) -> Result<Option<UploadOutput>, ProviderError> {
-        self.require(key, properties.admitted(self.capabilities))?;
-        self.require(key, lock.as_ref().map(|_| self.capabilities.require_retention()).transpose())?;
-        self.require(key, (checksum.is_none() || self.capabilities.checksums).ok_or(Refusal::Unsupported("it compares no checksum of a whole object")))?;
-        let strategy = self.capabilities.checksums.then(|| checksum.into_iter().fold(ChecksumStrategy::default(), ChecksumStrategy::with_expected_value));
-        let condition = match (condition, self.capabilities.conditional_writes.is_requested()) {
+    pub async fn upload(self, file: &Path, Upload { section, properties, condition, checksum, lock }: Upload) -> Result<Uploaded, ProviderError> {
+        let (Self { storage, bucket, key, version }, capabilities) = (self, self.storage.capabilities);
+        let requirements = [
+            version.is_none().ok_or(Refusal::Invalid("its store chooses the version of an upload")),
+            properties.admitted(capabilities),
+            lock.as_ref().map_or(Ok(()), |_| capabilities.require_retention().map(drop)),
+            (checksum.is_none() || capabilities.checksums).ok_or(Refusal::Unsupported("it compares no checksum of a whole object")),
+        ];
+        storage.require(self, requirements.into_iter().collect::<Result<(), _>>())?;
+        let Range { start, end } = match section {
+            Some(section) => section,
+            None => 0..fs_err::metadata(file).map_err(ProviderError::NotSent)?.len(),
+        };
+        let condition = match (condition, capabilities.conditional_writes.is_requested()) {
             (Condition::Any, _) => Condition::Any,
             (condition, true) => condition,
-            (condition, false) if condition.admits(self.head_object(bucket, key, None).await?.as_ref()) => Condition::Any,
-            (_, false) => return Ok(None),
+            (condition, false) if condition.admits(self.head().await?.as_ref()) => Condition::Any,
+            (_, false) => return Ok(Uploaded::PreconditionFailed),
         };
-        let is_conditional = condition != Condition::Any;
-        let body = if self.capabilities.checksums || contents.length >= MULTIPART_THRESHOLD.as_u64() {
-            InputStream::read_from().path(contents.path).offset(contents.offset).length(contents.length).build().map_err(self.failed())?
+        let (is_conditional, length) = (condition != Condition::Any, end.saturating_sub(start));
+        let body = if capabilities.checksums || length >= MULTIPART_THRESHOLD.as_u64() {
+            InputStream::read_from().path(file).offset(start).length(length).build().map_err(|error| self.failed(error))?
         } else {
             let unread = |error: ByteStreamError| ProviderError::NotSent(error.into());
-            let section = ByteStream::read_from().path(contents.path).offset(contents.offset).length(Length::Exact(contents.length)).build().await.map_err(unread)?;
+            let section = ByteStream::read_from().path(file).offset(start).length(Length::Exact(length)).build().await.map_err(unread)?;
             section.collect().await.map_err(unread)?.into_bytes().into()
         };
+        let strategy = capabilities.checksums.then(|| checksum.into_iter().fold(ChecksumStrategy::default(), ChecksumStrategy::with_expected_value));
         let (mode, until) = lock.unzip();
-        let request = condition.set_on(properties.set_on(self.transfer_client().await?.upload().bucket(bucket).key(key).body(body)));
+        let is_locked = mode.is_some();
+        let request = condition.set_on(properties.set_on(storage.transfer_client().await?.upload().bucket(bucket).key(key).body(body)));
         let request =
             request.set_object_lock_mode(mode.map(|mode| ObjectLockMode::from(mode.as_str()))).set_object_lock_retain_until_date(until.map(DateTime::from_jiff)).set_checksum_strategy(strategy);
-        match self.send(bucket, key, request).await {
-            Ok(object) => Ok(Some(object)),
-            Err(error) if is_conditional && is_missing_object(error.code()) => Ok(None),
-            Err(error) => match self.upload_error(error) {
-                error if is_conditional && error.status() == Some(StatusCode::PRECONDITION_FAILED) => Ok(None),
-                error => Err(error),
-            },
+        match self.send(request).await.map_err(|error| self.upload_error(error)) {
+            Ok(object) => {
+                let version = unique_version(object.version_id()).filter(|_| capabilities.keeps_versions()).map(str::to_owned);
+                (version.is_some() || !is_locked).then_some(Uploaded::Stored { version }).ok_or_else(|| ProviderError::incomplete(storage.provider, self).unconfirmed())
+            }
+            Err(error) if is_conditional && error.is_rejected() && matches!(error.status(), Status::Absent | Status::Changed) => Ok(Uploaded::PreconditionFailed),
+            Err(error) => Err(error),
         }
     }
 
-    async fn send(&self, bucket: &str, key: &str, request: UploadFluentBuilder) -> Result<UploadOutput, Error> {
+    async fn send(self, request: UploadFluentBuilder) -> Result<UploadOutput, Error> {
         let cancellation = CancellationToken::new();
         let _caller = cancellation.clone().drop_guard();
         let upload = request.initiate()?;
-        let (open, bucket, key) = (Arc::clone(&self.transfers.open), bucket.to_owned(), key.to_owned());
+        let (open, bucket, key) = (Arc::clone(&self.storage.transfers.open), self.bucket.to_owned(), self.key.to_owned());
         let sending = async move {
             let ended = finish(upload, cancellation).await;
             let id = ended.as_ref().err().and_then(Error::upload_id).map(str::to_owned);
             open.lock().extend(id.map(|id| OpenUpload { bucket, key, id }));
             ended
         };
-        self.transfers.uploads.spawn(sending).await.unwrap_or_else(|stopped| Err(Error::new(ErrorKind::RuntimeError, stopped)))
+        self.storage.transfers.uploads.spawn(sending).await.unwrap_or_else(|stopped| Err(Error::new(ErrorKind::RuntimeError, stopped)))
     }
 
+    fn upload_error(self, error: Error) -> ProviderError {
+        match (error.kind(), error.operation_name()) {
+            _ if error.code() == Some("NoSuchUpload") => self.failed(error).unconfirmed(),
+            (_, Some("PutObject" | "CompleteMultipartUpload")) => self.failed(error).mutation(),
+            (ErrorKind::InputInvalid | ErrorKind::IOError, _) | (_, Some("CreateMultipartUpload" | "UploadPart")) => self.failed(error),
+            _ => self.failed(error).unconfirmed(),
+        }
+    }
+
+    // --- [DOWNLOADS]
+
+    pub async fn download(self, file: File) -> Result<Option<DownloadOutput>, ProviderError> {
+        let (Self { storage, bucket, key, .. }, checksums) = (self, self.storage.capabilities.checksums.then_some(ChecksumMode::Enabled));
+        let request = storage.transfer_client().await?.download().bucket(bucket).key(key).set_version_id(self.selected()?).set_checksum_mode(checksums);
+        let transfer = request.write_to_file(file).map_err(|error| self.failed(error))?;
+        let Some(output) = present(transfer.join().await.map_err(|error| self.failed(error)))? else { return Ok(None) };
+        self.confirm(output.object_meta.version_id()).map(|()| Some(output))
+    }
+
+    // --- [ERRORS]
+
+    fn failed(self, error: Error) -> ProviderError {
+        let code = error.code().map(str::to_owned);
+        let status = code.as_deref().and_then(aws_sdk::status).or_else(|| answered(&error));
+        let answer = status.map_or_else(|| Answer::of(&error), Answer::from);
+        let operation = format!("complete {}", error.operation_name().unwrap_or("the transfer"));
+        self.describe(code.as_deref(), answer.error(self.storage.provider, operation, error))
+    }
+}
+
+impl ObjectStorage {
     pub async fn finished(&self) -> Result<(), ProviderError> {
         self.transfers.uploads.close();
         self.transfers.uploads.wait().await;
@@ -269,39 +291,11 @@ impl ObjectStorage {
             let status = error.status();
             let reason = format!("{}/{} keeps the parts of upload {} until `abort_uploads` deletes them: {}", upload.bucket, upload.key, upload.id, Report::new(error));
             self.transfers.open.lock().push(upload);
-            Answer { status, ..Answer::default() }.error(self.provider, "end an unfinished upload", reason)
+            Answer::from(status).error(self.provider, "end an unfinished upload", reason)
         })
     }
 
-    fn upload_error(&self, error: Error) -> ProviderError {
-        let failed = self.failed();
-        match (error.kind(), error.operation_name()) {
-            (_, Some("CompleteMultipartUpload")) if error.code() == Some("NoSuchUpload") => failed(error).unconfirmed(),
-            (_, Some("PutObject" | "CompleteMultipartUpload")) => failed(error).mutation(),
-            (ErrorKind::InputInvalid | ErrorKind::IOError, _) | (_, Some("CreateMultipartUpload" | "UploadPart")) => failed(error),
-            _ => failed(error).unconfirmed(),
-        }
-    }
-
-    // --- [DOWNLOADS]
-
-    pub async fn download(&self, bucket: &str, key: &str, version: Option<&str>, file: File) -> Result<Option<DownloadOutput>, ProviderError> {
-        let failed = self.failed();
-        let selected = self.object_version(key, version)?;
-        let request = self.transfer_client().await?.download().bucket(bucket).key(key).set_version_id(selected).set_checksum_mode(self.checksum_mode());
-        let transfer = request.write_to_file(file).map_err(&failed)?;
-        match transfer.join().await {
-            Ok(output) => self.require_version(key, version, output.object_meta.version_id()).map(|()| Some(output)),
-            Err(error) if error.code() == Some("NoSuchBucket") || error.chunk().is_some() => Err(failed(error)),
-            Err(error) => present(Err(failed(error))),
-        }
-    }
-
-    pub(crate) fn checksum_mode(&self) -> Option<ChecksumMode> { self.capabilities.checksums.then_some(ChecksumMode::Enabled) }
-
-    // --- [CLIENT]
-
-    pub(crate) async fn transfer_client(&self) -> Result<&aws_s3_transfer::Client, ProviderError> {
+    async fn transfer_client(&self) -> Result<&aws_s3_transfer::Client, ProviderError> {
         static MEMORY: LazyLock<MemoryConfig> = LazyLock::new(|| BufferPool::builder().build().map_or(MemoryConfig::Auto, MemoryConfig::Explicit));
         self.transfers
             .client
@@ -320,16 +314,6 @@ impl ObjectStorage {
             })
             .await
     }
-
-    pub(crate) fn failed(&self) -> impl Fn(Error) -> ProviderError + use<> {
-        let provider = self.provider;
-        move |error| {
-            let operation = format!("complete {}", error.operation_name().unwrap_or("the transfer"));
-            let status = error.code().and_then(aws_sdk::status).or_else(|| answered(&error));
-            let answer = if status.is_some() { Answer { status, ..Answer::default() } } else { Answer::of(&error) };
-            answer.error(provider, operation, error)
-        }
-    }
 }
 
 async fn finish(upload: UploadHandle, caller: CancellationToken) -> Result<UploadOutput, Error> {
@@ -346,10 +330,10 @@ async fn finish(upload: UploadHandle, caller: CancellationToken) -> Result<Uploa
     }
 }
 
-fn answered(error: &Error) -> Option<StatusCode> {
-    fn status<E: error::Error + 'static>(cause: &(dyn error::Error + 'static)) -> Option<StatusCode> {
+fn answered(error: &Error) -> Option<Status> {
+    fn status<E: error::Error + 'static>(cause: &(dyn error::Error + 'static)) -> Option<Status> {
         let status = cause.downcast_ref::<SdkError<E>>()?.raw_response()?.status();
-        (!status.is_success()).then(|| status.into())
+        (!status.is_success()).then(|| StatusCode::from(status).into())
     }
     let cause = error::Error::source(error)?;
     let reads =
@@ -359,4 +343,4 @@ fn answered(error: &Error) -> Option<StatusCode> {
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use aws_s3_transfer::operation::download::DownloadOutput;
+pub use aws_s3_transfer::operation::download::{DownloadOutput, ObjectMetadata};

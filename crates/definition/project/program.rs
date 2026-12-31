@@ -1,14 +1,14 @@
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use validated::Validated;
 use zirbana_service_manager::supervision::Scope;
 
 use crate::app::App;
-use crate::app::process::Process;
+use crate::app::process::{Process, Trigger};
 use crate::app::source::Source;
-use crate::container::{Container, Run};
+use crate::container::Container;
 use crate::daemon::Daemon;
 use crate::declaration::Lookup;
 use crate::errors::{Refusal, Site};
@@ -24,7 +24,7 @@ use crate::values::{Content, Expression, Field, Supplier, View};
 
 // --- [INPUTS]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display, strum::EnumTryAs)]
 pub enum Destination<'document> {
     #[display("{}", VariableName::from(*_1))]
     Setting(&'document App, &'document Key),
@@ -39,6 +39,8 @@ pub enum Destination<'document> {
 }
 
 impl<'document> Destination<'document> {
+    pub const fn is_typed(self) -> bool { matches!(self, Self::Setting(..) | Self::Connection(..)) }
+
     pub fn subject(self) -> Option<Address> {
         match self {
             Self::Setting(app, key) => Some(Address::from(&app.id).child(Segment::Setting(key.clone()))),
@@ -73,7 +75,7 @@ impl<'document> Destination<'document> {
     fn unbuildable(self, document: &Document, Field { output, supplier, .. }: Field<'_>) -> Option<String> {
         let (Self::Argument(_) | Self::Mount(..)) = self else { return None };
         match (supplier, output.field) {
-            (Supplier::Route(_) | Supplier::Granted(_) | Supplier::Machine(_), _) | (Supplier::Process(_) | Supplier::Container(_), Property::PublicUrl) => None,
+            (Supplier::Route(_) | Supplier::Granted(_) | Supplier::Machine(_) | Supplier::Computer, _) | (Supplier::Process(_) | Supplier::Container(_), Property::PublicUrl) => None,
             (Supplier::Process(_) | Supplier::Container(_), _) => Some(format!("needs {output}, which programs beside it reach and a build does not. A build can read its `publicUrl`")),
             (Supplier::Connection { app, key, .. }, _) => document
                 .views()
@@ -84,29 +86,22 @@ impl<'document> Destination<'document> {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Assignment<'document> {
-    pub(crate) at: Site,
-    pub(crate) destination: Destination<'document>,
-    pub(crate) value: &'document Expression,
+pub struct Input<'document, Value = Content<'document>> {
+    pub at: Site,
+    pub destination: Destination<'document>,
+    pub content: Value,
 }
 
-impl<'document> Assignment<'document> {
+impl<'document> Input<'document, &'document Expression> {
     pub(crate) fn all<Name: AsRef<str>, Path: AsRef<str>>(
         owner: &Site,
         env: &'document BTreeMap<Name, Expression>,
         files: &'document BTreeMap<Path, ProgramFile>,
     ) -> impl Iterator<Item = Self> + use<'document, Name, Path> {
         let (variables, places) = (owner.key("env"), owner.key("files"));
-        let variables = env.iter().map(move |(name, value)| Self { at: variables.key(name), destination: Destination::Variable(name.as_ref()), value });
-        variables.chain(files.iter().map(move |(path, file)| Self { at: places.key(path), destination: Destination::File(path.as_ref(), file), value: &file.content }))
+        let variables = env.iter().map(move |(name, content)| Self { at: variables.key(name), destination: Destination::Variable(name.as_ref()), content });
+        variables.chain(files.iter().map(move |(path, file)| Self { at: places.key(path), destination: Destination::File(path.as_ref(), file), content: &file.content }))
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct Input<'document> {
-    pub at: Site,
-    pub destination: Destination<'document>,
-    pub content: Content<'document>,
 }
 
 impl<'document> Input<'document> {
@@ -135,7 +130,11 @@ pub struct Program<'document> {
     pub address: Address,
     pub at: Site,
     pub kind: ProgramKind<'document>,
-    pub inputs: Vec<Input<'document>>,
+    pub(crate) after: &'document BTreeSet<Address> = &BTreeSet::new(),
+    pub(crate) mounts: &'document BTreeMap<MountPath, Id<{ Kind::Volume }>> = &BTreeMap::new(),
+    pub(crate) scope: Option<Scope> = None,
+    pub trigger: Trigger = Trigger::Manual,
+    pub inputs: Vec<Input<'document>> = Vec::new(),
 }
 
 #[expect(clippy::module_name_repetitions, reason = "`Kind` is the kind of an address where readers import both")]
@@ -148,25 +147,15 @@ pub enum ProgramKind<'document> {
     Build(&'document App),
 }
 
-impl ProgramKind<'_> {
-    pub(crate) fn address(self) -> Address {
-        match self {
-            Self::Process(app, name, _) => Address::from(&app.id).child(Segment::Process(name.clone())),
-            Self::Container(container) => Address::from(&container.id),
-            Self::Daemon(daemon) => Address::from(&daemon.id),
-            Self::Command(app) => Address::from(&app.id),
-            Self::Build(app) => Address::from(&app.id).child(Segment::Artifacts),
-        }
-    }
-}
-
 impl<'document> ProgramKind<'document> {
-    pub(crate) fn mounts(self) -> impl Iterator<Item = (&'document MountPath, &'document Id<{ Kind::Volume }>)> {
-        let mounts = match self {
-            Self::Process(_, _, Process { mounts, .. }) | Self::Container(Container { mounts, .. }) => Some(mounts),
-            Self::Daemon(_) | Self::Command(_) | Self::Build(_) => None,
-        };
-        mounts.into_iter().flatten()
+    pub(crate) fn assignments(self, at: &Site) -> Vec<Input<'document, &'document Expression>> {
+        match self {
+            Self::Process(app, name, process) => app.assignments(Some((name, process))).collect(),
+            Self::Command(app) => app.assignments(None).filter(|assignment| !matches!(assignment.destination, Destination::File(..))).collect(),
+            Self::Build(app) => app.build_assignments().collect(),
+            Self::Container(Container { env, files, .. }) => Input::all(at, env, files).collect(),
+            Self::Daemon(Daemon { env, files, .. }) => Input::all(at, env, files).collect(),
+        }
     }
 }
 
@@ -199,39 +188,24 @@ impl<'document> Program<'document> {
 
     pub fn mounts(&self) -> impl Iterator<Item = (Site, &'document Id<{ Kind::Volume }>)> + use<'document> {
         let at = self.at.key("mounts");
-        self.kind.mounts().map(move |(path, volume)| (at.key(path), volume))
+        self.mounts.iter().map(move |(path, volume)| (at.key(path), volume))
     }
 
     // --- [ORDER]
 
     pub(crate) fn after(&self, document: &'document Document) -> impl Iterator<Item = (&'document Address, Result<Address, String>)> + use<'document> {
-        let after = match self.kind {
-            ProgramKind::Process(_, _, Process { after, .. }) | ProgramKind::Container(Container { after, .. }) | ProgramKind::Daemon(Daemon { after, .. }) => Some(after),
-            ProgramKind::Command(_) | ProgramKind::Build(_) => None,
-        };
-        after.into_iter().flatten().map(|stated| (stated, document.awaited(stated)))
+        self.after.iter().map(|stated| (stated, document.awaited(stated)))
     }
 
-    pub(crate) fn is_deferred(&self) -> bool {
-        match self.kind {
-            ProgramKind::Process(_, _, process) => process.run.is_deferred(),
-            ProgramKind::Container(container) => container.run == Run::Manual,
-            ProgramKind::Daemon(daemon) => daemon.schedule.is_some(),
-            ProgramKind::Command(_) | ProgramKind::Build(_) => true,
-        }
-    }
-
-    pub(crate) fn scope(&self, view: View<'_>) -> Option<Scope> { if let ProgramKind::Daemon(daemon) = self.kind { Some(daemon.scope_in(view)) } else { None } }
-
-    pub(crate) fn waits(&self, view: View<'document>) -> Vec<Wait> {
+    pub(crate) fn waits(&self, view: &View<'document>) -> Vec<Wait> {
         let after = self.after(view.document).filter_map(|(_, earlier)| Some(Wait { earlier: earlier.ok()?, at: Some(self.at.key("after")) }));
         let ProgramKind::Process(app, name, _) = self.kind else { return after.collect() };
-        let tasks = app.processes().filter(|(_, process)| process.run.is_task() && !process.run.is_deferred()).map(|(task, _)| task);
+        let tasks = app.processes().filter(|(_, process)| process.run.is_preparation()).map(|(task, _)| task);
         let prepared = tasks.take_while(|task| *task != name).map(|task| Wait { earlier: Address::from(&app.id).child(Segment::Process(task.clone())), at: None });
         after.chain(self.calls(view, app)).chain(prepared).collect()
     }
 
-    fn calls(&self, view: View<'document>, app: &'document App) -> impl Iterator<Item = Wait> {
+    fn calls(&self, view: &View<'document>, app: &'document App) -> impl Iterator<Item = Wait> {
         let requests = match app.source {
             Source::Files(_) => None,
             Source::Base(_) | Source::Dockerfile(_) | Source::Image(_) => Some(&app.resources),

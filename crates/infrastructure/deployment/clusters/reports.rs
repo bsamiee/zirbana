@@ -1,7 +1,6 @@
 use core::fmt::{self, Display, Formatter};
 use std::collections::BTreeMap;
 
-use futures::stream::{self, StreamExt, TryStreamExt};
 use itertools::Itertools;
 use jiff::Timestamp;
 use schemars::JsonSchema;
@@ -10,7 +9,7 @@ use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana_k3s::snapshots::Snapshot;
 
-use super::k3s::Installation;
+use super::k3s::K3sCluster;
 use crate::DeploymentError;
 use crate::host::boxed;
 use crate::operator::Operator;
@@ -51,7 +50,7 @@ pub struct TakenSnapshot {
 
 impl From<Snapshot> for TakenSnapshot {
     fn from(snapshot: Snapshot) -> Self {
-        let is_complete = snapshot.complete().next().is_some();
+        let is_complete = snapshot.is_complete();
         Self { name: snapshot.name, taken: snapshot.taken, is_complete }
     }
 }
@@ -85,10 +84,7 @@ impl Display for Recovery {
     fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
         let Self { cluster, snapshot, next, volumes, applied } = self;
         match (applied, volumes.as_slice()) {
-            (false, _) => writeln!(
-                out,
-                "{cluster} would go back to {snapshot}. First: {next}. All members end K3s and its pods, and everything the cluster learned since then is lost. Nothing was changed. `--apply` does it"
-            ),
+            (false, _) => writeln!(out, "{cluster} {next}. Nothing was changed. `--apply` does it"),
             (true, []) => writeln!(out, "{cluster} is back at {snapshot}"),
             (true, volumes) => writeln!(out, "{cluster} is back at {snapshot}. Restore the data of these volumes separately: {}", volumes.iter().format(", ")),
         }
@@ -108,14 +104,13 @@ pub struct Rotation {
 impl Operator<'_> {
     pub async fn clusters(&self) -> Result<ClusterReport, DeploymentError> {
         let state = self.state().await?;
-        let installed = stream::iter(self.environment.clusters.iter().filter(|cluster| cluster.k3s().is_some())).then(async |cluster| {
-            let status = match boxed(|| Installation::recorded(self, &cluster.id, &state)).await? {
-                Some(installation) => ClusterStatus { members: installation.observe().await?, snapshots: installation.snapshots().await?.into_iter().map(TakenSnapshot::from).collect() },
+        let installed = self.environment.clusters.iter().filter(|cluster| cluster.k3s().is_some()).map(async |cluster| {
+            let status = match boxed(|| K3sCluster::recorded(self, &cluster.id, &state)).await? {
+                Some(installed) => ClusterStatus { members: installed.observe().await?, snapshots: installed.snapshots().await?.into_iter().map(TakenSnapshot::from).collect() },
                 None => ClusterStatus::default(),
             };
-            Ok::<_, DeploymentError>((cluster.id.clone(), status))
+            Ok((cluster.id.clone(), status))
         });
-        let clusters = Box::pin(installed.try_collect::<BTreeMap<_, _>>()).await?;
-        Ok(ClusterReport { environment: self.name().clone(), clusters })
+        Ok(ClusterReport { environment: self.name().clone(), clusters: Box::pin(DeploymentError::settled(installed)).await? })
     }
 }

@@ -1,30 +1,27 @@
 use core::iter;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
 
 use futures::future::{OptionFuture, join_all};
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use secrecy::{ExposeSecret, SecretString};
-use zirbana::names::Hostname;
+use zirbana::names::{Hostname, Name};
 use zirbana::reference::{Address, Id, Kind, Segment};
-use zirbana::route::{Addressed, Issuance};
+use zirbana::route::Issuance;
 use zirbana_certificates::{Certificate, Domain, SubjectName};
-use zirbana_docker::Project;
 use zirbana_provisioning::desired::ObservedState;
 use zirbana_provisioning::errors::{ChangeError, Fault, Pending};
 use zirbana_provisioning::graph::Interruption;
 use zirbana_provisioning::outputs::Secret;
 use zirbana_reverse_proxy::traefik::docker::Container;
 use zirbana_reverse_proxy::traefik::{CertificateName, Certificates, Proxy, RouteError};
-use zirbana_state::StateFailure;
 
 use super::publications::at_each;
-use super::{Entrances, LOADS_WITHIN, is_own, preview};
+use super::{Entrances, LOADS_WITHIN, is_own};
 use crate::operator::{Claimed, Operator};
 use crate::state::Snapshot;
-use crate::state::work::routes::Carrier;
+use crate::state::work::routes::{Carrier, Entrance};
 use crate::{DeploymentError, FailureClass};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -35,7 +32,7 @@ const ORDERS_WITHIN: Duration = Duration::from_mins(3);
 
 #[derive(Debug)]
 pub(crate) struct CertificateFiles<'state> {
-    preview: Option<&'state str>,
+    preview: Option<&'state Name>,
     issued: BTreeSet<SubjectName>,
     recorded: BTreeSet<String>,
     installed: BTreeMap<String, &'state Certificate>,
@@ -43,9 +40,8 @@ pub(crate) struct CertificateFiles<'state> {
 }
 
 impl<'state> CertificateFiles<'state> {
-    pub(super) fn new(project: &'state Project, issuances: BTreeMap<&Hostname, Issuance<'_>>, state: Option<&'state Snapshot>) -> Self {
-        let preview = preview(project);
-        let (resolved, certified): (Vec<_>, Vec<_>) = issuances.into_iter().partition_map(|(hostname, issuance)| match issuance {
+    pub(super) fn new<'names>(preview: Option<&'state Name>, issuances: impl Iterator<Item = (&'names Hostname, Issuance<'names>)>, state: Option<&'state Snapshot>) -> Self {
+        let (resolved, certified): (Vec<_>, Vec<_>) = issuances.partition_map(|(hostname, issuance)| match issuance {
             Issuance::Http(_) => Either::Left(hostname),
             Issuance::Dns(..) | Issuance::Private => Either::Right(hostname),
         });
@@ -96,25 +92,22 @@ impl<'state> CertificateFiles<'state> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn file(preview: Option<&str>, subject: &Hostname) -> String { iter::chain(preview.map(str::to_owned), [subject.as_ref().replace('*', "_")]).join(".") }
+fn file(preview: Option<&Name>, subject: &Hostname) -> String { iter::chain(preview.map(ToString::to_string), [subject.as_ref().replace('*', "_")]).join(".") }
 
 fn named<'files>(files: &'files BTreeMap<String, &'files Certificate>) -> Vec<(CertificateName<'files>, &'files Certificate)> {
     files.iter().map(|(file, certificate)| (file.as_str().into(), *certificate)).collect()
 }
 
-impl<'run> Operator<'run> {
-    pub(crate) fn certificate_files<'state, 'routes>(&'state self, routes: impl IntoIterator<Item = &'routes Addressed>, state: Option<&'state Snapshot>) -> CertificateFiles<'state>
-    where 'run: 'routes {
-        CertificateFiles::new(&self.project, self.issuances(routes), state)
-    }
+impl Operator<'_> {
+    pub(crate) fn certificate_files<'state>(&'state self, state: Option<&'state Snapshot>) -> CertificateFiles<'state> { CertificateFiles::new(self.preview(), self.issuances(), state) }
 }
 
 impl Entrances<'_> {
     pub(super) async fn install_certificates(&self, carrier: &Carrier, proxy: &Proxy<Container>, state: &Snapshot) -> Result<(), RouteError> {
-        let files = self.certificate_files(self.routed(), Some(state));
+        let Carrier::Entrance(machine) = carrier else { return Ok(()) };
+        let files = self.certificate_files(Some(state));
         let is_certified = !files.is_empty() || self.public_ingress().is_some_and(|public| public.certificates.is_some());
-        let is_staying = matches!(carrier, Carrier::Entrance(machine) if self.is_declared(machine));
-        if is_certified { files.install(proxy, is_staying).await } else { Ok(()) }
+        if is_certified { files.install(proxy, self.is_declared(machine)).await } else { Ok(()) }
     }
 
     pub(crate) async fn refresh_certificates(&self, machine: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
@@ -124,7 +117,7 @@ impl Entrances<'_> {
     }
 
     pub(super) async fn replace_ordered(&self, proxy: &Proxy<Container>, state: &Snapshot) -> Result<(), RouteError> {
-        let files = self.certificate_files(self.routed(), Some(state));
+        let files = self.certificate_files(Some(state));
         if files.is_empty() { Ok(()) } else { proxy.move_certificates(&named(&files.installed), &named(&files.returning), LOADS_WITHIN).await }
     }
 
@@ -137,54 +130,52 @@ impl Entrances<'_> {
     pub(super) async fn keep_ordered(&self, carrier: &Carrier, proxy: &Proxy<Container>) {
         let keeping = async {
             let Some(held) = OptionFuture::from(self.preview().is_none().then(|| proxy.account())).await.transpose()?.flatten() else { return Ok(()) };
-            let storage = str::from_utf8(held.expose_secret()).map_err(|error| DeploymentError::foreign(FailureClass::Defect, error))?;
-            let (address, storage) = (Address::from(carrier), Secret::from(SecretString::from(storage)));
-            if self.state().ordered.get(&address) == Some(&storage) {
+            let storage = str::from_utf8(held.expose_secret()).map_err(|error| DeploymentError::reported(FailureClass::Defect, error))?;
+            let ordered = Some(Secret::from(SecretString::from(storage)));
+            if self.state().entrance(carrier.machine()).is_none_or(|entrance| entrance.ordered == ordered) {
                 return Ok(());
             }
-            let recording = async |claimed: &Claimed<'_>| {
-                let recording = claimed.claim.update(|state| {
-                    state.ordered.insert(address.clone(), storage.clone());
-                    Ok::<_, StateFailure>(())
-                });
-                Ok(recording.await?)
-            };
-            self.beside([address.operation()], recording).await
+            let recording = async |claimed: &Claimed<'_>| Ok(claimed.claim.record_entrance(carrier.machine(), |known| Some(Entrance { ordered, ..known? })).await?);
+            self.beside([Address::from(carrier).operation()], recording).await
         };
         let kept: Result<(), DeploymentError> = keeping.await;
-        kept.unwrap_or_else(|error| tracing::warn!(%carrier, error = %Report::new(error), "the certificates that its proxy ordered are not kept for a server that takes its place"));
+        kept.unwrap_or_else(|error| tracing::warn!(%carrier, %error, "the certificates that its proxy ordered are not kept for a server that takes its place"));
     }
 
     pub(crate) async fn withdraw_certificate(&self, subject: &Hostname) -> Result<(), DeploymentError> {
-        let state = self.state();
-        let declared = self.routed().map(|routed| &routed.hostname).collect::<BTreeSet<_>>();
-        let left = state.led().filter(|host| !declared.contains(host) && state.issued_for(host).any(|(issued, _)| issued == subject)).collect::<BTreeSet<_>>();
-        left.is_empty().ok_or_else(|| {
-            let reason = Pending::Awaiting(format!("a former version still answers at {}", left.iter().format(", ")));
-            ChangeError { address: Address::from(Segment::Route(subject.clone())).child(Segment::Certificate), request: None, fault: Fault::Unfinished(reason) }
-        })?;
-        let file = file(self.preview(), subject);
-        let leaving = state.issued().find(|(issued, _)| *issued == subject).map(|(_, certificate)| certificate);
-        let issuances = self.issuances(self.routed()).into_iter();
-        let successors = issuances.filter(|(hostname, issuance)| matches!(issuance, Issuance::Http(_)) && state.name(hostname).is_some()).filter_map(|(hostname, _)| {
-            let name = hostname.as_ref().parse::<SubjectName>().ok()?;
-            leaving.filter(|certificate| certificate.answers_for(&name)).and_then(|_| hostname.as_ref().parse::<Domain>().ok())
-        });
-        let successors = successors.collect::<BTreeSet<_>>();
-        let withdrawing = self.in_service(iter::empty(), async |state| {
-            let group = self.group(state.serving_machines().filter(|machine| self.is_declared(machine)).map(Carrier::Entrance).collect(), state).await?;
-            let replacing = at_each(&group, async |carrier, proxy| {
-                proxy.install_certificates([(file.as_str().into(), None)], LOADS_WITHIN).await?;
-                match self.order(carrier, proxy, &successors, ORDERS_WITHIN).await {
-                    Err(refused) if leaving.is_some_and(|certificate| certificate.validity.contains(&Timestamp::now())) => {
-                        proxy.install_certificates([(file.as_str().into(), leaving)], LOADS_WITHIN).await?;
-                        Err(refused)
-                    }
-                    ordered => ordered,
-                }
+        let serving = self.claim.current().await?.serving_machines().map(|machine| Address::from(&machine)).collect::<BTreeSet<_>>();
+        let withdrawing = self.holding(serving, async |entrances| {
+            let state = entrances.state();
+            let declared = entrances.routed().map(|routed| &routed.hostname).collect::<BTreeSet<_>>();
+            let left = state.led().filter(|host| !declared.contains(host) && state.issued_for(host).any(|(issued, _)| issued == subject)).collect::<BTreeSet<_>>();
+            left.is_empty().ok_or_else(|| {
+                let reason = Pending::Awaiting(format!("a former version still answers at {}", left.iter().format(", ")));
+                ChangeError { address: Address::from(Segment::Route(subject.clone())).child(Segment::Certificate), request: None, fault: Fault::Unfinished(reason) }
+            })?;
+            let file = file(entrances.preview(), subject);
+            let leaving = state.issued().find(|(issued, _)| *issued == subject).map(|(_, certificate)| certificate);
+            let ordered = entrances.issuances().filter(|(hostname, issuance)| matches!(issuance, Issuance::Http(_)) && state.name(hostname).is_some());
+            let successors = ordered.filter_map(|(hostname, _)| {
+                let name = hostname.as_ref().parse::<SubjectName>().ok()?;
+                leaving.filter(|certificate| certificate.answers_for(&name)).and_then(|_| hostname.as_ref().parse::<Domain>().ok())
             });
-            replacing.await
+            let successors = successors.collect::<BTreeSet<_>>();
+            let replacing = entrances.in_service(iter::empty(), async |state| {
+                let group = entrances.group(state.serving_machines().filter(|machine| entrances.is_declared(machine)).map(Carrier::Entrance).collect(), state).await?;
+                let replacing = at_each(&group, async |carrier, proxy| {
+                    proxy.install_certificates([(file.as_str().into(), None)], LOADS_WITHIN).await?;
+                    match entrances.order(carrier, proxy, &successors, ORDERS_WITHIN).await {
+                        Err(refused) if leaving.is_some_and(|certificate| certificate.validity.contains(&Timestamp::now())) => {
+                            proxy.install_certificates([(file.as_str().into(), leaving)], LOADS_WITHIN).await?;
+                            Err(refused)
+                        }
+                        ordered => ordered,
+                    }
+                });
+                replacing.await
+            });
+            Ok(replacing.await?)
         });
-        Ok(withdrawing.await?)
+        withdrawing.await
     }
 }

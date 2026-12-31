@@ -1,253 +1,155 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rstest::rstest;
 use uuid::Uuid;
-use zirbana_jobs::PositiveDuration;
 use zirbana_jobs::postgres::homes::{Databases, Reading, Transfer};
-use zirbana_jobs::postgres::moves::Obstacle;
-use zirbana_jobs::postgres::schema::{Contents, Installation, Installed, OpenMove, QueueDefinition, QueueLocation, QueueStorage, Receiver, StoredQueue, StreamStorage};
+use zirbana_jobs::postgres::moves::{Obstacle, Step};
+use zirbana_jobs::postgres::schema::{Contents, Installation, Installed, QueueDefinition, QueueLocation, Receiver, Stage, StoredQueue, StreamStorage};
+use zirbana_jobs_tests::postgres::{local, stream};
+
+use self::Answer::{Holds, Nothing, Silent};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const RECEIPTS: &str = "receipts";
-const REFUNDS: &str = "refunds";
 const MOVE: Uuid = Uuid::from_u128(7);
-const HOME: QueueLocation = QueueLocation::Local(QueueStorage { retention: PositiveDuration::week(), stream: None });
-const SENDER: QueueLocation = QueueLocation::Remote { destination: None, receiver: None, is_stream: false };
-
-type Database = &'static str;
-
-#[derive(Debug, Clone)]
-struct Row {
-    location: QueueLocation,
-    moving: Option<OpenMove>,
-    holds_records: bool,
-    is_retired: bool = false,
-    former: &'static [Database],
-}
+const LATER: Uuid = Uuid::from_u128(8);
 
 #[derive(Debug, Clone)]
 enum Answer {
-    Holds(Vec<(&'static str, Row)>),
-    Silent { stores: &'static [&'static str] },
+    Holds(Box<StoredQueue>),
+    Nothing,
+    Silent { stores_it: bool },
 }
 
-const fn origin(database: Database) -> Uuid {
-    match database.as_bytes() {
-        b"shop" => Uuid::from_u128(1),
-        b"mail" => Uuid::from_u128(2),
-        b"archive" => Uuid::from_u128(3),
-        b"vault" => Uuid::from_u128(4),
-        _ => Uuid::max(),
-    }
+fn holds(queue: StoredQueue) -> Answer { Holds(Box::new(queue)) }
+
+fn origin(database: &str) -> Uuid { Uuid::from_u128(database.bytes().fold(0, |id, byte| (id << 8) | u128::from(byte))) }
+
+fn sender(is_stream: bool) -> QueueDefinition { QueueDefinition { location: QueueLocation::Remote { destination: None, receiver: None, is_stream }, ..local(RECEIPTS) } }
+
+fn holding(definition: QueueDefinition, stage: Stage, route: Uuid) -> StoredQueue {
+    StoredQueue { definition, stage, former: BTreeMap::new(), route, is_retired: false, contents: BTreeSet::from([Contents::Records]) }
 }
 
-const STORED: Row = filled(HOME, None);
-const EMPTY: Row = empty(HOME, None);
-const NOTHING: Answer = Answer::Holds(Vec::new());
-const SILENT: Answer = Answer::Silent { stores: &[] };
+fn serving() -> StoredQueue { holding(local(RECEIPTS), Stage::Serving, LATER) }
 
-const fn filled(location: QueueLocation, moving: Option<OpenMove>) -> Row { Row { location, moving, holds_records: true, former: &[], .. } }
+fn sends_to(receiver: &str) -> StoredQueue { holding(sender(false), Stage::Sending(Some(origin(receiver))), LATER) }
 
-const fn empty(location: QueueLocation, moving: Option<OpenMove>) -> Row { Row { location, moving, holds_records: false, former: &[], .. } }
+fn frozen_for(target: &str) -> StoredQueue { holding(sender(false), Stage::Frozen(origin(target)), MOVE) }
 
-const fn remote(receiver: Database) -> QueueLocation { QueueLocation::Remote { destination: None, receiver: Some(Receiver { origin: origin(receiver), former: BTreeSet::new() }), is_stream: false } }
+fn reserved_from(source: &str) -> StoredQueue { empty(holding(sender(false), Stage::Reserved(origin(source)), MOVE)) }
 
-const fn sends_to(receiver: Database) -> Row { filled(remote(receiver), None) }
+fn arrived_from(source: &str) -> StoredQueue { StoredQueue { former: BTreeMap::from([(origin(source), MOVE)]), ..holding(local(RECEIPTS), Stage::Arrived(origin(source)), LATER) } }
 
-const fn streams_to(receiver: Database) -> Row {
-    filled(QueueLocation::Remote { destination: None, receiver: Some(Receiver { origin: origin(receiver), former: BTreeSet::new() }), is_stream: true }, None)
+fn taken_over_from(former: &[&str]) -> StoredQueue { StoredQueue { former: former.iter().map(|former| (origin(former), MOVE)).collect(), ..serving() } }
+
+fn empty(queue: StoredQueue) -> StoredQueue { StoredQueue { contents: BTreeSet::new(), ..queue } }
+
+fn defined(definition: QueueDefinition) -> StoredQueue { StoredQueue { definition, ..serving() } }
+
+fn set_back() -> StoredQueue { StoredQueue { route: Uuid::nil(), ..serving() } }
+
+fn brought_back() -> StoredQueue { StoredQueue { former: BTreeMap::from([(origin("archive"), Uuid::nil())]), ..serving() } }
+
+fn installation(database: &str, queue: Option<StoredQueue>) -> Installation {
+    Installation { origin: origin(database), queues: queue.map(|queue| (RECEIPTS.to_owned(), queue)).into_iter().collect(), .. }
 }
 
-const fn sent_all_to(receiver: Database) -> Row { empty(remote(receiver), None) }
-
-const fn frozen_for(target: Database) -> Row { filled(SENDER, Some(OpenMove::Departing { id: MOVE, target: origin(target) })) }
-
-const fn reserved_from(source: Database) -> Row { empty(SENDER, Some(OpenMove::Arriving { id: MOVE, source: origin(source) })) }
-
-fn copied_from(source: &'static [Database; 1]) -> Row { Row { former: source, ..filled(HOME, Some(OpenMove::Arriving { id: MOVE, source: origin(source[0]) })) } }
-
-fn retired(row: Row) -> Row { Row { is_retired: true, ..row } }
-
-fn taken_over_from(former: &'static [Database]) -> Row { Row { former, ..STORED } }
-
-fn receipts(row: Row) -> Answer { Answer::Holds(vec![(RECEIPTS, row)]) }
-
-fn installation(database: Database, rows: &[(&str, Row)]) -> Installation {
-    let stored = rows.iter().map(|(name, Row { location, moving, holds_records, is_retired, former })| {
-        let contents = holds_records.then_some(Contents::Records).into_iter().collect();
-        let former = former.iter().map(|&former| (origin(former), MOVE)).collect();
-        let definition = QueueDefinition { name: (*name).to_owned(), address: None, senders: Vec::new(), location: location.clone() };
-        ((*name).to_owned(), StoredQueue { definition, moving: *moving, former, route: Uuid::nil(), is_retired: *is_retired, contents })
+fn exchange<T>(answers: [Answer; 3], declared: &[(&'static str, QueueDefinition)], leaving: &[&'static str], ask: impl FnOnce(&Databases<'_, &'static str>) -> T) -> T {
+    let read = ["archive", "mail", "shop"].into_iter().zip(answers).map(|(database, answer)| match answer {
+        Holds(queue) => (database, Ok(Installed::Current(installation(database, Some(*queue))))),
+        Nothing => (database, Ok(Installed::Current(installation(database, None)))),
+        Silent { stores_it } => (database, Err(stores_it.then(|| RECEIPTS.to_owned()).into_iter().collect::<BTreeSet<_>>())),
     });
-    Installation { origin: origin(database), queues: stored.collect(), ..Installation::default() }
-}
-
-fn read(answers: &[(Database, Answer)]) -> Vec<(Database, Result<Installed, BTreeSet<String>>)> {
-    let read = answers.iter().map(|(database, answer)| match answer {
-        Answer::Holds(rows) => (*database, Ok(Installed::Current(installation(database, rows)))),
-        Answer::Silent { stores } => (*database, Err(stores.iter().map(|&queue| queue.to_owned()).collect())),
-    });
-    read.collect()
-}
-
-fn declared(name: &str, location: QueueLocation) -> QueueDefinition { QueueDefinition { name: name.to_owned(), address: None, senders: Vec::new(), location } }
-
-fn exchange<'read>(read: &'read [(Database, Result<Installed, BTreeSet<String>>)], declared: &'read [(Database, Vec<QueueDefinition>)], leaving: &[Database]) -> Databases<'read, Database> {
+    let read = read.collect::<Vec<_>>();
     let readings = read.iter().map(|(database, installed)| (database, Reading { installed: installed.as_ref(), is_leaving: leaving.contains(database) }));
-    Databases::new(readings, declared.iter().map(|(database, queues)| (database, queues)))
+    ask(&Databases::new(readings, declared.iter().map(|(database, queue)| (database, [queue]))))
 }
 
-const fn moved(from: &'static Database, to: &'static Database, holder: &'static Database, senders: Vec<&'static Database>) -> Transfer<'static, Database> {
-    Transfer::Move { from, to, senders, holder, obstacle: None }
+const fn moved(from: &'static &'static str, holder: &'static &'static str, obstacle: Option<Obstacle>) -> Transfer<'static, &'static str> {
+    Transfer::Move { from, to: &"mail", senders: Vec::new(), holder, obstacle }
 }
 
-#[track_caller]
-fn assert_transfers<const COUNT: usize>(answers: &[(Database, Answer)], homes: [(&str, Database); COUNT], transfers: &[Transfer<'_, Database>; COUNT]) {
-    let read = read(answers);
-    let databases = exchange(&read, &[], &[]);
-    assert_eq!(homes.each_ref().map(|(queue, home)| databases.transfer(queue, home)), *transfers, "{homes:?} with {answers:?}");
-}
+fn withheld(unread: &'static &'static str) -> Transfer<'static, &'static str> { Transfer::Withheld { unread: vec![unread] } }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::before_anybody_declared_it([("shop", NOTHING), ("mail", NOTHING)], Transfer::New)]
-#[case::while_a_database_without_it_is_silent([("archive", SILENT), ("mail", NOTHING)], Transfer::New)]
-#[case::with_a_sender([("shop", receipts(sends_to("mail"))), ("mail", receipts(STORED))], Transfer::Settled)]
-#[case::without_a_job([("shop", receipts(sent_all_to("mail"))), ("mail", receipts(EMPTY))], Transfer::Settled)]
-#[case::before_the_messages_on_their_way_to_it_arrived([("shop", receipts(sends_to("mail"))), ("mail", receipts(EMPTY))], Transfer::Settled)]
-#[case::while_only_a_sender_knows_it([("shop", receipts(sends_to("mail"))), ("mail", NOTHING)], Transfer::New)]
-#[case::while_an_empty_queue_stays_elsewhere([("archive", receipts(EMPTY)), ("mail", receipts(STORED))], Transfer::Settled)]
-#[case::while_a_database_that_stored_it_is_silent([("archive", Answer::Silent { stores: &[RECEIPTS] }), ("mail", receipts(STORED))], Transfer::Settled)]
-fn a_queue_at_home_stays(#[case] answers: [(Database, Answer); 2], #[case] transfer: Transfer<'static, Database>) { assert_transfers(&answers, [(RECEIPTS, "mail")], &[transfer]); }
-
-#[rstest]
-#[case::to_a_database_without_it(receipts(STORED), NOTHING, &"archive")]
-#[case::to_an_empty_queue(receipts(STORED), receipts(EMPTY), &"archive")]
-#[case::to_its_former_sender(receipts(STORED), receipts(sends_to("archive")), &"archive")]
-#[case::once_reserved(receipts(STORED), receipts(reserved_from("archive")), &"archive")]
-#[case::once_frozen(receipts(frozen_for("mail")), receipts(reserved_from("archive")), &"archive")]
-#[case::once_copied(receipts(frozen_for("mail")), receipts(copied_from(&["archive"])), &"mail")]
-#[case::once_released(receipts(sent_all_to("mail")), receipts(copied_from(&["archive"])), &"mail")]
-fn a_queue_moves_home_from_any_stage_and_names_the_senders_that_have_not_followed(
-    #[case] archive: Answer,
-    #[case] mail: Answer,
-    #[case] holder: &'static Database,
-    #[values("archive", "mail")] receiver: Database,
-) {
-    let answers = [("archive", archive), ("mail", mail), ("shop", receipts(sends_to(receiver)))];
-    let senders = (receiver == "archive").then_some(&"shop").into_iter().collect();
-    assert_transfers(&answers, [(RECEIPTS, "mail")], &[moved(&"archive", &"mail", holder, senders)]);
+#[case::new_while_only_a_sender_knows_it(Nothing, Nothing, holds(sends_to("mail")), Transfer::New)]
+#[case::new_while_a_database_without_it_is_silent(Silent { stores_it: false }, Nothing, Nothing, Transfer::New)]
+#[case::settled_beside_an_empty_queue(holds(empty(serving())), holds(serving()), Nothing, Transfer::Settled)]
+#[case::settled_beside_a_silent_former_home(Silent { stores_it: true }, holds(serving()), Nothing, Transfer::Settled)]
+#[case::to_open_once_it_arrived(holds(frozen_for("mail")), holds(arrived_from("archive")), holds(sends_to("mail")), moved(&"archive", &"mail", None))]
+#[case::reserved_for_a_source_that_a_failover_shows_empty(holds(empty(sends_to("shop"))), holds(reserved_from("archive")), holds(serving()), moved(&"archive", &"mail", None))]
+#[case::frozen_again_for_a_target_that_is_gone(holds(frozen_for("vault")), holds(taken_over_from(&["archive", "vault"])), Nothing, moved(&"archive", &"mail", None))]
+#[case::declared_anew_at_a_former_home(holds(serving()), holds(empty(taken_over_from(&["archive"]))), Nothing, moved(&"archive", &"archive", None))]
+#[case::to_move_beside_a_silent_database_without_it(Silent { stores_it: false }, Nothing, holds(serving()), moved(&"shop", &"shop", None))]
+#[case::to_move_beside_a_silent_former_home(Silent { stores_it: true }, holds(reserved_from("shop")), holds(frozen_for("mail")), moved(&"shop", &"shop", None))]
+#[case::stored_as_another_kind(holds(defined(stream(RECEIPTS, StreamStorage::default()))), Nothing, Nothing, moved(&"archive", &"archive", Some(Obstacle::OtherKind)))]
+#[case::over_records_that_a_failover_brought_back(holds(frozen_for("mail")), holds(brought_back()), Nothing, moved(&"archive", &"mail", Some(Obstacle::Taken)))]
+#[case::set_back_beside_the_home_that_took_it_over(holds(set_back()), holds(empty(taken_over_from(&["archive"]))), Nothing, moved(&"archive", &"archive", Some(Obstacle::Rewound)))]
+#[case::withheld_while_its_home_is_silent(holds(serving()), Silent { stores_it: false }, Nothing, withheld(&"mail"))]
+#[case::withheld_while_a_store_is_silent(Silent { stores_it: true }, Nothing, holds(serving()), withheld(&"archive"))]
+#[case::withheld_while_the_receiver_of_a_drained_sender_is_silent(Silent { stores_it: false }, Nothing, holds(empty(sends_to("archive"))), withheld(&"archive"))]
+#[case::withheld_while_the_source_of_its_move_is_silent(Silent { stores_it: false }, holds(arrived_from("archive")), Nothing, withheld(&"archive"))]
+#[case::divided(holds(empty(serving())), holds(serving()), holds(sends_to("archive")), Transfer::Divided { stores: vec![&"archive", &"mail"] })]
+#[case::lost_with_a_receiver_that_was_made_again(Nothing, holds(empty(serving())), holds(sends_to("vault")), Transfer::Lost { senders: vec![&"shop"] })]
+#[case::lost_with_a_receiver_beside_another_store(holds(serving()), Nothing, holds(sends_to("vault")), Transfer::Lost { senders: vec![&"shop"] })]
+#[case::orphaned_by_a_source_that_is_gone(Nothing, holds(arrived_from("vault")), holds(sends_to("mail")), Transfer::Orphaned { database: &"mail" })]
+#[case::orphaned_by_a_target_that_is_gone(Nothing, Nothing, holds(frozen_for("vault")), Transfer::Orphaned { database: &"shop" })]
+fn a_queue_with_its_home_in_mail_is(#[case] archive: Answer, #[case] mail: Answer, #[case] shop: Answer, #[case] expected: Transfer<'static, &'static str>) {
+    let answers = [archive, mail, shop];
+    exchange(answers.clone(), &[], &[], |databases| assert_eq!(databases.transfer(RECEIPTS, false, &"mail"), expected, "{answers:?}"));
 }
 
 #[test]
-fn a_message_on_its_way_to_an_empty_queue_moves_with_it() {
-    let answers = [("archive", receipts(EMPTY)), ("mail", NOTHING), ("shop", receipts(sends_to("archive")))];
-    assert_transfers(&answers, [(RECEIPTS, "mail")], &[moved(&"archive", &"mail", &"archive", vec![&"shop"])]);
+fn a_move_names_the_senders_whose_messages_go_along_and_what_it_must_not_overwrite() {
+    let empty_store = || holds(empty(serving()));
+    let expected = |senders, obstacle| Transfer::Move { from: &"archive", to: &"mail", senders, holder: &"archive", obstacle };
+    exchange([empty_store(), Nothing, holds(sends_to("archive"))], &[], &[], |databases| {
+        assert_eq!(databases.transfer(RECEIPTS, false, &"mail"), expected(vec![&"shop"], None), "with a message on its way to an empty store");
+    });
+    exchange([holds(serving()), holds(StoredQueue { definition: sender(true), ..sends_to("archive") }), Nothing], &[], &[], |databases| {
+        assert_eq!(databases.transfer(RECEIPTS, false, &"mail"), expected(Vec::new(), Some(Obstacle::Taken)), "over messages for a stream");
+    });
+}
+
+#[rstest]
+#[case::that_took_other_work_since(serving(), Obstacle::Taken)]
+#[case::that_opened_before_a_failover_of_the_source(taken_over_from(&["archive"]), Obstacle::Arrived)]
+fn a_frozen_home_never_opens_again_beside_a_target(#[case] target: StoredQueue, #[case] obstacle: Obstacle) {
+    assert_eq!(Step::back(RECEIPTS, &installation("archive", Some(frozen_for("mail"))), &installation("mail", Some(target))), Err(obstacle));
+}
+
+#[rstest]
+#[case::gives_its_contents_up_to_the_home_that_has_them(taken_over_from(&["archive"]), Step::Release(MOVE))]
+#[case::moves_anew_to_one_that_only_sends_to_it_since(StoredQueue { former: taken_over_from(&["archive"]).former, ..sends_to("archive") }, Step::Reserve)]
+fn a_frozen_home_from_an_archive(#[case] target: StoredQueue, #[case] next: Step) {
+    assert_eq!(Step::next(RECEIPTS, false, &installation("archive", Some(frozen_for("mail"))), &installation("mail", Some(target))), Ok(next));
 }
 
 #[test]
-fn two_queues_change_places() {
-    let answers = [("mail", Answer::Holds(vec![(RECEIPTS, STORED), (REFUNDS, sends_to("shop"))])), ("shop", Answer::Holds(vec![(RECEIPTS, sends_to("mail")), (REFUNDS, STORED)]))];
-    let transfers = [moved(&"mail", &"shop", &"mail", Vec::new()), moved(&"shop", &"mail", &"shop", Vec::new())];
-    assert_transfers(&answers, [(RECEIPTS, "shop"), (REFUNDS, "mail")], &transfers);
+fn a_sender_delivers_to_the_home_of_its_queue_and_a_queue_that_moves_stays_defined_where_it_is() {
+    let declared = [("mail", local(RECEIPTS)), ("shop", sender(false))];
+    exchange([Nothing, holds(serving()), Nothing], &declared, &[], |databases| {
+        let receiver = Receiver { origin: origin("mail"), former: BTreeSet::new() };
+        let addressed = QueueLocation::Remote { destination: Some("mail".to_owned()), receiver: Some(receiver), is_stream: false };
+        assert_eq!(databases.definitions(&"shop"), [QueueDefinition { location: addressed, ..local(RECEIPTS) }]);
+        assert_eq!((databases.destinations(&"shop"), databases.senders(&"mail").collect::<Vec<_>>()), ([&"mail"].into(), vec![&"shop"]));
+        assert_eq!((databases.receives(&"mail"), databases.receives(&"shop")), (true, false));
+    });
+    exchange([holds(serving()), Nothing, Nothing], &declared, &[], |databases| {
+        assert_eq!((databases.definitions(&"archive"), databases.definitions(&"mail")), (vec![local(RECEIPTS)], Vec::new()));
+    });
 }
 
 #[rstest]
-#[case::reserved(STORED, reserved_from("archive"), &"archive")]
-#[case::frozen(frozen_for("mail"), reserved_from("archive"), &"archive")]
-#[case::copied(frozen_for("mail"), copied_from(&["archive"]), &"mail")]
-#[case::released(sent_all_to("mail"), copied_from(&["archive"]), &"mail")]
-#[case::released_and_reserved_for_the_way_back(reserved_from("mail"), copied_from(&["archive"]), &"mail")]
-fn an_open_move_ends_before_the_next_one_begins(#[case] archive: Row, #[case] mail: Row, #[case] holder: &'static Database) {
-    let answers = [("archive", receipts(archive)), ("mail", receipts(mail)), ("shop", receipts(sends_to("archive")))];
-    assert_transfers(&answers, [(RECEIPTS, "shop")], &[moved(&"archive", &"mail", holder, vec![&"shop"])]);
-}
-
-#[test]
-fn a_reservation_left_behind_by_a_failover_is_the_first_thing_to_end() {
-    let answers = [("archive", receipts(sent_all_to("vault"))), ("mail", receipts(reserved_from("archive"))), ("vault", receipts(STORED))];
-    assert_transfers(&answers, [(RECEIPTS, "mail")], &[moved(&"archive", &"mail", &"mail", Vec::new())]);
-}
-
-#[rstest]
-#[case::that_is_gone([("archive", receipts(frozen_for("vault"))), ("mail", receipts(taken_over_from(&["archive", "vault"])))])]
-#[case::that_passed_it_on([("archive", receipts(frozen_for("vault"))), ("mail", receipts(taken_over_from(&["archive", "vault"]))), ("vault", receipts(sent_all_to("mail")))])]
-fn a_former_home_that_is_frozen_for_one_in_between_gives_up_its_copy_to_the_present_home<const COUNT: usize>(#[case] answers: [(Database, Answer); COUNT]) {
-    assert_transfers(&answers, [(RECEIPTS, "mail")], &[moved(&"archive", &"mail", &"mail", Vec::new())]);
-}
-
-#[rstest]
-#[case::which_leads_on(receipts(sent_all_to("mail")))]
-#[case::which_forgot_the_queue(NOTHING)]
-#[case::which_is_silent(SILENT)]
-fn a_sender_that_was_away_during_the_move_leaves_the_queue_at_home(#[case] archive: Answer, #[values(&["archive"], &["vault", "archive"])] former: &'static [Database]) {
-    let answers = [("archive", archive), ("mail", receipts(taken_over_from(former))), ("shop", receipts(sends_to("archive")))];
-    assert_transfers(&answers, [(RECEIPTS, "mail")], &[Transfer::Settled]);
-}
-
-#[rstest]
-#[case::home([("archive", receipts(STORED)), ("mail", SILENT)], &"mail")]
-#[case::store_that_is_recorded([("archive", Answer::Silent { stores: &[RECEIPTS] }), ("mail", NOTHING)], &"archive")]
-#[case::store_that_its_drained_sender_names([("archive", SILENT), ("mail", NOTHING), ("shop", receipts(sent_all_to("archive")))], &"archive")]
-#[case::store_beside_an_empty_home([("archive", SILENT), ("mail", receipts(EMPTY)), ("shop", receipts(sent_all_to("archive")))], &"archive")]
-#[case::store_beside_the_one_that_answers([("archive", Answer::Silent { stores: &[RECEIPTS] }), ("shop", receipts(STORED))], &"archive")]
-#[case::source_of_a_released_move([("archive", SILENT), ("mail", receipts(copied_from(&["archive"])))], &"archive")]
-fn a_silent_database_holds_back_what_depends_on_it<const COUNT: usize>(#[case] answers: [(Database, Answer); COUNT], #[case] unread: &'static Database) {
-    assert_transfers(&answers, [(RECEIPTS, "mail")], &[Transfer::Withheld { unread: vec![unread] }]);
-}
-
-#[rstest]
-#[case::store_of_another_queue([("archive", Answer::Silent { stores: &[REFUNDS] }), ("shop", receipts(STORED))])]
-#[case::bystander_of_an_open_move([("archive", Answer::Silent { stores: &[RECEIPTS] }), ("shop", receipts(frozen_for("mail"))), ("mail", receipts(reserved_from("shop")))])]
-fn a_silent_database_holds_nothing_else_back<const COUNT: usize>(#[case] answers: [(Database, Answer); COUNT]) {
-    assert_transfers(&answers, [(RECEIPTS, "mail")], &[moved(&"shop", &"mail", &"shop", Vec::new())]);
-}
-
-#[rstest]
-#[case::two_stores([("archive", receipts(STORED)), ("mail", receipts(STORED))], Transfer::Divided { stores: vec![&"archive", &"mail"] })]
-#[case::an_empty_store_with_a_sender([("archive", receipts(EMPTY)), ("mail", receipts(STORED)), ("shop", receipts(sends_to("archive")))], Transfer::Divided { stores: vec![&"archive", &"mail"] })]
-#[case::home_made_again([("shop", receipts(sends_to("vault"))), ("mail", receipts(EMPTY))], Transfer::Lost { senders: vec![&"shop"] })]
-#[case::sender_of_a_lost_database_beside_a_store([("archive", receipts(STORED)), ("mail", NOTHING), ("shop", receipts(sends_to("vault")))], Transfer::Lost { senders: vec![&"shop"] })]
-#[case::source_gone_after_the_release([("shop", receipts(sends_to("mail"))), ("mail", receipts(copied_from(&["vault"])))], Transfer::Orphaned { database: &"mail" })]
-#[case::target_gone_after_the_freeze([("shop", receipts(frozen_for("vault"))), ("mail", NOTHING)], Transfer::Orphaned { database: &"shop" })]
-fn a_queue_nobody_can_place_names_its_databases<const COUNT: usize>(#[case] answers: [(Database, Answer); COUNT], #[case] transfer: Transfer<'static, Database>) {
-    assert_transfers(&answers, [(RECEIPTS, "mail")], &[transfer]);
-}
-
-#[rstest]
-#[case::messages_of_another_kind_at_the_new_home(HOME, receipts(streams_to("archive")), Obstacle::Taken)]
-#[case::another_kind(QueueLocation::Local(QueueStorage { retention: PositiveDuration::week(), stream: Some(StreamStorage::default()) }), NOTHING, Obstacle::OtherKind)]
-fn a_declared_queue_that_cannot_move_says_why(#[case] location: QueueLocation, #[case] mail: Answer, #[case] obstacle: Obstacle) {
-    let (read, declared) = (read(&[("archive", receipts(STORED)), ("mail", mail)]), [("mail", vec![declared(RECEIPTS, location)])]);
-    let transfers = exchange(&read, &declared, &[]).transfers().map(|(.., transfer)| transfer).collect::<Vec<_>>();
-    assert_eq!(transfers, [Transfer::Move { from: &"archive", to: &"mail", senders: Vec::new(), holder: &"archive", obstacle: Some(obstacle) }]);
-}
-
-#[test]
-fn a_sender_names_the_home_of_its_queue_and_delivers_there() {
-    let (read, declared) = (read(&[("mail", receipts(STORED)), ("shop", NOTHING)]), [("mail", vec![declared(RECEIPTS, HOME)]), ("shop", vec![declared(RECEIPTS, SENDER)])]);
-    let databases = exchange(&read, &declared, &[]);
-    let definitions = databases.definitions(&"shop").into_iter().map(|queue| (queue.destination().map(str::to_owned), queue.receiver())).collect::<Vec<_>>();
-    assert_eq!(definitions, [(Some("mail".to_owned()), Some(origin("mail")))]);
-    assert_eq!((databases.destinations(&"shop"), databases.senders(&"mail").collect::<Vec<_>>()), ([&"mail"].into(), vec![&"shop"]));
-    assert_eq!((databases.receives(&"mail"), databases.receives(&"shop")), (true, false));
-}
-
-#[test]
-fn a_queue_that_moves_stays_defined_where_it_is() {
-    let (read, declared) = (read(&[("archive", receipts(STORED)), ("mail", NOTHING)]), [("mail", vec![declared(RECEIPTS, HOME)])]);
-    let databases = exchange(&read, &declared, &[]);
-    assert_eq!((databases.definitions(&"archive"), databases.definitions(&"mail")), (vec![self::declared(RECEIPTS, HOME)], Vec::new()));
-}
-
-#[rstest]
-#[case::while_its_queue_has_to_move([("archive", receipts(STORED)), ("mail", NOTHING)], &["archive"], &[])]
-#[case::while_another_one_is_silent([("archive", NOTHING), ("mail", SILENT)], &["archive"], &[])]
-#[case::until_its_queue_has_left([("archive", Answer::Holds(vec![(RECEIPTS, retired(sent_all_to("mail")))])), ("mail", receipts(taken_over_from(&["archive"])))], &[], &["archive"])]
-fn a_leaving_database_is_awaited(#[case] answers: [(Database, Answer); 2], #[case] awaited: &[Database], #[case] drained: &[Database]) {
-    let (read, declared) = (read(&answers), [("mail", vec![declared(RECEIPTS, HOME)])]);
-    let databases = exchange(&read, &declared, &["archive"]);
-    assert_eq!((databases.awaited(), databases.drained()), (awaited.iter().collect(), drained.iter().collect()), "{answers:?}");
+#[case::while_its_queue_has_to_move(holds(serving()), Nothing, &["archive"], &[])]
+#[case::while_another_one_is_silent(Nothing, Silent { stores_it: false }, &["archive"], &[])]
+#[case::until_its_queue_has_left(holds(StoredQueue { is_retired: true, ..empty(sends_to("mail")) }), holds(taken_over_from(&["archive"])), &[], &["archive"])]
+fn a_leaving_database_is_awaited(#[case] archive: Answer, #[case] mail: Answer, #[case] awaited: &[&'static str], #[case] drained: &[&'static str]) {
+    exchange([archive, mail, Nothing], &[("mail", local(RECEIPTS))], &["archive"], |databases| {
+        assert_eq!((databases.awaited(), databases.drained()), (awaited.iter().collect(), drained.iter().collect()));
+    });
 }

@@ -9,16 +9,15 @@ use zirbana_jobs::{Delivery, IntoOutcome, MemoryQueue, NewJob, PositiveDuration,
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod bindings;
+mod delivery;
 mod homes;
 mod host;
 mod message;
 mod metrics;
-mod moves;
-mod queue;
 mod reconnection;
-mod resources;
 mod restoration;
 mod schedule;
+mod store;
 mod worker;
 mod workflow;
 

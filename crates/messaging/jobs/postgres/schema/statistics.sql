@@ -48,14 +48,14 @@ create or replace function jobs.drain(leaving jsonb, returned jsonb default '[]'
     select w from jobs.open_work() w where drain.leaving <> '[]'
 $$;
 
-create or replace function jobs.unread_records(held jobs.consumer_group, out count bigint, out oldest timestamptz) language sql stable as $$
+create or replace function jobs.unread_records(held jobs.consumer_group, most int, out count bigint, out oldest timestamptz) language sql stable as $$
     select h.next_position - stored.first + buffered.count, coalesce((select r.sent_at from jobs.page(h.name, stored.first, least(h.next_position - stored.first, 1)) r), buffered.oldest)
     from jobs.stream h cross join lateral (select jobs.oldest_position(h.name, least(held.position, h.next_position)) as first) stored cross join lateral (
-        select count(*), min(b.sent_at) as oldest from (select b.sent_at from jobs.stream_buffer b where b.stream = h.name order by b.sent_at offset greatest(held.position - h.next_position, 0)) b) buffered
+        select count(*), min(b.sent_at) as oldest from (select b.sent_at from jobs.stream_buffer b where b.stream = h.name order by b.buffered_at, b.id offset greatest(held.position - h.next_position, 0) limit unread_records.most) b) buffered
     where h.name = held.stream
 $$;
 
-create or replace function jobs.backlog(most int) returns setof jsonb language sql stable set enable_seqscan = off as $$
+create or replace function jobs.backlog(most int) returns setof jsonb language sql stable set enable_seqscan = off set enable_bitmapscan = off as $$
     select jsonb_build_object(
         'queue', r.name, 'group', nullif(r.stream_group, ''), 'ready', available.count, 'leased', (select count(*) from jobs.job j where j.queue = r.name and j.stream_group = r.stream_group and jobs.is_leased(j, clock.at)),
         'oldest_ready', case when available.count > 0 then jobs.duration(greatest(clock.at - ready.oldest, clock_timestamp() - unread.oldest, '0')) end,
@@ -67,7 +67,7 @@ create or replace function jobs.backlog(most int) returns setof jsonb language s
         'origins', jobs.origins(r.name, r.stream_group), 'workers', array(select jobs.present_workers(r.name, r.stream_group)))
     from (select jobs.now() as at) clock cross join (
         select r.queue, r.held, (r.queue).name, (r.queue).paused, coalesce((r.held).name, '') as stream_group from jobs.readers() r where jobs.is_open(r.queue)
-    ) r cross join lateral jobs.ready_jobs(r.queue, r.stream_group, null, clock.at, backlog.most) ready left join lateral jobs.unread_records(r.held) unread on true
+    ) r cross join lateral jobs.ready_jobs(r.queue, r.stream_group, null, clock.at, backlog.most) ready left join lateral jobs.unread_records(r.held, backlog.most) unread on true
         cross join lateral (select case when r.paused then 0 else least(ready.count + coalesce(unread.count, 0), backlog.most) end as count) available
 $$;
 

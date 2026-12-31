@@ -1,42 +1,39 @@
 use core::net::SocketAddr;
 use core::num::NonZero;
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::env;
 use std::error::Report;
 
 use futures::future::{OptionFuture, join_all};
 use itertools::Itertools;
 use jiff::Timestamp;
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
-use url::Url;
 use zirbana::daemon::HostDuty;
 use zirbana::environment::Environment;
-use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
-use zirbana::telemetry::{Collection, ObservationStore, SignalLimit, SignalRetention, Telemetry};
+use zirbana::telemetry::{Collection, ObservationStore, Scrape, SignalLimit, SignalRetention, Telemetry};
 use zirbana_docker::Project;
 use zirbana_machine::Machine;
 use zirbana_service_manager::supervision::Scope;
 use zirbana_service_manager::{Service, ServiceId, ServiceManager};
-use zirbana_telemetry::export::{Destination, Destinations};
 use zirbana_telemetry::receive::Limits;
-use zirbana_telemetry::serve::{Forwarding, TelemetryServer, fetch};
-use zirbana_telemetry::storage::{Query, QueueFilter, Retention, StoreError, Subscription};
-use zirbana_telemetry::{OtlpExporter, ServiceIdentity, Signal, TelemetryStore};
+use zirbana_telemetry::serve::TelemetryServer;
+use zirbana_telemetry::storage::{Forwarding, Retention, Subscription};
+use zirbana_telemetry::{ServiceIdentity, Signal, TelemetryStore};
 
-use super::duties::HostDuties;
-use super::metrics::{Daemons, Sources, machine_service};
-use super::service::Settings;
+use super::metrics::{Daemons, Sources};
+use super::monitoring::Monitor;
+use super::monitoring::roles::Roles;
+use super::monitoring::turns::Turns;
 use super::{Recorder, Supplied, external};
 use crate::DeploymentError;
 use crate::host::Run;
 use crate::machines::daemons::{UnitName, service_prefix};
-use crate::state::record::Record;
+use crate::operator::Operator;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -44,33 +41,29 @@ mod journal;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub(super) struct Collecting {
-    keep: SignalRetention,
-    forwarding: Option<Supplied<Telemetry>>,
+    pub(super) keep: SignalRetention,
+    pub(super) forwarding: Option<Supplied<Telemetry>>,
+    pub(super) endpoints: Vec<Scrape>,
     pub(super) sources: Sources,
 }
 
 impl Collecting {
-    pub(super) async fn new(duties: &HostDuties<'_>, manager: &ServiceManager, beside: &[Service], is_complete: bool) -> Result<Option<Self>, DeploymentError> {
-        let HostDuties { operator, placement, state, machine, .. } = *duties;
+    pub(super) fn new(operator: &Operator<'_>, roles: &Roles<'_>, machine: &Id<{ Kind::Machine }>) -> Result<Option<Self>, DeploymentError> {
         let Some(Collection { keep, .. }) = configured(operator.environment) else { return Ok(None) };
-        let telemetry = operator.telemetry().filter(|_| forwards(operator.environment, machine));
+        let telemetry = operator.telemetry().filter(|_| roles.judges(machine));
         let forwarding = telemetry.map(|telemetry| Supplied::new(telemetry.clone(), telemetry.headers.values(), &operator.secrets));
         forwarding.iter().try_for_each(|forwarding| external(&forwarding.declaration, &forwarding.secrets).map(drop))?;
-        let sources = Sources::placed(operator, placement, state, machine, daemons(&operator.project, manager, beside, is_complete).await?);
-        Ok(Some(Self { keep, forwarding, sources }))
-    }
-
-    pub(super) fn replace_credentials(self, instances: &BTreeSet<&Name>, record: &Record) -> Option<Self> {
-        let sources = self.sources.replace_credentials(instances, record)?;
-        Some(Self { sources, ..self })
+        let endpoints = operator.scrapes().filter(|_| roles.scrapes(machine)).collect();
+        Ok(Some(Self { keep, forwarding, endpoints, sources: Sources::default() }))
     }
 }
 
 pub(super) struct Collector<'run> {
-    pub(super) settings: &'run Settings,
+    pub(super) settings: &'run Monitor,
     pub(super) collecting: &'run Collecting,
+    pub(super) turns: &'run Turns,
     pub(super) project: Project,
     pub(super) identity: ServiceIdentity,
     pub(super) recorder: Recorder<'run>,
@@ -98,22 +91,6 @@ pub(crate) fn period(environment: &Environment) -> Duration { environment.collec
 
 pub(crate) fn stores(environment: &Environment) -> impl Iterator<Item = &ObservationStore> { environment.collection.iter().flat_map(|collection| &collection.stores) }
 
-pub(crate) fn forwards(environment: &Environment, machine: &Id<{ Kind::Machine }>) -> bool { stores(environment).next().is_none() || stores(environment).any(|store| store.on == *machine) }
-
-pub(super) fn reads_endpoints(environment: &Environment, machine: &Id<{ Kind::Machine }>) -> bool {
-    match stores(environment).next() {
-        Some(_) => forwards(environment, machine),
-        None => environment.hosts().next().map(|first| &first.id) == Some(machine),
-    }
-}
-
-pub(super) async fn is_first<'store>(client: &Client, ahead: impl IntoIterator<Item = &'store Url>) -> bool {
-    let query = Query::from(QueueFilter::default());
-    join_all(ahead.into_iter().map(|store| fetch(client, store, &query, Limits::default()))).await.iter().all(Result::is_err)
-}
-
-pub(super) fn receiver(endpoint: Url) -> Destinations { Destinations { base: Some(Destination { endpoint, protocol: None }), identify_batches: true, ..Destinations::default() } }
-
 // --- [INSTALLATION]
 
 pub(crate) async fn persistent_journal(machine: &Machine) -> Result<(), DeploymentError> {
@@ -125,7 +102,7 @@ pub(crate) async fn persistent_journal(machine: &Machine) -> Result<(), Deployme
     Ok(())
 }
 
-async fn daemons(project: &Project, manager: &ServiceManager, beside: &[Service], is_complete: bool) -> Result<Daemons, DeploymentError> {
+pub(super) async fn daemons(project: &Project, manager: &ServiceManager, beside: &[Service], is_complete: bool) -> Result<Daemons, DeploymentError> {
     let prefix = service_prefix(project);
     let listing = join_all(Scope::ALL.into_iter().filter(|_| !is_complete).map(|scope| manager.installed(&prefix, scope)));
     let (installed, failures): (Vec<_>, Vec<_>) = listing.await.into_iter().partition_result();
@@ -139,31 +116,22 @@ async fn daemons(project: &Project, manager: &ServiceManager, beside: &[Service]
 
 // --- [COLLECTION]
 
-impl Settings {
-    pub(super) async fn collect(&self, run: &Run, collecting: &Collecting) -> Result<(), DeploymentError> {
+impl Monitor {
+    pub(super) async fn collect(&self, run: &Run, collecting: &Collecting, turns: &Turns) -> Result<(), DeploymentError> {
         let SignalRetention { metrics, logs, traces } = collecting.keep;
         let (project, store) = (self.project(), TelemetryStore::new(&self.database));
         let retention = [(Signal::Metrics, metrics), (Signal::Logs, logs), (Signal::Traces, traces)];
         let retention = retention.map(|(signal, SignalLimit { age, size, backlog })| (signal, Retention { age: age.into(), bytes: size.map(|size| size.0), backlog: Some(backlog.0) }));
         store.apply_retention(retention, Timestamp::now()).await?;
-        let shared = self.peers().into_iter().map(|(name, (position, store))| {
-            let endpoint = store.endpoint.as_ref();
-            Ok((name, (Subscription::History { endpoint: endpoint.to_string(), position }, receiver(endpoint.clone()))))
-        });
-        let outside = collecting.forwarding.iter().map(|Supplied { declaration, secrets }| Ok((project.name.clone(), (Subscription::Arrivals, external(declaration, secrets)?))));
-        let declared = shared.chain(outside).collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
-        let subscriptions = declared.iter().map(|(name, (subscription, _))| (name.clone(), subscription.clone())).collect();
-        let leaving = store.subscribe(&subscriptions, Timestamp::now()).await?.into_iter().map(|(name, endpoint)| {
-            let endpoint = endpoint.parse().map_err(|error: url::ParseError| StoreError::Query(format!("{name} left its history at `{endpoint}`: {error}")))?;
-            Ok::<_, DeploymentError>((name, receiver(endpoint)))
-        });
-        let destinations = leaving.chain(declared.iter().map(|(name, (_, destinations))| Ok((name.clone(), destinations.clone()))));
-        let destinations = destinations.map(|destination| destination.and_then(|(name, destinations)| Ok((name, OtlpExporter::new(&destinations, env::vars_os())?))));
-        let server = TelemetryServer::new(store.clone(), Limits::default(), Forwarding { destinations: destinations.collect::<Result<_, _>>()?, .. });
+        let shared = self.peers().map(|(name, store)| Ok((name, Subscription::History(store.endpoint.as_ref().clone()))));
+        let outside = collecting.forwarding.iter().map(|Supplied { declaration, secrets }| Ok((project.name.clone(), Subscription::Arrivals(external(declaration, secrets)?))));
+        let subscriptions = shared.chain(outside).collect::<Result<Vec<_>, DeploymentError>>()?;
+        let forwarding = store.subscribe(subscriptions, env::vars_os(), Timestamp::now()).await?;
+        let server = TelemetryServer::new(store.clone(), Limits::default(), forwarding.clone());
 
-        let names = declared.keys().map(String::as_str).collect::<Vec<_>>();
-        let (recorder, identity) = (Recorder { store: &store, destinations: &names }, machine_service(&self.backend, &self.environment, Some(&self.host)));
-        let collector = Collector { settings: self, collecting, project, identity, recorder, parallel: run.parallel, stop: CancellationToken::new() };
+        let names = forwarding.destinations.keys().map(String::as_str).collect::<Vec<_>>();
+        let (recorder, identity) = (Recorder { store: &store, destinations: &names }, ServiceIdentity { host: Some(self.host.to_string()), ..self.origin() });
+        let collector = Collector { settings: self, collecting, turns, project, identity, recorder, parallel: run.parallel, stop: CancellationToken::new() };
         let (lifetime, _intake) = (run.unlimited(), collector.stop.clone().drop_guard());
         let ending = async {
             _ = lifetime.interrupted().await;

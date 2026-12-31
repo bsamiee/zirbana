@@ -11,11 +11,12 @@ use futures::future;
 use itertools::Itertools;
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use uuid::Uuid;
 use zirbana_registry::{PinnedImage, sha256};
 use zirbana_service_manager::supervision::{Reload, Signal};
 
-use super::comparison::{fingerprint, inherited, variable};
+use super::comparison::record;
 use super::files::{self, Contents, Upload, UploadChange};
 use super::liveness::Liveness;
 use super::revision::Revision;
@@ -39,6 +40,8 @@ impl fmt::Debug for Body {
         fmt::Debug::fmt(&ContainerCreateBody { env, ..self.0.clone() }, out)
     }
 }
+
+fn variable(entry: &str) -> &str { entry.split_once('=').map_or(entry, |(name, _)| name) }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(remote = "Self")]
@@ -100,12 +103,10 @@ impl ContainerSpec {
     }
 
     pub fn invocation(self, project: &Project, name: String, labels: impl IntoIterator<Item = (String, String)>) -> Self {
-        let Body(body) = self.body;
-        let host_config = body.host_config.map(|host| HostConfig { auto_remove: None, restart_policy: None, ..host });
-        let unnamed = |(network, endpoint)| (network, EndpointSettings { aliases: None, ..endpoint });
-        let networking_config = body.networking_config.map(|config| NetworkingConfig { endpoints_config: config.endpoints_config.map(|endpoints| endpoints.into_iter().map(unnamed).collect()) });
+        let body = unannounced(self.body.0);
+        let host_config = body.host_config.map(|host| HostConfig { auto_remove: None, ..host });
         let labels = labels.into_iter().chain([(project.namespace.key(Label::Invocation), name.clone())]).collect();
-        let body = Body(ContainerCreateBody { labels: Some(labels), host_config, networking_config, ..body });
+        let body = Body(ContainerCreateBody { labels: Some(labels), host_config, ..body });
         Self { name: name.clone(), identity: name, owner: project.owner.clone(), body, ..self }
     }
 
@@ -123,24 +124,18 @@ impl ContainerSpec {
 
     pub fn labels(&self, project: &Project) -> Result<HashMap<String, String>, DockerError> {
         let namespace = &project.namespace;
-        let file =
-            |upload: &Upload| (upload.path.clone(), upload.mode, upload.owner.clone(), (upload.on_change == UploadChange::Recreate).then(|| sha256(upload.bytes.expose_secret()).digest().to_owned()));
-        let files = self.uploads.iter().map(file).collect::<Vec<_>>();
-        let settings = self.fields()?.into_iter().map(|(field, value)| fingerprint(&value).map(|digest| (field, digest)));
-        let digests = settings.chain((!files.is_empty()).then(|| fingerprint(&files).map(|digest| ("Files".to_owned(), digest)))).collect::<Result<BTreeMap<_, _>, _>>()?;
-        let derived = [
-            (Label::Name, self.identity.clone()),
-            (Label::ConfigHash, serde_json::to_string(&digests)?),
-            (Label::Readiness, serde_json::to_string(&self.probe)?),
-            (Label::Drain, self.drain.as_millis().to_string()),
-        ];
-        let liveness = self.liveness.as_ref().map(|liveness| serde_json::to_string(liveness).map(|liveness| (Label::Liveness, liveness))).transpose()?;
-        let revision = self.revision.as_ref().map(|revision| (Label::Revision, revision.digest.to_string()));
-        let has_contents = self.revision.is_some() || !self.uploads.is_empty();
-        let contents = has_contents.then(|| serde_json::to_string(&Contents::declared(self)).map(|contents| (Label::Contents, contents))).transpose()?;
-        let derived = namespace.keyed(derived.into_iter().chain(liveness).chain(revision).chain(contents));
-        let stated = self.provenance.labels.clone().into_iter().chain(self.body.labels.clone().into_iter().flatten());
-        Ok(stated.chain(self.project(project).labels()).chain(derived).collect())
+        let keyed = |stated: [(Label, Option<String>); 3]| namespace.keyed(stated.into_iter().filter_map(|(label, value)| Some((label, value?))));
+        let (readiness, liveness) = (serde_json::to_string(&self.probe)?, self.liveness.as_ref().map(serde_json::to_string).transpose()?);
+        let own = keyed([(Label::Name, Some(self.identity.clone())), (Label::Readiness, Some(readiness)), (Label::Liveness, liveness)]);
+        let compared = self.body.labels.clone().into_iter().flatten().chain(self.project(project).labels()).chain(own).collect::<BTreeMap<_, _>>();
+        let deadline = namespace.key(Label::Deadline);
+        let labels = compared.iter().map(|(label, value)| (format!("Config.Labels.{label}"), json!((*label != deadline).then_some(value))));
+        let digest = |upload: &Upload| (upload.on_change == UploadChange::Recreate).then(|| sha256(upload.bytes.expose_secret()).digest().to_owned());
+        let files = self.uploads.iter().map(|upload| (&upload.path, upload.mode, &upload.owner, digest(upload))).collect::<Vec<_>>();
+        let settings = record(self.settings()?.chain(labels).chain([("Files".to_owned(), json!(files))]))?;
+        let contents = Some(Contents::declared(self)).filter(|contents| *contents != Contents::default()).as_ref().map(serde_json::to_string).transpose()?;
+        let uncompared = keyed([(Label::ConfigHash, Some(settings)), (Label::Drain, Some(self.drain.as_millis().to_string())), (Label::Contents, contents)]);
+        Ok(self.provenance.labels.clone().into_iter().chain(compared).chain(uncompared).collect())
     }
 
     pub(crate) fn request(&self) -> ContainerCreateBody { ContainerCreateBody { healthcheck: Some(self.probe.health(self.body.healthcheck.as_ref())), ..self.body.0.clone() } }
@@ -167,6 +162,12 @@ impl ContainerSpec {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub(crate) fn unannounced(body: ContainerCreateBody) -> ContainerCreateBody {
+    let unnamed = |(network, endpoint)| (network, EndpointSettings { aliases: None, ..endpoint });
+    let networking_config = body.networking_config.map(|config| NetworkingConfig { endpoints_config: config.endpoints_config.map(|endpoints| endpoints.into_iter().map(unnamed).collect()) });
+    ContainerCreateBody { networking_config, host_config: body.host_config.map(|host| HostConfig { restart_policy: None, ..host }), ..body }
+}
+
 impl ProjectClient {
     pub(crate) fn owning(&self, spec: &ContainerSpec) -> Self { self.docker.project(&spec.project(&self.project), self.concurrency) }
 
@@ -188,16 +189,7 @@ impl ProjectClient {
             self.populate(spec, &id).await?;
             self.pass_fence().await
         };
-        match completing.await {
-            Ok(()) => Ok(id),
-            Err(failure) => {
-                let removed = match self.unfenced().remove_stopped(&id).await {
-                    Err(running) if running.status() == Some(409) => Ok(()),
-                    removed => removed,
-                };
-                DockerError::cleaned(Err(failure), removed)
-            }
-        }
+        DockerError::undone(completing.await, self.unfenced().remove_unless_running(&id)).await.map(|()| id)
     }
 
     pub(crate) async fn container_body(&self, spec: &ContainerSpec) -> Result<(ContainerCreateBody, Vec<Mount>), DockerError> {
@@ -206,10 +198,7 @@ impl ProjectClient {
         let drawn = self.assign_ports(request.host_config.as_mut()).await?;
         let check = spec.probe.selected_check([&request.healthcheck, &config.healthcheck].into_iter().flatten(), config.shell.as_deref());
         self.acquire_probe(check.as_ref()).await?;
-        let inherited = (namespace.key(Label::Inherited), fingerprint(&inherited(config.env.as_deref(), request.env.as_deref()))?);
-        let network = spec.networks().exactly_one().ok().map(|network| serde_jcs::to_string(&network)).transpose()?;
-        let network = namespace.keyed(network.map(|network| (Label::Network, network)));
-        let labels = spec.labels(&self.project)?.into_iter().chain([inherited]).chain(network).chain(namespace.drawn(drawn)).collect();
+        let labels = spec.labels(&self.project)?.into_iter().chain(namespace.drawn(drawn)).collect();
         let recorded = |entry: String| match spec.provenance.variables.get_key_value(variable(&entry)) {
             Some((name, value)) => format!("{name}={value}"),
             None => entry,
@@ -247,6 +236,9 @@ impl Docker {
     }
 
     pub(crate) async fn populate(&self, spec: &ContainerSpec, container: &str) -> Result<(), DockerError> {
+        for Upload { path, .. } in spec.uploads.iter().filter(|upload| upload.exclusive) {
+            self.file_status(container, path).await?.is_none().ok_or_else(|| DockerError::Occupied { name: spec.name.clone(), path: path.clone(), holder: "image" })?;
+        }
         if let Some(Revision { archive, .. }) = &spec.revision {
             let options = UploadToContainerOptions { path: "/".to_owned(), copy_uidgid: Some("true".to_owned()), ..UploadToContainerOptions::default() };
             self.extract(container, options, fs_err::tokio::File::open(archive).await?).await?;
@@ -282,9 +274,6 @@ impl ProjectClient {
         let ContainerCreateResponse { id, warnings } = self.recover_request("create container", name, created, recovered).await?;
         warn(name, warnings);
         let unchanged = future::join_all(volumes.iter().map(|volume| self.require_volume(volume))).await.into_iter().collect::<Result<(), _>>();
-        match unchanged {
-            Ok(()) => Ok(id),
-            Err(failure) => DockerError::cleaned(Err(failure), self.remove_by_force(&id).await),
-        }
+        DockerError::undone(unchanged, self.remove(&id)).await.map(|()| id)
     }
 }

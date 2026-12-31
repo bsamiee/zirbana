@@ -63,11 +63,8 @@ impl<T: Serialize> Serialize for Fact<T> {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Host {
-    #[schemars(with = "String")]
-    pub architecture: Arch,
-    #[schemars(with = "String")]
-    pub operating_system: Os,
-    pub kernel: String,
+    #[serde(flatten)]
+    pub platform: Platform,
     pub distribution: Fact<Distribution>,
     pub boot_id: Fact<Uuid>,
     pub cpus: Fact<NonZero<u32>>,
@@ -99,19 +96,23 @@ impl fmt::Display for Host {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct Platform {
+    #[schemars(with = "String")]
+    pub architecture: Arch,
+    #[schemars(with = "String")]
     pub operating_system: Os,
     pub kernel: String,
-    pub architecture: Arch,
 }
 
 impl Platform {
-    pub async fn observe(machine: &Machine) -> Result<Self, MachineError> { Self::parse(&machine.text(["uname", "-srm"]).await?).ok_or_else(|| machine.malformed("names of the platform", None)) }
+    pub async fn observe(machine: &Machine) -> Result<Self, MachineError> { Self::parse(machine, &machine.exec(["uname", "-srm"]).await?) }
 
-    fn parse(names: &str) -> Option<Self> {
-        let [operating_system, kernel, machine] = names.split_ascii_whitespace().collect_array()?;
-        Some(Self { operating_system: Os::from(&*operating_system.to_ascii_lowercase()), kernel: kernel.to_owned(), architecture: architecture(machine) })
+    fn parse(machine: &Machine, names: &[u8]) -> Result<Self, MachineError> {
+        let names = String::from_utf8_lossy(names);
+        let [operating_system, kernel, native] = names.split_ascii_whitespace().collect_array().ok_or_else(|| machine.malformed("names of the platform", None))?;
+        Ok(Self { architecture: architecture(native), operating_system: Os::from(&*operating_system.to_ascii_lowercase()), kernel: kernel.to_owned() })
     }
 }
 
@@ -127,7 +128,7 @@ pub struct Distribution {
 impl Distribution {
     pub async fn observe(machine: &Machine) -> Result<Self, MachineError> {
         const FILES: [&str; 2] = ["/etc/os-release", "/usr/lib/os-release"];
-        let files = machine.contents::<Vec<u8>>(FILES.map(Path::new)).await?;
+        let files = machine.contents::<Vec<u8>>(FILES).await?;
         let release = FILES.iter().find_map(|file| files.get(Path::new(file))).ok_or_else(|| machine.malformed("`os-release` file", None))?;
         Self::parse(release).map_err(|source| machine.malformed("`os-release` file", Some(source.into())))
     }
@@ -211,13 +212,13 @@ impl Host {
     pub async fn observe(machine: &Machine) -> Result<Self, MachineError> {
         #[cfg(target_os = "macos")]
         if machine.is_local() {
-            return Ok(macos::observe(machine).await);
+            return macos::observe(machine).await;
         }
         linux::observe(machine).await
     }
 
     pub fn failures(&self) -> impl Iterator<Item = &Arc<MachineError>> {
-        let Self { architecture: _, operating_system: _, kernel: _, distribution, boot_id, cpus, memory, load, pressure, uptime_seconds, cpu_seconds, disks, interfaces, filesystems } = self;
+        let Self { platform: _, distribution, boot_id, cpus, memory, load, pressure, uptime_seconds, cpu_seconds, disks, interfaces, filesystems } = self;
         let facts = [
             distribution.failure(),
             boot_id.failure(),

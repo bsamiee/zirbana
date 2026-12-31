@@ -1,64 +1,33 @@
-use core::convert::identity;
-use std::collections::BTreeSet;
+use core::iter;
+use std::collections::{BTreeMap, BTreeSet};
 
-use itertools::{Either, Itertools, chain};
+use itertools::{Itertools, chain};
 use serde::{Deserialize, Serialize};
 
-use self::columns::ColumnEntry;
-use super::catalog::{Catalog, Column, ColumnValue, Detail, Id, Kind, Object, Rule, RuleClass, View, Work, lineage};
+use self::columns::Table;
+use self::objects::current_path;
+use super::catalog::{Catalog, Column, Detail, Id, Kind, Object, View, Work};
 use super::changes::{Mode, Step};
-use super::versions::{ColumnRename, Records};
-use crate::errors::PostgresError;
-use crate::hazards::{Renames, split_path};
-use crate::{installation::QualifiedName, server::literal};
+use super::versions::{Conversion, Records, SCHEMA, State};
+use crate::hazards::{Renamed, Renames, split_path};
+use crate::partitions::Refusal;
+use crate::{errors::PostgresError, installation::QualifiedName, server::literal};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod columns;
 mod objects;
-mod pairs;
-mod tables;
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const TRIGGER: &str = "\"~ renamed columns\"";
+mod steps;
+mod triggers;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy)]
-pub struct Transition<'schema> {
-    pub live: &'schema Catalog,
-    pub declared: &'schema Catalog,
-    pub renames: &'schema Renames,
-    pub records: &'schema Records,
-    pub needed: &'schema BTreeSet<String>,
-}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Due {
     pub before: Vec<Step>,
     pub after: Vec<Step>,
-    pub renamed: BTreeSet<Id>,
-    pub judgements: Vec<Judgement>,
+    pub judgements: BTreeMap<Id, Vec<String>>,
     pub limitations: Vec<Limitation>,
-}
-
-impl Due {
-    fn joined(self, next: Self) -> Self {
-        Self {
-            before: chain!(self.before, next.before).collect(),
-            after: chain!(self.after, next.after).collect(),
-            renamed: chain!(self.renamed, next.renamed).collect(),
-            judgements: chain!(self.judgements, next.judgements).collect(),
-            limitations: chain!(self.limitations, next.limitations).collect(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Judgement {
-    pub column: Id,
-    pub statements: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, derive_more::Display)]
@@ -80,8 +49,24 @@ pub enum Limitation {
     Uniqueness { former: Id, current: Id },
     #[display("{table} had lost the trigger that keeps {former} and {current} equal, so rows written without it can differ")]
     Diverged { table: Id, former: String, current: String },
-    #[display("queries over all partitions of {table} take {needed} locks, where the server has room for {available}. State longer spans, or raise `max_locks_per_transaction`")]
-    Locks { table: QualifiedName, needed: u64, available: u64 },
+    #[display("table {table} {refusal}")]
+    Partitions { table: QualifiedName, refusal: Refusal },
+}
+
+#[derive(Clone, Copy)]
+struct Transition<'schema> {
+    live: &'schema Catalog,
+    records: &'schema Records,
+    declared: &'schema Catalog,
+    renames: &'schema Renames,
+    needed: &'schema BTreeSet<String>,
+}
+
+struct Entry<'schema> {
+    path: &'schema str,
+    conversion: Option<Conversion>,
+    id: &'schema Id,
+    object: &'schema Object,
 }
 
 #[derive(Clone, Copy)]
@@ -91,91 +76,110 @@ struct FormerView<'schema> {
     base: &'schema Id,
 }
 
-enum Lookup<T> {
-    Settled,
-    Absent(Limitation),
-    Held(T),
-}
-
-type Located<'schema, T> = Result<(&'schema Id, Lookup<T>), String>;
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn column_id(table: &str, name: &str) -> Id { Id { kind: Kind::Column, path: format!("{table}.{name}") } }
 
-fn renamed_objects<'name>(table: &str, columns: impl Iterator<Item = &'name str>) -> BTreeSet<Id> {
-    let columns = columns.map(|name| column_id(table, name)).collect::<BTreeSet<_>>();
-    let trigger = (!columns.is_empty()).then(|| Id { kind: Kind::Trigger, path: format!("{table}.{TRIGGER}") });
-    columns.into_iter().chain(trigger).collect()
+fn definitions(statements: Vec<String>) -> Option<Step> { (!statements.is_empty()).then_some(Step { mode: Mode::Transaction(Work::Definition), statements, .. }) }
+
+fn copied_privileges(source: &str, target: &str, columns: &[(&str, &str)]) -> String {
+    let columns = serde_json::json!(columns.iter().copied().collect::<BTreeMap<_, _>>()).to_string();
+    format!("CALL {}.copy_privileges({}::regclass, {}::regclass, {})", SCHEMA.name, literal(source), literal(target), literal(&columns))
 }
 
-fn trigger_function(name: &str, body: &str) -> String { format!("CREATE OR REPLACE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS {}", literal(body)) }
-
-fn definitions(statements: Vec<String>) -> Option<Step> { (!statements.is_empty()).then_some(Step { mode: Mode::Transaction(Work::Definition), statements, .. }) }
+fn refusal(entry: &str, reason: String) -> PostgresError { PostgresError::refused(format_args!("rename of `{entry}`"), reason) }
 
 impl Catalog {
     fn held(&self, kind: Kind, path: &str) -> Option<(&Id, &Object)> { self.objects.get_key_value(&Id { kind, path: path.to_owned() }) }
 
     fn held_column(&self, table: &str, name: &str) -> Option<(&Id, &Column)> { self.held(Kind::Column, &format!("{table}.{name}")).and_then(|(id, object)| Some((id, object.column()?))) }
 
-    fn own_default(&self, id: &Id) -> Option<&str> {
-        self.held(Kind::Default, &id.path)?;
-        if let ColumnValue::Default { expression, .. } = &self.get(id)?.column()?.value { Some(expression) } else { None }
-    }
-
-    fn rules(&self, table: &str) -> impl Iterator<Item = (&Id, &Rule, &Object)> {
-        let is_part = move |id: &Id| lineage(&self.objects, id).any(|held| held.kind == Kind::Table && held.path == table);
-        self.objects.iter().filter_map(|(id, object)| Some((id, object.rule.as_ref()?, object))).filter(move |(id, rule, _)| rule.is_enforced() && is_part(id))
-    }
-
-    fn constraints(&self, table: &str) -> impl Iterator<Item = (&Id, &Rule, &Object)> {
-        self.rules(table).filter(|(_, rule, _)| matches!(rule.class, RuleClass::NotNull | RuleClass::Check | RuleClass::Key | RuleClass::Exclusion | RuleClass::ForeignKey))
+    fn renameable(&self, path: &str) -> Option<(&Id, &Object)> {
+        let kinds = [Kind::Table, Kind::Column, Kind::View, Kind::MaterializedView, Kind::Sequence, Kind::Type, Kind::Domain, Kind::Routine, Kind::Aggregate];
+        kinds.into_iter().find_map(|kind| self.held(kind, path))
     }
 }
 
-impl Records {
-    pub fn functions(&self) -> impl Iterator<Item = String> { self.renames.values().filter_map(|renamed| renamed.trigger.as_ref()).map(|trigger| trigger_function(&trigger.function, &trigger.body)) }
+impl Renames {
+    pub(crate) fn formers(&self, target: &str) -> impl Iterator<Item = &str> { self.pairs().filter(move |(former, renamed)| renamed.path(former).as_deref() == Some(target)).map(|(former, _)| former) }
 
-    pub fn renamed(&self) -> BTreeSet<Id> {
-        self.renames.iter().flat_map(|(table, renamed)| renamed_objects(table, renamed.columns.iter().flat_map(|column| [column.former.as_str(), column.current.as_str()]))).collect()
-    }
-
-    fn columns(&self, table: &Id) -> &[ColumnRename] { self.renames.get(&table.path).map_or_default(|renamed| renamed.columns.as_slice()) }
+    fn extended(&self, others: Vec<(String, String)>) -> Self { Self(others.into_iter().map(|(former, to)| (former, Renamed::Same(to))).chain(self.0.clone()).collect()) }
 }
 
-// --- [DUE]
+impl Renamed {
+    fn conversion(&self) -> Option<Conversion> { if let Self::Converted { up, down, .. } = self { Some(Conversion { up: up.clone(), down: down.clone() }) } else { None } }
+}
 
-fn held_entries<T>(entries: Vec<(&Id, Lookup<T>)>) -> (Vec<Limitation>, Vec<T>) {
-    let found = entries.iter().filter(|(_, lookup)| !matches!(lookup, Lookup::Absent(_))).map(|(target, _)| *target).collect::<BTreeSet<_>>();
-    let told = entries.into_iter().filter_map(|(target, lookup)| match lookup {
-        Lookup::Settled => None,
-        Lookup::Absent(limitation) => (!found.contains(target)).then_some(Either::Left(limitation)),
-        Lookup::Held(entry) => Some(Either::Right(entry)),
-    });
-    told.partition_map(identity)
+impl State {
+    pub fn due(&self, declared: &Catalog, renames: &Renames, needed: &BTreeSet<String>) -> Result<Due, PostgresError> {
+        let transition = Transition { live: &self.catalog, records: &self.records, declared, renames, needed };
+        Transition { renames: &renames.extended(transition.returning()), ..transition }.due()
+    }
 }
 
 impl<'schema> Transition<'schema> {
-    pub fn due(&self) -> Result<Due, PostgresError> {
-        let refused = |entry: &str, reason: String| PostgresError::refused(format_args!("rename of `{entry}`"), reason);
-        let is_column = |entry: &str| split_path(entry).is_some_and(|[parent, ..]| split_path(parent).is_some());
-        let (columns, objects): (Vec<_>, Vec<_>) = self.renames.pairs().partition(|(entry, _)| is_column(entry));
-        let (objects, misled): (Vec<_>, Vec<_>) = objects.into_iter().map(|(entry, renamed)| self.object(entry, renamed).map_err(|reason| refused(entry, reason))).partition_result();
-        let (columns, misplaced): (Vec<_>, Vec<_>) = columns.into_iter().map(|(entry, renamed)| self.column(entry, renamed).map_err(|reason| refused(entry, reason))).partition_result();
-        let ((absent, objects), (unknown, columns)) = (held_entries(objects), held_entries(columns));
-        let (moves, unmoved): (Vec<_>, Vec<_>) = objects.iter().map(|object| self.moved(object, &objects).map_err(|reason| refused(object.entry, reason))).partition_result();
-        let renaming = |column: &ColumnEntry<'schema>| self.renaming(column, &columns).map(|renaming| Some((column.table, renaming?))).map_err(|reason| refused(column.entry, reason));
-        let (renamings, unopened): (Vec<_>, Vec<_>) = columns.iter().map(renaming).partition_result();
-        PostgresError::all(chain!(misled, misplaced, unmoved, unopened))?;
-        let moves = moves.into_iter().flatten().chain(self.returning()).collect_vec();
-        let tables = self.tables(&moves, renamings.into_iter().flatten().chain(self.returning_columns()).into_group_map());
+    fn due(&self) -> Result<Due, PostgresError> {
+        let (led, misled): (Vec<_>, Vec<_>) = self.renames.pairs().map(|(entry, renamed)| self.led(entry, renamed).map_err(|reason| refusal(entry, reason))).partition_result();
+        let led = led.into_iter().into_group_map().into_iter().sorted_unstable_by_key(|(current, _)| *current);
+        let led = led.map(|(current, entries)| (current, entries.into_iter().partition_result::<Vec<_>, Vec<_>, _, _>())).collect_vec();
+        let (columns, objects): (Vec<_>, Vec<_>) = led.iter().map(|(current, (entries, _))| (*current, entries.as_slice())).partition(|(current, _)| current.kind == Kind::Column);
+        let (moves, unmoved): (Vec<_>, Vec<_>) = objects.into_iter().filter_map(|(current, entries)| self.moved(current, entries).transpose()).partition_result();
 
-        let differing = tables.values().flat_map(|table| table.pairs.iter().filter_map(|pair| Some(refused(&format!("{}.{}", table.path, pair.former.name()), pair.differing_defaults()?))));
-        PostgresError::all(differing)?;
-        let opening = self.opening(&moves, &tables)?;
-        let opening = Due { limitations: chain!(absent, unknown, opening.limitations).collect(), ..opening };
-        Ok(tables.values().map(|table| self.changes(table)).fold(opening, Due::joined))
+        let columns = columns.into_iter().filter_map(|(current, entries)| Some((entries.first()?.object.parent.as_ref()?, (current, entries)))).into_group_map();
+        let recorded = self.records.renames.keys().filter_map(|path| self.live.held(Kind::Table, path)).map(|(id, _)| id);
+        let tables = recorded.chain(columns.keys().copied()).collect::<BTreeSet<_>>();
+        let tables = tables.into_iter().map(|id| self.table(id, current_path(&moves, id), columns.get(id).map_or_default(Vec::as_slice)));
+        let (tables, unlinked): (Vec<_>, Vec<_>) = tables.partition_result();
+        PostgresError::all(chain!(misled, unmoved, unlinked))?;
+
+        let is_absent = |current: &Id| !self.live.is_empty() && self.located(&current.path, false).is_none_or(|(id, _)| id.kind != current.kind);
+        let absent = led.iter().filter(|(current, (entries, _))| entries.is_empty() && is_absent(current));
+        let absent = absent.flat_map(|(current, (_, absent))| absent.iter().map(|&entry| Limitation::Absent { former: entry.to_owned(), current: current.path.clone() }));
+        let (relaxed, judging): (Vec<_>, Vec<_>) = tables.iter().map(|table| self.constraints(table)).unzip();
+        let (steps, closing): (Vec<_>, Vec<_>) = iter::zip(&tables, relaxed).map(|(table, relaxed)| self.steps(table, relaxed)).unzip();
+        let named = iter::zip(&tables, judging).flat_map(|(table, judging)| self.limitations(table).chain(judging));
+        Ok(Due {
+            before: chain!(self.opening(&moves, &tables)?, steps.concat()).collect(),
+            after: closing.into_iter().flatten().collect(),
+            judgements: tables.iter().flat_map(Table::judgements).collect(),
+            limitations: chain!(absent, self.lost_by_views(&moves), named).collect(),
+        })
     }
+
+    // --- [ENTRIES]
+
+    fn led(&self, entry: &'schema str, renamed: &Renamed) -> Result<(&'schema Id, Result<Entry<'schema>, &'schema str>), String> {
+        let table = split_path(entry).map_or_default(|[parent, ..]| parent);
+        let is_column = split_path(table).is_some();
+        let target = renamed.path(entry).unwrap_or_default();
+        let [former, target] = [entry, &target].map(|path| match (self.renames.target(table), split_path(path)) {
+            (Some(table), Some([_, name, _])) if is_column => format!("{table}.{name}"),
+            (..) => path.to_owned(),
+        });
+        let declared = |path: &str| self.declared.renameable(path).filter(|(id, _)| (id.kind == Kind::Column) == is_column);
+        let (current, _) = declared(&target).ok_or_else(|| format!("leads to `{target}`, which the folder does not declare"))?;
+        declared(&former).is_none().ok_or_else(|| "names what the folder still declares".to_owned())?;
+        let conversion = renamed.conversion();
+        (is_column || conversion.is_none()).ok_or_else(|| "has `up` and `down`, which compute a column".to_owned())?;
+        let held = self.located(entry, conversion.is_some());
+        Ok((current, held.map(|(id, object)| Entry { path: entry, conversion, id, object }).ok_or(entry)))
+    }
+
+    fn located(&self, path: &str, is_converted: bool) -> Option<(&'schema Id, &'schema Object)> {
+        let [table, name, _] = split_path(path)?;
+        if split_path(table).is_none() {
+            return self.live.renameable(path);
+        }
+        let declared = self.renames.target(table).unwrap_or_else(|| table.to_owned());
+        let (source, _) = chain!([declared.as_str()], self.renames.formers(&declared)).find_map(|path| self.live.held(Kind::Table, path))?;
+        let held = match self.former_views().find(|former| former.base == source && former.id.path == table) {
+            Some(FormerView { view, .. }) => view.columns.iter().find(|column| column.name == name)?.base.as_deref().filter(|held| !is_converted || *held == name)?,
+            None => name,
+        };
+        self.live.held(Kind::Column, &format!("{}.{held}", source.path))
+    }
+
+    // --- [QUESTIONS]
 
     fn versions_naming(&self, names: &[Id]) -> Vec<&'schema str> {
         let is_naming = |needed: &&String| self.records.interface(needed).is_none_or(|interface| names.iter().any(|id| interface.names(id)));
@@ -194,11 +198,4 @@ impl<'schema> Transition<'schema> {
             is_former.then_some(FormerView { id, view, base })
         })
     }
-
-    fn returning_views(&self) -> impl Iterator<Item = (FormerView<'schema>, &'schema Id)> {
-        let returning = self.former_views().filter(|view| self.declared.get(view.base).is_none());
-        returning.filter_map(|view| Some((view, self.declared.held(view.base.kind, &view.id.path)?.0)))
-    }
-
-    fn is_protected(&self, table: &Id, path: &str) -> bool { self.live.held(Kind::RowSecurity, &table.path).is_some() || self.declared.held(Kind::RowSecurity, path).is_some() }
 }

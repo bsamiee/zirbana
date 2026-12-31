@@ -30,6 +30,15 @@ use crate::host::{Host, Run};
 // --- [CHOICES]
 
 #[derive(Debug)]
+pub struct Choices<'folder> {
+    pub name: Option<Name> = None,
+    pub language: Option<Language> = None,
+    pub app: Option<&'folder Path> = None,
+    pub port: Option<NonZero<u16>> = None,
+    pub remote: Option<Remote> = None,
+}
+
+#[derive(Debug)]
 pub struct Remote {
     pub ssh: Ssh,
     pub environment: Id<{ Kind::Environment }>,
@@ -82,7 +91,7 @@ impl Call {
             Content::Application(Application { ecosystem: Ecosystem::Rust { folder, binary }, .. }) => ("rust", folder, binary.as_ref()),
             Content::Application(Application { ecosystem: Ecosystem::Dotnet { project }, .. }) => ("dotnet", project, None),
             Content::Dockerfile(Dockerfile { path, .. }) => ("dockerfile", path, None),
-            Content::Files { folder, .. } => ("files", folder, None),
+            Content::Files(folder) => ("files", folder, None),
         };
         let source = Self { builder, keys: vec![Term::text(format_args!("./{}", path.display()))], options: binary.map(|binary| ("bin", Term::text(binary))).into_iter().collect(), .. };
         let entry = entry.as_ref().map(|entry| ("entry", Term::Words(entry.iter().cloned().collect())));
@@ -187,19 +196,11 @@ impl Display for Installation {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Host {
-    pub async fn initialize(
-        &self,
-        run: &Run,
-        name: Option<Name>,
-        language: Option<Language>,
-        app: Option<&Path>,
-        port: Option<NonZero<u16>>,
-        remote: Option<Remote>,
-    ) -> Result<Installation, DeploymentError> {
+    pub async fn initialize(&self, run: &Run, Choices { name, language, app, port, remote }: Choices<'_>) -> Result<Installation, DeploymentError> {
         let root = &self.root;
-        let refused = |reason: String| DeploymentError::Destination { name: root.display().to_string(), reason };
+        let refused = |reason: String| DeploymentError::refused(root.display(), reason);
         let is_public = remote.as_ref().is_some_and(|remote| remote.domain.is_some());
-        (port.is_some() || !is_public).ok_or_else(|| refused("state the app's listening port to serve a public name".to_owned()))?;
+        (port.is_some() || !is_public).ok_or_else(|| DeploymentError::refused("port", "state the port the app listens on, as `domain` leads visitors there"))?;
         let discovering = async || {
             let directory = root.clone();
             let folder = spawn_blocking(move || vacant(directory)).await.map_err(io::Error::from)??;
@@ -225,11 +226,11 @@ impl Host {
         let backend = name.map_or_else(|| project_name(filename(root).unwrap_or_default()), Ok)?;
         let mut sources = BTreeMap::<Name, PathBuf>::new();
         let apps = found.into_iter().map(|(path, candidate)| {
-            let label = match &candidate.content {
-                Content::Application(application) if !application.project.is_empty() => application.project.as_str(),
-                _ => path.parent().and_then(filename).unwrap_or(backend.as_ref()),
+            let project = match &candidate.content {
+                Content::Application(Application { project, .. }) => Some(project.as_str()).filter(|project| !project.is_empty()),
+                Content::Dockerfile(_) | Content::Files(_) => None,
             };
-            let base = project_name(label)?;
+            let base = project_name(project.or_else(|| path.parent().and_then(filename)).unwrap_or(backend.as_ref()))?;
             let numbered = (2..).filter_map(|index| Name::try_new(format!("{base}-{index}")).or_else(|_| Name::try_new(format!("app-{index}"))).ok());
             let id = iter::chain([base.clone()], numbered).take(sources.len() + 1).find(|id| !sources.contains_key(id));
             let id = id.ok_or_else(|| refused(format!("could not name the app at `{}`", path.display())))?;
@@ -240,8 +241,8 @@ impl Host {
         let apps = apps.collect::<Result<_, _>>()?;
         let starter = Starter { backend: backend.clone(), apps, server: remote.as_ref().map(Remote::server), environment: remote.as_ref().map(Remote::environment) };
         let writing = spawn_blocking(move || {
-            let excluded = language.exclude(folder.path())?;
-            write(&folder, language, &language.starter(&starter, folder.path())).map(|file| (file, excluded))
+            let excluded = (language.runtime().exclude)(folder.path())?;
+            write(&folder, language, &(language.runtime().starter)(&starter, folder.path())).map(|file| (file, excluded))
         });
         let (file, excluded) = writing.await.map_err(io::Error::from)??;
         let (environment, domain) = remote.map(|Remote { environment, domain, .. }| (environment.name().clone(), domain)).unzip();
@@ -265,7 +266,7 @@ fn vacant(root: PathBuf) -> Result<fs_err::File, DeploymentError> {
     folder.try_lock().map_err(|source| DeploymentError::from(io::Error::from(source)).during(format!("initialize `{}`", folder.path().display())))?;
     Language::value_variants().iter().try_for_each(|language| {
         let path = folder.path().join(language.file());
-        existing(fs_err::symlink_metadata(&path))?.is_none().ok_or_else(|| DeploymentError::Destination { name: path.display().to_string(), reason: "a definition already exists there".to_owned() })
+        existing(fs_err::symlink_metadata(&path))?.is_none().ok_or_else(|| DeploymentError::refused(path.display(), "a definition already exists there"))
     })?;
     Ok(folder)
 }

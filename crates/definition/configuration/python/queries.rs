@@ -5,14 +5,14 @@ use genco::{lang::python, quote, tokens::quoted};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use serde_json::json;
-use zirbana::names::python_identifier;
 use zirbana_bindings::pascal;
-use zirbana_bindings::python::blocks;
+use zirbana_bindings::python::{blocks, documentation, identifier};
 use zirbana_postgres::statements::BuiltIn;
 
-use super::{class, docstring, module};
+use super::{class, document, module};
 use crate::access::Access;
-use crate::queries::{Column, Database, Driver, Function, Items, Parameter, QueryError, Scalar, Value, resolve};
+use crate::errors::RenderError;
+use crate::queries::{Database, Driver, Function, Items, Place, Query, Scalar, Value, resolve};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -21,36 +21,33 @@ struct Psycopg {
 }
 
 impl Driver for Psycopg {
-    type Text = python::Tokens;
-    type Reading = Option<&'static str>;
+    type Codec = Adapter;
 
     fn name(&self, file: &str) -> String { pascal(file) }
 
-    fn parameter(&self, number: usize, value: Value<'_>) -> Result<Parameter<python::Tokens>, Vec<&'static str>> {
-        let Adapter { accepted, returned, kind, .. } = Adapter::from(&value.scalar);
-        let name = &format!("p{number}");
-        let sent = if value.items.is_some() && returned.iter().all(|path| accepted.contains(path)) { returned } else { accepted };
-        let item = self.scalar(&value.scalar, sent);
-        let widest = value.annotation(item.clone(), optional, |item| self.array(&item));
-        let annotation = if let Some(Items { is_nullable: true, .. }) = value.items { quote!($(self.array(&item)) | $widest) } else { widest };
-        let send = match (value.items, &value.scalar) {
+    fn codec(&self, _: &Place, scalar: &Scalar<'_>) -> Result<Adapter, Vec<&'static str>> { Ok(scalar.into()) }
+}
+
+impl Psycopg {
+    fn parameter(&self, name: &str, Value { scalar, form, codec: Adapter { accepted, returned, kind, .. } }: &Value<'_, Adapter>) -> (python::Tokens, python::Tokens) {
+        let sent = if form.items.is_some() && returned.iter().all(|path| accepted.contains(path)) { returned } else { accepted };
+        let item = self.scalar(scalar, sent);
+        let widest = form.annotation(item.clone(), optional, |item| self.array(&item));
+        let annotation = if let Some(Items { is_nullable: true, .. }) = form.items { quote!($(self.array(&item)) | $widest) } else { widest };
+        let send = match (form.items, scalar) {
             (None, _) => "._queries.exact",
             (Some(_), Scalar::BuiltIn(BuiltIn::Json | BuiltIn::Jsonb)) => "._queries.documents",
             (Some(_), _) => "._queries.each",
         };
         let argument = kind.map_or_else(|| quote!($name), |kind| quote!($(self.class(send))($(self.class(kind)), $name)));
-        Ok(Parameter { annotation: quote!($name: $annotation), argument })
+        (quote!($name: $annotation), argument)
     }
 
-    fn column(&self, _: usize, value: Value<'_>) -> Result<Column<python::Tokens, Option<&'static str>>, Vec<&'static str>> {
-        let Adapter { returned, loader, .. } = Adapter::from(&value.scalar);
-        let is_unknown = |items: &Items| items.is_domain || !matches!(value.scalar, Scalar::BuiltIn(_) | Scalar::Range { .. });
-        let reading = value.items.filter(is_unknown).map(|_| loader);
-        Ok(Column { annotation: value.annotation(self.scalar(&value.scalar, returned), optional, |item| self.array(&item)), reading })
+    fn column(&self, Value { scalar, form, codec: Adapter { returned, loader, .. } }: &Value<'_, Adapter>) -> (python::Tokens, Option<&'static str>) {
+        let is_unknown = |items: &Items| items.is_domain || !matches!(scalar, Scalar::BuiltIn(_) | Scalar::Range { .. });
+        (form.annotation(self.scalar(scalar, returned), optional, |item| self.array(&item)), form.items.filter(is_unknown).map(|_| *loader))
     }
-}
 
-impl Psycopg {
     fn class(&self, path: &str) -> python::Tokens { class(path, &self.members) }
 
     fn array(&self, item: &python::Tokens) -> python::Tokens { quote!($(self.class("._queries.Array"))[$item]) }
@@ -134,42 +131,44 @@ impl From<BuiltIn> for Adapter {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn render(access: &Access<'_>) -> Result<String, NEVec<QueryError>> {
-    let members = access.queries.iter().flat_map(|query| [query.resource, query.description.name.as_str()]).map(python_identifier).collect();
+pub(super) fn render(access: &Access<'_>, queries: &[Query<'_>]) -> Result<[(&'static str, String); 2], NEVec<RenderError>> {
+    let members = queries.iter().flat_map(|query| [query.resource, query.description.name.as_str()]).map(identifier).collect();
     let driver = &Psycopg { members };
-    let databases = resolve(driver, access.queries)?.into_iter().map(|Database { resource, functions, .. }| -> python::Tokens {
+    let databases = resolve(driver, queries).ok()?.into_iter().map(|Database { resource, functions, .. }| -> python::Tokens {
         quote! {
-            class $(python_identifier(resource)):
-                $(docstring(&format!("Named SQL queries of `{resource}`.")))
+            class $(identifier(resource)):
+                $(documentation(&format!("Named SQL queries of `{resource}`.")))
                 $['\n']
                 $(for function in &functions join ($['\n']) => $(definition(driver, function)))
         }
     });
-    Ok(module(access, "Queries", &blocks(databases)))
+    Ok([("_queries.py", document(&access.heading("Queries"), include_str!("queries.py"))), ("queries.py", module(access, "Queries", &blocks(databases)))])
 }
 
 fn optional(annotation: python::Tokens) -> python::Tokens { quote!($annotation | None) }
 
 fn definition(driver: &Psycopg, Function { query, name, parameters, columns }: &Function<'_, Psycopg>) -> python::Tokens {
     let row = &format!("{name}Row");
-    let columns = &iter::zip(&query.description.columns, columns).map(|(column, value)| (json!(column.name).to_string(), value)).collect_vec();
-    let loaders = columns.iter().filter_map(|(column, value)| Some(format!("{column}: {:?}", value.reading?))).join(", ");
+    let columns = iter::zip(&query.description.columns, columns).map(|(column, value)| (json!(column.name).to_string(), driver.column(value)));
+    let columns = &columns.collect_vec();
+    let loaders = columns.iter().filter_map(|(column, (_, loader))| Some(format!("{column}: {:?}", loader.as_ref()?))).join(", ");
     let loaders = if loaders.is_empty() { loaders } else { format!(", {{{loaders}}}") };
     let row_class: python::Tokens = if columns.is_empty() { driver.class("dict") } else { quote!($row) };
-    let signature: python::Tokens = quote!($(for parameter in parameters join (, ) => $(&parameter.annotation))$(if !parameters.is_empty() { , / }));
+    let parameters = iter::zip(1.., parameters).map(|(number, value)| driver.parameter(&format!("p{number}"), value));
+    let (signature, arguments): (Vec<_>, Vec<_>) = parameters.unzip();
     let statement = query.description.sql.replace('\\', r"\\").replace('\r', r"\r").replace(r#"""""#, r#"""\""#);
     quote! {
         $(if !columns.is_empty() =>
             $row = $(python::import("typing", "TypedDict"))(
                 $(quoted(row)),
                 {
-                    $(for (column, value) in columns => $column: $(&value.annotation),$['\r'])
+                    $(for (column, (annotation, _)) in columns => $column: $annotation,$['\r'])
                 },
             )
             $['\n']
         )
         @$(driver.class("._queries.query"))($row_class$loaders)
-        def $(python_identifier(&query.description.name))($signature) -> $(driver.class("._queries.Statement")):
-            return $(format!("\"\"\"\\\n{statement}\\\n\"\"\"")), [$(for parameter in parameters join (, ) => $(&parameter.argument))]
+        def $(identifier(&query.description.name))($(for parameter in &signature join (, ) => $parameter)$(if !signature.is_empty() { , / })) -> $(driver.class("._queries.Statement")):
+            return $(format!("\"\"\"\\\n{statement}\\\n\"\"\"")), [$(for argument in arguments join (, ) => $argument)]
     }
 }

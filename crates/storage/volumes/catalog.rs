@@ -1,316 +1,235 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use futures::stream::{self, StreamExt, TryStreamExt};
-use itertools::{EitherOrBoth, Itertools};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
-use zirbana_machine::Machine;
 use zirbana_machine::commands::shell;
+use zirbana_machine::{Machine, MachineError};
 
-use crate::data::Data;
-use crate::directory::{CATALOG, Directory};
 use crate::errors::{MountRefusal, VolumeError, VolumeRefusal};
-use crate::folders::{Contents, Folders, Permissions, Record};
-use crate::ledger::{Access, Ledger, Page, look};
+use crate::folders::{Contents, Direction, Kind, Permissions, Record};
+use crate::ledger::{Access, CATALOG, Directory, Ledger, Page};
 use crate::mounts::{Mount, Source};
-use crate::versions::Versions;
+use crate::server::Table;
+use crate::trees::{Depth, Tree};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [VOLUMES]
-
-#[derive(Debug, Clone, strum::EnumTryAs)]
-pub enum Volume {
-    Data(Data),
-    Versions(Versions),
+#[derive(Debug, Clone)]
+pub struct Volume<C> {
+    pub contents: C,
+    pub(crate) directory: Directory,
 }
 
-impl Volume {
-    const fn new(directory: Directory, folders: &Folders) -> Self {
-        match folders {
-            Folders::Data(folders) => Self::Data(Data { directory, folder: folders.current }),
-            Folders::Versions(_) => Self::Versions(Versions { directory }),
+impl<C: Kind> Volume<C> {
+    pub fn directory(&self) -> PathBuf { self.directory.path() }
+
+    pub fn at_server(self, server: &Machine, export: &Path) -> Self {
+        let path = export.join(CATALOG).join(self.directory.id.to_string());
+        Self { directory: Directory { site: Tree::new(server.root(), path), ..self.directory }, ..self }
+    }
+
+    pub async fn read(&mut self) -> Result<&C, VolumeError> {
+        let reading = async |ledger: Ledger| ledger.open::<C>();
+        self.contents = self.directory.while_locked(Access::Read, reading).await?.contents;
+        Ok(&self.contents)
+    }
+
+    // --- [CHANGES]
+
+    pub async fn permit(&mut self, permissions: &Permissions) -> Result<(), VolumeError> {
+        let permitting = |record: &mut Record<C>| {
+            record.contents.permissions().clone_from(permissions);
+            Ok(())
+        };
+        self.change(permitting).await?;
+        match self.contents.current() {
+            Some(folder) => self.directory.tree(folder).dress(permissions, Depth::Root).await,
+            None => Ok(()),
         }
     }
 
-    pub fn directory(&self) -> PathBuf {
-        match self {
-            Self::Data(Data { directory, .. }) | Self::Versions(Versions { directory }) => directory.path(),
-        }
+    pub(crate) async fn change<T>(&mut self, work: impl FnOnce(&mut Record<C>) -> Result<T, VolumeRefusal>) -> Result<T, VolumeError> {
+        let changing = async |directory: &Directory, record: &mut Record<C>| work(record).map_err(|refusal| directory.refused(refusal));
+        self.edit(changing).await.map(|(outcome, _)| outcome)
     }
 
-    pub async fn permit(&self, permissions: &Permissions) -> Result<(), VolumeError> {
-        match self {
-            Self::Data(data) => data.permit(permissions).await,
-            Self::Versions(versions) => versions.permit(permissions).await,
-        }
+    pub(crate) async fn edit<T>(&mut self, work: impl AsyncFnOnce(&Directory, &mut Record<C>) -> Result<T, VolumeError>) -> Result<(T, BTreeSet<Uuid>), VolumeError> {
+        let Self { contents, directory } = self;
+        let (edited, outcome, unnamed) = directory.edit(async |record: &mut Record<C>| work(directory, record).await).await?;
+        *contents = edited;
+        Ok((outcome, unnamed))
+    }
+
+    // --- [TRANSFERS]
+
+    pub(crate) async fn transfer<S, T, E: From<VolumeError>>(
+        &mut self,
+        direction: Direction,
+        present: impl FnOnce(&mut C) -> Option<T>,
+        fill: impl AsyncFnOnce(&mut Self, Uuid) -> Result<S, E>,
+        admit: impl FnOnce(&mut C, Uuid, S) -> T,
+    ) -> Result<T, E> {
+        let directory = self.directory.clone();
+        let transferring = Box::pin(async {
+            let folder = Uuid::new_v4();
+            let beginning = async |_: &Directory, record: &mut Record<C>| {
+                let present = present(&mut record.contents);
+                record.transfers.extend(present.is_none().then_some((direction, folder)));
+                Ok::<_, VolumeError>(present)
+            };
+            let (present, abandoned) = self.edit(beginning).await?;
+            if let Some(present) = present {
+                return Ok(present);
+            }
+            drop(directory.delete(&abandoned).await);
+            match self.fill(folder, fill).await {
+                Ok(filled) => Ok(self.finish(folder, |contents| admit(contents, folder, filled)).await?),
+                Err(failure) => {
+                    drop(self.finish(folder, |_| ()).await);
+                    Err(failure)
+                }
+            }
+        });
+        directory.machine.while_locked(directory.path().with_extension(format!("{direction}.transfer")), transferring).await.map_err(VolumeError::from)?
+    }
+
+    async fn fill<S, E: From<VolumeError>>(&mut self, folder: Uuid, fill: impl AsyncFnOnce(&mut Self, Uuid) -> Result<S, E>) -> Result<S, E> {
+        const MAKE: &str = r#"exec mkdir -- "${1%/*}" "$1""#;
+        let stage = self.directory.tree(folder);
+        stage.machine.exec(shell(MAKE).args([&stage.path])).await.map_err(VolumeError::from)?;
+        let filled = fill(self, folder).await?;
+        stage.machine.exec([Path::new("sync"), Path::new("--file-system"), Path::new("--"), &stage.path]).await.map_err(VolumeError::from)?;
+        Ok(filled)
+    }
+
+    async fn finish<T>(&mut self, folder: Uuid, admit: impl FnOnce(&mut C) -> T) -> Result<T, VolumeError> {
+        let finishing = async |directory: &Directory, record: &mut Record<C>| {
+            record.require_transfer(folder).map_err(|refusal| directory.refused(refusal))?;
+            record.transfers.retain(|_, transfer| *transfer != folder);
+            Ok::<_, VolumeError>(admit(&mut record.contents))
+        };
+        let (outcome, unnamed) = self.edit(finishing).await?;
+        drop(self.directory.delete(&unnamed).await);
+        Ok(outcome)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listing<T> {
-    pub name: String,
     pub owner: Option<T>,
-    pub folders: Result<Folders, VolumeRefusal>,
+    pub contents: Result<Contents, VolumeRefusal>,
     pub is_filling: bool,
-}
-
-// --- [CATALOGS]
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Listed<T> {
-    id: Uuid,
-    owner: Option<T>,
-}
-
-#[derive(Debug)]
-pub struct Catalog<T> {
-    machine: Machine,
-    mount: PathBuf,
-    volumes: BTreeMap<String, Listed<T>>,
-    ledger: Ledger,
-}
-
-impl<T> Catalog<T> {
-    pub fn owners(&self) -> impl Iterator<Item = (&str, &T)> { self.volumes.iter().filter_map(|(name, listed)| Some((name.as_str(), listed.owner.as_ref()?))) }
-
-    pub fn owner(&self, name: &str) -> Option<&T> { self.volumes.get(name)?.owner.as_ref() }
-
-    pub fn unrecorded(&self) -> impl Iterator<Item = &str> { self.volumes.iter().filter(|(_, listed)| listed.owner.is_none()).map(|(name, _)| name.as_str()) }
-
-    pub async fn entry(self, name: impl Into<String>) -> Result<Entry<T>, VolumeError> {
-        let name = name.into();
-        let listed = self.volumes.get(&name).map(|listed| (self.directory(listed.id, &name), listed.owner.is_some()));
-        let Some((directory, is_owned)) = listed else { return Ok(Entry::Vacant(VacantEntry { catalog: self, name })) };
-        match directory.read(Some, |folders| Volume::new(directory.clone(), &folders)).await {
-            Ok(volume) if is_owned => Ok(Entry::Owned(OwnedEntry { catalog: self, directory, volume })),
-            Ok(volume) => Ok(Entry::Unrecorded(UnrecordedEntry { catalog: self, directory, volume })),
-            Err(VolumeError::Volume { refusal, .. }) => Ok(Entry::Lost(LostEntry { refusal, catalog: self, directory })),
-            Err(failure) => Err(failure),
-        }
-    }
-
-    fn directory(&self, id: Uuid, name: &str) -> Directory { Directory { machine: self.machine.clone(), mount: self.mount.clone(), id, name: name.to_owned() } }
-}
-
-impl<T: Serialize + DeserializeOwned> Catalog<T> {
-    async fn record(mut self, directory: &Directory, owner: T) -> Result<(), VolumeError> {
-        self.volumes.insert(directory.name.clone(), Listed { id: directory.id, owner: Some(owner) });
-        self.save().await
-    }
-
-    async fn save(self) -> Result<(), VolumeError> { self.ledger.save(&self.volumes, false).await }
-}
-
-// --- [ENTRIES]
-
-#[derive(Debug)]
-pub enum Entry<T> {
-    Vacant(VacantEntry<T>),
-    Owned(OwnedEntry<T>),
-    Lost(LostEntry<T>),
-    Unrecorded(UnrecordedEntry<T>),
-}
-
-impl<T> Entry<T> {
-    pub fn owned(self) -> Result<OwnedEntry<T>, VolumeError> {
-        match self {
-            Self::Owned(entry) => Ok(entry),
-            Self::Vacant(VacantEntry { catalog, name }) => Err(catalog.directory(Uuid::nil(), &name).refused(VolumeRefusal::Vacant)),
-            Self::Lost(LostEntry { refusal, directory, .. }) => Err(directory.refused(refusal)),
-            Self::Unrecorded(UnrecordedEntry { directory, .. }) => Err(directory.refused(VolumeRefusal::Unrecorded)),
-        }
-    }
-
-    pub async fn removal(self) -> Result<Removal<T>, VolumeError> {
-        match self {
-            Self::Vacant(VacantEntry { catalog, name }) => Ok(Removal { catalog, name, directory: None }),
-            Self::Lost(LostEntry { refusal: VolumeRefusal::Missing, catalog, directory }) => Ok(Removal { catalog, name: directory.name, directory: None }),
-            Self::Lost(LostEntry { refusal: VolumeRefusal::Removing, catalog, directory }) => Ok(Removal { catalog, name: directory.name.clone(), directory: Some(directory) }),
-            Self::Lost(LostEntry { refusal, directory, .. }) => Err(directory.refused(refusal)),
-            Self::Owned(OwnedEntry { catalog, directory, .. }) => {
-                directory.require_idle().await?;
-                Ok(Removal { catalog, name: directory.name.clone(), directory: Some(directory) })
-            }
-            Self::Unrecorded(UnrecordedEntry { directory, .. }) => Err(directory.refused(VolumeRefusal::Unrecorded)),
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct VacantEntry<T> {
-    catalog: Catalog<T>,
-    name: String,
-}
-
-impl<T: Serialize + DeserializeOwned> VacantEntry<T> {
-    pub async fn create(self, id: Uuid, contents: Contents, permissions: &Permissions, owner: T) -> Result<Volume, VolumeError> {
-        let Self { catalog, name } = self;
-        let directory = catalog.directory(id, &name);
-        let folders = directory.create(contents, permissions).await?;
-        catalog.record(&directory, owner).await?;
-        Ok(Volume::new(directory, &folders))
-    }
-}
-
-#[derive(Debug)]
-pub struct OwnedEntry<T> {
-    catalog: Catalog<T>,
-    directory: Directory,
-    volume: Volume,
-}
-
-impl<T> OwnedEntry<T> {
-    pub fn volume(self) -> Volume { self.volume }
-}
-
-impl<T: Serialize + DeserializeOwned> OwnedEntry<T> {
-    pub async fn rename(self, name: impl Into<String>) -> Result<Volume, VolumeError> {
-        let Self { catalog, directory: Directory { name: former, .. }, .. } = &self;
-        let name = name.into();
-        if name != *former && catalog.volumes.contains_key(&name) {
-            return Err(self.directory.refused(VolumeRefusal::Taken { name }));
-        }
-        let directory = Directory { name: name.clone(), ..self.directory.clone() };
-        let renaming = async |record: &mut Record| {
-            record.name.clone_from(&name);
-            Ok(record.folders.clone())
-        };
-        let folders = directory.edit(renaming).await?.ok_or_else(|| directory.refused(VolumeRefusal::Removing))?;
-        let Self { mut catalog, directory: former, .. } = self;
-        let listed = catalog.volumes.remove(&former.name);
-        catalog.volumes.extend(listed.map(|listed| (name, listed)));
-        catalog.save().await?;
-        Ok(Volume::new(directory, &folders))
-    }
-
-    pub async fn assign(self, owner: T) -> Result<Volume, VolumeError> { self.catalog.record(&self.directory, owner).await.map(|()| self.volume) }
-}
-
-#[derive(Debug)]
-pub struct LostEntry<T> {
-    pub refusal: VolumeRefusal,
-    catalog: Catalog<T>,
-    directory: Directory,
-}
-
-#[derive(Debug)]
-pub struct UnrecordedEntry<T> {
-    catalog: Catalog<T>,
-    directory: Directory,
-    volume: Volume,
-}
-
-impl<T: Serialize + DeserializeOwned> UnrecordedEntry<T> {
-    pub async fn adopt(self, owner: T) -> Result<Volume, VolumeError> { self.catalog.record(&self.directory, owner).await.map(|()| self.volume) }
-}
-
-#[derive(Debug)]
-#[must_use = "a volume stays until its removal runs"]
-pub struct Removal<T> {
-    catalog: Catalog<T>,
-    name: String,
-    directory: Option<Directory>,
-}
-
-impl<T: Serialize + DeserializeOwned> Removal<T> {
-    pub async fn run(self) -> Result<(), VolumeError> {
-        let Self { mut catalog, name, directory } = self;
-        if let Some(directory) = directory {
-            directory.remove().await?;
-        }
-        catalog.volumes.remove(&name);
-        catalog.save().await
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Mount {
-    pub async fn catalog<T, R, E>(&self, machine: &Machine, work: impl AsyncFnOnce(Catalog<T>) -> Result<R, E>) -> Result<R, E>
-    where
-        T: Serialize + DeserializeOwned,
-        E: From<VolumeError>,
-    {
-        let machine = &machine.root();
-        self.filesystem(machine).await?;
-        self.require_lockable(machine).await?;
-        let working = async |volumes: Result<BTreeMap<String, Listed<T>>, VolumeRefusal>, ledger: Ledger| {
-            let volumes = match volumes {
-                Ok(volumes) => volumes,
-                Err(_) => self.survivors(machine, &ledger.folders).await?,
-            };
-            work(Catalog { machine: machine.clone(), mount: self.path.clone(), volumes, ledger }).await
+    // --- [READING]
+
+    pub async fn volume<C: Kind>(&self, machine: &Machine, id: Uuid) -> Result<Option<Volume<C>>, VolumeError> {
+        let directory = self.locate(machine, id).await?;
+        let opening = async |ledger: Ledger| match ledger.open::<C>() {
+            Ok(record) => Ok(Some(record.contents)),
+            Err(VolumeError::Volume { refusal: VolumeRefusal::Vacant | VolumeRefusal::Missing, .. }) => Ok(None),
+            Err(failure) => Err(failure),
         };
-        Ledger::while_locked(machine, &self.path.join(CATALOG), Access::Create, working).await
+        let contents = directory.while_locked(Access::Read, opening).await?;
+        Ok(contents.map(|contents| Volume { contents, directory }))
     }
 
-    pub async fn volume(&self, machine: &Machine, id: Uuid) -> Result<Option<Volume>, VolumeError> {
+    pub async fn records<T: DeserializeOwned>(&self, machine: &Machine) -> Result<BTreeMap<Uuid, Listing<T>>, VolumeError> {
+        let machine = &machine.root();
+        self.filesystem(machine).await?;
+        let pages = Page::read_catalog(machine, &self.path.join(CATALOG)).await?.into_iter().filter(|page| page.record != Err(VolumeRefusal::Vacant));
+        let listings = pages.map(|page| {
+            let owner = page.record.as_ref().ok().map(|record| decoded(machine, record)).transpose()?;
+            Ok((page.id, Listing { owner, contents: page.open().map(|record| record.contents.clone()), is_filling: !page.transfers.is_empty() }))
+        });
+        listings.collect()
+    }
+
+    // --- [CHANGES]
+
+    pub async fn create<C: Kind>(&self, machine: &Machine, id: Uuid, permissions: &Permissions, owner: &impl Serialize) -> Result<Volume<C>, VolumeError> {
+        const MAKE: &str = r#"exec mkdir -p -- "$@""#;
+        const SETTLE: &str = r#"exec find "$1" -type d -exec sync -- {} +"#;
+        let directory = self.locate(machine, id).await?;
+        let owner = encoded(&directory.machine, owner)?;
+        let creating = async |ledger: Ledger| {
+            if ledger.page.record != Err(VolumeRefusal::Vacant) {
+                let record = ledger.open::<C>()?;
+                return (record.owner == owner).then_some(record.contents).ok_or_else(|| directory.refused(VolumeRefusal::Taken));
+            }
+            let contents = C::new(permissions.clone());
+            let files = contents.current().map(|folder| directory.tree(folder));
+            directory.machine.exec(shell(MAKE).args([&directory.path()]).args(files.as_ref().map(|files| &files.path))).await?;
+            if let Some(files) = files {
+                files.dress(permissions, Depth::Root).await?;
+            }
+            directory.machine.exec(shell(SETTLE).args([directory.path()])).await?;
+            ledger.save(&Record { owner, contents: contents.clone().into(), transfers: BTreeMap::new() }).await?;
+            Ok::<_, VolumeError>(contents)
+        };
+        let contents = directory.while_locked(Access::Create, creating).await?;
+        Ok(Volume { contents, directory })
+    }
+
+    pub async fn assign<C: Kind>(&self, machine: &Machine, id: Uuid, owner: &impl Serialize) -> Result<Volume<C>, VolumeError> {
+        let directory = self.locate(machine, id).await?;
+        let owner = encoded(&directory.machine, owner)?;
+        let assigning = async |record: &mut Record<C>| {
+            record.owner = owner;
+            Ok::<_, VolumeError>(())
+        };
+        let (contents, (), _) = directory.edit(assigning).await?;
+        Ok(Volume { contents, directory })
+    }
+
+    // --- [REMOVAL]
+
+    pub async fn removable<T: DeserializeOwned>(&self, machine: &Machine, id: Uuid) -> Result<Option<T>, VolumeError> {
+        let directory = self.locate(machine, id).await?;
+        let reviewing = async |ledger: Ledger| Ok(directory.removable(&ledger.page).await?.map(|record| decoded(&directory.machine, &record)).transpose()?);
+        directory.while_locked(Access::Read, reviewing).await
+    }
+
+    pub async fn remove<T: DeserializeOwned, E: From<VolumeError>>(&self, machine: &Machine, id: Uuid, admit: impl AsyncFnOnce(Option<T>) -> Result<(), E>) -> Result<(), E> {
+        const DELETE: &str = r#"
+            { test ! -d "$1" || mv -T -- "$1" "$1.removed" || test ! -d "$1"; } &&
+                rm -rf --one-file-system -- "$1.removed" && : >"$1.lock" && rm -f -- "$1".*.json "$1".*.transfer"#;
+        let directory = self.locate(machine, id).await?;
+        let removing = async |ledger: Ledger| {
+            let Some(record) = directory.removable(&ledger.page).await? else { return admit(None).await };
+            admit(Some(decoded(&directory.machine, &record).map_err(VolumeError::from)?)).await?;
+            ledger.save(&record).await?;
+            directory.machine.exec(shell(DELETE).args([directory.path()])).await.map_err(VolumeError::from)?;
+            Ok(())
+        };
+        directory.while_locked(Access::Change, removing).await
+    }
+
+    // --- [ACCESS]
+
+    pub(crate) async fn locate(&self, machine: &Machine, id: Uuid) -> Result<Directory, VolumeError> {
         let machine = machine.root();
         self.filesystem(&machine).await?;
-        let place = Directory { machine, mount: self.path.clone(), id, name: id.to_string() };
-        let opening = async |Record { name, folders, .. }: Record, _: Ledger| {
-            let directory = Directory { name, ..place.clone() };
-            let folders = folders.ok_or_else(|| directory.refused(VolumeRefusal::Removing))?;
-            Ok::<_, VolumeError>(Volume::new(directory, &folders))
+        let is_exported = match &self.source {
+            Source::Device(_) => Table::read(&machine).await?.serves(&self.path),
+            Source::Nfs(_) => false,
         };
-        match place.while_locked(Access::Read, opening).await {
-            Err(VolumeError::Volume { refusal: VolumeRefusal::Missing, .. }) => Ok(None),
-            opened => opened.map(Some),
-        }
+        (!is_exported).ok_or_else(|| VolumeError::Mount { host: machine.host().into_owned(), path: self.path.clone(), refusal: MountRefusal::Exported })?;
+        let site = Tree::new(machine.clone(), self.directory(id));
+        Ok(Directory { machine, mount: self.clone(), id, site })
     }
+}
 
-    pub async fn volumes<T: DeserializeOwned>(&self, machine: &Machine) -> Result<BTreeMap<Uuid, Listing<T>>, VolumeError> {
-        let machine = &machine.root();
-        self.filesystem(machine).await?;
-        let reply = look(machine, &self.path.join(CATALOG)).await?;
-        let mut pages = Page::read_all(&reply).into_iter();
-        let catalog = pages.next().map(|page| page.decode::<BTreeMap<String, Listed<T>>>(machine)).transpose()?.and_then(Result::ok).unwrap_or_default();
-        let listed = catalog.into_iter().map(|(name, Listed { id, owner })| (id, (name, owner))).collect::<BTreeMap<_, _>>();
-        let records = pages.filter_map(|page| Some((page.id?, page))).map(|(id, page)| Ok((id, page.decode::<Record>(machine)?))).collect::<Result<BTreeMap<_, _>, VolumeError>>()?;
-        let listings = listed.into_iter().merge_join_by(records, |(id, _), (other, _)| id.cmp(other)).filter_map(|pair| {
-            let (id, listed, record) = match pair {
-                EitherOrBoth::Both((id, listed), (_, record)) => (id, Some(listed), record),
-                EitherOrBoth::Left((id, listed)) => (id, Some(listed), Err(VolumeRefusal::Missing)),
-                EitherOrBoth::Right((id, record)) => (id, None, record),
-            };
-            let (own, folders, is_filling) = match record {
-                Ok(Record { name, folders, transfer, .. }) => (name, folders.ok_or(VolumeRefusal::Removing), transfer.is_some()),
-                Err(refusal) => (id.to_string(), Err(refusal), false),
-            };
-            let (name, owner) = listed.or_else(|| matches!(folders, Ok(_) | Err(VolumeRefusal::Unreadable)).then_some((own, None)))?;
-            Some((id, Listing { name, owner, folders, is_filling }))
-        });
-        Ok(listings.collect())
-    }
+fn encoded(machine: &Machine, owner: &impl Serialize) -> Result<Value, MachineError> {
+    serde_json::to_value(owner).map_err(|source| machine.failed("encode the owner of a volume", Some(source.into())))
+}
 
-    async fn survivors<T>(&self, machine: &Machine, ids: &BTreeSet<Uuid>) -> Result<BTreeMap<String, Listed<T>>, VolumeError> {
-        let reading = stream::iter(ids).then(async |&id| {
-            let directory = Directory { machine: machine.clone(), mount: self.path.clone(), id, name: id.to_string() };
-            match directory.while_locked(Access::Read, async |record: Record, _: Ledger| Ok(record.folders.is_some().then_some((record.created, record.name, id)))).await {
-                Err(VolumeError::Volume { refusal: VolumeRefusal::Missing, .. }) => Ok(None),
-                read => read,
-            }
-        });
-        let volumes = reading.try_collect::<Vec<_>>().await?.into_iter().flatten().sorted();
-        Ok(volumes.map(|(_, name, id)| (name, Listed { id, owner: None })).collect())
-    }
-
-    async fn require_lockable(&self, machine: &Machine) -> Result<(), VolumeError> {
-        const EXPORTED: &str = r#"
-            test ! -e /var/lib/nfs/etab || cut -f 1 /var/lib/nfs/etab | while IFS= read -r path; do
-                printf '%b\000' "$path"
-            done"#;
-        let exports = match &self.source {
-            Source::Device(_) => machine.records::<1>("exports of a machine", shell(EXPORTED)).await?,
-            Source::Nfs(_) => Vec::new(),
-        };
-        let is_exported = exports.iter().any(|[path]| self.path.starts_with(OsStr::from_bytes(path)));
-        (!is_exported).ok_or_else(|| VolumeError::Mount { host: machine.host().into_owned(), path: self.path.clone(), refusal: MountRefusal::Exported })
-    }
+fn decoded<T: DeserializeOwned>(machine: &Machine, record: &Record) -> Result<T, MachineError> {
+    T::deserialize(&record.owner).map_err(|source| machine.malformed("owner of a volume", Some(source.into())))
 }

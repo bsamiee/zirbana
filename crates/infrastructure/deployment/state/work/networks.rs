@@ -31,22 +31,14 @@ impl NetworkPart {
 }
 
 impl zirbana::reference::Rewrite<Infrastructure> for NetworkPart {
-    fn rewritten(self, rewriter: &mut impl Rewriter) -> Self {
-        let spec = match self.spec {
-            PartSpec::RouteTable { routes } => {
-                let routes = routes.into_iter().map(|(destination, target)| {
-                    let target = match target {
-                        RouteTarget::Machine(machine) => RouteTarget::Machine(rewritten::<{ Kind::Machine }>(machine, rewriter)),
-                        RouteTarget::Peering(peer) => RouteTarget::Peering(rewritten::<{ Kind::Network }>(peer, rewriter)),
-                        RouteTarget::InternetGateway | RouteTarget::NatGateway => target,
-                    };
-                    (destination, target)
-                });
-                PartSpec::RouteTable { routes: routes.collect() }
-            }
-            spec @ (PartSpec::Network { .. } | PartSpec::Subnet { .. } | PartSpec::Firewall { .. } | PartSpec::NatGateway { .. } | PartSpec::Peering | PartSpec::IpForwarding) => spec,
-        };
-        Self { spec, ..self }
+    fn rewritten(mut self, rewriter: &mut impl Rewriter) -> Self {
+        let targets = if let PartSpec::RouteTable { routes } = &mut self.spec { Some(routes.values_mut()) } else { None };
+        targets.into_iter().flatten().for_each(|target| match target {
+            RouteTarget::Machine(name) => rename::<{ Kind::Machine }>(name, rewriter),
+            RouteTarget::Peering(name) => rename::<{ Kind::Network }>(name, rewriter),
+            RouteTarget::InternetGateway | RouteTarget::NatGateway => (),
+        });
+        self
     }
 }
 
@@ -57,7 +49,9 @@ pub struct NetworkDetails {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn rewritten<const KIND: Kind>(name: String, rewriter: &mut impl Rewriter) -> String
+fn rename<const KIND: Kind>(name: &mut String, rewriter: &mut impl Rewriter)
 where Id<KIND>: zirbana::reference::Rewrite {
-    Id::<KIND>::parse_name(&name).map_or(name, |id| zirbana::reference::Rewrite::rewritten(id, rewriter).name().to_string())
+    if let Ok(id) = Id::<KIND>::parse_name(name) {
+        *name = zirbana::reference::Rewrite::rewritten(id, rewriter).name().to_string();
+    }
 }

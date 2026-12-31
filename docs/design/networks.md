@@ -86,13 +86,15 @@ Ports that the engine publishes at private addresses have rules on every machine
 
 When the new policy would refuse the next SSH connection from the address a run comes from, `plan` names the machine and that address. Add it to `operators`, or apply from an allowed one. Until then `apply` leaves the firewall as it is, with everything that needs this machine prepared. It is enough when the policy of another project on the host admits the address.
 
+Recorded rules count for the installation that has them. `apply` installs them again when somebody removed them, or when the machine presents a new host key that the definition names.
+
 On a host that runs `firewalld` or `ufw`, each packet has to pass both firewalls, so ports that a policy opens would stay closed. `plan` refuses `upkeep.firewall` there. It names the machine and the command that turns the other one off. Run that command, or leave out `upkeep.firewall`.
 
 Every SSH connection that is open stays open, also those that jump through the machine. For that, the table always lets TCP packets with `ack` through at the SSH port. Nobody gets in by it, as a new connection begins with a packet without `ack`. Include jump hosts and controllers in the sources for future logins.
 
 `apply` opens the new policy alongside the previous one. A partial or interrupted run can leave both policies active across reboots.
 
-Whole-environment applies withdraw the former policy after deployment finishes. To withdraw all rules for this environment, set `upkeep.firewall` to `false` and apply while the machine remains declared. Other projects keep their rules. Removing the last policy removes the table and its boot service.
+Whole-environment applies withdraw the former policy after deployment finishes. They read the table itself, so rules that somebody removed come back, and those of a run that ended before it could record them go. To withdraw all rules for this environment, set `upkeep.firewall` to `false` and apply while the machine remains declared. Other projects keep their rules. Removing the last policy removes the table and its boot service.
 
 Rules of the table `inet host-firewall` stand in `/etc/nftables.d/host-firewall.nft`. They load through `host-firewall.service`, and again after each start, reload and stop of `nftables.service`, which flushes all tables. [`zirbana-firewall`](../../crates/hosts/firewall/README.md) offers the same to other programs.
 
@@ -109,7 +111,7 @@ New networks meet the limits of their supplier on ranges:
 - AWS has the [whole table](https://docs.aws.amazon.com/vpc/latest/userguide/vpc-cidr-blocks.html) in its guide
 - Azure needs an IPv4 block, and takes an IPv6 one beside it. New subnets there have an IPv4 `cidr`
 
-Declare each machine in one provider subnet within its account and location, or supply an existing interface or subnet in launch settings. A [pool](machines.md#06-placement) in `machines` stands for all its members. New AWS subnets need an Availability Zone and Google Cloud subnets a region. New machines join at launch. Listing an existing machine describes its attachment and never moves it. [Inventory](providers.md#031-inventory) lists native networks and subnets in configured scopes.
+Declare each machine in one provider subnet within its account and location, or supply an existing interface, network or subnet in its launch settings. A plan refuses both at once. A [pool](machines.md#06-placement) in `machines` stands for all its members. New AWS subnets need an Availability Zone and Google Cloud subnets a region. New machines join at launch. Listing an existing machine describes its attachment and never moves it. [Inventory](providers.md#031-inventory) lists native networks and subnets in configured scopes.
 
 With `ipv6: true`, AWS and Google Cloud assign the network an IPv6 range. `ipv6` of a subnet says who can reach its addresses, `external` for the internet and `internal` for the network and its peers. AWS has external ranges alone, and takes them from the one of the network. Google Cloud takes internal ranges from the one of the network, and never takes a range back from a subnet. Plans refuse to drop or change it there. Servers ordered into the subnet get an address from its range, and those that exist already keep the addresses they have. The firewall still decides which connections pass.
 
@@ -117,7 +119,7 @@ For each declared public AWS subnet, the engine puts the internet gateway route 
 
 Declare `peers: [other]` once to connect networks of one supplier in both directions. AWS, Azure and Google Cloud allow different accounts. DigitalOcean requires one. When AWS reports a failed peering, `apply` reports its reason and removal treats it as gone.
 
-Declare `staticRoute(to, via)` on a provider subnet to enable forwarding through a machine. DigitalOcean requires a next hop in that subnet. Other suppliers require another subnet of the same network. Configure address translation yourself on a machine providing internet access.
+Declare `staticRoute(to, via)` on a provider subnet to enable forwarding through a machine. DigitalOcean requires a next hop in that subnet. Other suppliers require another subnet of the same network. Configure address translation yourself on a machine providing internet access. A machine under `existing` has to forward at its supplier already, as its operator decides there. Otherwise the plan refuses its route before anything runs. `adopt` lets `apply` switch it on.
 
 `apply` lets the machine forward at its supplier, sets `ip_forward` in its kernel and keeps the setting across restarts. Docker drops what a machine forwards for others when it started before that setting, so `apply` also sets the policy of the `FORWARD` chain to accept. Plans read the interface and the kernel setting, and plan the step again when either changed or nobody reached the machine. When the last route through the machine leaves, `apply` removes the setting and has Docker's chains drop what it forwards for others, unless another file in `/etc/sysctl.d` asks for forwarding. `destroy` does the same on a machine that stays.
 
@@ -291,7 +293,7 @@ Each complete `apply` joins every declared machine to the mesh of its environmen
 - Until then, the rules of those that left no longer admit the machine. One that does not answer leaves for all, and each joins it again later
 - Devices at Tailscale have their request in the host name and peers at NetBird in a group, so a machine lost during its first join is found
 
-At Tailscale and NetBird, the engine opens between the machines of an environment SSH, ports 10000 to 32767, from which it draws every port it publishes, and each fixed port that a declared connection leads to, such as the one of the proxy for private routes. Machines of [another backend](#041-other_backends) with a grant reach that range on the machine of the server. On each machine, rules of the engine then admit to a published port only the programs that declared a connection to it. What else listens in that range is open to these machines unless `upkeep.firewall` [closes it](#021-host_firewall). Rules that a team wrote stay.
+At Tailscale and NetBird, the engine opens between the machines of an environment SSH, ports 10000 to 32767, from which it draws every port it publishes, and each fixed port that a declared connection leads to, such as the one of the proxy for private routes. Members of a [K3s cluster](clusters.md) reach the ports of K3s on each other as soon as the cluster is declared, so that it can start in the mesh. Machines of [another backend](#041-other_backends) with a grant reach that range on the machine of the server. It reads the ports of programs from the rules it installed on the machines, so a host opens first and its mesh second, also where a copy or a mount moves from one apply to the next. A mount waits while the supplier does not answer. On each machine, those rules admit to a published port only the programs that declared a connection to it. What else listens in that range is open to these machines unless `upkeep.firewall` [closes it](#021-host_firewall). Rules that a team wrote stay. Rules of the engine count by what they open now, so `plan` finds one that somebody changed at the supplier, and the next `apply` puts it back.
 
 Plans say what the engine cannot do itself. The report of an `apply` has in `notes` which UDP ports are closed and which rules to add, as the run found them:
 - Tags, groups and relays that the mesh still needs, before anything joins
@@ -315,7 +317,7 @@ When the mesh of an environment changes, the machines join the new one first. Da
 - Machines have one client of Tailscale and one of NetBird, and each client is in one network at a time
 - Machines that change between networks of one supplier leave the former one before they join the next
 - Programs lose what they reach through the former network until they restart
-- Changing `range` keeps the network. Its machines have an address in both ranges until every program has moved
+- Changing `range` keeps the network. Its machines have an address in both ranges until every program has moved and each switched-off machine is back
 - For a machine that left the definition, the supplier or the other members end the membership first, and then the machine itself if it answers
 - `destroy` does the same before it gives up a host or deletes a server, and takes the access rules back once no machine is left in the mesh
 - Lost machines stay in their mesh when they are proven to be off. Otherwise the mesh shuts them out, and they join again when they come back

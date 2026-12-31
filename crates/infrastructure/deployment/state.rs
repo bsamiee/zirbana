@@ -1,4 +1,5 @@
 use core::iter;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -12,10 +13,12 @@ use zirbana::environment::Environment;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::reference::{Address, FormerAddress, Id, Kind, Origin, RecordedName, Renames, Segment};
+use zirbana::values::View;
 use zirbana_accounts::{ObjectReference, Provider};
 use zirbana_certificates::Trust;
 use zirbana_docker::projects;
 use zirbana_placement::PlanError;
+use zirbana_placement::placement::Intent;
 use zirbana_placement::services::{Delivery, Hosting, Instance, NativeNames, reverse_proxy};
 use zirbana_provisioning::outputs::Secret;
 use zirbana_provisioning::record::{Record, Request};
@@ -32,7 +35,7 @@ use self::plans::SavedPlan;
 use self::record::MemberRecord;
 use self::replicas::Replicas;
 use self::replication::Replication;
-use self::volumes::{MountPoint, VolumeEntry, Volumes};
+use self::volumes::{VolumeEntry, VolumeKey, Volumes};
 use self::work::certificates::RenewalSchedule;
 use self::work::databases::{Maintenance, Message, Share};
 use self::work::machines::InstalledRules;
@@ -59,6 +62,7 @@ pub(crate) mod generations;
 pub(crate) mod grants;
 mod identities;
 pub(crate) mod invocations;
+pub mod logins;
 mod partitions;
 pub(crate) mod paths;
 pub mod plans;
@@ -87,8 +91,9 @@ pub(crate) struct Basis {
 impl Basis {
     pub(crate) fn of(state: &Snapshot, scope: Scope) -> Result<Self, StateFailure> {
         let mut reviewed = state.reviewed();
-        for record in reviewed.records.values_mut().filter(|record| record.open().is_some_and(|open| matches!(open.work, Work::Release(_)))) {
-            record.latest = record.latest.take().map(|open| Request { receipt: None, waiting: None, ..open });
+        for open in reviewed.records.values_mut().filter_map(Record::open_mut).filter(|open| matches!(open.work, Work::Release(_))) {
+            open.receipt = None;
+            open.state.try_as_open_mut().into_iter().for_each(|open| open.waiting = None);
         }
         let parts = reviewed.split(|address| scope.covers(address)).into_iter().map(|(address, part)| Ok((address, Fingerprint::of(&part)?)));
         let parts = parts.collect::<Result<_, serde_json::Error>>()?;
@@ -113,97 +118,82 @@ impl Basis {
 #[serde(default, deny_unknown_fields)]
 pub struct Snapshot {
     #[part(Reviewed, hidden)]
-    #[schemars(skip)]
     pub records: BTreeMap<Address, Record<Infrastructure>>,
-    #[part(Reviewed, shown)]
+    #[part(Reviewed => shown)]
     pub hosts: BTreeMap<Id<{ Kind::Machine }>, String>,
     #[part(Reviewed, hidden)]
-    #[schemars(skip)]
     pub(crate) ssh_keys: BTreeMap<Id<{ Kind::Machine }>, ManagedKey>,
-    #[part(Reviewed, shown)]
+    #[part(Reviewed => shown)]
     #[serde(skip_serializing_if = "Volumes::is_empty")]
     pub volumes: Volumes,
-    #[part(Reviewed, shown)]
+    #[part(Reviewed => shown)]
     pub(crate) archive_owners: BTreeMap<Address, FormerAddress>,
-    #[part(Recorded, shown)]
+    #[part(Recorded => shown)]
     pub(crate) former_stores: BTreeMap<Fingerprint, FormerStore>,
     #[part(Recorded, hidden)]
-    #[schemars(skip)]
     pub(crate) grants: BTreeMap<Address, Grant<Backends>>,
     #[part(Recorded, hidden)]
-    #[schemars(skip)]
     pub waiting: BTreeMap<Address, release::WaitingVersion>,
     #[part(Recorded, hidden)]
-    #[schemars(skip)]
     pub yielding: BTreeMap<Address, BTreeSet<Address>>,
     #[part(Recorded, hidden)]
-    #[schemars(skip)]
     pub(crate) paths: BTreeMap<Address, paths::CallerPaths>,
-    #[part(Operating, hidden)]
-    #[schemars(skip)]
+    #[part(Recorded, hidden)]
     pub(crate) firewalls: BTreeMap<Address, BTreeMap<Id<{ Kind::Machine }>, InstalledRules>>,
-    #[part(Reviewed, disclosed)]
+    #[part(Reviewed => disclosed)]
     #[serde(skip_serializing_if = "record::Record::is_empty")]
     pub services: record::Record,
-    #[part(Recorded, shown)]
+    #[part(Recorded => shown)]
     pub declared: Option<Box<Environment>>,
-    #[part(Recorded, shown)]
+    #[part(Recorded => shown)]
     pub checkout: Option<Checkout>,
-    #[part(Recorded, shown)]
+    #[part(Recorded => shown)]
     pub copy: Option<copies::DataCopy>,
-    #[part(Reviewed, shown)]
+    #[part(Recorded => shown)]
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub awaited: BTreeSet<Address>,
+    #[part(Reviewed => shown)]
     pub(crate) rollback_hold: Option<Uuid>,
-    #[part(Reviewed, shown)]
+    #[part(Reviewed => shown)]
     #[schemars(with = "Option<String>")]
     stopped: Option<Timestamp>,
-    #[part(Recorded, disclosed)]
+    #[part(Recorded => disclosed)]
     #[serde(skip_serializing_if = "Releases::is_empty")]
     pub releases: Releases,
     #[part(Recorded, hidden)]
-    #[schemars(skip)]
     former: BTreeMap<Address, Arc<Request<Infrastructure>>>,
     #[part(Recorded, hidden)]
-    #[schemars(skip)]
     without_jobs: BTreeMap<Address, BTreeSet<Uuid>>,
-    #[part(Recorded, shown)]
+    #[part(Recorded => shown)]
     changed_by: BTreeMap<Address, Fingerprint>,
-    #[part(Reviewed, shown)]
+    #[part(Reviewed => shown)]
     pub(crate) last_runs: BTreeMap<Address, TaskRun>,
     #[part(Operating, hidden)]
-    #[schemars(skip)]
     pub operations: BTreeMap<Address, Record<Infrastructure>>,
-    #[part(Operating, shown)]
+    #[part(Operating => shown)]
     pub writers: BTreeMap<Address, Replication>,
-    #[part(Operating, shown)]
+    #[part(Operating => shown)]
     pub conditions: BTreeMap<Id<{ Kind::Machine }>, Condition>,
     #[part(Operating, hidden)]
-    #[schemars(skip)]
     pub renewals: BTreeMap<Address, RenewalSchedule>,
-    #[part(Operating, shown)]
+    #[part(Operating => shown)]
     pub maintenance: BTreeMap<Address, Maintenance>,
-    #[part(Operating, shown)]
+    #[part(Operating => shown)]
     pub replicas: BTreeMap<Address, Replicas>,
-    #[part(Operating, shown)]
+    #[part(Operating => disclosed)]
     pub entrances: BTreeMap<Address, Entrance>,
     #[part(Operating, hidden)]
-    #[schemars(skip)]
     pub publications: BTreeMap<Address, Publication>,
-    #[part(Operating, hidden)]
-    #[schemars(skip)]
-    pub(crate) ordered: BTreeMap<Address, Secret>,
-    #[part(Operating, shown)]
+    #[part(Operating => shown)]
     #[schemars(with = "BTreeMap<Address, String>")]
     pub draining: BTreeMap<Address, Timestamp>,
-    #[part(Operating, shown)]
+    #[part(Operating => shown)]
     pub plans: BTreeMap<Address, SavedPlan>,
     #[part(Recorded, hidden)]
-    #[schemars(skip)]
     pub(crate) trust: Option<Trust>,
     #[part(Recorded, hidden)]
-    #[schemars(skip)]
     workload_renames: Option<claims::WorkloadRenames>,
     #[part(Reviewed, hidden)]
-    #[schemars(skip)]
     release_key: Option<Secret>,
     #[serde(skip)]
     pub(crate) moving: BTreeMap<Address, Address>,
@@ -214,22 +204,30 @@ pub struct Snapshot {
 impl Snapshot {
     // --- [RECORDS]
 
-    pub(crate) fn from_storage(services: record::Record, volumes: Volumes) -> Self { Self { volumes, services, ..Self::default() } }
+    pub(crate) fn from_storage(services: record::Record) -> Self { Self { services, ..Self::default() } }
 
     pub fn record(&self, address: &Address) -> Option<&Record<Infrastructure>> { if is_operating(address) { self.operations.get(&address.subject()) } else { self.records.get(address) } }
-
-    fn record_mut(&mut self, address: &Address) -> Option<&mut Record<Infrastructure>> {
-        if is_operating(address) { self.operations.get_mut(&address.subject()) } else { self.records.get_mut(address) }
-    }
 
     pub(crate) fn all_records(&self) -> impl Iterator<Item = (Address, &Record<Infrastructure>)> {
         let operations = self.operations.iter().map(|(subject, record)| (subject.operation(), record));
         self.records.iter().map(|(address, record)| (address.clone(), record)).chain(operations)
     }
 
-    pub(crate) fn work(&self, address: &Address) -> Option<&Work> { self.record(address)?.current.as_ref().map(|request| &request.work) }
+    pub(crate) fn live(&self) -> impl Iterator<Item = (&Address, &Request<Infrastructure>)> { self.records.iter().flat_map(|(address, record)| record.live().map(move |request| (address, request))) }
 
-    pub fn condition(&self, machine: &Name) -> Option<&Condition> { self.conditions.get(machine) }
+    pub(crate) fn occupied(&self) -> impl Iterator<Item = &Address> { self.records.iter().filter(|(_, record)| !record.is_vacant()).map(|(address, _)| address) }
+
+    pub(crate) fn is_vacant(&self, address: &Address) -> bool { self.record(address).is_none_or(Record::is_vacant) }
+
+    pub(crate) fn current(&self, address: &Address) -> Option<&Request<Infrastructure>> { self.record(address)?.current.as_ref() }
+
+    pub(crate) fn open(&self, address: &Address) -> Option<&Request<Infrastructure>> { self.record(address)?.open() }
+
+    pub(crate) fn work(&self, address: &Address) -> Option<&Work> { self.current(address).map(|request| &request.work) }
+
+    pub fn condition(&self, machine: &Name) -> &Condition {
+        self.conditions.get(machine).unwrap_or(const { &Condition { fences: BTreeMap::new(), awaiting: BTreeMap::new(), updated: None, idle_since: None } })
+    }
 
     pub(crate) fn native(&self) -> NativeNames {
         let mut names = self.services.native();
@@ -243,9 +241,13 @@ impl Snapshot {
         names
     }
 
+    pub(crate) fn intent(&self, view: &View<'_>) -> Result<Intent, DeploymentError> {
+        Intent::named(view, &self.native()).map_err(|refusals| DeploymentError::from(refusals).within(Some(view.environment.id.name())))
+    }
+
     pub(crate) fn service_volumes<'state>(&'state self, instance: &Name) -> impl Iterator<Item = VolumeEntry<'state>> + use<'state> {
         self.services.instances.get_key_value(instance).into_iter().flat_map(move |(name, held)| {
-            let anonymous = self.volumes.mounted_by(held.address(name)).map(VolumeEntry::from);
+            let anonymous = self.volumes.mounted_by(held.address(name)).map(|(_, volume)| volume);
             held.volumes().filter_map(|volume| self.volumes.find(volume)).chain(anonymous)
         })
     }
@@ -276,6 +278,10 @@ impl Snapshot {
         self.replication(instance).map_or_else(|| self.services.only(instance), |held| self.services.member(instance, Some(held.writer.name())))
     }
 
+    pub(crate) fn writing_machine(&self, instance: &Name) -> Option<&Id<{ Kind::Machine }>> { self.writer(instance).ok()?.machine }
+
+    pub(crate) fn writes_on(&self, instance: &Name, machine: Option<&Name>) -> bool { self.writer(instance).is_ok_and(|server| server.machine.map(Id::name) == machine) }
+
     pub(crate) fn writer_of<'state>(&'state self, instance: &'state Instance<Hosting>) -> Option<&'state Id<{ Kind::Machine }>> {
         let is_placed = |machine: &&Id<{ Kind::Machine }>| instance.hosting.runs_on(machine.name());
         let mut placed = self.services.members(instance.name()).filter_map(|server| server.machine).filter(is_placed).peekable();
@@ -288,7 +294,7 @@ impl Snapshot {
     pub(crate) fn member_volume(&self, server: MemberRecord<'_>) -> Option<VolumeEntry<'_>> {
         match &server.member.volume {
             Some(source) => self.volumes.find(&source.volume),
-            None => self.volumes.mounted_by(server.instance.address(server.name)).find(|(point, _)| point.replica.machine() == server.machine.map(Id::name)).map(VolumeEntry::from),
+            None => self.volumes.mounted_by(server.instance.address(server.name)).map(|(_, volume)| volume).find(|volume| volume.machine() == server.machine.map(Id::name)),
         }
     }
 
@@ -303,7 +309,7 @@ impl Snapshot {
 
     pub(crate) fn files_on(&self, name: &Name) -> impl Iterator<Item = &Address> {
         let is_here = move |(address, record): &(&Address, &Record<Infrastructure>)| match StepKind::of(address) {
-            Some(StepKind::Mount(_, on) | StepKind::MountRelease(_, on)) => on == name,
+            Some(StepKind::Mount(_, on) | StepKind::MountRelease(_, on) | StepKind::VolumeMount(_, on)) => on == name,
             Some(StepKind::SharedFilesystem(_)) => record.current.as_ref().is_some_and(|request| matches!(&request.work, Work::Export(export) if export.on.name() == name)),
             _ => false,
         };
@@ -318,12 +324,12 @@ impl Snapshot {
         });
         self.hosts.remove(name);
         self.ssh_keys.remove(name);
+        self.firewalls.remove(&Address::from(StepKind::Runtime(name)));
         self.forget_memberships(name, |_| true);
         let files = self.files_on(name).cloned().collect::<BTreeSet<_>>();
         self.records.retain(|address, _| !files.contains(address));
-        self.forget_mounts(name);
         self.paths.retain(|caller, _| caller.root().try_as_machine_ref() != Some(name));
-        self.volumes.anonymous.retain(|MountPoint { replica, .. }, _| replica.machine() != Some(name) || self.services.server(&replica.owner).is_some());
+        self.volumes.retain(|volume| volume.id().is_some() || volume.machine() != Some(name) || self.services.server(&volume.owner()).is_some());
         self.volumes.leave(name);
     }
 
@@ -336,16 +342,18 @@ impl Snapshot {
     }
 
     pub(crate) fn forget_gone(&mut self, observed: &projects::Observation, is_forgotten: impl Fn(&release::Replica) -> bool) -> Vec<String> {
-        let gone = self.volumes.anonymous.extract_if(.., |point, held| is_forgotten(&point.replica) && observed.lacks_volume(&held.volume)).collect::<Vec<_>>();
+        let is_gone = |key: &VolumeKey| key.try_as_image_ref().is_some_and(|point| is_forgotten(&point.replica));
+        let gone = self.volumes.stored.extract_if(.., |key, held| is_gone(key) && observed.lacks_volume(&held.volume)).collect::<Vec<_>>();
         self.services.instances.iter_mut().for_each(|(name, server)| {
             let address = server.address(name);
-            let emptied = gone.iter().filter(|(point, _)| point.replica.owner == address).map(|(point, _)| point.replica.machine()).collect::<BTreeSet<_>>();
+            let emptied = gone.iter().filter(|(key, _)| Address::from(key) == address).map(|(key, stored)| VolumeEntry { key, stored }.machine()).collect::<BTreeSet<_>>();
             server.members.iter_mut().filter(|(location, _)| emptied.contains(&location.machine().map(Id::name))).for_each(|(_, member)| member.forget_data());
             if !emptied.is_empty() && self.volumes.mounted_by(&address).next().is_none() {
-                *server = record::Instance { members: core::mem::take(&mut server.members), ..record::Instance::default() };
+                server.poolers.values_mut().for_each(|pooler| pooler.container = None);
+                *server = record::Instance { members: core::mem::take(&mut server.members), poolers: core::mem::take(&mut server.poolers), ..record::Instance::default() };
             }
         });
-        gone.into_iter().filter(|(_, held)| held.created.is_some()).map(|(_, held)| held.volume).collect()
+        gone.into_iter().filter(|(_, held)| held.created().is_some()).map(|(_, held)| held.volume).collect()
     }
 
     pub(crate) fn resources(&self) -> impl Iterator<Item = &Address> { self.records.iter().filter(|(_, record)| record.current.is_some()).map(|(address, _)| address) }
@@ -362,6 +370,8 @@ impl Snapshot {
     }
 
     pub(crate) fn origin(&self, address: &Address, stated: &Origin) -> Origin { sustained(self.supplied(address).map(|(_, origin)| origin), stated).clone() }
+
+    pub(crate) fn is_new(&self, address: &Address, stated: &Origin) -> bool { *stated == Origin::Create && self.is_vacant(address) }
 
     pub(crate) fn is_adopted(&self, address: &Address) -> bool { matches!(self.supplied(address), Some((_, Origin::Adopt { .. }))) }
 
@@ -403,7 +413,7 @@ impl Snapshot {
 
     pub(crate) fn proxies(&self, is_kept: impl Fn(&Address) -> bool) -> BTreeSet<Name> {
         let fronted = self.services.proxied().filter(|name| is_kept(&self.services.address(name)));
-        fronted.map(|name| reverse_proxy(self.writer(name).ok().and_then(|server| server.machine).map(Id::name), |engine| engine).name).collect()
+        fronted.map(|name| reverse_proxy(self.writing_machine(name).map(Id::name), |engine| engine).name).collect()
     }
 
     pub(crate) fn require_idle(&self, environment: &Name, own: Option<&Address>) -> Result<(), DeploymentError> {
@@ -425,7 +435,7 @@ impl Snapshot {
 
     fn effect<'record>(&self, address: &'record Address, record: &'record Record<Infrastructure>) -> Option<Box<dyn FnOnce(&mut Self) + 'record>> {
         let request = record.last()?;
-        let position = |request: &Request<Infrastructure>| (request.id, request.receipt.as_ref().map(Receipt::stage), request.outcome.as_ref().map(|outcome| outcome.result.is_ok()));
+        let position = |request: &Request<Infrastructure>| (request.id, request.receipt.as_ref().map(Receipt::stage), (!request.is_open()).then(|| request.outputs().is_some()));
         let is_entered = self.record(address).into_iter().flat_map(Record::requests).all(|known| position(known) != position(request));
         match record.removed() {
             _ if !is_entered => None,
@@ -442,7 +452,7 @@ impl Snapshot {
         let kind = StepKind::of(address);
         if let Some(StepKind::Member(server, on)) = kind {
             let instance = Address::from(StepKind::Server(server));
-            self.volumes.anonymous.retain(|point, _| point.replica.owner != instance || point.replica.machine() != Some(on));
+            self.volumes.retain(|volume| volume.owner() != instance || volume.machine() != Some(on));
             let server = self.services.instances.iter_mut().find(|(name, held)| held.address(name) == instance);
             server.into_iter().for_each(|(_, held)| held.members.retain(|location, _| location.machine().map(Id::name) != Some(on)));
             return;
@@ -467,23 +477,20 @@ impl Snapshot {
         let gone = self.services.instances.iter().filter(|(name, held)| is_gone(name, held)).map(|(name, held)| (name.clone(), held.address(name))).collect::<BTreeMap<_, _>>();
         let owners = iter::once(address).chain(&data).chain(gone.values());
         self.records.retain(|held, part| !part.abandoned.is_empty() || matches!(held.kind(), Kind::Backup | Kind::Order) || !owners.clone().any(|owner| owner.contains(held)));
-        self.volumes.anonymous.retain(|point, _| !point.replica.selected(address) && gone.values().all(|instance| *instance != point.replica.owner));
-        self.volumes.named.retain(|id, _| Address::from(id) != *address);
+        self.volumes.retain(|volume| !volume.is_selected(address) && gone.values().all(|instance| *instance != volume.owner()));
         self.forget_grants(|object| owners.clone().any(|owner| owner.contains(object)), |instance| gone.contains_key(instance));
         self.services.instances.retain(|name, _| !gone.contains_key(name));
     }
 
     // --- [REMOVAL]
 
-    pub(crate) fn forget_operations(&mut self) { Partitioned::retain(self, |address| !is_operating(address)); }
+    pub(crate) fn forget_operations(&mut self) { *self = core::mem::take(self).only(|address| !is_operating(address)); }
 
     pub(crate) fn forget_order(&mut self, owner: &Address, order: Uuid) {
-        let is_empty = self.record_mut(owner).is_some_and(|record| {
-            record.abandoned.retain(|request| request.id != order);
-            record.requests().next().is_none()
-        });
-        if is_empty {
-            self.records.remove(owner);
+        let Entry::Occupied(mut held) = self.entry(owner) else { return };
+        held.get_mut().abandoned.retain(|request| request.id != order);
+        if held.get().requests().next().is_none() {
+            held.remove();
         }
     }
 
@@ -513,9 +520,12 @@ impl Snapshot {
     // --- [FINGERPRINTS]
 
     pub fn fingerprint(&self) -> Result<Fingerprint, StateFailure> {
-        let mut state = Self { grants: BTreeMap::new(), former: BTreeMap::new(), ..self.clone() };
-        Partitioned::retain(&mut state, |address| !is_operating(address));
-        Ok(Fingerprint::of(&state)?)
+        Ok(Fingerprint::of(&Self { grants: BTreeMap::new(), former: BTreeMap::new(), ..self.clone() }.only(|address| !is_operating(address)))?)
+    }
+
+    pub(crate) fn require_unchanged(&self, expected: Option<Fingerprint>, environment: &Name) -> Result<(), StateFailure> {
+        let current = expected.map(|_| self.fingerprint()).transpose()?;
+        (current == expected).ok_or_else(|| StateFailure::Changed { partition: environment.to_string(), address: environment_address().to_string() })
     }
 
     pub(crate) fn changing(&self, later: &Self) -> BTreeSet<Address> {
@@ -539,9 +549,12 @@ impl Snapshot {
 
     // --- [PARTS]
 
-    fn split(mut self, is_included: impl Fn(&Address) -> bool) -> BTreeMap<Address, Self> {
-        Partitioned::retain(&mut self, is_included);
-        grouped(self.parts().map(|(address, part)| (address, [part])))
+    fn split(self, is_included: impl Fn(&Address) -> bool) -> BTreeMap<Address, Self> { grouped(self.parts().filter(|(address, _)| is_included(address)).map(|(address, part)| (address, [part]))) }
+
+    fn only(self, is_kept: impl Fn(&Address) -> bool) -> Self {
+        let mut kept = Self::default();
+        kept.extend(self.parts().filter(|(address, _)| is_kept(address)).map(|(_, part)| part));
+        kept
     }
 }
 
@@ -558,16 +571,11 @@ pub(crate) fn differing<'map, K: Ord, V: PartialEq>(base: &'map BTreeMap<K, V>, 
     })
 }
 
-pub(crate) fn is_stored_alike<T: Serialize>(one: &T, other: &T) -> bool {
-    let [one, other] = [one, other].map(serde_json::to_vec);
-    one.is_ok_and(|one| other.is_ok_and(|other| one == other))
-}
-
 pub(crate) fn sealed(key: &SecretString, inputs: &impl Serialize) -> Result<Fingerprint, serde_json::Error> { Fingerprint::of(&(key.expose_secret(), inputs)) }
 
 pub(crate) fn environment_address() -> Address { Segment::Release.into() }
 
-fn is_operating(address: &Address) -> bool { matches!(address.segments(), [Segment::Operation, ..]) }
+pub(crate) fn is_operating(address: &Address) -> bool { matches!(address.segments(), [Segment::Operation, ..]) }
 
 pub(crate) fn environment_scope() -> Scope { Scope::everything().except([Segment::Operation]) }
 
@@ -581,7 +589,7 @@ pub(crate) fn claimed(address: &Address) -> Address {
     match address.segments() {
         [Segment::Operation | Segment::Machine(_) | Segment::Network(_) | Segment::Zone(_), ..] => address.clone(),
         [filesystem @ Segment::SharedFilesystem(_), machine @ Segment::Machine(_), ..] => Address::from(filesystem.clone()).child(machine.clone()),
-        _ => address.root().clone().into(),
+        _ => address.owner(),
     }
 }
 
@@ -591,6 +599,6 @@ pub(crate) fn is_released(address: &Address) -> bool { matches!(StepKind::of(add
 
 pub use claims::{Claim, ClaimStore, Observation};
 pub(crate) use claims::{Review, state_key, stored};
-pub(crate) use identities::{Identities, find_supplied};
+pub(crate) use identities::Identities;
 pub(crate) use releases::Progress;
 pub use releases::{Committed, DeploymentIdentity, Releases, ReviewedRelease};

@@ -4,8 +4,7 @@ use std::{collections::BTreeSet, io::ErrorKind};
 use hickory_resolver::proto::rr::RecordType;
 use itertools::Itertools;
 use jiff::Timestamp;
-use reqwest::StatusCode;
-use zirbana_accounts::ProviderError;
+use zirbana_accounts::{ProviderError, Status};
 
 use crate::capabilities::Unsupported;
 use crate::records::RecordKey;
@@ -62,12 +61,13 @@ impl DnsError {
             Self::Provider(source) => source.kind(),
             Self::Partial { source, .. } | Self::Missing { source, .. } => source.kind(),
             Self::Protocol { .. } => ErrorKind::Other,
+            Self::Unmovable { reasons, .. } if reasons.iter().all(|reason| matches!(reason.kind(), ErrorKind::ResourceBusy | ErrorKind::TimedOut)) => ErrorKind::TimedOut,
             Self::Refused { .. } | Self::Unsupported { .. } | Self::Diverged { .. } | Self::Unmovable { .. } => ErrorKind::InvalidInput,
             Self::Unconfirmed { .. } | Self::Undelegated { .. } | Self::Held { .. } => ErrorKind::TimedOut,
         }
     }
 
-    pub fn status(&self) -> Option<StatusCode> { self.provider_error()?.status() }
+    pub fn status(&self) -> Option<Status> { self.provider_error().map(ProviderError::status) }
 
     pub fn retry_after(&self) -> Option<Duration> { self.provider_error()?.retry_after() }
 

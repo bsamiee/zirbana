@@ -6,7 +6,7 @@ Zirbana composes independent Rust libraries into one `zirbana` executable. Progr
 
 ### [01.1]-[REQUESTS]
 
-[`zirbana_deployment::requests::each`](../crates/infrastructure/deployment/requests.rs) lists operations for the [CLI](../cli/README.md), [MCP server][mcp] and [SDK generator](../xtask/sdks.rs). Each request module declares its operations in one table, with name, effect and description. An `Operation` adds its arguments, what it opens for them (an environment, a checkout or a folder) and how it answers. [TypeScript, Python and .NET](SHAPE.md#05-operations) exchange JSON with the executable. Job workers and fixtures use separate protocols.
+[`zirbana_deployment::requests::each`](../crates/infrastructure/deployment/requests.rs) lists operations for the [CLI](../cli/README.md), [MCP server][mcp] and [SDK generator](../xtask/sdks.rs). Each request module declares its operations in one table. A row has the name, the effect and the arguments, what it opens for them (an environment, a checkout or a folder), the call it makes, the report and a description. [TypeScript, Python and .NET](SHAPE.md#05-operations) exchange JSON with the executable. Job workers and fixtures use separate protocols.
 
 CLI commands select a runtime from [the terminal library](../crates/hosts/terminal/program.rs), which maps errors to process exit codes. [Rust callers][deployment] supply a `Host` for the checkout, paths and engine and a `Run` for cancellation, deadlines, concurrency and progress.
 
@@ -72,7 +72,7 @@ Package paths start at `crates/`.
 |  [16]   | Runs of commands and their history            | `infrastructure/deployment`   | `application/workloads.rs`                     |
 |  [17]   | Volumes of an environment and their names     | `infrastructure/deployment`   | `state/volumes.rs`, `containers/volumes.rs`    |
 |  [18]   | What a container belongs to                   | `infrastructure/deployment`   | `host/ownership.rs`                            |
-|  [19]   | Directories of volumes and their owners       | `storage/volumes`             | `ledger.rs`, `catalog.rs`                      |
+|  [19]   | Directories of volumes and their owners       | `storage/volumes`             | `catalog.rs`, `ledger.rs`                      |
 |  [20]   | Units of systemd, services and timers         | `hosts/service-manager`       | `units.rs`, `service.rs`, `supervision.rs`     |
 |  [21]   | Leases and shared resources                   | `hosts/leases`                | `server.rs`, `pool.rs`                         |
 |  [22]   | Fixtures and their servers                    | `infrastructure/deployment`   | `development/fixtures.rs`                      |
@@ -84,6 +84,7 @@ Package paths start at `crates/`.
 |  [28]   | Clusters, their namespace and their members   | `infrastructure/deployment`   | `clusters.rs`, `clusters/k3s.rs`               |
 |  [29]   | Which containers an address names             | `infrastructure/deployment`   | `access.rs`                                    |
 |  [30]   | Programs that hang, and their restarts        | `hosts/service-manager`       | `liveness.rs`                                  |
+|  [31]   | Who may arrive over which protocol and ports  | `networking/reachability`     | `rules.rs`                                     |
 
 ## [03]-[RULES]
 
@@ -105,7 +106,7 @@ Apps name connections with stable keys. Local settings and named environments se
 
 One typed address identifies a resource in plans, records, claims and reports. Give a part its own address when it can fail, wait or change independently. `state` keeps values by address in local files, object storage or PostgreSQL.
 
-Every container names what it belongs to in the label `zirbana.component`, so commands can identify it after the state is lost. The label holds the address of a container, process or service. Containers that share an owner extend it. `app:shop/process:web/replica:2` is the second replica `instance:main/container:pgbouncer` the pooler beside a PostgreSQL server, and `instance:main/container:router` one beside the programs that use it. The proxy carries `ingress`, and a tunnel connector carries the address of its tunnel. Tasks and scheduled runs carry the address of their process and differ by container name.
+Every container names what it belongs to in the label `zirbana.component`, so commands can identify it after the state is lost. The label holds the address of a container, process or service. Containers that share an owner extend it. `app:shop/process:web/replica:2` is the second replica, and `instance:main/container:pgbouncer` a pooler of a PostgreSQL server, beside the programs that use it. The proxy carries `ingress`, and a tunnel connector carries the address of its tunnel. Tasks and scheduled runs carry the address of their process and differ by container name.
 
 Whole deployments claim the environment, except for what changes while a deployment runs, such as the condition of a machine, and for pool machines they put nothing on. Deployments of selected apps normally [claim](design/releases.md#04-claims_and_state) addresses they write and protect dependencies they read. Pending machine recovery can require an environment claim even for selected apps. Claiming `app:shop` covers `app:shop/bucket:media` and other descendants. Shared `bucket:media` falls outside the app's scope.
 

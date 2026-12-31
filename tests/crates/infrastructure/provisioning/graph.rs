@@ -1,36 +1,34 @@
-use core::{assert_matches, iter};
+use core::{assert_matches, iter, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use proptest::{prelude::prop_assert_eq, property_test};
 use rstest::rstest;
 use rust_decimal::Decimal;
+use serde::Deserialize;
 use uuid::Uuid;
+use zirbana_costs::prices::{Charge, Measure, Price, Term, Tier, UnitPrice};
+use zirbana_costs::rates::{Cost, Currency, Period, Rate};
 use zirbana_provisioning::errors::{ChangeError, Fault};
-use zirbana_provisioning::graph::{Action, Change, Charge, Graph, Hold, Invalid, Wait};
+use zirbana_provisioning::graph::{Action, Change, Graph, Hold, Invalid, Wait};
 use zirbana_provisioning::outputs::Outputs;
-use zirbana_provisioning::record::{Outcome, Record, Request};
+use zirbana_provisioning::record::{Record, Request, State};
 
 use crate::{Object, TestResources, Work, change, changes};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn recorded<const N: usize>(dependencies: [Object; N], protected: bool) -> Record<TestResources<Object, u32>> {
-    let request = Request {
-        id: Uuid::new_v4(),
-        at: Timestamp::now(),
-        action: Action::Create,
-        work: 0,
-        dependencies: dependencies.into(),
-        protected,
-        basis: None,
-        outcome: Some(Outcome { at: Timestamp::now(), result: Ok(Outputs::default()) }),
-        ..
-    };
-    Record { current: Some(request), .. }
+fn made() -> Request<TestResources<Object, u32>> { Request::new(Action::Create, 0_u32) }
+
+fn recorded(request: Request<TestResources<Object, u32>>) -> Record<TestResources<Object, u32>> {
+    let mut record = Record { latest: Some(request), .. };
+    record.complete(Outputs::default());
+    record
 }
 
-fn naming(object: Object) -> Record<TestResources<Object, u32>> { recorded([], false).map(|request| Request { references: [object].into(), ..request }) }
+fn naming(object: Object) -> Record<TestResources<Object, u32>> { recorded(Request { references: [object].into(), ..made() }) }
+
+fn needing(object: Object) -> Record<TestResources<Object, u32>> { recorded(Request { dependencies: [object].into(), ..made() }) }
 
 fn plan<const N: usize>(address: Object, action: Action, dependencies: [Object; N]) -> Change<TestResources<Object, u32>> {
     Change { dependencies: dependencies.map(|needed| (needed, BTreeSet::new())).into(), ..change(address, action, 0) }
@@ -42,15 +40,15 @@ fn referring<const N: usize>(address: Object, action: Action, references: [Objec
 
 #[rstest]
 #[case::duplicate_address(vec![plan(Object::Disk, Action::Create, []), plan(Object::Disk, Action::Update, [])], &[], Invalid::Repeated(Object::Disk))]
-#[case::protected_removal(vec![plan(Object::Disk, Action::Remove, [])], &[(Object::Disk, recorded([], true))], Invalid::Protected(Object::Disk))]
-#[case::protected_replacement(vec![plan(Object::Disk, Action::Replace, [])], &[(Object::Disk, recorded([], true))], Invalid::Protected(Object::Disk))]
+#[case::protected_removal(vec![plan(Object::Disk, Action::Remove, [])], &[(Object::Disk, recorded(Request { protected: true, ..made() }))], Invalid::Protected(Object::Disk))]
+#[case::protected_replacement(vec![plan(Object::Disk, Action::Replace, [])], &[(Object::Disk, recorded(Request { protected: true, ..made() }))], Invalid::Protected(Object::Disk))]
 #[case::missing_dependency(vec![plan(Object::Server, Action::Create, [Object::Disk])], &[], Invalid::Missing { change: Object::Server, needs: Object::Disk })]
 #[case::missing_producer(vec![Change { inputs: [Object::Disk].into(), ..plan(Object::Server, Action::Create, []) }], &[],
     Invalid::Missing { change: Object::Server, needs: Object::Disk })]
-#[case::unchanged_consumer(vec![plan(Object::Disk, Action::Remove, [])], &[(Object::Disk, recorded([], false)), (Object::Server, recorded([Object::Disk], false))],
+#[case::unchanged_consumer(vec![plan(Object::Disk, Action::Remove, [])], &[(Object::Disk, recorded(made())), (Object::Server, needing(Object::Disk))],
     Invalid::Stranded { removed: Object::Disk, consumer: Object::Server, hold: Hold::Dependency })]
 #[case::retained_dependency(vec![plan(Object::Disk, Action::Remove, []), plan(Object::Server, Action::Update, [Object::Disk])],
-    &[(Object::Server, recorded([Object::Disk], false))], Invalid::Stranded { removed: Object::Disk, consumer: Object::Server, hold: Hold::Dependency })]
+    &[(Object::Server, needing(Object::Disk))], Invalid::Stranded { removed: Object::Disk, consumer: Object::Server, hold: Hold::Dependency })]
 #[case::unchanged_reference(vec![plan(Object::Api, Action::Remove, []), plan(Object::Web, Action::Check, [])], &[(Object::Web, naming(Object::Api))],
     Invalid::Stranded { removed: Object::Api, consumer: Object::Web, hold: Hold::Reference })]
 #[case::new_reference(vec![plan(Object::Api, Action::Remove, []), referring(Object::Web, Action::Create, [Object::Api])], &[],
@@ -67,7 +65,7 @@ fn invalid_plans_report_the_conflicting_addresses(
 
 #[test]
 fn removal_waits_for_all_recorded_consumers_to_release_the_dependency() -> Result<(), Invalid<Object>> {
-    let records = BTreeMap::from([(Object::Network, recorded([], false)), (Object::Server, recorded([Object::Network], false)), (Object::Volume, recorded([Object::Network], false))]);
+    let records = BTreeMap::from([(Object::Network, recorded(made())), (Object::Server, needing(Object::Network)), (Object::Volume, needing(Object::Network))]);
     let changes = [plan(Object::Network, Action::Remove, []), plan(Object::Server, Action::Remove, []), plan(Object::Volume, Action::Update, [])];
     let graph = Graph::new(changes, &records)?;
     let consumers = BTreeMap::from([(&Object::Server, Wait::Release), (&Object::Volume, Wait::Release)]);
@@ -96,36 +94,28 @@ fn a_reference_orders_only_a_removal_behind_a_holder_that_lets_go(
 }
 
 #[test]
-fn a_reviewed_graph_accepts_only_progress_from_its_release() -> Result<(), Box<dyn core::error::Error>> {
+fn a_reviewed_graph_accepts_only_progress_from_its_release() -> Result<(), Invalid<Object>> {
     let release = Uuid::new_v4();
-    let mut record = Record::default();
-    let graph = Graph::new([plan(Object::Disk, Action::Create, [])], [])?;
-    record.intend(&Object::Disk, Request { release: Some(release), ..Request::new(Action::Create, 0_u32) })?;
-    record.complete(Outputs::default());
-    assert!(graph.carries(release, &Object::Disk, &record));
-    assert!(!graph.carries(Uuid::nil(), &Object::Disk, &record));
-    let replacement = Change { basis: record.basis(), ..plan(Object::Disk, Action::Replace, []) };
-    let replacing = Graph::new([replacement], [])?;
-    let failed = Request {
-        id: Uuid::new_v4(),
-        release: Some(release),
-        at: Timestamp::UNIX_EPOCH,
-        action: Action::Replace,
-        work: 0,
-        basis: record.basis(),
-        outcome: Some(Outcome { at: Timestamp::UNIX_EPOCH, result: Err("no capacity".to_owned()) }),
-        ..
-    };
-    record.abandoned.push(failed);
-    assert!(replacing.carries(release, &Object::Disk, &record));
-    assert!(!graph.carries(release, &Object::Disk, &record));
-    let later = record.intend(&Object::Disk, Request::new(Action::Update, 0_u32))?;
-    let snapshot = record.clone();
-    let conflicting = record.intend(&Object::Disk, Request { release: Some(release), ..Request::new(Action::Update, 1_u32) });
-    assert_matches!(conflicting, Err(ChangeError { address: Object::Disk, request: Some(id), fault: Fault::Open }) if id == later);
-    assert_eq!(record, snapshot);
-    assert_eq!(record.intend(&Object::Disk, Request::new(Action::Update, 0_u32))?, later, "the same work continues its request");
-    assert!(!replacing.carries(release, &Object::Disk, &record));
+    let planned = |action, basis| Graph::new([Change { basis, ..plan(Object::Disk, action, []) }], []);
+    let ordered = |action, basis| Request { release: Some(release), basis, ..Request::new(action, 0_u32) };
+    let created = recorded(ordered(Action::Create, None));
+    let failed = Request { state: State::Rejected { at: Timestamp::UNIX_EPOCH, reason: "no capacity".to_owned() }, ..ordered(Action::Replace, created.basis()) };
+    let abandoned = Record { abandoned: vec![failed], ..created.clone() };
+    let changed = Record { latest: Some(Request::new(Action::Update, 0_u32)), ..abandoned.clone() };
+    let (creating, replacing) = (planned(Action::Create, None)?, planned(Action::Replace, created.basis())?);
+    let plans = [(&creating, release, &created), (&creating, Uuid::nil(), &created), (&replacing, release, &abandoned), (&creating, release, &abandoned), (&replacing, release, &changed)];
+    assert_eq!(plans.map(|(graph, release, record)| graph.carries(release, &Object::Disk, record)), [true, false, true, false, false]);
+    Ok(())
+}
+
+#[test]
+fn an_open_request_goes_on_for_its_own_work_alone() -> Result<(), ChangeError<Object>> {
+    let mut record = recorded(made());
+    let open = record.intend(&Object::Disk, Request::new(Action::Update, 0_u32))?;
+    let before = record.clone();
+    let refused = record.intend(&Object::Disk, Request::new(Action::Update, 1_u32));
+    assert_matches!(refused, Err(ChangeError { address: Object::Disk, request: Some(id), fault: Fault::Open }) if id == open);
+    assert_eq!((record.intend(&Object::Disk, Request::new(Action::Update, 0_u32))?, record), (open, before));
     Ok(())
 }
 
@@ -146,17 +136,27 @@ fn selection_includes_transitive_dependencies_and_reports_affected_consumers(#[s
 }
 
 #[test]
-fn review_follows_unchanged_dependencies_and_totals_costs_by_currency() -> Result<(), Invalid<Object>> {
-    let charge = |amount, currency: &str| Charge { amount, currency: currency.to_owned(), per: Some("month".to_owned()), .. };
-    let stored = Charge { per: Some("GiB per month".to_owned()), by_use: true, ..charge(Decimal::new(36, 2), "USD") };
-    let disk = Change { cost: Some(vec![charge(Decimal::new(45, 1), "USD"), stored.clone()]), ..plan(Object::Disk, Action::Create, []) };
+fn review_follows_unchanged_dependencies_and_totals_costs_by_currency() -> Result<(), Box<dyn core::error::Error>> {
+    let monthly = |amount, currency| Charge::Usage { cost: Rate { amount, currency, per: Period::Month }.into() };
+    let price = |charge| Price { product: "of its list".to_owned(), charge };
+    let tiers = vec![Tier { from: Decimal::ZERO, amount: Decimal::new(36, 2), .. }];
+    let stored = price(Charge::Metered { price: UnitPrice { currency: Currency::USD, measure: Some(Measure::Gigabyte), per: Some(Period::Month), tiers } });
+    let storage = price(monthly(Decimal::new(45, 1), Currency::USD));
+    let disk = Change { cost: Some(vec![storage, stored.clone()]), ..plan(Object::Disk, Action::Create, []) };
     let image = plan(Object::Image, Action::Keep, [Object::Disk]);
-    let server = |cost| Change { cost, ..plan(Object::Server, Action::Replace, [Object::Image]) };
-    let priced = Graph::new([server(Some(vec![charge(Decimal::from(12), "USD"), stored.clone(), charge(Decimal::from(3), "EUR")])), image.clone(), disk.clone()], [])?;
+    let graph = |cost| Graph::new([Change { cost, ..plan(Object::Server, Action::Replace, [Object::Image]) }, image.clone(), disk.clone()], []);
+
+    let hourly = Cost::from(Rate { amount: Decimal::new(14_286, 5), currency: Currency::USD, per: Period::Hour }).capped(96.into());
+    let euro = "EUR".parse::<Currency>()?;
+    let priced = graph(Some(vec![price(Charge::Usage { cost: hourly }), stored.clone(), price(monthly(3.into(), euro))]))?;
     assert_eq!(priced.waits().get(&Object::Server), Some(&BTreeMap::from([(&Object::Disk, Wait::Success)])));
-    assert_eq!(priced.cost(), Some(vec![charge(Decimal::from(3), "EUR"), charge(Decimal::new(165, 1), "USD"), stored]), "a rate by use is named once and never added up");
-    let excessive = server(Some(vec![charge(Decimal::MAX, "USD")]));
-    assert_eq!(Graph::new([excessive, image.clone(), disk.clone()], [])?.cost(), None, "a total outside decimal range is unknown");
-    assert_eq!(Graph::new([server(None), image, disk], [])?.cost(), None, "one unknown price leaves the total unknown");
+    let totals = priced.cost().into_iter().flatten().map(|cost| (cost.currency, cost.monthly)).collect::<Vec<_>>();
+    assert_eq!(totals, [(euro, 3.into()), (Currency::USD, Decimal::new(1_005, 1))], "a server costs no more than its cap in a whole month");
+    assert_eq!(priced.metered().collect::<Vec<_>>(), [&stored], "a rate by use is named once and never added up");
+    assert_eq!(Graph::deserialize(serde_json::to_value(&priced)?)?, priced);
+
+    let term = |amount: u32, count| Term { id: String::new(), currency: Currency::USD, amount: amount.into(), count, period: Period::Month, .. };
+    let terms = Charge::Prepaid { terms: vec![term(10, NonZero::<u32>::MIN), term(90, const { NonZero::new(12).unwrap() })] };
+    assert_eq!([graph(None)?.cost(), graph(Some(vec![price(terms)]))?.cost()], [None, None], "one unknown price leaves the total unknown");
     Ok(())
 }

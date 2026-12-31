@@ -10,19 +10,21 @@ use itertools::Itertools;
 use jiff::civil::Date;
 use rust_decimal::Decimal;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_with::{DefaultOnError, serde_as};
 use zirbana_accounts::aws::{Account, home_region, items};
 use zirbana_accounts::{Cache, Provider, ProviderError, Refusal, http::parse};
 
-use super::{Measure, Price, PriceList, Product, Query, Tier};
+use super::{Measure, PriceList, Product, Query, Tier, UnitPrice};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[serde_as]
 #[derive(Deserialize)]
 struct Entry {
     product: Description,
     #[serde(default)]
-    terms: Value,
+    #[serde_as(as = "DefaultOnError")]
+    terms: Terms,
 }
 
 #[derive(Deserialize)]
@@ -77,12 +79,12 @@ impl PriceList for Account {
 
 impl From<Entry> for Product {
     fn from(Entry { product: Description { sku, attributes }, terms }: Entry) -> Self {
-        let dimensions = Terms::deserialize(terms).unwrap_or_default().on_demand.into_values().flat_map(|term| term.dimensions).collect_vec();
+        let dimensions = terms.on_demand.into_values().flat_map(|term| term.dimensions).collect_vec();
         let name = dimensions.first().map_or(sku, |(code, dimension)| format!("{} ({code})", dimension.description));
-        let tiers = dimensions.into_iter().flat_map(|(_, Dimension { unit, begin_range: from, price_per_unit, .. })| {
-            price_per_unit.into_iter().map(move |(currency, amount)| Tier { from, amount, currency, unit: unit.clone(), monthly_cap: None })
+        let rows = dimensions.iter().flat_map(|(_, Dimension { unit, begin_range, price_per_unit, .. })| {
+            price_per_unit.iter().map(move |(currency, &amount)| (Tier { from: *begin_range, amount, .. }, currency.as_str(), unit.as_str()))
         });
         let regions = attributes.get("regionCode").map(|region| [region.clone()].into());
-        Self { attributes, regions, price: Price::listed(name, Measure::Gibibyte, tiers) }
+        Self { name, attributes, regions, unit_price: UnitPrice::listed(Measure::Gibibyte, rows) }
     }
 }

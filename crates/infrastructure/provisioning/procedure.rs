@@ -3,12 +3,13 @@ use core::fmt::{self, Display};
 use core::time::Duration;
 use std::error::Report;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use tokio::time::{Instant, sleep};
+use tokio::time::Instant;
 
 use crate::errors::{ChangeError, Fault, Pending, StepError};
 use crate::execution::{Step, boxed, deadline};
-use crate::record::{Awaited, Record};
+use crate::record::Record;
 use crate::resources::{Recordable, Resources};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -27,28 +28,24 @@ pub enum Next<P, Outcome> {
     Undone { reason: String },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumDiscriminants)]
+#[strum_discriminants(name(Awaited), derive(Serialize, Deserialize, JsonSchema), serde(rename_all = "camelCase"))]
 pub enum Until {
+    #[strum_discriminants(serde(rename = "time"))]
     After(Duration),
     NextRun,
     Action,
 }
 
-impl From<Until> for Awaited {
-    fn from(until: Until) -> Self {
-        match until {
-            Until::After(_) => Self::Time,
-            Until::NextRun => Self::NextRun,
-            Until::Action => Self::Action,
-        }
-    }
-}
-
 // --- [OBSTACLES]
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::From)]
 pub enum Obstacle<E> {
-    Wait { until: Until, reason: String },
+    #[from(ignore)]
+    Wait {
+        until: Until,
+        reason: String,
+    },
     Failure(E),
 }
 
@@ -63,13 +60,9 @@ impl<E> Obstacle<E> {
     }
 }
 
-impl<E> From<E> for Obstacle<E> {
-    fn from(failure: E) -> Self { Self::Failure(failure) }
-}
-
 // --- [UNDOING]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Withdrawal {
     #[display("a newer change takes its place")]
@@ -133,7 +126,7 @@ impl<R: Resources, E: StepError<R::Address>> Step<'_, R, E> {
         mut undo: impl FnMut(P, Cause<'_, E>) -> Undo<P>,
         failed: &mut Option<E>,
     ) -> Result<Result<Outcome, ChangeError<R::Address>>, E> {
-        let mut stage = self.receipt().cloned().map_or(Ok(first), |receipt| P::try_from(receipt).map_err(|_| self.refused(Fault::Stale)))?;
+        let mut stage = self.request.receipt.clone().map_or(Ok(first), |receipt| P::try_from(receipt).map_err(|_| self.refused(Fault::Stale)))?;
         let (mut performed, mut waiting, mut failure) = (None, None, None);
         loop {
             let (asked, withdrawal) = (performed.take().unwrap_or_else(|| stage.clone()), self.withdrawal());
@@ -145,12 +138,12 @@ impl<R: Resources, E: StepError<R::Address>> Step<'_, R, E> {
             });
             match (undoing, failure.take()) {
                 (Some(undoing), failure) => {
-                    self.request.waiting = None;
+                    self.request.wait(None);
                     self.record.abandoned.extend(self.request.leave());
                     *failed = failed.take().or(failure);
                     match undoing {
                         Ok(undoing) => (stage, waiting) = (undoing, None),
-                        Err(reason) => return Ok(Err(self.end_rejected(&reason).await?)),
+                        Err(reason) => return Ok(Err(self.reject(reason).await?)),
                     }
                 }
                 (None, Some(failure)) => return Err(failure),
@@ -158,20 +151,20 @@ impl<R: Resources, E: StepError<R::Address>> Step<'_, R, E> {
             }
             match boxed(|| self.advance(&stage, &mut command)).await {
                 Ok(Next::Stage(next)) => {
-                    self.request.waiting = None;
+                    self.request.wait(None);
                     (performed, stage, waiting) = (Some(stage), next, None);
                 }
                 Ok(Next::Wait { stage: next, until, reason }) => {
                     waiting = waiting.filter(|_| next == stage);
-                    self.request.wait(&reason, until.into());
+                    self.request.wait(Some((reason.as_str(), until.into())));
                     self.enter(&next).await?;
-                    if self.request.withdrawal.is_none() {
+                    if self.request.withdrawal().is_none() {
                         self.wait(*waiting.get_or_insert_with(Instant::now), until, &reason).await?;
                     }
                     stage = next;
                 }
                 Ok(Next::Complete(outcome)) => return Ok(Ok(outcome)),
-                Ok(Next::Undone { reason }) => return Ok(Err(self.end_rejected(&reason).await?)),
+                Ok(Next::Undone { reason }) => return Ok(Err(self.reject(reason).await?)),
                 Err(refused) if failed.is_some() => return Err(refused),
                 Err(refused) => failure = Some(self.undoable(refused).await?),
             }
@@ -190,12 +183,13 @@ impl<R: Resources, E: StepError<R::Address>> Step<'_, R, E> {
         Ok(next)
     }
 
-    async fn enter<P: Stage<R>>(&mut self, stage: &P) -> Result<(), E> {
+    pub async fn enter<P: Stage<R>>(&mut self, stage: &P) -> Result<(), ChangeError<R::Address>> {
         let receipt: R::Receipt = stage.clone().into();
-        if self.receipt().is_some_and(|former| *former != receipt) {
+        if self.request.receipt.as_ref().is_some_and(|former| *former != receipt) {
+            (!self.request.has_open_order()).ok_or_else(|| self.refused(Fault::Open))?;
             self.request.orders = Vec::new();
         }
-        Ok(self.submit(receipt).await?)
+        self.submit(receipt).await
     }
 
     async fn wait(&mut self, began: Instant, until: Until, reason: &str) -> Result<(), ChangeError<R::Address>> {
@@ -205,10 +199,10 @@ impl<R: Resources, E: StepError<R::Address>> Step<'_, R, E> {
             Until::After(after) if self.patience.is_none_or(|patience| began.elapsed().saturating_add(after) <= patience) => after,
             Until::After(_) | Until::NextRun | Until::Action => return Err(self.unfinished(Pending::Awaiting(reason.to_owned()))),
         };
-        self.park(sleep(after), Some(reason), Some(after)).await
+        self.pause(after, reason).await
     }
 
-    fn withdrawal(&mut self) -> Option<Withdrawal> { if self.request.has_open_order() { None } else { self.request.withdrawal.take() } }
+    fn withdrawal(&mut self) -> Option<Withdrawal> { if self.request.has_open_order() { None } else { self.request.state.try_as_open_mut()?.withdrawal.take() } }
 
     async fn undoable(&mut self, failure: E) -> Result<E, E> {
         self.deadline = deadline(self.change);
@@ -224,12 +218,11 @@ impl<R: Resources> Record<R> {
 
     pub fn revise<P: Stage<R>, E: From<Fault>>(&mut self, revision: impl FnOnce(P) -> Result<P, E>) -> Result<(), E> {
         let stage = self.stage::<P>().ok_or(Fault::Stale)?;
-        let open = self.latest.as_mut().ok_or(Fault::Stale)?;
         let next = Some(<P as Into<R::Receipt>>::into(revision(stage)?));
-        (open.receipt == next || !open.has_open_order()).ok_or(Fault::Open)?;
-        if open.receipt != next {
-            (open.receipt, open.orders, open.waiting) = (next, Vec::new(), None);
-        }
+        let Some(open) = self.open_mut().filter(|open| open.receipt != next) else { return Ok(()) };
+        (!open.has_open_order()).ok_or(Fault::Open)?;
+        (open.receipt, open.orders) = (next, Vec::new());
+        open.wait(None);
         Ok(())
     }
 
@@ -241,6 +234,6 @@ impl<R: Resources> Record<R> {
         let (stage, withdrawal) = (self.stage::<P>().ok_or(Fault::Stale)?, Withdrawal::Requested(reason));
         let undoing = undo(stage, Cause::Withdrawn(&withdrawal));
         (!matches!(undoing, Undo::Irreversible)).ok_or(Fault::Irreversible)?;
-        self.latest.as_mut().map(|open| open.withdrawal = Some(withdrawal)).ok_or(Fault::Stale)
+        self.open_mut().and_then(|open| open.state.try_as_open_mut()).map(|open| open.withdrawal = Some(withdrawal)).ok_or(Fault::Stale)
     }
 }

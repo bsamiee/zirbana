@@ -1,127 +1,142 @@
-use core::sync::atomic::{AtomicUsize, Ordering};
-use core::{assert_matches, error::Error, num::NonZero, ops::Range, time::Duration};
-use std::{collections::HashMap, io, sync::Arc};
+use core::sync::atomic::{AtomicI64, Ordering};
+use core::{assert_matches, error::Error, ops::Range, time::Duration};
+use std::path::Path;
+use std::sync::{Arc, nonpoison::Mutex};
+use std::{collections::HashMap, io};
 
 use axum::body::Body;
-use axum::http::{Uri, header::CONTENT_TYPE};
+use axum::extract::Query;
+use axum::http::header::CONTENT_TYPE;
 use axum::{Json, Router, routing::get};
-use futures::{Stream, StreamExt, TryStreamExt, stream};
+use bollard::models::{ContainerSummary, EventActor, EventMessage};
+use futures::{StreamExt, TryStreamExt, stream};
+use itertools::chain;
 use jiff::Timestamp;
 use rstest::rstest;
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::{task::yield_now, time::timeout};
-use zirbana_docker::containers::events::Action;
-use zirbana_docker::containers::logs::Selection;
+use zirbana_docker::containers::events::{Action, ContainerEvent, Followed};
+use zirbana_docker::containers::logs::{Line, Selection};
 use zirbana_docker::containers::{Exit, ExitCause};
-use zirbana_docker::output;
-use zirbana_docker::{DockerError, Namespace, Project};
+use zirbana_docker::{Docker, DockerError, Host, Namespace, Project};
+use zirbana_terminal::console::OutputStream;
 
-use crate::transport::daemon;
+use crate::client::daemon;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const ENDING: Duration = Duration::from_secs(20);
-const SECOND: i64 = 1_766_991_600;
-const AHEAD: i64 = 2_000_000_000;
 
-const RECORDS: [(i64, i32, u8, &[u8]); 8] = [
-    (0, 100, 1, b"ready\n"),
-    (0, 500, 1, b"first half, "),
-    (0, 600, 2, b"a warning \xff\n"),
-    (0, 500, 1, b"second half\n"),
-    (0, 600, 1, b"at the time of the warning\n"),
-    (0, 700, 1, b"later\n"),
-    (1, 0, 2, b"\n"),
-    (1, 0, 1, b"without an end"),
+const RECORDS: [(Timestamp, OutputStream, &[u8]); 5] = [
+    (moment(0, 100), OutputStream::Stdout, b"ready\n"),
+    (moment(0, 600), OutputStream::Stderr, b"a warning \xff\n"),
+    (moment(0, 700), OutputStream::Stdout, b"later\n"),
+    (moment(1, 0), OutputStream::Stderr, b"\n"),
+    (moment(1, 0), OutputStream::Stdout, b"without an end"),
 ];
 
-const LINES: [(output::Stream, &[u8]); 7] = [
-    (output::Stream::Stdout, b"ready\n"),
-    (output::Stream::Stderr, b"a warning \xff\n"),
-    (output::Stream::Stdout, b"first half, second half\n"),
-    (output::Stream::Stdout, b"at the time of the warning\n"),
-    (output::Stream::Stdout, b"later\n"),
-    (output::Stream::Stderr, b"\n"),
-    (output::Stream::Stdout, b"without an end"),
+const KILLED: Exit = Exit { status: 137, cause: Some(ExitCause::OutOfMemory) };
+
+static EVENTS: [(i32, &str, &[(&str, &str)], Option<Action>); 19] = [
+    (0, "start", &[], None),
+    (1, "create", &[], Some(Action::Created)),
+    (2, "exec_create: true", &[], None),
+    (2, "start", &[], Some(Action::Started)),
+    (3, "health_status: unhealthy", &[], Some(Action::Unhealthy)),
+    (4, "oom", &[], Some(Action::OutOfMemory)),
+    (4, "die", &[("exitCode", "137"), ("execDuration", "0"), ("restarting", "true")], Some(Action::Exited { exit: KILLED, restarts: true })),
+    (5, "start", &[("streams.project", "wiki")], None),
+    (6, "start", &[], Some(Action::Started)),
+    (7, "health_status: healthy", &[], Some(Action::Healthy)),
+    (8, "pause", &[], Some(Action::Paused)),
+    (9, "unpause", &[], Some(Action::Resumed)),
+    (10, "update", &[], Some(Action::Updated)),
+    (11, "kill", &[("signal", "15")], Some(Action::Signalled)),
+    (12, "die", &[("exitCode", "3")], Some(Action::Exited { exit: Exit { status: 3, cause: None }, restarts: false })),
+    (13, "start", &[], Some(Action::Started)),
+    (14, "oom", &[], Some(Action::OutOfMemory)),
+    (15, "die", &[("exitCode", "0")], Some(Action::Exited { exit: Exit { status: 0, cause: None }, restarts: false })),
+    (16, "destroy", &[], Some(Action::Removed)),
 ];
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn query(uri: &Uri) -> HashMap<String, String> { url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()).into_owned().collect() }
+const fn moment(second: i64, millisecond: i32) -> Timestamp { Timestamp::constant(1_766_991_600 + second, millisecond * 1_000_000) }
 
-fn nanoseconds(text: &str) -> i64 {
-    let (seconds, fraction) = text.split_once('.').unwrap_or((text, "0"));
-    seconds.parse::<i64>().unwrap_or_default() * 1_000_000_000 + format!("{fraction:0<9}").parse::<i64>().unwrap_or_default()
+fn time(asked: Option<&String>) -> Option<Timestamp> {
+    let (second, nanosecond) = asked.map(|value| value.split_once('.').unwrap_or((value.as_str(), "0")))?;
+    Timestamp::new(second.parse().ok()?, nanosecond.parse().ok()?).ok()
 }
 
-fn cut<T: Into<Vec<u8>>>(sent: impl IntoIterator<Item = T>, connection: usize, at: usize) -> Body {
-    let parts = sent.into_iter().map(|part| Ok(part.into())).collect::<Vec<io::Result<Vec<u8>>>>();
-    let kept = if connection == 0 { at } else { parts.len() };
-    let broken_once_sent = stream::iter((connection == 0).then(yield_now)).then(async |sent| {
+fn body(sent: Vec<Vec<u8>>, is_cut: bool) -> Body {
+    let broken_once_sent = stream::iter(is_cut.then(yield_now)).then(async |sent| {
         sent.await;
         Err(io::Error::from(io::ErrorKind::ConnectionReset))
     });
-    Body::from_stream(stream::iter(parts.into_iter().take(kept)).chain(broken_once_sent))
+    Body::from_stream(stream::iter(sent.into_iter().map(Ok)).chain(broken_once_sent))
 }
 
-async fn collected<T>(items: impl Stream<Item = Result<T, DockerError>>) -> Result<Vec<T>, Box<dyn Error>> { Ok(timeout(ENDING, items.try_collect()).await??) }
-
-const fn moment(second: i64, millisecond: i32) -> Timestamp { Timestamp::constant(SECOND + second, millisecond * 1_000_000) }
-
-fn printing(content_type: &'static str, sent: Vec<(i64, Vec<u8>)>, at: usize) -> Router {
-    let connections = Arc::new(AtomicUsize::new(0));
-    let logs = async move |uri: Uri| {
-        let asked = query(&uri);
-        let number = |key: &str| asked.get(key).and_then(|value| value.parse::<i64>().ok());
-        let (since, until) = (number("since").unwrap_or_default(), number("until").filter(|&until| until > 0).unwrap_or(i64::MAX));
-        let kept = sent.iter().skip_while(|(second, _)| *second < since).take_while(|(second, _)| *second <= until).map(|(_, record)| record.clone()).collect::<Vec<_>>();
-        let first = number("tail").and_then(|lines| usize::try_from(lines).ok()).map_or(0, |lines| kept.len().saturating_sub(lines));
-        ([(CONTENT_TYPE, content_type)], cut(kept.into_iter().skip(first), connections.fetch_add(1, Ordering::Relaxed), at))
+fn printing(content_type: &'static str, printed: Vec<(Timestamp, Vec<u8>)>, before_cut: usize) -> Router {
+    let cut = Arc::new(Mutex::new(Some(before_cut)));
+    let logs = async move |Query(asked): Query<HashMap<String, String>>| {
+        let cut = cut.lock().take();
+        let since = time(asked.get("since")).unwrap_or_default();
+        let until = time(asked.get("until")).filter(|&until| until > Timestamp::UNIX_EPOCH).unwrap_or(Timestamp::MAX);
+        let kept = printed.iter().skip_while(|(at, _)| *at < since).take_while(|(at, _)| *at <= until).map(|(_, record)| record.clone()).collect::<Vec<_>>();
+        let first = asked.get("tail").and_then(|lines| lines.parse::<usize>().ok()).map_or(0, |lines| kept.len().saturating_sub(lines));
+        ([(CONTENT_TYPE, content_type)], body(kept.into_iter().skip(first).take(cut.unwrap_or(usize::MAX)).collect(), cut.is_some()))
     };
     let ended = json!({ "Id": "web", "State": { "Status": "exited", "Running": false, "ExitCode": 0 } });
     Router::new().route("/{version}/containers/web/logs", get(logs)).route("/{version}/containers/web/json", get(async move || Json(ended)))
 }
 
-fn happened(action: &str, at: i64, attributes: &Value) -> Value {
-    let named = [json!({ "name": "web", "image": "shop" }), attributes.clone()].into_iter().filter_map(|part| part.as_object().cloned()).flatten().collect::<Value>();
-    json!({ "Type": "container", "Action": action, "Actor": { "ID": "f00d", "Attributes": named }, "timeNano": at })
-}
-
-fn feed(events: Vec<Value>, at: usize, restarted: bool) -> Router {
-    let connections = Arc::new(AtomicUsize::new(0));
-    let answer = async move |uri: Uri| {
-        let asked = query(&uri);
-        let since = asked.get("since").map_or(0, |since| nanoseconds(since));
-        let until = asked.get("until").map_or(i64::MAX, |until| nanoseconds(until));
-        let is_history = asked.contains_key("until");
-        let time = |event: &Value| event.get("timeNano").and_then(Value::as_i64).unwrap_or_default();
-        let connection = if is_history { usize::MAX } else { connections.fetch_add(1, Ordering::Relaxed) };
-        let kept = if restarted && (is_history || connection > 0) { Vec::new() } else { events.clone() };
-        let first = kept.iter().rposition(|event| time(event) < since).map_or(0, |last| last + 1);
-        cut(kept.into_iter().skip(first).filter(|event| time(event) <= until).map(|event| format!("{event}\n")), connection, at)
+fn feed(web: &ContainerSummary, before_cut: usize) -> Router {
+    let labels = web.labels.clone().unwrap_or_default();
+    let stranger = |label: &str| ContainerSummary { labels: Some(chain!(labels.clone(), [(format!("streams.{label}"), "wiki".to_owned())]).collect()), ..web.clone() };
+    let listed = vec![web.clone(), stranger("project"), stranger("invocation")];
+    let (cut, listings) = (Arc::new(Mutex::new(Some(before_cut))), Arc::new(AtomicI64::new(0)));
+    let (listing, telling) = (Arc::clone(&listings), Arc::clone(&listings));
+    let clock = async move || Json(json!({ "SystemTime": moment(telling.load(Ordering::Relaxed), 1).to_string() }));
+    let list = async move || {
+        listing.fetch_add(1, Ordering::Relaxed);
+        Json(listed)
     };
-    let clock = async || Json(json!({ "SystemTime": Timestamp::constant(AHEAD + 60, 0).to_string() }));
-    Router::new().route("/{version}/events", get(answer)).route("/{version}/info", get(clock))
+    let events = async move |Query(asked): Query<HashMap<String, String>>| {
+        let (cut, second, since) = (cut.lock().take(), listings.load(Ordering::Relaxed) - 1, time(asked.get("since")).unwrap_or_default());
+        let sent = EVENTS.iter().take(cut.unwrap_or(EVENTS.len())).filter(|(at, ..)| moment(second, *at) >= since).map(|(at, action, attributes, _)| {
+            let attributes = [("name", "web"), ("image", "shop")].iter().chain(*attributes).map(|&(key, value)| (key.to_owned(), value.to_owned()));
+            let actor = EventActor { id: Some("f00d".to_owned()), attributes: Some(chain!(labels.clone(), attributes).collect()) };
+            let time_nano = i64::try_from(moment(second, *at).as_nanosecond()).ok();
+            let message = EventMessage { action: Some((*action).to_owned()), actor: Some(actor), time_nano, ..EventMessage::default() };
+            format!("{}\n", json!(message)).into_bytes()
+        });
+        body(sent.collect(), cut.is_some())
+    };
+    Router::new().route("/{version}/events", get(events)).route("/{version}/info", get(clock)).route("/{version}/containers/json", get(list))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::whole(Selection { follow: true, .. }, 0..7)]
-#[case::since_a_part_of_a_second(Selection { since: Some(moment(0, 700)), follow: true, .. }, 4..7)]
-#[case::until_a_part_of_a_second(Selection { until: Some(moment(0, 700)), follow: true, .. }, 0..5)]
-#[case::last_lines(Selection { tail: Some(3), .. }, 4..7)]
+#[case::whole(Selection { follow: true, .. }, 0..5)]
+#[case::since_a_part_of_a_second(Selection { since: Some(moment(0, 700)), follow: true, .. }, 2..5)]
+#[case::until_a_part_of_a_second(Selection { until: Some(moment(0, 700)), follow: true, .. }, 0..3)]
+#[case::last_lines(Selection { tail: Some(3), .. }, 2..5)]
 #[tokio::test]
 async fn logs_cut_after_any_record_go_on_behind_it(#[case] selection: Selection, #[case] expected: Range<usize>) -> Result<(), Box<dyn Error>> {
-    let sent = RECORDS.map(|(second, millisecond, stream, bytes)| {
-        let record = [format!("{:.9} ", moment(second, millisecond)).as_bytes(), bytes].concat();
-        (SECOND + second, [&[stream, 0, 0, 0], u32::try_from(record.len()).unwrap_or_default().to_be_bytes().as_slice(), &record].concat())
+    let sent = RECORDS.map(|(at, stream, bytes)| {
+        let record = [format!("{at:.9} ").as_bytes(), bytes].concat();
+        let number = match stream {
+            OutputStream::Stdout => 1,
+            OutputStream::Stderr => 2,
+        };
+        (at, [[number, 0, 0, 0].as_slice(), &u32::try_from(record.len()).unwrap_or_default().to_be_bytes(), &record].concat())
     });
-    for at in 0..=RECORDS.len() {
-        let served = daemon(printing("application/vnd.docker.multiplexed-stream", sent.to_vec(), at))?;
-        let lines = collected(served.docker.logs("web", selection)).await?;
-        let lines = lines.iter().map(|line| (line.stream, line.bytes.as_slice())).collect::<Vec<_>>();
-        assert_eq!(lines, LINES.get(expected.clone()).unwrap_or_default(), "{selection:?}, cut after {at} records");
+    let lines = RECORDS.map(|(at, stream, bytes)| Line { at, stream, bytes: bytes.to_vec() });
+    for records in 0..=RECORDS.len() {
+        let served = daemon(printing("application/vnd.docker.multiplexed-stream", sent.to_vec(), records))?;
+        let read = timeout(ENDING, served.docker.logs("web", selection).try_collect::<Vec<_>>()).await??;
+        assert_eq!(read, lines.get(expected.clone()).unwrap_or_default(), "{selection:?}, cut after {records} records");
     }
     Ok(())
 }
@@ -129,49 +144,36 @@ async fn logs_cut_after_any_record_go_on_behind_it(#[case] selection: Selection,
 #[tokio::test]
 async fn a_long_line_of_a_terminal_keeps_none_of_the_times_docker_writes_into_it() -> Result<(), Box<dyn Error>> {
     let (long, next) = (moment(0, 5), moment(0, 6));
-    let sent = vec![(SECOND, format!("{long:.9} first half, {long:.9} second half\r\n").into_bytes()), (SECOND, format!("{next:.9} at {next}\r\n").into_bytes())];
-    let served = daemon(printing("application/vnd.docker.raw-stream", sent, 1))?;
-    let lines = collected(served.docker.logs("web", Selection { .. })).await?;
-    let lines = lines.into_iter().map(|line| (line.at, output::text(&line.bytes))).collect::<Vec<_>>();
+    let printed = [(long, format!("{long:.9} first half, {long:.9} second")), (long, " half\r\n".to_owned()), (next, format!("{next:.9} at {next}\r\n"))];
+    let served = daemon(printing("application/vnd.docker.raw-stream", printed.map(|(at, text)| (at, text.into_bytes())).to_vec(), 1))?;
+    let lines = timeout(ENDING, served.docker.logs("web", Selection { .. }).try_collect::<Vec<_>>()).await??;
+    let lines = lines.into_iter().map(|line| (line.at, line.text())).collect::<Vec<_>>();
     assert_eq!(lines, [(long, "first half, second half".to_owned()), (next, format!("at {next}"))]);
     Ok(())
 }
 
 #[tokio::test]
-async fn events_cut_after_any_of_them_go_on_without_a_repetition() -> Result<(), Box<dyn Error>> {
-    let start = AHEAD * 1_000_000_000;
-    let events = vec![
-        happened("create", start + 5, &json!({ "team": "maps" })),
-        happened("start", start + 4, &json!({})),
-        happened("oom", start + 9, &json!({})),
-        happened("die", start + 9, &json!({ "exitCode": "137", "execDuration": "0", "restarting": "true" })),
-        happened("start", start + 2_000_000_000, &json!({})),
-        happened("health_status: healthy", start + 2_000_000_001, &json!({})),
-        happened("kill", start + 2_000_000_002, &json!({ "signal": "15" })),
-        happened("die", start + 2_000_000_003, &json!({ "exitCode": "3" })),
-    ];
-    let killed = Exit { status: 137, cause: Some(ExitCause::OutOfMemory) };
-    let expected = [Action::Created, Action::Started, Action::OutOfMemory, Action::Exited { exit: killed, restarts: true }, Action::Started, Action::Healthy, Action::Signalled, Action::Exited {
-        exit: Exit { status: 3, cause: None },
-        restarts: false,
-    }];
-    let project = Project::new(Namespace::new("streams"), "shop");
-    for at in 1..=events.len() {
-        let served = daemon(feed(events.clone(), at, false))?;
-        let followed = served.docker.project(&project, NonZero::<usize>::MIN).events(Timestamp::from_second(AHEAD)?).take(expected.len());
-        let followed = collected(followed).await?;
-        assert_eq!(followed.iter().map(|event| event.action.clone()).collect::<Vec<_>>(), expected, "cut after {at} events");
-        assert_matches!(followed.first(), Some(first) if first.name == "web" && first.labels == HashMap::from([("team".to_owned(), "maps".to_owned())]));
-    }
+async fn the_log_of_a_stopped_engine_is_refused_at_once() -> Result<(), Box<dyn Error>> {
+    let stopped = Docker::connect(Host::socket(Path::new("/nowhere/docker.sock")))?;
+    let refused = timeout(ENDING, stopped.logs("web", Selection { follow: true, .. }).try_collect::<Vec<_>>()).await?;
+    assert_matches!(refused, Err(DockerError::Unreachable(_)));
     Ok(())
 }
 
 #[tokio::test]
-async fn events_a_restarted_engine_no_longer_has_are_reported_as_lost() -> Result<(), Box<dyn Error>> {
-    let start = AHEAD * 1_000_000_000;
-    let served = daemon(feed(vec![happened("create", start + 1, &json!({})), happened("start", start + 2, &json!({}))], 1, true))?;
+async fn containers_are_listed_again_once_their_events_end() -> Result<(), Box<dyn Error>> {
+    const CUT: usize = 4;
     let project = Project::new(Namespace::new("streams"), "shop");
-    let followed = timeout(ENDING, served.docker.project(&project, NonZero::<usize>::MIN).events(Timestamp::from_second(AHEAD)?).collect::<Vec<_>>()).await?;
-    assert_matches!(followed.as_slice(), [Ok(created), Err(DockerError::EventsLost { since })] if created.action == Action::Created && created.at == *since);
+    let labels = chain!(project.labels(), [("team".to_owned(), "maps".to_owned())]).collect::<HashMap<_, _>>();
+    let web = ContainerSummary { id: Some("f00d".to_owned()), labels: Some(labels.clone()), ..ContainerSummary::default() };
+    let served = daemon(feed(&web, CUT))?;
+    let listed = || Ok(Followed::Listed(vec![web.clone()]));
+    let changed = |second, events| {
+        let told = EVENTS.iter().take(events).filter_map(|(at, .., action)| Some((moment(second, *at), action.clone()?)));
+        told.map(|(at, action)| Ok(Followed::Changed(ContainerEvent { at, id: "f00d".to_owned(), name: "web".to_owned(), labels: labels.clone(), action }))).collect::<Vec<_>>()
+    };
+    let expected = chain!([listed()], changed(0, CUT), [Err(true), listed()], changed(1, EVENTS.len())).collect::<Vec<_>>();
+    let followed = served.docker.follow(vec![project], Duration::ZERO).map(|told| told.map_err(|lost| lost.is_disconnected())).take(expected.len());
+    assert_eq!(timeout(ENDING, followed.collect::<Vec<_>>()).await?, expected);
     Ok(())
 }

@@ -1,16 +1,16 @@
-use core::{fmt, iter};
+use core::{fmt, iter, slice};
 use std::collections::BTreeSet;
 
 use genco::lang::csharp;
 use genco::quote;
-use heck::{ToLowerCamelCase, ToSnakeCase};
+use genco::tokens::FormatInto;
 use itertools::Itertools;
 use serde_json::Value;
 use zirbana::names::DOTNET_MEMBERS;
-use zirbana::resource::message::{Integer, JsonType, Scalar};
+use zirbana::resource::message::{Integer, JsonType, JsonTypeSet, Scalar};
 
 use crate::names::{case_names, pascal, unique_names};
-use crate::types::{Body, Case, Declaration, Field, Mark, Others, Shape, Tag, Type, Types, Union, Word, constant_type};
+use crate::types::{Body, Case, Declaration, Field, Mark, Others, Reading, Shape, Type, Types, Union, Word, constant_type};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -38,21 +38,42 @@ impl fmt::Display for Annotation {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { write!(formatter, "{}{}", self.name, if self.is_nullable { "?" } else { "" }) }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Naming {
-    Stated,
-    CamelCase,
-    SnakeCaseLower,
+// --- [DIALECTS]
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Dialect {
+    words: [&'static str; 4],
+    union: fn(Spelling<'_>, Head<'_>, &Union) -> csharp::Tokens,
+    derives: fn(&Reading) -> Option<&[String]>,
+    optional: fn(&Annotation, &Field) -> (Option<&'static str>, String),
+    contracts: fn(Spelling<'_>) -> Vec<Annotation>,
 }
 
-impl Naming {
-    fn gives(self, key: &str, member: &str) -> bool {
-        match self {
-            Self::Stated => false,
-            Self::CamelCase => member.to_lower_camel_case() == key,
-            Self::SnakeCaseLower => member.to_snake_case() == key && !key.contains(|digit: char| digit.is_ascii_digit()),
-        }
-    }
+const NESTED: Dialect = Dialect {
+    words: ["abstract", "Words.Converter", "", include_str!("csharp/Words.cs")],
+    union: |spelling, head, union| spelling.converted(head, union),
+    derives: |_| Some(&[]),
+    optional: |value, _| (Some("WhenWritingNull"), format!("{}?", value.name)),
+    contracts: |spelling| spelling.every_contract(),
+};
+
+pub(crate) const UNIONS: Dialect = Dialect {
+    words: ["closed", "WordConverter<Words>", ": IWord<Words>", ""],
+    union: |spelling, head, union| spelling.classified(head, union),
+    derives: |reading| if let Reading::Tag(key) = reading { Some(slice::from_ref(key)) } else { None },
+    optional: |value, field| if is_told_apart(field) { (Some("WhenWritingDefault"), format!("Optional<{value}>")) } else { (None, format!("{}?", value.name)) },
+    contracts: |spelling| spelling.unseen_contracts(),
+};
+
+#[derive(Debug, Clone, Copy)]
+struct Head<'name> {
+    access: &'static str,
+    name: &'name str,
+    is_generic: bool,
+}
+
+impl fmt::Display for Head<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { write!(formatter, "{}{}", self.name, if self.is_generic { "<T>" } else { "" }) }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -60,12 +81,11 @@ pub struct Spelling<'types> {
     pub types: &'types Types,
     pub context: &'types str,
     pub formats: &'types [(&'types str, &'types str)],
-    pub naming: Naming,
-    pub has_unions: bool,
+    pub(crate) dialect: Dialect,
 }
 
 impl<'types> Spelling<'types> {
-    pub const fn new(types: &'types Types, context: &'types str) -> Self { Self { types, context, formats: &[], naming: Naming::Stated, has_unions: false } }
+    pub const fn new(types: &'types Types, context: &'types str) -> Self { Self { types, context, formats: &[], dialect: NESTED } }
 
     // --- [ANNOTATIONS]
 
@@ -77,33 +97,34 @@ impl<'types> Spelling<'types> {
     }
 
     fn named(self, name: String) -> Annotation {
-        match self.types.target(&name) {
-            Some(target) if self.types.is_recursive(&name) => Annotation { name, is_nullable: matches!(target.0, Shape::Nullable(_)) },
-            Some(target) => self.annotation(target),
-            None => Annotation::new(name),
+        match self.types.declarations.get(&name).map(|own| &own.body) {
+            Some(Body::Alias(target)) => self.annotation(target),
+            Some(Body::Recursive(target)) => Annotation { name, is_nullable: matches!(target.0, Shape::Nullable(_)) },
+            Some(Body::Record { .. } | Body::Words { .. } | Body::Union(_)) | None => Annotation::new(name),
         }
     }
 
-    fn base(self, record: &str) -> Option<(&'types str, &'types Union)> {
-        let is_record = self.types.declarations.get(record).is_some_and(|declaration| matches!(declaration.body, Body::Record { .. }));
-        self.types.union_of(record).filter(|(_, union)| is_record && (!self.has_unions || matches!(union.tag, Some(Tag::Internal(_)))))
+    fn base(self, record: &str) -> Option<(&'types str, &'types [String])> {
+        let (union, Union { reading, .. }) = self.types.union_of(record)?;
+        self.types.declarations.get(record)?.body.fields().and_then(|_| Some((union, (self.dialect.derives)(reading)?)))
     }
 
     // --- [CONTRACTS]
 
-    fn contracts(self) -> BTreeSet<String> {
-        let hidden = |annotation: &'types Type| if let Shape::Tuple { items, .. } = &annotation.0 { items.iter().map(|item| self.annotation(item)).collect_vec() } else { Vec::new() };
-        if !self.has_unions {
-            let declared = self.types.declarations.keys().map(|name| self.named(name.clone()));
-            return self.types.annotations().map(|annotation| self.annotation(annotation)).chain(declared).map(|annotation| annotation.contract()).collect();
-        }
+    fn every_contract(self) -> Vec<Annotation> {
+        let declared = self.types.declarations.keys().map(|name| self.named(name.clone()));
+        self.types.annotations().map(|annotation| self.annotation(annotation)).chain(declared).collect()
+    }
+
+    fn unseen_contracts(self) -> Vec<Annotation> {
+        let items = self.types.annotations().filter_map(|annotation| if let Shape::Tuple { items, .. } = &annotation.0 { Some(items) } else { None }).flatten().map(|item| &**item);
         let read = self.types.declarations.values().filter_map(|declaration| if let Body::Record { fields, others } = &declaration.body { Some((fields, others)) } else { None });
         let read = read.flat_map(|(fields, others)| fields.iter().filter(|field| is_told_apart(field)).map(|field| &field.annotation).chain(others.typed()));
-        self.types.annotations().flat_map(hidden).chain(read.map(|annotation| self.annotation(annotation))).map(|annotation| annotation.contract()).collect()
+        items.chain(read).map(|annotation| self.annotation(annotation)).collect()
     }
 
     pub fn contexts(self, stated: impl IntoIterator<Item = String>) -> csharp::Tokens {
-        let contracts = self.contracts().into_iter().chain(stated).collect::<BTreeSet<_>>();
+        let contracts = (self.dialect.contracts)(self).iter().map(Annotation::contract).chain(stated).collect::<BTreeSet<_>>();
         let contracts = contracts.iter().map(|contract| {
             let property = if CONTEXT_MEMBERS.contains(&contract.as_str()) { format!(", TypeInfoPropertyName = \"{contract}_\"") } else { String::new() };
             format!("[JsonSerializable(typeof({contract}){property})]")
@@ -116,124 +137,68 @@ impl<'types> Spelling<'types> {
     pub fn declarations(self, access: impl Fn(&str) -> Option<&'static str>) -> csharp::Tokens {
         let tuples = self.types.annotations().filter_map(|part| if let Shape::Tuple { name, items } = &part.0 { Some((name, items)) } else { None }).unique();
         let tuples = tuples.filter_map(|(name, items)| Some(self.tuple(access(name)?, name, items)));
-        let words = self.types.annotations().filter_map(|part| if let Shape::Word { name, word } = &part.0 { Some((name, word)) } else { None }).unique();
-        let words =
-            words.filter(|(name, _)| self.has_unions && self.is_case(name)).filter_map(|(name, word)| Some(enumeration(access(name)?, name, &[Word { text: word.clone(), description: None }])));
-        let declared = self.types.declarations.iter().filter_map(|(name, declaration)| self.declared(access(name)?, name, declaration));
-        let declared = declared.chain(words).chain(tuples).collect_vec();
-        quote!($(for declaration in declared join ($['\n']) => $declaration))
+        let declared = self.types.declarations.iter().filter_map(|(name, own)| self.declared(Head { access: access(name)?, name, is_generic: own.is_generic }, own));
+        quote!($(for declaration in declared.chain(tuples) join ($['\n']) => $declaration))
     }
 
     pub fn extensions(self) -> String { include_str!("csharp/JsonExtensions.cs").trim_end().replace("MessagesJson", self.context) }
 
-    fn is_case(self, word: &str) -> bool {
-        self.types.declarations.values().flat_map(|declaration| declaration.body.cases()).any(|case| matches!(&case.annotation.0, Shape::Word { name, .. } if name == word))
-    }
-
-    fn declared(self, access: &str, name: &str, Declaration { description, is_generic, body }: &'types Declaration) -> Option<csharp::Tokens> {
-        let target = &if *is_generic { format!("{name}<T>") } else { name.to_owned() };
-        let declared: csharp::Tokens = match body {
-            Body::Record { fields, others } => self.record(access, name, target, fields, others),
-            Body::Words { words, is_open: true } => self.open_words(access, name, words),
+    fn declared(self, head: Head<'_>, Declaration { description, body, .. }: &Declaration) -> Option<csharp::Tokens> {
+        let Head { access, name, .. } = head;
+        let declared = match body {
+            Body::Record { fields, others } => self.record(head, fields, others),
+            Body::Words { words, is_open: true } => self.open_words(head, words),
             Body::Words { words, is_open: false } => enumeration(access, name, words),
-            Body::Union(union @ Union { tag: Some(Tag::Internal(key)), .. }) if self.has_unions => tagged(access, name, target, key, union, *is_generic),
-            Body::Union(union) if self.has_unions => self.union(access, name, target, union, *is_generic),
-            Body::Union(union) => self.cases(access, name, union),
-            Body::Alias(aliased) if self.types.is_recursive(name) => {
-                let base = self.collection(aliased)?;
-                quote!($access sealed class $name : $base;)
+            Body::Union(union) => (self.dialect.union)(self, head, union),
+            Body::Recursive(target) => {
+                let value = if let Shape::Nullable(value) = &target.0 { value } else { target };
+                quote!($access sealed class $name : $(self.annotation(value).name.strip_prefix("IReadOnly")?);)
             }
             Body::Alias(_) => return None,
         };
-        Some(quote! {
-            $(description.as_deref().map(|text| documentation("summary", text)))
-            $declared
-        })
+        Some(described(description.as_deref(), declared))
     }
 
-    fn collection(self, annotation: &Type) -> Option<String> {
-        match &annotation.0 {
-            Shape::List { item, .. } => Some(format!("List<{}>", self.annotation(item))),
-            Shape::Map { names, values } => Some(format!("Dictionary<{}, {}>", names.as_deref().unwrap_or("string"), self.annotation(values))),
-            Shape::Nullable(value) => self.collection(value),
-            _ => None,
-        }
-    }
-
-    // --- [WORDS]
-
-    fn open_words(self, access: &str, name: &str, words: &[Word]) -> csharp::Tokens {
+    fn open_words(self, Head { access, name, .. }: Head<'_>, words: &[Word]) -> csharp::Tokens {
         let reserved = DOTNET_MEMBERS.iter().copied().chain([name, "Converter", "Parse", UNRECOGNIZED, "Word"]);
-        let cases = &iter::zip(words, case_names(reserved, words.iter().map(|word| pascal(&word.text)))).collect_vec();
-        let (converter, modifier) = if self.has_unions { (format!("WordConverter<{name}>"), "closed") } else { (format!("{name}.Converter"), "abstract") };
-        quote! {
-            [JsonConverter(typeof($converter))]
-            $access $modifier record $name$(if self.has_unions { $[' ']: IWord<$name> })
-            {
-                private $name(string word) => Word = word;
-                $['\n']
-                public string Word { get; }
-                $['\n']
-                $(for (word, case) in cases join ($['\n']) =>
-                    $(word.description.as_deref().map(|text| documentation("summary", text)))
-                    public sealed record $case() : $name($(literal(&word.text)));
-                )
-                $['\n']
-                $("/// <summary>Word that the schema of this version does not name.</summary>")
-                public sealed record $UNRECOGNIZED(string Word) : $name(Word);
-                $['\n']
-                public static $name Parse(string word) => word switch
-                {
-                    $(for (word, case) in cases => $(literal(&word.text)) => new $case(),$['\r'])
-                    _ => new $UNRECOGNIZED(word),
-                };
-                $['\n']
-                public sealed override string ToString() => Word;
-                $(if !self.has_unions =>
-                    $['\n']
-                    internal sealed class Converter : JsonConverter<$name>
-                    {
-                        public override $name Read(ref Utf8JsonReader reader, System.Type type, JsonSerializerOptions options) => Parse(reader.GetString()!);
-                        $['\n']
-                        public override void Write(Utf8JsonWriter writer, $name value, JsonSerializerOptions options) => writer.WriteStringValue(value.Word);
-                        $['\n']
-                        public override $name ReadAsPropertyName(ref Utf8JsonReader reader, System.Type type, JsonSerializerOptions options) => Parse(reader.GetString()!);
-                        $['\n']
-                        public override void WriteAsPropertyName(Utf8JsonWriter writer, $name value, JsonSerializerOptions options) => writer.WritePropertyName(value.Word);
-                    }
-                )
-            }
-        }
+        let names = case_names(reserved, words.iter().map(|word| pascal(&word.text)));
+        let read = iter::zip(words, &names).map(|(word, case)| format!("{} => new {case}()", literal(&word.text)));
+        let cases = iter::zip(words, &names).map(|(word, case)| described(word.description.as_deref(), format!("public sealed record {case}() : {name}({});", literal(&word.text))));
+        let [modifier, converter, bases, nested] = self.dialect.words.map(|text| text.trim().replace("Words", name));
+        let opening = [quote!(private $name(string word) => Word = word;), quote!(public string Word { get; })];
+        let closing = [
+            described(Some("Word that the schema of this version does not name."), format!("public sealed record {UNRECOGNIZED}(string Word) : {name}(Word);")),
+            quote!(public static $name Parse(string word) => $(switch("word", read, &format!("new {UNRECOGNIZED}(word)")));),
+            quote!(public sealed override string ToString() => Word;),
+        ];
+        let nested = Some(nested).filter(|text| !text.is_empty()).map(|text| quote!($text));
+        block(&quote!([JsonConverter(typeof($converter))]$['\r']$access $modifier record $name $bases), opening.into_iter().chain(cases).chain(closing).chain(nested))
     }
 
     // --- [UNIONS]
 
-    fn union(self, access: &str, name: &str, target: &str, Union { cases, is_open, .. }: &Union, is_generic: bool) -> csharp::Tokens {
+    fn classified(self, head: Head<'_>, Union { cases, reading, is_open }: &Union) -> csharp::Tokens {
+        let Head { access, name, is_generic } = head;
         let is_open = *is_open && !is_generic && !cases.iter().any(|case| case.annotation.0 == Shape::Any);
+        if let Reading::Tag(key) = reading {
+            return tagged(head, key, cases, is_open);
+        }
         let types = cases.iter().map(|case| if let Shape::Word { name, .. } = &case.annotation.0 { name.clone() } else { self.annotation(&case.annotation).to_string() }).collect_vec();
-        let declared = types.iter().map(String::as_str).chain(is_open.then_some(JSON)).unique().join(", ");
-        let kinds = cases.iter().map(|case| if let Some(Mark::Types(kinds)) = &case.mark { Some(*kinds) } else { None }).collect::<Option<Vec<_>>>();
-        let is_told_by_type =
-            !is_open && kinds.is_some_and(|kinds| kinds.into_iter().flat_map(|kinds| kinds.iter().map(|kind| if kind == JsonType::Integer { JsonType::Number } else { kind })).all_unique());
-        let arms = iter::zip(cases, &types).filter_map(|(case, own)| Some(format!("_ when {} => typeof({own}),", self.recognized(case, is_open)?))).collect_vec();
+        let union = format!("{access} union {head}({});", types.iter().map(String::as_str).chain(is_open.then_some(JSON)).unique().join(", "));
+        let words = cases.iter().filter_map(|case| if let Shape::Word { name, word } = &case.annotation.0 { Some(enumeration(access, name, slice::from_ref(word))) } else { None });
+        if is_generic || *reading == Reading::Type && !is_open {
+            return quote!($union$(for word in words => $['\n']$word));
+        }
+        let arms = iter::zip(cases, &types).filter_map(|(case, own)| Some(format!("_ when {} => typeof({own})", self.recognized(case, is_open)?)));
         let unmarked = iter::zip(cases, &types).find(|(case, _)| case.mark.is_none()).map(|(_, own)| own.as_str());
         let other = unmarked.or(is_open.then_some(JSON)).map_or_else(|| "null".to_owned(), |own| format!("typeof({own})"));
-        let classifier = &format!("{name}Classifier");
-        if is_generic || is_told_by_type {
-            return quote!($access union $target($declared););
-        }
+        let selection = quote!(protected override System.Type? Select($JSON value) => $(switch("value", arms, &other)););
         quote! {
-            [JsonUnion(TypeClassifier = typeof($classifier))]
-            $access union $target($declared);
+            [JsonUnion(TypeClassifier = typeof($(name)Classifier))]
+            $union
             $['\n']
-            $access sealed class $classifier : Operations.AlternativeClassifier<$name>
-            {
-                protected override System.Type? Select($JSON value) => value switch
-                {
-                    $(for arm in arms => $arm$['\r'])
-                    _ => $other,
-                };
-            }
+            $(block(&quote!($access sealed class $(name)Classifier : Operations.AlternativeClassifier<$name>), [selection]))
+            $(for word in words => $['\n']$word)
         }
     }
 
@@ -242,15 +207,15 @@ impl<'types> Spelling<'types> {
         let record = self.types.resolved(annotation).declared().and_then(|name| self.types.declarations.get(name)?.body.fields());
         let required = record.filter(|_| is_open).into_iter().flatten().filter(|field| field.is_required).map(|field| &field.key).collect_vec();
         let (is_implied, named) = match mark {
-            Mark::Types(_) => (!required.is_empty(), None),
+            Mark::Types { key: None, .. } => (!required.is_empty(), None),
             Mark::Property(keys) => (keys.iter().all(|key| required.contains(&key)), None),
-            Mark::Constant { key, .. } | Mark::Kind { key, .. } => (false, Some(key)),
+            Mark::Constant { key, .. } | Mark::Types { key: Some(key), .. } => (false, Some(key)),
         };
         let required = required.into_iter().filter(|key| named != Some(*key)).map(|key| condition(&Mark::Property([key.clone()].into())));
         Some((!is_implied).then(|| condition(mark)).into_iter().chain(required).join(" && "))
     }
 
-    fn cases(self, access: &str, name: &str, Union { cases, is_open, .. }: &Union) -> csharp::Tokens {
+    fn converted(self, Head { access, name, .. }: Head<'_>, Union { cases, is_open, .. }: &Union) -> csharp::Tokens {
         let labels = cases.iter().map(|case| pascal(&case.label)).map(|label| if self.types.declarations.contains_key(&label) { format!("{label}Case") } else { label });
         let labels = case_names(DOTNET_MEMBERS.iter().copied().chain([name, "Converter", UNRECOGNIZED, "Value"]), labels);
         let cases = iter::zip(cases, labels).map(|(case, label)| {
@@ -261,49 +226,26 @@ impl<'types> Spelling<'types> {
                 None => (format!("value.TryRead<{content}>(options, out var known)"), "known".to_owned()),
             };
             if is_derived {
-                (None, format!("_ when {condition} => {read},"), format!("case {content} known: writer.Write(known, options); break;"))
+                (None, format!("_ when {condition} => {read}"), format!("case {content} known: writer.Write(known, options); break;"))
             } else {
                 let wrapper = format!("public sealed record {label}({content} Value) : {name};");
-                (Some(wrapper), format!("_ when {condition} => new {label}({read}),"), format!("case {label} known: writer.Write(known.Value, options); break;"))
+                (Some(wrapper), format!("_ when {condition} => new {label}({read})"), format!("case {label} known: writer.Write(known.Value, options); break;"))
             }
         });
         let (wrappers, reads, writes): (Vec<_>, Vec<_>, Vec<_>) = cases.multiunzip();
         let other = if *is_open { format!("new {UNRECOGNIZED}(value)") } else { format!("throw new JsonException(\"No case of {name} has this form.\")") };
-        quote! {
-            [JsonConverter(typeof($name.Converter))]
-            $access abstract record $name
+        let reading = quote!(return $(switch("value", reads, &other)););
+        let writing = quote! {
+            switch (value)
             {
-                private protected $name() { }
-                $['\n']
-                $(for wrapper in wrappers.into_iter().flatten() => $wrapper$['\n'])
-                $(if *is_open =>
-                    $("/// <summary>Case that the schema of this version does not name.</summary>")
-                    public sealed record $UNRECOGNIZED($JSON Value) : $name;
-                    $['\n']
-                )
-                internal sealed class Converter : JsonConverter<$name>
-                {
-                    public override $name Read(ref Utf8JsonReader reader, System.Type type, JsonSerializerOptions options)
-                    {
-                        $JSON value = $JSON.ParseValue(ref reader);
-                        return value switch
-                        {
-                            $(for read in reads => $read$['\r'])
-                            _ => $other,
-                        };
-                    }
-                    $['\n']
-                    public override void Write(Utf8JsonWriter writer, $name value, JsonSerializerOptions options)
-                    {
-                        switch (value)
-                        {
-                            $(for write in writes => $write$['\r'])
-                            $(if *is_open => case $UNRECOGNIZED known: known.Value.WriteTo(writer); break;)
-                        }
-                    }
-                }
+                $(for write in writes => $write$['\r'])
+                $(if *is_open => case $UNRECOGNIZED known: known.Value.WriteTo(writer); break;)
             }
-        }
+        };
+        let wrappers = wrappers.into_iter().flatten().map(|wrapper| quote!($wrapper));
+        let unrecognized = is_open.then(|| described(Some("Case that the schema of this version does not name."), format!("public sealed record {UNRECOGNIZED}({JSON} Value) : {name};")));
+        let members = iter::once(quote!(private protected $name() { })).chain(wrappers).chain(unrecognized).chain([converter(name, &reading, &writing)]);
+        block(&quote!([JsonConverter(typeof($name.Converter))]$['\r']$access abstract record $name), members)
     }
 
     // --- [RECORDS]
@@ -313,62 +255,39 @@ impl<'types> Spelling<'types> {
         let items = &iter::zip(0_usize.., items).map(|(index, item)| (index, index + 1, self.annotation(item))).collect_vec();
         let parameters = items.iter().map(|(_, number, annotation)| format!("{annotation} Item{number}")).join(", ");
         let read = items.iter().map(|(index, _, annotation)| format!("value[{index}].Read<{annotation}>(options)")).join(", ");
-        quote! {
-            [JsonConverter(typeof($name.Converter))]
-            $access sealed record $name($parameters)
-            {
-                internal sealed class Converter : JsonConverter<$name>
-                {
-                    public override $name Read(ref Utf8JsonReader reader, System.Type type, JsonSerializerOptions options)
-                    {
-                        $JSON value = $JSON.ParseValue(ref reader);
-                        return $is_whole ? new($read) : throw new JsonException($refusal);
-                    }
-                    $['\n']
-                    public override void Write(Utf8JsonWriter writer, $name value, JsonSerializerOptions options)
-                    {
-                        writer.WriteStartArray();
-                        $(for (_, number, _) in items => $(format!("writer.Write(value.Item{number}, options);"))$['\r'])
-                        writer.WriteEndArray();
-                    }
-                }
-            }
-        }
+        let writing = quote! {
+            writer.WriteStartArray();
+            $(for (_, number, _) in items => $(format!("writer.Write(value.Item{number}, options);"))$['\r'])
+            writer.WriteEndArray();
+        };
+        let converter = converter(name, &quote!(return $is_whole ? new($read) : throw new JsonException($refusal);), &writing);
+        block(&quote!([JsonConverter(typeof($name.Converter))]$['\r']$access sealed record $name($parameters)), [converter])
     }
 
-    fn record(self, access: &str, name: &str, target: &str, fields: &[Field], others: &Others) -> csharp::Tokens {
+    fn record(self, head: Head<'_>, fields: &[Field], others: &Others) -> csharp::Tokens {
+        let Head { access, name, is_generic } = head;
         let base = self.base(name);
-        let tag = base.and_then(|(_, union)| if let Some(Tag::Internal(key)) = &union.tag { Some(key) } else { None }).filter(|_| self.has_unions);
-        let fields = fields.iter().filter(|field| Some(&field.key) != tag).collect_vec();
+        let fields = fields.iter().filter(|field| base.is_none_or(|(_, tag)| !tag.contains(&field.key))).collect_vec();
         let names = unique_names(DOTNET_MEMBERS.iter().copied().chain([name]), fields.iter().map(|field| pascal(&field.key)).chain(["Others", "Extension"].map(str::to_owned)));
         let extension = others.typed().and_then(|value| names.last_chunk::<2>().map(|members| (self.annotation(value).to_string(), members)));
-        let base = base.map(|(union, _)| if target == name { union.to_owned() } else { format!("{union}<T>") });
+        let base = base.map(|(name, _)| Head { access, name, is_generic }.to_string());
         let bases = &base.into_iter().chain(extension.is_some().then(|| "IJsonOnDeserialized".to_owned())).join(", ");
         let heading: csharp::Tokens = quote! {
             $(if matches!(others, Others::Refused) => [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)])
-            $access sealed record $target$(if !bases.is_empty() { $[' ']: $bases })
+            $access sealed record $(head.to_string())$(if !bases.is_empty() { $[' ']: $bases })
         };
         if fields.is_empty() && extension.is_none() {
             return quote!($heading;);
         }
-        quote! {
-            $heading
-            {
-                $(for (field, member) in iter::zip(&fields, &names) join ($['\r']) => $(self.property(field, member)))
-                $(if let Some((value, [typed, raw])) = extension =>
-                    $(if !fields.is_empty() => $['\n'])
-                    [JsonIgnore] public IReadOnlyDictionary<string, $(&value)> $typed
-                    {
-                        get => $raw.Read<$(&value)>();
-                        init => $raw = value.Write();
-                    }
-                    $['\n']
-                    [JsonInclude, JsonExtensionData] internal Dictionary<string, $JSON> $raw { get; set; } = new();
-                    $['\n']
-                    void IJsonOnDeserialized.OnDeserialized() => _ = $typed;
-                )
-            }
-        }
+        let properties = fields.first().map(|_| quote!($(for (field, member) in iter::zip(&fields, &names) join ($['\r']) => $(self.property(field, member)))));
+        let others = extension.map(|(value, [typed, raw])| {
+            [
+                quote!([JsonIgnore] public IReadOnlyDictionary<string, $(&value)> $typed { get => $raw.Read<$(&value)>(); init => $raw = value.Write(); }),
+                quote!([JsonInclude, JsonExtensionData] internal Dictionary<string, $JSON> $raw { get; set; } = new();),
+                quote!(void IJsonOnDeserialized.OnDeserialized() => _ = $typed;),
+            ]
+        });
+        block(&heading, properties.into_iter().chain(others.into_iter().flatten()))
     }
 
     fn property(self, field: &Field, member: &str) -> csharp::Tokens {
@@ -376,23 +295,22 @@ impl<'types> Spelling<'types> {
         let value = self.annotation(annotation);
         let constant = match &annotation.0 {
             Shape::Constants(values) => values.iter().exactly_one().ok().map(constant),
-            Shape::Word { word, .. } => Some(literal(word)),
+            Shape::Word { word, .. } => Some(literal(&word.text)),
             _ => None,
         };
         let is_demanded = *is_required && constant.is_none();
         let (condition, declaration) = match constant {
-            _ if self.has_unions && is_told_apart(field) => (Some("WhenWritingDefault"), format!("Optional<{value}> {member} {{ get; init; }}")),
-            _ if !is_required => ((!self.has_unions).then_some("WhenWritingNull"), format!("{}? {member} {{ get; init; }}", value.name)),
+            _ if !is_required => {
+                let (condition, annotation) = (self.dialect.optional)(&value, field);
+                (condition, format!("{annotation} {member} {{ get; init; }}"))
+            }
             Some(constant) => (None, format!("{value} {member} => {constant};")),
             None => (value.is_nullable.then_some("Never"), format!("required {value} {member} {{ get; init; }}")),
         };
         let obsolete = (*is_deprecated && !is_demanded).then(|| "System.Obsolete".to_owned());
-        let name = (!self.naming.gives(key, member)).then(|| format!("JsonPropertyName({})", literal(key)));
-        let attributes = obsolete.into_iter().chain(name).chain(condition.map(|condition| format!("JsonIgnore(Condition = JsonIgnoreCondition.{condition})"))).join(", ");
-        quote! {
-            $(description.as_deref().map(|text| documentation("summary", text)))
-            $(if !attributes.is_empty() { [$attributes]$[' '] })public $declaration
-        }
+        let condition = condition.map(|condition| format!("JsonIgnore(Condition = JsonIgnoreCondition.{condition})"));
+        let attributes = obsolete.into_iter().chain([format!("JsonPropertyName({})", literal(key))]).chain(condition).join(", ");
+        described(description.as_deref(), format!("[{attributes}] public {declaration}"))
     }
 }
 
@@ -408,7 +326,7 @@ pub(crate) fn spell(shape: Shape<Annotation>, named: impl Fn(String) -> Annotati
         Shape::Scalar(scalar) => Annotation::new(scalar_name(scalar)),
         Shape::Constants(values) => Annotation::new(scalar_name(constant_type(&values))),
         Shape::Word { .. } | Shape::Formatted(_) => Annotation::new("string"),
-        Shape::List { item, .. } => Annotation::new(format!("IReadOnlyList<{item}>")),
+        Shape::List { item, .. } | Shape::OneOrMany(item) => Annotation::new(format!("IReadOnlyList<{item}>")),
         Shape::Map { names, values } => Annotation::new(format!("IReadOnlyDictionary<{}, {values}>", names.map_or_else(|| "string".to_owned(), |names| named(names).name))),
         Shape::Tuple { name, .. } => Annotation::new(name),
         Shape::Named(name) => named(name),
@@ -447,50 +365,72 @@ const fn is_told_apart(field: &Field) -> bool { !field.is_required && field.has_
 
 // --- [DECLARATIONS]
 
-fn enumeration(access: &str, name: &str, words: &[Word]) -> csharp::Tokens {
+fn converter(name: &str, reading: &csharp::Tokens, writing: &csharp::Tokens) -> csharp::Tokens {
+    let reading = quote!($JSON value = $JSON.ParseValue(ref reader);$['\r']$reading);
+    let read = block(&quote!(public override $name Read(ref Utf8JsonReader reader, System.Type type, JsonSerializerOptions options)), [reading]);
+    let write = block(&quote!(public override void Write(Utf8JsonWriter writer, $name value, JsonSerializerOptions options)), [writing.clone()]);
+    block(&quote!(internal sealed class Converter : JsonConverter<$name>), [read, write])
+}
+
+fn switch(subject: &str, arms: impl IntoIterator<Item = String>, other: &str) -> csharp::Tokens {
+    quote! {
+        $subject switch
+        {
+            $(for arm in arms => $arm,$['\r'])
+            _ => $other,
+        }
+    }
+}
+
+pub(crate) fn block(head: &csharp::Tokens, members: impl IntoIterator<Item = csharp::Tokens>) -> csharp::Tokens {
+    quote! {
+        $head
+        {
+            $(for member in members join ($['\n']) => $member)
+        }
+    }
+}
+
+pub(crate) fn described(description: Option<&str>, declaration: impl FormatInto<csharp::Csharp>) -> csharp::Tokens {
+    quote!($(description.map(|text| documentation("summary", text)))$['\r']$declaration)
+}
+
+pub(crate) fn enumeration(access: &str, name: &str, words: &[Word]) -> csharp::Tokens {
     let members = case_names(DOTNET_MEMBERS.iter().copied().chain([name]), words.iter().map(|word| pascal(&word.text)));
     quote! {
         [JsonConverter(typeof(JsonStringEnumConverter<$name>))]
         $access enum $name
         {
-            $(for (word, member) in iter::zip(words, members) join ($['\r']) =>
-                $(word.description.as_deref().map(|text| documentation("summary", text)))
-                [JsonStringEnumMemberName($(literal(&word.text)))] $member,
-            )
+            $(for (word, member) in iter::zip(words, members) join ($['\r']) => $(described(word.description.as_deref(), format!("[JsonStringEnumMemberName({})] {member},", literal(&word.text)))))
         }
     }
 }
 
-fn tagged(access: &str, name: &str, target: &str, key: &str, Union { cases, is_open, .. }: &Union, is_generic: bool) -> csharp::Tokens {
+fn tagged(head: Head<'_>, key: &str, cases: &[Case], is_open: bool) -> csharp::Tokens {
+    let Head { access, name, is_generic } = head;
     let parameters = if is_generic { "<>" } else { "" };
     let derived = cases.iter().filter_map(|Case { label, annotation, .. }| Some(format!("[JsonDerivedType(typeof({}{parameters}), {})]", annotation.declared()?, literal(label))));
-    let is_open = *is_open && !is_generic;
     let classifier = if is_open { format!(", TypeClassifier = typeof(Operations.CaseClassifier<{name}>)") } else { String::new() };
-    let unrecognized = &format!("{name}{UNRECOGNIZED}");
+    let fields = quote!([JsonExtensionData] public IDictionary<string, $JSON> Fields { get; set; } = new Dictionary<string, $JSON>(););
+    let unrecognized = is_open.then(|| block(&quote!($access sealed record $name$UNRECOGNIZED : $name), [fields]));
     quote! {
         [JsonPolymorphic(TypeDiscriminatorPropertyName = $(literal(key))$classifier)]
-        $(for case in derived => $case$['\r'])
-        $(if is_open => [JsonDerivedType(typeof($unrecognized))])
-        $access closed record $target;
-        $(if is_open =>
-            $['\n']
-            $access sealed record $unrecognized : $name
-            {
-                [JsonExtensionData] public IDictionary<string, $JSON> Fields { get; set; } = new Dictionary<string, $JSON>();
-            }
-        )
+        $(for case in derived.chain(is_open.then(|| format!("[JsonDerivedType(typeof({name}{UNRECOGNIZED}))]"))) => $case$['\r'])
+        $access closed record $(head.to_string());
+        $['\n']
+        $unrecognized
     }
 }
 
 // --- [CONDITIONS]
 
 fn condition(mark: &Mark) -> String {
+    let is_typed = |value: &str, types: &JsonTypeSet| types.iter().map(|word| is_type(value, word)).join(" || ");
     match mark {
         Mark::Constant { key, values } => format!("value.Constant({}) is {}", literal(key), values.iter().map(constant).join(" or ")),
         Mark::Property(keys) => format!("value.Has({})", keys.iter().map(|key| literal(key)).join(", ")),
-        Mark::Kind { key, types } =>
-            format!("value.ValueKind is JsonValueKind.Object && value.TryGetProperty({}, out var part) && ({})", literal(key), types.iter().map(|word| is_type("part", word)).join(" || ")),
-        Mark::Types(types) => types.iter().map(|word| is_type("value", word)).join(" || "),
+        Mark::Types { key: Some(key), types } => format!("value.ValueKind is JsonValueKind.Object && value.TryGetProperty({}, out var part) && ({})", literal(key), is_typed("part", types)),
+        Mark::Types { key: None, types } => is_typed("value", types),
     }
 }
 
@@ -507,11 +447,24 @@ fn is_type(value: &str, word: JsonType) -> String {
     format!("{value}.ValueKind is JsonValueKind.{kind}")
 }
 
+// --- [NAMES]
+
+pub fn identifier(name: String) -> String {
+    const KEYWORDS: &str = "abstract as base bool break byte case catch char checked class const continue decimal default delegate do double else enum event explicit extern false finally fixed float \
+        for foreach goto if implicit in int interface internal is lock long namespace new null object operator out override params private protected public readonly ref return sbyte sealed short \
+        sizeof stackalloc static string struct switch this throw true try typeof uint ulong unchecked unsafe ushort using virtual void volatile while";
+    match name {
+        name if KEYWORDS.split(' ').any(|word| word == name) => format!("@{name}"),
+        name if name.starts_with(char::is_alphabetic) => name,
+        name => format!("_{name}"),
+    }
+}
+
 // --- [TEXT]
 
 pub fn literal(text: &str) -> String { format!("\"{}\"", escaped(text)) }
 
-pub fn escaped(text: &str) -> String {
+fn escaped(text: &str) -> String {
     let quoted = Value::from(text).to_string();
     let content = quoted.strip_prefix('"').and_then(|content| content.strip_suffix('"')).unwrap_or_default();
     ['\u{85}', '\u{2028}', '\u{2029}'].into_iter().fold(content.to_owned(), |content, separator| content.replace(separator, &format!("\\u{:04x}", u32::from(separator))))

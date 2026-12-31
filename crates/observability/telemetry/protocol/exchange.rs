@@ -3,65 +3,19 @@ use std::{borrow::Cow, io};
 use flate2::Compression;
 use flate2::bufread::{GzEncoder, MultiGzDecoder};
 use http::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName};
-use jiff::Timestamp;
 use prost::{Message, bytes::Bytes};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_with::{DisplayFromStr, PickFirst, serde_as};
 use strum::VariantArray;
-use uuid::Uuid;
 
-use super::encoding::{read, read_json};
-use crate::{Batch, Protocol, Signal};
+use crate::{Protocol, Signal, payload::read};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const PROVENANCE: HeaderName = HeaderName::from_static("otlp-provenance");
+pub(crate) const PROVENANCE: HeaderName = HeaderName::from_static("otlp-provenance");
 pub(crate) const STORE_ID: HeaderName = HeaderName::from_static("otlp-store-id");
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-pub struct Payload {
-    pub signal: Signal,
-    pub protobuf: Bytes,
-    pub provenance: Provenance,
-}
-
-impl From<&Batch> for Payload {
-    fn from(batch: &Batch) -> Self { Self { signal: batch.signal(), protobuf: batch.to_protobuf().into(), provenance: Provenance::default() } }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Acceptance {
-    pub store: Option<Uuid>,
-    pub rejected: u64,
-    pub message: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Identity {
-    pub id: Uuid,
-    pub recorded: Timestamp,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Provenance {
-    pub identity: Option<Identity>,
-    pub history: Option<Timestamp>,
-}
-
-impl Provenance {
-    #[cfg(feature = "receive")]
-    pub(crate) fn read(headers: &HeaderMap) -> Result<Self, String> {
-        headers.get(PROVENANCE).map_or(Ok(Self::default()), |stated| read_json(stated.as_bytes()).map_err(|error| format!("{PROVENANCE}: {error}")))
-    }
-
-    #[cfg(feature = "export")]
-    pub(crate) fn write(self, headers: &mut HeaderMap) {
-        let stated = Some(self).filter(|stated| *stated != Self::default()).and_then(|stated| serde_json::to_string(&stated).ok());
-        headers.extend(stated.and_then(|text| Some((PROVENANCE, http::HeaderValue::try_from(text).ok()?))));
-    }
-}
 
 #[derive(PartialEq, Message, Deserialize)]
 #[serde(rename_all = "camelCase", default)]

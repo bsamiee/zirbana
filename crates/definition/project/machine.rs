@@ -1,4 +1,4 @@
-use core::num::NonZero;
+use core::{iter, num::NonZero};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -6,13 +6,13 @@ use serde_with::{DeserializeFromStr, SerializeDisplay};
 use zirbana_costs::rates::Rate;
 
 use self::upkeep::Upkeep;
-use crate::errors::{InvalidValue, Refusal, Site, prefixed};
-use crate::names::{Host, Name, UserName, VariableName, text};
-use crate::provider::{Offering, ProviderName, ProviderScope, aws, azure, digitalocean, google, hostinger, incus};
+use crate::declaration::Listed;
+use crate::errors::{InvalidValue, prefixed};
+use crate::names::{Host, Name, UserName, text};
+use crate::provider::{BootDiskOption, LaunchTerms, Offering, ProviderName, ProviderScope, aws, azure, digitalocean, google, hostinger, incus};
 use crate::quantities::{Duration, Size};
-use crate::reference::{Address, Id, Kind, Origin, ResourceOptions, references};
+use crate::reference::{Address, Id, Kind, Origin, ResourceOptions};
 use crate::schema::{builder, record, words};
-use crate::values::View;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -21,7 +21,7 @@ pub mod upkeep;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[record]
+#[record(managed)]
 #[schemars(description = "Machine available for deployment in an environment.", transform = builder(&["id", "capacity"]))]
 pub struct Machine {
     pub id: Id<{ Kind::Machine }>,
@@ -36,10 +36,6 @@ pub struct Machine {
     #[schemars(description = "Place that fails as a whole, such as a building or a rack. Copies and standbys are spread over machines whose sites differ. Defaults to the zone or region \
         that the supplier names. Over SSH it is unknown until you state it.")]
     pub site: Option<Name> = None,
-    #[serde(flatten)]
-    pub origin: Origin = Origin::Create,
-    #[serde(flatten)]
-    pub options: ResourceOptions = ResourceOptions { .. },
     #[schemars(skip)]
     pub pool: Option<Id<{ Kind::MachinePool }>> = None,
 }
@@ -52,10 +48,22 @@ pub struct BootDisk {
     pub kind: Option<assets::DiskKind> = None,
 }
 
+impl BootDisk {
+    pub(crate) const fn option(&self) -> BootDiskOption {
+        match &self.kind {
+            None => BootDiskOption::Size,
+            Some(assets::DiskKind { iops: None, throughput: None, .. }) => BootDiskOption::Kind,
+            Some(_) => BootDiskOption::Speed,
+        }
+    }
+}
+
 impl Machine {
     pub fn declaration(&self) -> Address { self.pool.as_ref().map_or_else(|| Address::from(&self.id), Address::from) }
 
     pub const fn is_permanent(&self) -> bool { self.pool.is_none() }
+
+    pub(crate) fn references(&self) -> impl Iterator<Item = MachineReference> + use<> { iter::chain([self.id.clone().into()], self.pool.clone().map(Into::into)) }
 
     pub fn reach(&self) -> Reach<'_> {
         let login = |user: &Option<UserName>, port: Option<NonZero<u16>>| ServerConnection { user: user.clone().unwrap_or_default(), port: port.unwrap_or(Ssh::default_port()), private: None };
@@ -64,7 +72,7 @@ impl Machine {
             (Capacity::Ssh(Ssh { host, user, port }), _) => Reach::Direct(host, login(user, *port)),
             (_, Origin::Existing(_) | Origin::Adopt { .. }) => Reach::Found(server(self.connection.private)),
             (_, Origin::Create) => match self.launch() {
-                Some(offering) => Reach::Created(server(self.connection.private.or(Some(offering.private)))),
+                Some(launch) => Reach::Created(server(self.connection.private.or(launch.private))),
                 None => Reach::Priced,
             },
         }
@@ -74,7 +82,7 @@ impl Machine {
 
     pub(crate) fn unserved(&self) -> Option<String> { (self.reach() == Reach::Priced).then(|| format!("`{}` has a price but no server to deploy to", self.id)) }
 
-    pub(crate) fn launch(&self) -> Option<Offering<'_>> { self.capacity.offering().filter(|offering| offering.launches && self.origin == Origin::Create) }
+    pub(crate) fn launch(&self) -> Option<LaunchTerms<'_>> { self.capacity.offering()?.launch.filter(|_| self.origin == Origin::Create) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,10 +195,12 @@ pub struct Algorithms {
 }
 
 text! {
-    PublicKey(withheld "the content of an OpenSSH public key file, such as `ssh-ed25519 AAAAC3Nza… ops@example.com`", r"[a-z0-9@.-]+ AAAA[A-Za-z0-9+/]+={0,2}(?: [^\n]*)?\s*")
-        where |key: &str| !key.split_once(' ').is_some_and(|(algorithm, _)| algorithm.contains("-cert"));
+    PublicKey(
+        withheld "the content of an OpenSSH public key file, such as `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti ops@example.com`",
+        r"[a-z0-9@.-]+ AAAA[A-Za-z0-9+/]+={0,2}(?: [^\n]*)?\s*"
+    ) where |key: &str| !key.split_once(' ').is_some_and(|(algorithm, _)| algorithm.contains("-cert"));
     Certificate(
-        withheld "the content of an OpenSSH certificate file, such as `ssh-ed25519-cert-v01@openssh.com AAAAIHNza… ops`",
+        withheld "the content of an OpenSSH certificate file, such as `ssh-ed25519-cert-v01@openssh.com AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29t ops`",
         r"[a-z0-9-]+-cert(?:-v01@openssh\.com)? AAAA[A-Za-z0-9+/]+={0,2}(?: [^\n]*)?\s*"
     );
     KeyExchange(
@@ -209,10 +219,8 @@ text! {
         r"chacha20-poly1305@openssh\.com|aes(?:128|256)-gcm@openssh\.com|aes(?:128|192|256)-(?:ctr|cbc)"
     );
     Mac(verbatim "an SSH message authentication code such as `hmac-sha2-256-etm@openssh.com` or `hmac-sha2-512`", r"hmac-sha(?:1|2-256|2-512)(?:-etm@openssh\.com)?");
-    Compression(verbatim "an SSH compression: `none`, `zlib` or `zlib@openssh.com`", r"none|zlib(?:@openssh\.com)?");
+    Compression(verbatim "an SSH compression such as `zlib@openssh.com`, `zlib` or `none`", r"none|zlib(?:@openssh\.com)?");
 }
-
-crate::Rewrite! { PublicKey, Certificate, KeyExchange, HostKeyAlgorithm, Cipher, Mac, Compression }
 
 // --- [CAPACITY]
 
@@ -261,13 +269,14 @@ impl Capacity {
         }
     }
 
-    pub fn credential_scope(&self) -> Option<&VariableName> { self.provider_scope()?.credential }
-
     pub fn security_groups(&self) -> &[ProviderName] { if let Self::Aws(aws::Ec2 { launch: Some(launch), .. }) = self { &launch.security_groups } else { &[] } }
 
-    pub(crate) fn launch_subnet(&self) -> Option<&str> { self.offering()?.subnet }
-
     pub fn provider_scope(&self) -> Option<ProviderScope<'_>> { self.offering().map(|offering| offering.scope) }
+
+    pub fn shares_location(&self, other: &Self) -> bool {
+        let [own, other] = [self, other].map(|capacity| capacity.provider_scope().map(ProviderScope::without_placement));
+        own.zip(other).is_some_and(|(own, other)| own.shares_place(other))
+    }
 }
 
 // --- [POOLS]
@@ -302,13 +311,12 @@ pub struct MachinePool {
 }
 
 impl MachinePool {
-    fn member(pool: &Name, number: u16) -> Result<Id<{ Kind::Machine }>, InvalidValue> { Id::parse_name(&format!("{pool}-{number}")) }
+    pub(crate) fn member(pool: &Name, number: u16) -> Result<Id<{ Kind::Machine }>, InvalidValue> { Id::parse_name(&format!("{pool}-{number}")) }
 
     pub(crate) fn members(&self) -> impl Iterator<Item = Machine> {
         let Self { id, capacity, max, connection, upkeep, boot, site, options, .. } = self;
         (1..=max.get()).filter_map(move |number| {
-            let former = options.aliases.iter().filter_map(|former| Id::<{ Kind::MachinePool }>::try_from(&former.0).ok());
-            let aliases = former.filter_map(|pool| Some(Address::from(&Self::member(pool.name(), number).ok()?).into())).collect();
+            let aliases = self.names().skip(1).filter_map(|former| Some(Address::from(&Self::member(former, number).ok()?).into())).collect();
             Some(Machine {
                 id: Self::member(id.name(), number).ok()?,
                 capacity: capacity.clone(),
@@ -316,34 +324,17 @@ impl MachinePool {
                 upkeep: upkeep.clone(),
                 boot: boot.clone(),
                 site: site.clone(),
-                options: ResourceOptions { aliases, ..*options },
                 pool: Some(id.clone()),
+                options: ResourceOptions { aliases, ..*options },
                 ..
             })
         })
-    }
-
-    pub(crate) fn check(&self, at: &Site, _: View<'_>) -> impl Iterator<Item = Refusal> + use<> {
-        let Self { id, capacity, max, min, spend, boot, connection, .. } = self;
-        let unnamed = Self::member(id.name(), max.get()).err().map(|_| format!("`{id}` is too long a name to give its member {max} one of its own"));
-        let is_ordered = capacity.offering().is_some_and(|offering| offering.launches);
-        let unordered = (!is_ordered).then(|| format!("`{id}` orders its members. State the `launch` or `order` of its capacity"));
-        let inverted = (*min > max.get()).then(|| format!("{min} members are more than the {max} of `max`"));
-        let is_single = matches!(capacity, Capacity::Azure(azure::VirtualMachine { launch: Some(azure::Launch { network_interface: Some(_), .. }), .. }));
-        let joined = (is_single && max.get() > 1).then(|| format!("one network interface serves one member. Let a subnet list `{id}` in its place"));
-        let is_unsized = spend.is_some() && boot.is_none() && matches!(capacity, Capacity::Aws(_) | Capacity::Azure(_) | Capacity::Google(_));
-        let unpriced = is_unsized.then(|| "this supplier charges for the boot disk apart, so a member without a stated size has no known price. State `boot`".to_owned());
-        let capped = spend.is_some_and(Rate::is_capped).then(|| "a limit is one amount over a period. Leave out `monthly`".to_owned());
-        let is_pinned = matches!(connection.host, Some(HostIdentity::Key(_)));
-        let pinned = is_pinned.then(|| "each member has a host key of its own. Leave this one out, or state the `hostAuthority` that signs them".to_owned());
-        let launch = &["capacity", "azure.virtualMachine", "launch", "networkInterface"];
-        at.faults([(&["id"], unnamed), (&["capacity"], unordered), (launch, joined), (&["min"], inverted), (&["spend"], unpriced), (&["spend"], capped), (&["connection", "host"], pinned)])
     }
 }
 
 #[expect(clippy::module_name_repetitions, reason = "`Machine` is the machine itself")]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display, derive_more::From, crate::Rewrite)]
-#[schemars(untagged, inline)]
+#[schemars(untagged, description = "Machine or machine pool, such as `machine:web` or `machine-pool:burst`.")]
 pub enum MachineReference {
     Machine(Id<{ Kind::Machine }>),
     Pool(Id<{ Kind::MachinePool }>),
@@ -358,8 +349,11 @@ impl MachineReference {
     }
 }
 
-references! {
-    MachineReference { Machine(Machine), Pool(MachinePool) } "a machine or a machine pool, such as `machine:web` or `machine-pool:burst`";
+crate::references! {
+    MachineReference as "a machine or a machine pool, such as `machine:web` or `machine-pool:burst`" {
+        [Machine(machine)] = { MachineReference::Machine(machine) }
+        [MachinePool(pool)] = { MachineReference::Pool(pool) }
+    }
 }
 
 // --- [RETIREMENT]

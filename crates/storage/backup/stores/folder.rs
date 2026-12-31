@@ -1,4 +1,5 @@
 use core::{future::ready, num::NonZero};
+use std::ffi::OsStr;
 use std::fs::{File, Metadata};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -11,9 +12,9 @@ use jiff::Timestamp;
 use tempfile::{Builder, TempDir};
 use tokio::task::spawn_blocking;
 use walkdir::WalkDir;
-use zirbana_accounts::{Provider, ProviderError, Refusal, http::parse};
+use zirbana_accounts::{Provider, ProviderError, Refusal};
+use zirbana_filesystem::existing;
 use zirbana_filesystem::replacement::{Occupied, create_folder, rename};
-use zirbana_filesystem::{existing, replace};
 
 use super::{Backend, DELETE, DOWNLOAD, LIST, Object, ObjectVersion, READ, Store, UPLOAD, Upload, Versions, occupied};
 
@@ -21,7 +22,7 @@ use super::{Backend, DELETE, DOWNLOAD, LIST, Object, ObjectVersion, READ, Store,
 
 const PROVIDER: Provider = Provider::Other("The archive folder");
 const CONTENTS: &str = "contents";
-const METADATA: &str = "metadata.json";
+const METADATA: &str = "metadata";
 const UNFINISHED: &str = ".unfinished";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -65,11 +66,8 @@ impl Backend for Folder {
             WalkDir::new(folder)
                 .into_iter()
                 .filter_map(|entry| existing(entry.map_err(io::Error::from)).transpose())
-                .filter_ok(|entry| entry.file_type().is_file() && entry.file_name() != CONTENTS)
-                .filter_map_ok(|entry| {
-                    let object = entry.path().parent().filter(|_| entry.file_name() == METADATA).unwrap_or(entry.path());
-                    Some((object.strip_prefix(&root).ok()?.to_str()?.to_owned(), entry.into_path()))
-                })
+                .filter_ok(|entry| entry.file_name() == METADATA)
+                .filter_map_ok(|entry| Some((entry.path().parent()?.strip_prefix(&root).ok()?.to_str()?.to_owned(), entry.into_path())))
                 .filter_map(|object| object.and_then(|(key, file)| Ok(existing(modified(&file))?.map(|received| ObjectVersion { key, version: None, received }))).transpose())
                 .collect()
         };
@@ -80,24 +78,22 @@ impl Backend for Folder {
         let object = self.object(key, version)?;
         let reading = move || {
             let contents = existing(fs_err::metadata(object.join(CONTENTS)))?;
-            let metadata = existing(fs_err::read(object.join(METADATA)))?;
-            Ok(metadata.map(|metadata| Object {
-                version: None,
-                bytes: contents.as_ref().map_or(0, Metadata::len),
-                metadata: contents.and_then(|_| parse(&metadata).ok()).unwrap_or_default(),
-                hold: None,
+            let record = existing(fs_err::read(object.join(METADATA)))?;
+            Ok(record.map(|record| {
+                let bytes = contents.as_ref().map_or(0, Metadata::len);
+                Object { version: None, bytes, record: contents.map(|_| String::from_utf8_lossy(&record).into_owned()), hold: None }
             }))
         };
         blocking(READ, reading).await
     }
 
-    async fn create(&self, key: &str, Upload { file, metadata, retain_until, .. }: Upload<'_>) -> Result<Option<String>, ProviderError> {
+    async fn create(&self, key: &str, Upload { file, record, retain_until, .. }: Upload<'_>) -> Result<Option<String>, ProviderError> {
         OptionFuture::from(retain_until.map(|until| self.retain_until(key, None, until))).await.transpose()?;
         let (object, stage, file) = (self.object(key, None)?, self.stage(key), file.to_owned());
         let saving = move || {
             let staged = stage()?;
             fs_err::copy(file, staged.path().join(CONTENTS))?;
-            fs_err::write(staged.path().join(METADATA), serde_json::to_vec(&metadata)?)?;
+            fs_err::write(staged.path().join(METADATA), record.unwrap_or_default())?;
             match rename(staged.path(), &object, Occupied::Refuse) {
                 Err(taken) if taken.kind() == ErrorKind::AlreadyExists => Ok(false),
                 renamed => {
@@ -108,11 +104,6 @@ impl Backend for Folder {
             }
         };
         blocking(UPLOAD, saving).await?.ok_or_else(|| occupied(PROVIDER)).map(|()| None)
-    }
-
-    async fn create_empty(&self, key: &str) -> Result<(), ProviderError> {
-        let object = self.object(key, None)?;
-        blocking("create an empty object", move || replace(&object, None, io::empty())).await
     }
 
     async fn download(&self, key: &str, version: Option<&str>, mut file: File) -> Result<bool, ProviderError> {
@@ -126,19 +117,15 @@ impl Backend for Folder {
 
     async fn remove(&self, key: &str, version: Option<&str>) -> Result<(), ProviderError> {
         let (object, stage) = (self.object(key, version)?, self.stage(key));
-        let removing = move || match existing(fs_err::symlink_metadata(&object))? {
-            None => Ok(()),
-            Some(metadata) if metadata.is_dir() => {
-                let removed = stage()?;
-                existing(rename(&object, &removed.path().join(CONTENTS), Occupied::Refuse))?;
-                removed.close()
-            }
-            Some(_) => existing(fs_err::remove_file(&object)).map(drop),
+        let removing = move || {
+            let removed = stage()?;
+            existing(rename(&object, &removed.path().join(CONTENTS), Occupied::Refuse))?;
+            removed.close()
         };
         blocking(DELETE, removing).await
     }
 
-    async fn discard(&self, prefix: &str, select: &(dyn for<'key> Fn(&'key str, Timestamp) -> bool + Sync), concurrency: NonZero<usize>) -> Result<Vec<(String, ProviderError)>, ProviderError> {
+    async fn discard(&self, prefix: &str, select: &(dyn for<'key> Fn(&'key str, Timestamp) -> bool + Sync), concurrency: NonZero<usize>) -> Result<Vec<ProviderError>, ProviderError> {
         let folder = self.staging(prefix);
         let listing = move || {
             let staged = existing(fs_err::read_dir(folder))?.into_iter().flatten().map(|entry| {
@@ -149,14 +136,8 @@ impl Backend for Folder {
             staged.filter_map(Result::transpose).collect::<io::Result<Vec<_>>>()
         };
         let staged = blocking("list the unfinished archives", listing).await?;
-        let selected = staged.into_iter().filter_map(|(path, received)| {
-            let key = format!("{prefix}{}", path.file_stem()?.to_str()?);
-            select(&key, received).then_some((key, path))
-        });
-        let deletions = stream::iter(selected).map(async |(key, path)| {
-            let deleted = blocking("delete an unfinished archive", move || existing(fs_err::remove_dir_all(path)).map(drop)).await;
-            deleted.err().map(|failure| (key, failure))
-        });
+        let abandoned = staged.into_iter().filter(|(path, received)| path.file_stem().and_then(OsStr::to_str).is_some_and(|name| select(&format!("{prefix}{name}"), *received))).collect::<Vec<_>>();
+        let deletions = stream::iter(abandoned).map(async |(path, _)| blocking("delete an unfinished archive", move || existing(fs_err::remove_dir_all(path)).map(drop)).await.err());
         Ok(deletions.buffer_unordered(concurrency.get()).filter_map(ready).collect().await)
     }
 }

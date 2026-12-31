@@ -96,6 +96,8 @@ impl<A: Address, V: Value> Snapshot<A, V> {
 
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&A, &V)> { self.values.iter().map(|(address, value)| (address, value.as_ref())) }
 
+    pub fn addresses(&self) -> impl Iterator<Item = &A> { self.values.keys() }
+
     pub fn is_empty(&self) -> bool { self.values.is_empty() }
 
     pub const fn version(&self) -> u64 { self.version }
@@ -103,14 +105,10 @@ impl<A: Address, V: Value> Snapshot<A, V> {
     pub fn basis(&self) -> Result<BTreeMap<A, Fingerprint>, serde_json::Error> { self.iter().map(|(address, value)| Ok((address.clone(), Fingerprint::of(value)?))).collect() }
 
     pub fn within(&self, scope: &Scope) -> Self {
-        let mut values = self.values.clone();
-        self.values.keys().filter(|address| !scope.covers(address)).for_each(|address| _ = values.remove_mut(address));
-        Self { values, version: self.version }
+        let mut within = self.clone();
+        within.retain(|address, _| scope.covers(address));
+        within
     }
-
-    pub(crate) fn narrowed(&self, scope: &Scope) -> Self { Self { version: self.version + 1, ..self.within(scope) } }
-
-    pub fn addresses(&self) -> impl Iterator<Item = &A> { self.values.keys() }
 
     pub fn renamed(&self, moved: impl Fn(&A) -> A, mut rewritten: impl FnMut(&V) -> V) -> Result<Self, StateFailure> {
         let mut destinations = BTreeSet::new();
@@ -122,62 +120,35 @@ impl<A: Address, V: Value> Snapshot<A, V> {
         Ok(Self { values, version: self.version })
     }
 
-    pub(crate) fn replayed<'log>(mut self, changes: impl IntoIterator<Item = &'log Change<A, V>>) -> Self {
-        changes.into_iter().for_each(|change| self.apply(change));
-        self
+    // --- [CHANGES]
+
+    pub fn set(&mut self, address: A, value: Option<V>) { self.apply(Change(address, value.map(Arc::new))); }
+
+    pub fn retain(&mut self, is_kept: impl Fn(&A, &V) -> bool) {
+        let left = self.iter().filter(|(address, value)| !is_kept(address, value)).map(|(address, _)| address.clone()).collect::<Vec<_>>();
+        left.into_iter().for_each(|address| self.apply(Change(address, None)));
     }
 
-    pub(crate) fn changes(&self) -> Vec<Change<A, V>> { self.values.iter().map(|(address, value)| Change(address.clone(), Some(Arc::clone(value)))).collect() }
-
-    fn apply(&mut self, Change(address, value): &Change<A, V>) {
+    pub(crate) fn apply(&mut self, Change(address, value): Change<A, V>) {
         self.version += 1;
         match value {
-            Some(value) => self.values.insert_mut(address.clone(), Arc::clone(value)),
-            None => _ = self.values.remove_mut(address),
+            Some(value) => self.values.insert_mut(address, value),
+            None => _ = self.values.remove_mut(&address),
         }
     }
 
-    fn holds(&self, address: &A, value: Option<&Arc<V>>) -> Result<bool, serde_json::Error> {
-        match (self.values.get(address), value) {
-            (Some(current), Some(next)) => equivalent_values(current, next),
-            (current, next) => Ok(current.is_none() && next.is_none()),
-        }
+    pub(crate) fn following(self, former: &Self) -> Self { Self { version: former.version + 1, ..self } }
+
+    pub(crate) fn changes_since(&self, former: &Self) -> Result<Vec<Change<A, V>>, serde_json::Error> {
+        let is_equal = |(current, next): (&Arc<V>, &Arc<V>)| Ok::<_, serde_json::Error>(Arc::ptr_eq(current, next) || Fingerprint::of(current)? == Fingerprint::of(next)?);
+        let changes = former.values.keys().merge(self.values.keys()).dedup().map(|address| {
+            let (current, next) = (former.values.get(address), self.values.get(address));
+            Ok((!current.zip(next).map_or(Ok(false), is_equal)?).then(|| Change(address.clone(), next.cloned())))
+        });
+        changes.filter_map(Result::transpose).collect()
     }
 }
-
-// --- [CHANGES]
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(bound = "A: Address, V: Value")]
-pub(crate) struct Change<A, V>(A, Option<Arc<V>>);
-
-#[derive(Debug, derive_more::Deref)]
-pub struct Draft<'claim, A, V> {
-    #[deref]
-    pub(crate) state: Snapshot<A, V>,
-    pub(crate) changes: Vec<Change<A, V>>,
-    pub(crate) scope: &'claim Scope,
-}
-
-impl<A: Address, V: Value> Draft<'_, A, V> {
-    pub fn set(&mut self, address: A, value: Option<V>) -> Result<(), StateFailure> { self.record([(address, value.map(Arc::new))]) }
-
-    pub fn replace(&mut self, next: &Snapshot<A, V>) -> Result<(), StateFailure> {
-        let addresses = self.values.keys().merge(next.values.keys()).dedup();
-        let values = addresses.map(|address| (address.clone(), next.values.get(address).cloned())).collect::<Vec<_>>();
-        self.record(values)
-    }
-
-    fn record(&mut self, values: impl IntoIterator<Item = (A, Option<Arc<V>>)>) -> Result<(), StateFailure> {
-        let differing = values.into_iter().map(|(address, value)| Ok((!self.holds(&address, value.as_ref())?).then_some(Change(address, value))));
-        let changes = differing.filter_map(Result::transpose).collect::<Result<Vec<_>, serde_json::Error>>()?;
-        changes.iter().find(|Change(address, _)| !self.scope.writes(address)).map_or(Ok(()), |Change(address, _)| Err(StateFailure::unclaimed(address)))?;
-        changes.iter().for_each(|change| self.state.apply(change));
-        self.changes.extend(changes);
-        Ok(())
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn equivalent_values<T: Serialize>(current: &Arc<T>, next: &Arc<T>) -> Result<bool, serde_json::Error> { Ok(Arc::ptr_eq(current, next) || Fingerprint::of(current)? == Fingerprint::of(next)?) }
+pub(crate) struct Change<A, V>(pub A, pub Option<Arc<V>>);

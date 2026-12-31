@@ -1,5 +1,4 @@
 use core::net::IpAddr;
-use std::borrow::Cow;
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -13,9 +12,9 @@ use zirbana_compute::addresses::{Address, AddressFamily};
 use zirbana_compute::attachments::Attachment;
 use zirbana_compute::disks::{self, Disk, Snapshot};
 use zirbana_compute::hardware::DiskKind;
-use zirbana_compute::machines::{self, DiskDisposition, DiskRetention, Launch, Size};
-use zirbana_compute::offers::{DiskOrder, MachineOrder, Offering, Order};
-use zirbana_costs::prices::Estimate;
+use zirbana_compute::machines::{self, AddressScope, DiskDisposition, DiskRetention, Launch, MachineOrder, Size};
+use zirbana_compute::offers::{DiskOrder, Offering, Order};
+use zirbana_costs::{Partial, prices::Price};
 
 use super::{AccountError, Accounts, credentials::supplier};
 
@@ -47,43 +46,46 @@ impl AssetDetails {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct SubnetAttachment {
+    pub(crate) network: Option<String> = None,
+    pub(crate) subnet: Option<String> = None,
+    pub(crate) ipv6: Option<AddressScope> = None,
+    pub(crate) forwards: bool = false,
+    pub(crate) public_ip: Option<bool> = None,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Accounts {
     pub(crate) async fn offering(&self, machine: &Machine, environment: &Environment, at: Timestamp) -> Result<Option<Offering>, AccountError> {
-        let Some(size) = size(&machine.capacity) else { return Ok(None) };
-        let account = self.compute(&machine.capacity, None).await?;
-        let kind = machine.boot.as_ref().and_then(|boot| boot.kind.as_ref()).map(kind);
-        let boot = machines::BootDisk { bytes: machine.boot.as_ref().map(|boot| boot.size.0), kind: kind.as_ref() };
-        let launch = machine.server().and_then(|login| launch(&addressed(machine, environment), &login));
-        Ok(Some(account.compute().offering(&MachineOrder { size: &size, boot, launch: launch.as_deref(), .. }, at).await?))
+        let Some(order) = machine_order(machine, SubnetAttachment { public_ip: assigned(machine, environment), .. }) else { return Ok(None) };
+        Ok(Some(self.compute(&machine.capacity, None).await?.compute().offering(&order, at).await?))
     }
 
-    pub(crate) async fn asset_price(&self, asset: Asset<'_>, environment: &Environment, at: Timestamp) -> Result<Option<Estimate>, AccountError> {
+    pub(crate) async fn asset_price(&self, asset: Asset<'_>, environment: &Environment, at: Timestamp) -> Result<Option<Partial<Price>>, AccountError> {
         let is_ordered = !matches!(asset.origin(), Origin::Existing(_));
-        let Some((site, order)) = environment.asset_site(asset).filter(|_| is_ordered).zip(order(asset)) else { return Ok(None) };
-        let order = match order {
-            Order::Address(AddressFamily::Ipv4) if asset.attachment().is_some() => Order::PublicAddress,
-            order => order,
+        let order = match asset {
+            Asset::Address(assets::ReservedAddress { family: assets::AddressFamily::Ipv4, .. }) if asset.attachment().is_some() => Some(Order::PublicAddress),
+            Asset::Address(_) | Asset::Disk(_) | Asset::Snapshot(_) | Asset::Image(_) => order(asset),
         };
-        Ok(Some(self.account(site.scope, &site.machine.capacity, None).await?.compute().estimate(&order, at).await?))
+        let Some((site, order)) = environment.asset_site(asset).filter(|_| is_ordered).zip(order) else { return Ok(None) };
+        Ok(Some(self.account(site.scope, &site.machine.capacity, None).await?.compute().quote(&order, at).await?.estimate.await))
     }
 }
 
-pub(crate) fn terms<'stated>(machine: &'stated Machine, environment: &Environment) -> (Cow<'stated, Capacity>, Option<&'stated BootDisk>, Option<bool>) {
-    (addressed(machine, environment), machine.boot.as_ref(), machine.connection.private)
+pub(crate) fn terms<'stated>(machine: &'stated Machine, environment: &Environment) -> (&'stated Capacity, Option<&'stated BootDisk>, Option<bool>, Option<bool>) {
+    (&machine.capacity, machine.boot.as_ref(), machine.connection.private, assigned(machine, environment))
 }
 
-fn addressed<'stated>(machine: &'stated Machine, environment: &Environment) -> Cow<'stated, Capacity> {
-    let follows_subnet = machine.server().is_some_and(|login| login.private == Some(true));
-    let joined = environment.subnets_for(&machine.id).find(|(network, _)| follows_subnet && !matches!(network.origin, Origin::Existing(_)));
-    match (&machine.capacity, joined) {
-        (Capacity::Aws(server @ aws::Ec2 { launch: Some(launch @ aws::Launch { public_ip: None, .. }), .. }), Some((_, subnet))) => {
-            let launch = aws::Launch { public_ip: Some(subnet.nat.is_none()), ..launch.clone() };
-            Cow::Owned(Capacity::Aws(aws::Ec2 { launch: Some(launch), ..server.clone() }))
-        }
-        (capacity, _) => Cow::Borrowed(capacity),
-    }
+fn assigned(machine: &Machine, environment: &Environment) -> Option<bool> {
+    let (_, subnet) = environment.subnets_for(machine).find(|(network, _)| network.origin == Origin::Create)?;
+    machine.server().filter(|login| login.private == Some(true)).map(|_| subnet.nat.is_none())
+}
+
+pub(crate) fn machine_order(machine: &Machine, attachment: SubnetAttachment) -> Option<MachineOrder> {
+    let boot = machine.boot.as_ref().map_or_default(|boot| machines::BootDisk { bytes: Some(boot.size.0), kind: boot.kind.as_ref().map(kind) });
+    Some(MachineOrder { size: size(&machine.capacity)?, boot, launch: machine.server().and_then(|login| launch(&machine.capacity, &login, attachment)) })
 }
 
 pub(crate) fn order(asset: Asset<'_>) -> Option<Order<'static>> {
@@ -117,51 +119,62 @@ pub(crate) fn size(capacity: &Capacity) -> Option<Size> {
 
 pub(crate) fn kind(kind: &assets::DiskKind) -> DiskKind { DiskKind { name: kind.name.to_string(), iops: kind.iops, throughput: kind.throughput } }
 
-pub(crate) fn launch(capacity: &Capacity, login: &ServerConnection) -> Option<Box<dyn Launch>> {
+pub(crate) fn launch(capacity: &Capacity, login: &ServerConnection, joined: SubnetAttachment) -> Option<Box<dyn Launch>> {
     let text = |name: &Option<ProviderName>| name.as_ref().map(ToString::to_string);
     let texts = |names: &[ProviderName]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
     Some(match capacity {
         Capacity::Aws(aws::Ec2 { launch: Some(aws::Launch { ami, subnet, security_groups, ssh_key, public_ip }), .. }) => Box::new(machines::aws::Launch {
             image: ami.to_string(),
-            subnet: text(subnet),
+            subnet: joined.subnet.or_else(|| text(subnet)),
+            public_ip: public_ip.or((login.private == Some(false)).then_some(true)).or(joined.public_ip),
             security_groups: texts(security_groups),
             ssh_key: text(ssh_key),
-            public_ip: public_ip.or((login.private == Some(false)).then_some(true)),
         }),
-        Capacity::Azure(azure::VirtualMachine { launch: Some(azure::Launch { image, network_interface, security }), .. }) => Box::new(machines::azure::Launch {
-            image: match image {
+        Capacity::Azure(azure::VirtualMachine { launch: Some(azure::Launch { image, network_interface, security }), .. }) => {
+            let image = match image {
                 azure::Image::Id(id) => machines::azure::Image::Id(id.to_string()),
                 azure::Image::Marketplace { publisher, offer, sku, version } =>
                     machines::azure::Image::Marketplace { publisher: publisher.to_string(), offer: offer.to_string(), sku: sku.to_string(), version: version.to_string() },
-            },
-            network_interface: text(network_interface),
-            private: login.private == Some(true),
-            security: security.map(|security| match security {
+            };
+            let security = security.map(|security| match security {
                 azure::Security::Standard => machines::azure::Security::Standard,
                 azure::Security::TrustedLaunch => machines::azure::Security::TrustedLaunch { secure_boot: true },
-            }),
-        }),
+            });
+            let interface = match network_interface {
+                Some(id) => machines::azure::Interface::Existing(id.to_string()),
+                None => machines::azure::Interface::New { public_ip: login.private != Some(true) },
+            };
+            Box::new(machines::azure::Launch { image, interface, subnet: joined.subnet, ip_forwarding: joined.forwards, security })
+        }
         Capacity::Digitalocean(digitalocean::Droplet { launch: Some(digitalocean::Launch { image, vpc, subnet, ipv6 }), .. }) =>
-            Box::new(machines::digitalocean::Launch { image: image.to_string(), vpc: text(vpc), subnet: text(subnet), ipv6: *ipv6 }),
-        Capacity::Google(google::Compute { launch: Some(google::Launch { image, network, subnetwork, external_ip }), .. }) =>
-            Box::new(machines::google::Launch { image: image.to_string(), network: text(network), subnetwork: text(subnetwork), external_ip: *external_ip }),
+            Box::new(machines::digitalocean::Launch { image: image.to_string(), vpc: joined.network.or_else(|| text(vpc)), subnet: joined.subnet.or_else(|| text(subnet)), ipv6: *ipv6 }),
+        Capacity::Google(google::Compute { launch: Some(google::Launch { image, network, subnetwork, external_ip }), .. }) => Box::new(machines::google::Launch {
+            image: image.to_string(),
+            network: joined.network.or_else(|| text(network)),
+            subnetwork: joined.subnet.or_else(|| text(subnetwork)),
+            external_ip: *external_ip,
+            ipv6: joined.ipv6,
+            ip_forwarding: joined.forwards,
+        }),
         Capacity::Hostinger(hostinger::Vps { order: Some(hostinger::Order { price, template, payment_method, post_install_script }), .. }) =>
             Box::new(machines::hostinger::Launch { price: price.to_string(), template: *template, payment_method: *payment_method, post_install_script: *post_install_script }),
         Capacity::Incus(incus::Machine { launch: Some(incus::Launch { image, remote, network, profiles }), .. }) => Box::new(machines::incus::Launch {
             image: image.to_string(),
             remote: remote.as_ref().map(|server| server.as_ref().clone()),
-            network: text(network),
             profiles: (!profiles.is_empty()).then(|| texts(profiles)),
+            network: text(network),
+            ..
         }),
         Capacity::Ssh(_) | Capacity::Aws(_) | Capacity::Azure(_) | Capacity::Digitalocean(_) | Capacity::Google(_) | Capacity::Hostinger(_) | Capacity::Incus(_) => return None,
     })
 }
 
-pub(crate) fn provider(capacity: &Capacity) -> Option<Provider> { capacity.provider_scope().map(|scope| supplier(scope.location).0) }
+pub(crate) fn provider(capacity: &Capacity) -> Option<Provider> { capacity.provider_scope().map(|scope| supplier(scope.account).0) }
 
 pub(crate) const fn retention(storage: StorageDisposition) -> DiskDisposition {
-    match storage {
-        StorageDisposition::Retain => DiskDisposition { boot: DiskRetention::Retain, data: DiskRetention::Retain },
-        StorageDisposition::Delete => DiskDisposition { boot: DiskRetention::Delete, data: DiskRetention::Retain },
-    }
+    let boot = match storage {
+        StorageDisposition::Retain => DiskRetention::Retain,
+        StorageDisposition::Delete => DiskRetention::Delete,
+    };
+    DiskDisposition { boot, .. }
 }

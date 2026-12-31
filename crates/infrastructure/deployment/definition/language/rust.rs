@@ -8,48 +8,37 @@ use tokio::process::Command;
 use zirbana::project::Version;
 
 use super::{Installer, Runtime};
-use crate::DeploymentError;
 use crate::definition::starter::{Call, Starter, Term, quoted};
 
-// --- [TYPES] ---------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
-pub(super) struct Rust;
+pub(super) const RUNTIME: Runtime =
+    Runtime { file: "backend.rs", program: "cargo", sdk_variable: "ZIRBANA_DEFINITION_CRATE", evaluator, starter, installer: |_| Ok(Some(Installer { command: build(), .. })), .. };
 
-impl Rust {
-    fn cargo(&self) -> Command {
-        let mut cargo = Command::new(self.program());
-        cargo.envs([
-            ("RUSTUP_TOOLCHAIN", env!("RUST_TOOLCHAIN")),
-            ("CARGO_RESOLVER_LOCKFILE_PATH", ".zirbana/Cargo.lock"),
-            ("CARGO_BUILD_BUILD_DIR", "{cargo-cache-home}/build/{workspace-path-hash}"),
-        ]);
-        let declarations = env::var_os(self.sdk_variable()).map(|folder| setting("patch.crates-io.zirbana-declarations.path", Path::new(&folder)));
-        cargo.arg("-Zscript").args(setting("build.target", Path::new("host-tuple"))).args(declarations.into_iter().flatten());
-        cargo
-    }
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn cargo() -> Command {
+    let mut cargo = Command::new(RUNTIME.program);
+    cargo.envs([("RUSTUP_TOOLCHAIN", env!("RUST_TOOLCHAIN")), ("CARGO_RESOLVER_LOCKFILE_PATH", ".zirbana/Cargo.lock"), ("CARGO_BUILD_BUILD_DIR", "{cargo-cache-home}/build/{workspace-path-hash}")]);
+    let declarations = env::var_os(RUNTIME.sdk_variable).map(|folder| setting("patch.crates-io.zirbana-declarations.path", Path::new(&folder)));
+    cargo.arg("-Zscript").args(setting("build.target", Path::new("host-tuple"))).args(declarations.into_iter().flatten());
+    cargo
 }
 
-impl Runtime for Rust {
-    fn file(&self) -> &'static str { "backend.rs" }
+fn evaluator(output: &Path) -> Command {
+    let mut script = cargo();
+    script.env_remove("CARGO_TARGET_DIR").args(setting("build.target-dir", &output.join("target"))).arg(RUNTIME.file).arg(output);
+    script
+}
 
-    fn program(&self) -> &'static str { "cargo" }
-
-    fn sdk_variable(&self) -> &'static str { "ZIRBANA_DEFINITION_CRATE" }
-
-    fn evaluator(&self, output: &Path) -> Command {
-        let mut script = self.cargo();
-        script.env_remove("CARGO_TARGET_DIR").args(setting("build.target-dir", &output.join("target"))).arg(self.file()).arg(output);
-        script
-    }
-
-    fn starter(&self, Starter { backend, apps, server, environment }: &Starter, _: &Path) -> String {
-        let process = apps.iter().any(|app| !app.options.is_empty()).then_some("Process");
-        let imports = iter::chain(apps, server).chain(environment).flat_map(Call::builders).chain(["Backend", "backend", "local"]).chain(process).collect::<BTreeSet<_>>();
-        let server = server.iter().format_with("", |server, out| out(&format_args!("    let server = {};\n\n", expression(server))));
-        let apps = apps.iter().format_with("", |app, out| out(&format_args!("            {},\n", expression(app))));
-        let environments = environment.iter().format_with("", |environment, out| out(&format_args!("\n        .environments({})", expression(environment))));
-        format!(
-            r#"---
+fn starter(Starter { backend, apps, server, environment }: &Starter, _: &Path) -> String {
+    let process = apps.iter().any(|app| !app.options.is_empty()).then_some("Process");
+    let imports = iter::chain(apps, server).chain(environment).flat_map(Call::builders).chain(["Backend", "backend", "local"]).chain(process).collect::<BTreeSet<_>>();
+    let server = server.iter().format_with("", |server, out| out(&format_args!("    let server = {};\n\n", expression(server))));
+    let apps = apps.iter().format_with("", |app, out| out(&format_args!("            {},\n", expression(app))));
+    let environments = environment.iter().format_with("", |environment, out| out(&format_args!("\n        .environments({})", expression(environment))));
+    format!(
+        r#"---
 [package]
 edition = "2024"
 
@@ -66,20 +55,17 @@ fn main() -> Backend {{
         .local(local())
 }}
 "#,
-            version = Version::VERSION,
-            imports = imports.into_iter().format(", "),
-            backend = backend.as_ref()
-        )
-    }
-
-    fn installer(&self, _: &Path) -> Result<Option<Installer>, DeploymentError> {
-        let mut command = self.cargo();
-        command.args(["build", "--manifest-path", self.file()]);
-        Ok(Some(Installer { command, .. }))
-    }
+        version = Version::VERSION,
+        imports = imports.into_iter().format(", "),
+        backend = backend.as_ref()
+    )
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+fn build() -> Command {
+    let mut build = cargo();
+    build.args(["build", "--manifest-path", RUNTIME.file]);
+    build
+}
 
 fn setting(key: &str, value: &Path) -> [String; 2] { ["--config".to_owned(), format!("{key}={}", quoted(value.display().to_string()))] }
 
@@ -94,12 +80,9 @@ fn expression(Call { builder, keys, declared, options }: &Call) -> String {
     let arguments = iter::chain(keys, entrances).chain(required.into_iter().map(|(_, option)| option));
     let stated = stated.iter().format_with("", |declared, out| match declared {
         Term::Call(call) => out(&format_args!(".{}({})", call.builder, expression(call))),
-        machine => out(&format_args!(".machines({})", term(machine))),
+        machine @ (Term::Server | Term::Text(_) | Term::Number(_) | Term::Words(_) | Term::Web(_)) => out(&format_args!(".machines({})", term(machine))),
     });
-    let options = options.into_iter().format_with("", |(name, option), out| match option {
-        Term::Web(_) => out(&format_args!(".{name}(\"web\", Process::new(){})", term(option))),
-        option => out(&format_args!(".{name}({})", term(option))),
-    });
+    let options = options.into_iter().format_with("", |(name, option), out| out(&format_args!(".{name}({})", term(option))));
     format!("{builder}({}){stated}{options}", arguments.map(term).format(", "))
 }
 
@@ -112,7 +95,7 @@ fn term(value: &Term) -> String {
             words => format!("{words:?}"),
         },
         Term::Server => "&server".to_owned(),
-        Term::Web(fields) => fields.iter().format_with("", |(name, field), out| out(&format_args!(".{name}({})", term(field)))).to_string(),
+        Term::Web(fields) => format!("\"web\", Process::new(){}", fields.iter().format_with("", |(name, field), out| out(&format_args!(".{name}({})", term(field))))),
         Term::Call(call) => expression(call),
     }
 }

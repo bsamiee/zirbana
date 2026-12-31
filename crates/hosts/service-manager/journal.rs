@@ -1,4 +1,4 @@
-use core::{iter, num::NonZero};
+use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -7,15 +7,15 @@ use std::path::{Path, PathBuf};
 use futures::FutureExt;
 use futures::future::join_all;
 use itertools::Itertools;
-use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use zirbana_machine::files::{Content, Entry, Placement, Source};
+use zirbana_machine::files::Content;
 
 use crate::collections::grouped;
 use crate::errors::ServiceError;
-use crate::manager::ServiceManager;
-use crate::plan::{Exchange, Group, Process, Program, Transition};
+use crate::liveness::Start;
+use crate::manager::{ServiceGroup, ServiceManager};
+use crate::plan::{Process, Transition};
 use crate::service::{FileKind, ServiceId};
 use crate::status::{ActiveState, ServiceStatus};
 use crate::supervision::Scope;
@@ -26,12 +26,11 @@ use crate::supervisor::Ending;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct Invocation {
     pub(crate) is_active: bool,
-    since: Option<Timestamp>,
-    pid: Option<NonZero<u32>>,
+    start: Start,
 }
 
 impl From<&ServiceStatus> for Invocation {
-    fn from(status: &ServiceStatus) -> Self { Self { is_active: status.is_active(), since: status.since, pid: status.process.pid().filter(|_| status.since.is_none()) } }
+    fn from(status: &ServiceStatus) -> Self { Self { is_active: status.is_active(), start: Start { at: status.since, pid: status.process.pid().filter(|_| status.since.is_none()) } } }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
@@ -79,8 +78,9 @@ pub(crate) struct Attempt {
     pub(crate) id: ServiceId,
     pub(crate) former: Invocation,
     pub(crate) transition: Transition,
-    pub(crate) own: Vec<Placement>,
+    pub(crate) own: BTreeMap<PathBuf, Content>,
     pub(crate) files: BTreeMap<PathBuf, Content>,
+    pub(crate) saved: BTreeSet<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -94,28 +94,9 @@ pub(crate) struct Failure {
 // --- [ATTEMPTS]
 
 impl ServiceManager {
-    pub(crate) fn attempt(&self, id: &ServiceId, status: &ServiceStatus, transition: Transition, Exchange { units, program, files, .. }: &Exchange) -> Attempt {
-        let upload = match program {
-            Program::Upload { source, destination } => Some((destination.clone(), Content::File { source: Source::File(source.clone()), mode: 0o755, .. })),
-            Program::Keep | Program::Remove => None,
-        };
-        let replaced = self.owned_paths(id).into_iter().filter(|(_, kind)| *kind != FileKind::Programs || *program != Program::Keep).map(|(path, kind)| {
-            let content = match (units.get(&path), kind) {
-                (Some(Entry::Link(target)), _) => Content::Link(target.clone()),
-                (Some(Entry::File(bytes)), FileKind::Plist | FileKind::Env | FileKind::Record) => Content::file(bytes.clone(), 0o600),
-                (Some(Entry::File(bytes)), _) => Content::file(bytes.clone(), 0o644),
-                (None, _) => Content::Absent,
-            };
-            (path, content)
-        });
-        let own = replaced.chain(upload).map(Placement::from).collect();
-        let files = files.iter().map(|(path, change)| (path.clone(), change.file.as_ref().map_or(Content::Absent, Content::from))).collect();
-        Attempt { id: id.clone(), former: status.into(), transition, own, files }
-    }
-
     pub(crate) fn reversal(&self, id: ServiceId, journal: Journal, status: Option<&ServiceStatus>) -> Attempt {
         let transition = journal.undo(status);
-        let (own, files) = match journal.stage {
+        let (own, saved) = match journal.stage {
             Stage::Preparing => (BTreeMap::new(), BTreeSet::new()),
             Stage::Replacing | Stage::Placed { .. } => (self.owned_paths(&id), journal.files),
         };
@@ -123,8 +104,8 @@ impl ServiceManager {
             let copy = self.copy_path(&id, &path);
             (path, Content::Copy(copy))
         };
-        let (own, files) = (own.into_keys().map(copied).map(Placement::from).collect(), files.into_iter().map(copied).collect());
-        Attempt { id, former: journal.former, transition, own, files }
+        let (own, files) = (own.into_keys().map(copied).collect(), saved.iter().cloned().map(copied).collect());
+        Attempt { id, former: journal.former, transition, own, files, saved }
     }
 }
 
@@ -133,26 +114,26 @@ impl ServiceManager {
 impl ServiceManager {
     pub(crate) async fn record(&self, scope: Scope, attempts: &[Attempt]) -> Result<(), ServiceError> {
         let placements = attempts.iter().map(|attempt| {
-            let Attempt { id, files, .. } = attempt;
-            let copied = self.owned_paths(id).into_keys().chain(files.keys().cloned()).map(|path| (self.copy_path(id, &path), Content::Copy(path)));
-            let backup = iter::once((self.backup_path(id), Content::Absent)).chain(copied).map(Placement::from);
+            let Attempt { id, saved, .. } = attempt;
+            let copied = self.owned_paths(id).into_keys().chain(saved.iter().cloned()).map(|path| (self.copy_path(id, &path), Content::Copy(path)));
+            let backup = iter::once((self.backup_path(id), Content::Absent)).chain(copied);
             Ok::<_, ServiceError>(backup.chain([self.journaled(attempt, Stage::Preparing)?]).collect::<Vec<_>>())
         });
-        let placements = placements.flatten_ok().collect::<Result<_, _>>()?;
-        let locks = attempts.iter().find(|attempt| !attempt.files.is_empty()).map_or_default(|_| self.record_locks(scope));
+        let placements = placements.flatten_ok().collect::<Result<Vec<_>, _>>()?;
+        let locks = attempts.iter().find(|attempt| !attempt.saved.is_empty()).map_or_default(|_| self.record_locks(scope));
         self.while_locked(locks, self.write(scope, placements).boxed_local()).await
     }
 
-    pub(crate) fn journaled(&self, Attempt { id, former, transition, files, .. }: &Attempt, stage: Stage) -> Result<Placement, ServiceError> {
-        let journal = Journal { stage, former: *former, transition: transition.clone(), files: files.keys().cloned().collect() };
-        Ok(Placement { path: self.journal_path(id), content: Content::file(serde_json::to_vec(&journal).map_err(io::Error::from)?, 0o600) })
+    pub(crate) fn journaled(&self, Attempt { id, former, transition, saved, .. }: &Attempt, stage: Stage) -> Result<(PathBuf, Content), ServiceError> {
+        let journal = Journal { stage, former: *former, transition: transition.clone(), files: saved.clone() };
+        Ok((self.journal_path(id), Content::file(serde_json::to_vec(&journal).map_err(io::Error::from)?, 0o600)))
     }
 
     pub(crate) async fn forget(&self, ids: impl IntoIterator<Item = &ServiceId>) -> Vec<Failure> {
         let scopes = grouped::<_, _, Vec<_>>(ids.into_iter().map(|id| (id.scope, [id])));
         let forgetting = scopes.into_iter().map(async |(scope, ids)| {
             let paths = ids.iter().flat_map(|id| [self.journal_path(id), self.backup_path(id)]);
-            let forgotten = self.write(scope, paths.map(|path| Placement { path, content: Content::Absent }).collect()).await;
+            let forgotten = self.write(scope, paths.map(|path| (path, Content::Absent))).await;
             iter::zip(ids, forgotten.err()).map(|(id, error)| Failure { service: id.clone(), error })
         });
         join_all(forgetting).await.into_iter().flatten().collect()
@@ -172,14 +153,13 @@ impl ServiceManager {
 
 // --- [READING]
 
-impl Group<'_> {
+impl ServiceGroup<'_> {
     pub(crate) async fn journals(&self, scopes: &BTreeSet<Scope>) -> Result<BTreeMap<ServiceId, Result<Journal, ServiceError>>, ServiceError> {
         let Self { manager, prefix, .. } = *self;
         let reading = scopes.iter().map(async |&scope| manager.machine.with_privilege(scope.into()).read_folders([manager.folders(scope).state.as_path()], prefix).await);
-        let journal = |(path, entry): (PathBuf, Entry)| {
+        let journal = |(path, content): (PathBuf, Content)| {
             let (id, _) = self.identify(&path).filter(|(_, kind)| *kind == FileKind::Journal)?;
-            let Entry::File(bytes) = entry else { return None };
-            Some((id, manager.machine.decode(&format!("journal at `{}`", path.display()), &bytes).map_err(ServiceError::from)))
+            Some((id, manager.machine.decode(&format!("journal at `{}`", path.display()), content.bytes()?).map_err(ServiceError::from)))
         };
         let journals = join_all(reading).await.into_iter().flatten_ok().process_results(|files| files.filter_map(journal).collect::<BTreeMap<_, _>>())?;
         let names = self.selected(journals.keys()).into_iter().map(str::to_owned).collect::<BTreeSet<_>>();

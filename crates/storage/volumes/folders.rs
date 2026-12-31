@@ -2,26 +2,23 @@ use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use derive_more::TryIntoError;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use serde_with::{As, DisplayFromStr};
 use uuid::Uuid;
 use zirbana_machine::files::Owner;
 
+use crate::errors::VolumeRefusal;
 use crate::manifest::VersionId;
-use crate::trees::Attributes;
+use crate::trees::Attribute;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const FILES: &str = "files";
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Contents {
-    Data,
-    Versions,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,42 +28,57 @@ pub struct Permissions {
     pub mode: Option<u32> = None,
 }
 
+// --- [KINDS]
+
+pub impl(crate) trait Kind: Clone + PartialEq + Into<Contents> + TryFrom<Contents, Error = VolumeRefusal> + 'static {
+    fn new(permissions: Permissions) -> Self;
+
+    fn permissions(&mut self) -> &mut Permissions;
+
+    fn current(&self) -> Option<Uuid>;
+
+    fn folders(&self) -> BTreeSet<Uuid>;
+}
+
 // --- [DATA]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Restored {
-    Copied(Uuid),
+    Copied { folder: Uuid, refused: BTreeSet<Attribute> },
     Staged(Uuid),
     Installed { former: Uuid },
 }
 
 impl Restored {
-    pub(crate) const fn folder(self) -> Uuid {
+    const fn folder(&self) -> Uuid {
         match self {
-            Self::Copied(folder) | Self::Staged(folder) | Self::Installed { former: folder } => folder,
+            Self::Copied { folder, .. } | Self::Staged(folder) | Self::Installed { former: folder } => *folder,
         }
     }
-
-    pub(crate) const fn is_complete(self) -> bool { matches!(self, Self::Staged(_) | Self::Installed { .. }) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DataFolders {
+pub struct Data {
     pub current: Uuid,
-    pub snapshots: BTreeMap<Uuid, Uuid>,
-    pub copy: Option<Uuid>,
-    pub restorations: BTreeMap<Uuid, Restored>,
     pub permissions: Permissions,
-    pub machine: Option<Uuid>,
-    pub attributes: Attributes,
+    pub captures: BTreeMap<Uuid, Uuid> = BTreeMap::new(),
+    pub basis: Option<Uuid> = None,
+    pub restorations: BTreeMap<Uuid, Restored> = BTreeMap::new(),
+    pub machine: Option<Uuid> = None,
 }
 
-impl DataFolders {
-    fn all(&self) -> impl Iterator<Item = Uuid> {
-        let restored = self.restorations.values().map(|restored| restored.folder());
-        iter::once(self.current).chain(self.copy).chain(self.snapshots.values().copied()).chain(restored)
+impl Kind for Data {
+    fn new(permissions: Permissions) -> Self { Self { current: Uuid::new_v4(), permissions, .. } }
+
+    fn permissions(&mut self) -> &mut Permissions { &mut self.permissions }
+
+    fn current(&self) -> Option<Uuid> { Some(self.current) }
+
+    fn folders(&self) -> BTreeSet<Uuid> {
+        let Self { current, basis, captures, restorations, .. } = self;
+        iter::once(*current).chain(*basis).chain(captures.values().copied()).chain(restorations.values().map(Restored::folder)).collect()
     }
 }
 
@@ -85,101 +97,83 @@ pub struct StoredVersion {
 }
 
 impl StoredVersion {
-    pub fn retain(&self, is_needed: bool, keep: SignedDuration, now: Timestamp) -> Option<Self> {
-        let unused_since = (!is_needed).then(|| self.unused_since.unwrap_or(now));
-        let is_expired = unused_since.is_some_and(|since| now.duration_since(since) >= keep);
-        (!is_expired).then(|| Self { unused_since, ..self.clone() })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum RestoredVersion {
-    Staged(VersionId, StoredVersion),
-    Installed(VersionId),
-}
-
-impl RestoredVersion {
-    pub(crate) const fn id(&self) -> VersionId {
-        match self {
-            Self::Staged(id, _) | Self::Installed(id) => *id,
-        }
-    }
-
-    const fn folder(&self) -> Option<Uuid> {
-        match self {
-            Self::Staged(_, stored) => Some(stored.folder),
-            Self::Installed(_) => None,
-        }
+    pub fn retain(&mut self, is_needed: bool, keep: SignedDuration, now: Timestamp) -> bool {
+        self.unused_since = (!is_needed).then(|| self.unused_since.unwrap_or(now));
+        self.unused_since.is_none_or(|since| now.duration_since(since) < keep)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct VersionFolders {
+pub struct Dataset {
     pub versions: BTreeMap<VersionId, StoredVersion>,
-    pub restorations: BTreeMap<Uuid, RestoredVersion>,
     pub permissions: Permissions,
 }
 
-impl VersionFolders {
-    fn all(&self) -> impl Iterator<Item = Uuid> { iter::chain(self.versions.values().map(|stored| stored.folder), self.restorations.values().filter_map(RestoredVersion::folder)) }
-
+impl Dataset {
     pub(crate) fn renew(&mut self, id: &VersionId) -> Option<Uuid> {
         let stored = self.versions.get_mut(id)?;
         stored.unused_since = None;
         Some(stored.folder)
     }
 
-    pub(crate) fn admit(&mut self, id: VersionId, stored: StoredVersion) {
-        if self.renew(&id).is_none() {
-            self.versions.insert(id, stored);
-        }
-    }
-
-    pub(crate) fn newest(&self) -> Option<Uuid> {
-        let alike = self.versions.values().filter(|stored| stored.owner == self.permissions.owner);
-        alike.max_by_key(|stored| stored.published).map(|stored| stored.folder)
+    pub(crate) fn nearest(&self, id: &VersionId) -> Option<Uuid> {
+        let alike = || self.versions.values().filter(|stored| stored.owner == self.permissions.owner).max_by_key(|stored| stored.published);
+        self.versions.get(id).or_else(alike).map(|stored| stored.folder)
     }
 }
 
-// --- [VOLUMES]
+impl Kind for Dataset {
+    fn new(permissions: Permissions) -> Self { Self { versions: BTreeMap::new(), permissions } }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, strum::EnumTryAs)]
+    fn permissions(&mut self) -> &mut Permissions { &mut self.permissions }
+
+    fn current(&self) -> Option<Uuid> { None }
+
+    fn folders(&self) -> BTreeSet<Uuid> { self.versions.values().map(|stored| stored.folder).collect() }
+}
+
+// --- [TRANSFERS]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, strum::Display, strum::EnumString)]
 #[serde(rename_all = "camelCase")]
-pub enum Folders {
-    Data(DataFolders),
-    Versions(VersionFolders),
+#[strum(serialize_all = "camelCase")]
+pub(crate) enum Direction {
+    Inbound,
+    Outbound,
 }
 
-impl Folders {
-    pub(crate) fn new(contents: Contents, permissions: Permissions) -> Self {
-        match contents {
-            Contents::Data =>
-                Self::Data(DataFolders { current: Uuid::new_v4(), snapshots: BTreeMap::new(), copy: None, restorations: BTreeMap::new(), permissions, machine: None, attributes: Attributes::ALL }),
-            Contents::Versions => Self::Versions(VersionFolders { versions: BTreeMap::new(), restorations: BTreeMap::new(), permissions }),
-        }
-    }
+// --- [RECORDS]
 
-    pub(crate) fn all(&self) -> BTreeSet<Uuid> {
-        match self {
-            Self::Data(folders) => folders.all().collect(),
-            Self::Versions(folders) => folders.all().collect(),
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::From, derive_more::TryInto)]
+#[serde(rename_all = "camelCase")]
+#[try_into(error(VolumeRefusal))]
+pub enum Contents {
+    Data(Data),
+    Dataset(Dataset),
+}
+
+impl From<TryIntoError<Contents>> for VolumeRefusal {
+    fn from(TryIntoError { input, .. }: TryIntoError<Contents>) -> Self {
+        match input {
+            Contents::Data(_) => Self::Data,
+            Contents::Dataset(_) => Self::Dataset,
         }
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Record {
-    pub(crate) name: String,
-    pub(crate) created: Timestamp,
-    pub(crate) folders: Option<Folders>,
-    pub(crate) transfer: Option<Uuid>,
+pub(crate) struct Record<C = Contents> {
+    pub(crate) owner: Value,
+    pub(crate) contents: C,
+    pub(crate) transfers: BTreeMap<Direction, Uuid>,
 }
 
-impl Record {
-    pub(crate) fn named(&self) -> BTreeSet<Uuid> { self.folders.iter().flat_map(Folders::all).chain(self.transfer).collect() }
+impl<C: Kind> Record<C> {
+    pub(crate) fn folders(&self) -> BTreeSet<Uuid> { self.contents.folders().into_iter().chain(self.transfers.values().copied()).collect() }
+
+    pub(crate) fn require_transfer(&self, folder: Uuid) -> Result<(), VolumeRefusal> { self.transfers.values().any(|transfer| *transfer == folder).ok_or(VolumeRefusal::Superseded) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

@@ -1,4 +1,4 @@
-use core::{iter, num::NonZero};
+use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
@@ -11,7 +11,7 @@ use zirbana::names::Name;
 use zirbana::quantities::{Cpus, Size};
 use zirbana::reference::{Address, ComputeTarget, Id, Kind, Segment};
 use zirbana::values::SettingValue;
-use zirbana_postgres::installation::{Installation, InvalidSettings, POOLER};
+use zirbana_postgres::installation::{Installation, InvalidSettings, POOLER, POOLER_PORT};
 use zirbana_reachability::paths::{Binding, Listener, Port, Transport};
 
 use self::names::server_name;
@@ -30,28 +30,25 @@ mod shares;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub struct Instance<H = ServiceEngine> {
     pub name: Name,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub declared: Option<Id<{ Kind::Instance }>>,
+    pub declared: Option<Id<{ Kind::Instance }>> = None,
     pub category: ServiceKind,
-    pub shares: Vec<Share>,
+    pub shares: Vec<Share> = Vec::new(),
     pub hosting: H,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub memory: Option<Size>,
+    pub memory: Option<Size> = None,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub cpus: Option<Cpus>,
+    pub cpus: Option<Cpus> = None,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub volume: Option<Id<{ Kind::Volume }>>,
+    pub volume: Option<Id<{ Kind::Volume }>> = None,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub settings: BTreeMap<String, SettingValue>,
+    pub settings: BTreeMap<String, SettingValue> = BTreeMap::new(),
 }
 
 impl<H> Instance<H> {
-    const fn inferred(name: Name, category: ServiceKind, shares: Vec<Share>, hosting: H) -> Self {
-        Self { name, declared: None, category, shares, hosting, memory: None, cpus: None, volume: None, settings: BTreeMap::new() }
-    }
-
     pub const fn name(&self) -> &Name { &self.name }
 
     pub fn address(&self) -> Address { self.declared.as_ref().map_or_else(|| Segment::Instance(self.name.clone()).into(), Address::from) }
@@ -63,13 +60,6 @@ impl<H> Instance<H> {
 }
 
 impl<H: ServicePlacement> Instance<H> {
-    pub(crate) fn with_defaults(self, postgres: &BTreeMap<String, SettingValue>) -> Self {
-        match self.hosting.engine() {
-            Some(ServiceEngine::Postgres) => Self { settings: postgres.iter().chain(&self.settings).map(|(name, value)| (name.to_ascii_lowercase(), value.clone())).collect(), ..self },
-            Some(_) | None => self,
-        }
-    }
-
     pub fn postgres_installation(&self) -> Result<Option<Installation>, InvalidSettings> {
         (self.hosting.engine() == Some(ServiceEngine::Postgres)).then(|| installation(self.shares.iter().filter_map(Share::database))).transpose()
     }
@@ -82,8 +72,9 @@ impl<H: ServicePlacement> Instance<H> {
         named: impl Fn(&str) -> String,
     ) -> Option<Listener<Project>> {
         let engine = self.hosting.engine()?;
-        let containers = [(engine.to_string(), self.name.to_string()), (POOLER.to_owned(), format!("{}-{POOLER}", self.name))];
-        let ports = iter::zip(engine.ports(), containers).map(|(&inside, (name, container))| {
+        let server = engine.ports().iter().map(|&inside| (inside, engine.to_string(), self.name.to_string()));
+        let pooler = published.contains_key(&POOLER_PORT).then(|| (POOLER_PORT, POOLER.to_owned(), format!("{}-{POOLER}", self.name)));
+        let ports = server.chain(pooler).map(|(inside, name, container)| {
             let (hostname, number) = match &binding {
                 Binding::Bridge { .. } if interface(self.category).is_proxied => (proxy.map(|proxy| named(proxy.as_ref())), published.get(&inside).copied()),
                 Binding::Bridge { .. } => (Some(named(&container)), Some(inside)),
@@ -209,13 +200,13 @@ impl<Members> ServicePlacement for Hosting<Members> {
 
 pub fn reverse_proxy<H>(machine: Option<&Name>, hosting: impl FnOnce(ServiceEngine) -> H) -> Instance<H> {
     let name = machine.map_or_else(|| instance(ServiceKind::ReverseProxy), |machine| server_name(ServiceKind::ReverseProxy, machine.as_ref()));
-    Instance::inferred(name, ServiceKind::ReverseProxy, Vec::new(), hosting(ServiceEngine::Traefik))
+    Instance { name, category: ServiceKind::ReverseProxy, hosting: hosting(ServiceEngine::Traefik), .. }
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub(crate) use instances::{instances, local_instances};
+pub(crate) use instances::instances;
 pub(crate) use names::collisions;
 pub use names::{NativeNames, resource_name};
 pub(crate) use requests::ResourceRequest;
-pub use shares::{BucketPolicy, Delivery, DirectSender, MessageBinding, Share, ShareKind};
+pub use shares::{BucketPolicy, DatabaseShare, Delivery, DirectSender, MessageBinding, Share, ShareKind};

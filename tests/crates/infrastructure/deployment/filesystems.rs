@@ -33,8 +33,8 @@ fn kept(objects: &mut Objects) {
         "fileShares": [{ "name": "share", "capacityGb": "1024" }], "networks": [{ "network": "default", "ipAddresses": ["10.0.0.2"] }]
     });
     let nightly = format!("{MEDIA}/snapshots/nightly");
-    objects.stock("filestore", &format!("v1/{MEDIA}"), &instance);
-    objects.stock("filestore", &format!("v1/{nightly}"), &json!({ "name": nightly, "state": "READY" }));
+    objects.stock(&format!("v1/{MEDIA}"), &instance);
+    objects.stock(&format!("v1/{nightly}"), &json!({ "name": nightly, "state": "READY" }));
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -46,9 +46,9 @@ fn a_hosted_filesystem_that_left_the_definition_stays_until_it_is_named(#[case] 
     supplied(Shelf::google(kept), async || {
         let checkout = Checkout::declaring(&backend("tools").environments(environment("production")))?;
         checkout.update(filestore).await??;
-        let (planned, media) = (checkout.removal(naming(data)?).await?, "shared-filesystem:media".parse::<Address>()?);
-        let is_kept = planned.outcomes.iter().any(|outcome| outcome.target == Target::from(media.clone()) && matches!(outcome.settlement, Settlement::Kept(_)));
-        let removal = planned.removals.resources.get(&media).map(ToString::to_string);
+        let (planned, media) = (checkout.removal(naming(data)?).await?, Target::from("shared-filesystem:media".parse::<Address>()?));
+        let is_kept = planned.outcomes.iter().any(|outcome| outcome.target == media && matches!(outcome.settlement, Settlement::Kept(_)));
+        let removal = planned.removals.iter().find(|removal| removal.target == media).map(|removal| removal.effect.to_string());
         assert_eq!((is_kept, removal), (deleted.is_none(), deleted), "{:?}", planned.outcomes);
         Ok(())
     })

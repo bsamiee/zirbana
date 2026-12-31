@@ -1,14 +1,21 @@
-use core::{any::type_name, assert_matches, fmt::Debug, time::Duration};
+use core::{assert_matches, fmt::Debug, time::Duration};
 use std::sync::Arc;
 
 use futures::TryStreamExt;
 use uuid::Uuid;
-use zirbana_accounts::{Guarantees, Lookup, ObjectReference, Observation, Operation, Ownership, Progress, ProviderError, Resource, Submission, Supplier, http};
-use zirbana_faults::{Failpoint, Fault, sweep};
+use zirbana_accounts::{Guarantees, Lookup, ObjectReference, Observation, Operation, Owner, Ownership, Progress, ProviderError, Resource, Submission, Supplier, http};
+use zirbana_faults::{Failpoint, Fault};
 
-use crate::proxy::{Internet, Loss, Outcome};
+use crate::proxy::{Injection, Internet, Loss, Outcome, swept};
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Act {
+    Adopt,
+    Release,
+    Remove,
+}
 
 struct Contract<'scope, T: Resource, Stage, Request> {
     internet: &'scope Internet,
@@ -30,108 +37,89 @@ where
         Ok(initial)
     }
 
-    async fn locate(&self, request: &T::Request<'_>, owner: Uuid) -> Outcome<Option<Observation<T>>> { Ok(self.supplier.find_order(request, owner).await?) }
-
-    async fn create_and_recover(&self, point: &Arc<Failpoint>, loss: Loss) -> Outcome {
+    async fn create_and_recover(&self, line: &Injection<'_>) -> Outcome {
         let (supplier, Guarantees { ownership, idempotency }, owner) = (self.supplier, self.supplier.guarantees(), Uuid::new_v4());
-        let ((held, before), case) = (self.prepare().await?, format!("{} create, {point} {loss}", type_name::<T>()));
-        let answer = self.internet.losing(point, loss, supplier.create((self.request)(&held), owner)).await;
-        let (made, left) = (self.locate(&(self.request)(&held), owner).await?, census(supplier).await?);
+        let (held, before) = self.prepare().await?;
+        let answer = line.during(supplier.create((self.request)(&held), owner)).await;
+        let leaves_something = self.internet.standing() > 0;
+        let (made, left) = (supplier.find_order(&(self.request)(&held), owner).await?, census(supplier).await?);
         let count = left.len() - before.len();
-        assert!(count <= 1 && Self::is_consistent(&answer, count == 1, self.internet.written() > 0, loss), "{case} answered {answer:?} and left {count}");
-        assert!(count == 0 || made.is_some() || ownership == Ownership::Unrecorded, "{case} created an unrecoverable resource");
-        self.follow_operation(&answer).await?;
+        assert!(count <= 1, "a {} was created {count} times, {line}", T::KIND);
+        assert!(count == 0 || made.is_some() || ownership == Ownership::Unrecorded, "nobody can recover a {}, {line}", T::KIND);
+        self.follow(line, &answer, count == 1, leaves_something).await?;
         if idempotency.repeats(Duration::ZERO) || answer.is_err_and(|error| error.is_rejected()) {
             let repeated = supplier.create((self.request)(&held), owner).await;
             let after = census(supplier).await?;
-            assert!(after.len() == before.len() + 1 && (count == 0 || after == left), "{case} retry returned {repeated:?} and changed {left:?} to {after:?}");
+            assert!(after.len() == before.len() + 1 && (count == 0 || after == left), "a second order of a {} returned {repeated:?} and changed {left:?} to {after:?}, {line}", T::KIND);
         }
         Ok(())
     }
 
-    async fn read_with_faults(&self, point: &Arc<Failpoint>, loss: Loss) -> Outcome {
+    async fn read(&self, line: &Injection<'_>) -> Outcome {
         let (supplier, owner) = (self.supplier, Uuid::new_v4());
-        let ((held, _), case) = (self.prepare().await?, format!("{} read, {point} {loss}", type_name::<T>()));
-        let (sent, request) = (supplier.create((self.request)(&held), owner).await?, (self.request)(&held));
-        let id = read_created(supplier, &sent, owner).await?.identity.id;
-        let (is_found, listed) = (self.locate(&request, owner).await?.is_some(), census(supplier).await?.len());
-        let reads = async { (supplier.read(Lookup::Id(&id)).await, supplier.recover(&request, owner).await, census(supplier).await, supplier.status(&sent.operation).await) };
-        let (read, made, discovered, progress) = self.internet.losing(point, loss, reads).await;
-        let is_absent = matches!(read, Ok(None)) || (is_found && matches!(made, Ok(None))) || discovered.as_ref().is_ok_and(|left| left.len() != listed);
-        assert!(!is_absent, "{case} is absent from {read:?}, {made:?} or {discovered:?}");
-        assert_matches!(progress, Err(_) | Ok(Progress::Finished), "{case} changed a finished operation");
-        Ok(())
-    }
-
-    async fn remove(&self, point: &Arc<Failpoint>, loss: Loss) -> Outcome {
-        let (supplier, request, owner) = (self.supplier, Uuid::new_v4(), Uuid::new_v4());
-        let ((held, before), case) = (self.prepare().await?, format!("{} remove, {point} {loss}", type_name::<T>()));
-        let found = bought(supplier, (self.request)(&held), owner).await?;
-        let recorded = ObjectReference::new::<T>(found.identity, Some(owner));
-        self.internet.written();
-        let answer = self.internet.losing(point, loss, supplier.remove(&recorded, request)).await;
-        let left = census(supplier).await?;
-        assert!(Self::is_consistent(&answer, left.len() == before.len(), self.internet.written() > 0, loss), "{case} answered {answer:?} with {} left of {}", left.len(), before.len() + 1);
-        self.follow_operation(&answer).await?;
-        supplier.remove(&recorded, request).await?;
-        self.internet.written();
-        supplier.remove(&recorded, request).await?;
-        assert_eq!((census(supplier).await?, self.internet.written()), (before, 0), "{case} repeated removal changed other resources");
-        Ok(())
-    }
-
-    async fn adopt(&self, point: &Arc<Failpoint>, loss: Loss) -> Outcome {
-        let (supplier, owner, case) = (self.supplier, Uuid::new_v4(), format!("{} adopt, {point} {loss}", type_name::<T>()));
-        let unmarked = self.prepare().await?.1.into_iter().find(|found| found.owner.is_none()).ok_or("unmarked resource is missing")?;
-        let held = ObjectReference::new::<T>(unmarked.identity, Some(owner));
-        let answer = self.internet.losing(point, loss, supplier.adopt(&held, None)).await;
-        let is_marked = supplier.read(Lookup::Id(&held.identity.id)).await?.is_some_and(|found| found.is_owned_by(owner));
-        assert!(Self::is_consistent(&answer, is_marked, false, loss), "{case} answered {answer:?}");
-        self.follow_operation(&answer).await?;
-        supplier.adopt(&held, None).await?;
-        self.internet.written();
-        supplier.adopt(&held, None).await?;
-        let taken = supplier.require(&held).await?;
-        assert_eq!((taken.owning_request(), taken.observed, self.internet.written()), (Some(owner), unmarked.observed, 0), "{case} repeated adoption");
-        Ok(())
-    }
-
-    async fn release(&self, point: &Arc<Failpoint>, loss: Loss) -> Outcome {
-        let (supplier, owner, case) = (self.supplier, Uuid::new_v4(), format!("{} release, {point} {loss}", type_name::<T>()));
         let (held, _) = self.prepare().await?;
-        let found = bought(supplier, (self.request)(&held), owner).await?;
-        let recorded = supplier.record(&found, Some(owner)).await?;
-        self.internet.written();
-        let answer = self.internet.losing(point, loss, supplier.release(&recorded)).await;
-        let has_written = self.internet.written() > 0;
-        let unowned = ObjectReference { owner: None, ..recorded.clone() };
-        let left = supplier.require(&unowned).await?;
-        let consistent = match &left.owner {
-            Some(_) if has_written => answer.is_err(),
-            mark => Self::is_consistent(&answer, mark.is_none(), false, loss),
-        };
-        assert!(consistent, "{case} answered {answer:?} and left {left:?}");
-        self.follow_operation(&answer).await?;
-        supplier.release(&recorded).await?;
-        self.internet.written();
-        supplier.release(&recorded).await?;
-        let free = supplier.require(&unowned).await?;
-        assert_eq!((free.owner, free.observed, self.internet.written()), (None, found.observed, 0), "{case} repeated release");
-        let next = ObjectReference { owner: Some(Uuid::new_v4()), ..recorded };
-        self.follow_operation(&supplier.adopt(&next, None).await).await?;
-        assert_eq!(supplier.require(&next).await?.owning_request(), next.owner, "{case} adoption by a new owner");
+        let (sent, request) = (supplier.create((self.request)(&held), owner).await?, (self.request)(&held));
+        let id = created(supplier, &sent, owner).await?.identity.id;
+        let (is_found, listed) = (supplier.find_order(&request, owner).await?.is_some(), census(supplier).await?.len());
+        let reads = async { (supplier.read(Lookup::Id(&id)).await, supplier.recover(&request, owner).await, census(supplier).await, supplier.status(&sent.operation).await) };
+        let (read, made, discovered, progress) = line.during(reads).await;
+        let is_absent = matches!(read, Ok(None)) || (is_found && matches!(made, Ok(None))) || discovered.as_ref().is_ok_and(|left| left.len() != listed);
+        assert!(!is_absent, "a {} is absent from {read:?}, {made:?} or {discovered:?}, {line}", T::KIND);
+        assert_matches!(progress, Err(_) | Ok(Progress::Finished), "a finished operation of a {} changed, {line}", T::KIND);
         Ok(())
     }
 
-    fn is_consistent(answer: &Result<Submission, ProviderError>, took_effect: bool, was_sent: bool, loss: Loss) -> bool {
-        match answer {
+    async fn settle(&self, act: Act, line: &Injection<'_>) -> Outcome {
+        let (supplier, owner) = (self.supplier, Uuid::new_v4());
+        let (held, before) = self.prepare().await?;
+        let unmarked = before.into_iter().find(|found| act == Act::Adopt && found.owner.is_none());
+        let object = match unmarked {
+            Some(found) => ObjectReference::new::<T>(found.identity, Some(owner)),
+            None => supplier.record(&bought(supplier, (self.request)(&held), owner).await?, Some(owner)).await?,
+        };
+        if act == Act::Adopt {
+            supplier.release(&object).await?;
+        }
+        let rows = async || Outcome::Ok(census(supplier).await?.into_iter().map(|found| (found.identity, found.owner, found.observed)).collect::<Vec<_>>());
+        let goal = rows().await?.into_iter().filter_map(|(identity, mark, observed)| match act {
+            _ if identity != object.identity => Some((identity, mark, observed)),
+            Act::Adopt => Some((identity, Some(Owner::Request(owner)), observed)),
+            Act::Release => Some((identity, None, observed)),
+            Act::Remove => None,
+        });
+        let goal = goal.collect::<Vec<_>>();
+        let send = async || match act {
+            Act::Adopt => supplier.adopt(&object, None).await,
+            Act::Release => supplier.release(&object).await,
+            Act::Remove => supplier.remove(&object, owner).await,
+        };
+        self.internet.written();
+        let answer = line.during(send()).await;
+        let (was_sent, left) = (self.internet.written() > 0, rows().await?);
+        let is_half_marked = act != Act::Remove && was_sent && left != goal && answer.is_err();
+        if !is_half_marked {
+            self.follow(line, &answer, left == goal, was_sent).await?;
+        }
+        send().await?;
+        self.internet.written();
+        send().await?;
+        assert_eq!((rows().await?, self.internet.written()), (goal, 0), "{act:?} of a {} was repeated, {line}", T::KIND);
+        if act != Act::Remove {
+            let next = ObjectReference { owner: Some(Uuid::new_v4()), ..object.clone() };
+            supplier.release(&object).await?;
+            supplier.adopt(&next, None).await?;
+            assert_eq!(supplier.require(&next).await?.owning_request(), next.owner, "a {} goes to its next owner, {line}", T::KIND);
+        }
+        Ok(())
+    }
+
+    async fn follow(&self, line: &Injection<'_>, answer: &Result<Submission, ProviderError>, took_effect: bool, was_sent: bool) -> Outcome {
+        let is_consistent = match answer {
             Ok(_) => took_effect,
             Err(error) if took_effect || was_sent => !error.is_rejected(),
-            Err(error) => error.is_rejected() || !matches!(loss, Loss::Throttled | Loss::Denied),
-        }
-    }
-
-    async fn follow_operation(&self, answer: &Result<Submission, ProviderError>) -> Outcome {
+            Err(error) => error.is_rejected() || !matches!(line.loss, Loss::Throttled | Loss::Denied),
+        };
+        assert!(is_consistent, "a request for a {} was answered with {answer:?}, sent: {was_sent}, took effect: {took_effect}, {line}", T::KIND);
         if let Ok(Submission { operation, .. }) = answer {
             let recorded = http::parse::<Operation>(&serde_json::to_vec(operation)?)?;
             assert_eq!(self.supplier.status(&recorded).await?, Progress::Finished, "{operation} after serialization");
@@ -145,10 +133,11 @@ where
 pub async fn census<T: Resource>(supplier: &dyn Supplier<T>) -> Result<Vec<Observation<T>>, ProviderError> { supplier.discover().try_collect().await }
 
 pub async fn bought<T: Resource>(supplier: &dyn Supplier<T>, request: T::Request<'_>, owner: Uuid) -> Outcome<Observation<T>> {
-    read_created(supplier, &supplier.create(request, owner).await?, owner).await
+    let sent = supplier.create(request, owner).await?;
+    created(supplier, &sent, owner).await
 }
 
-async fn read_created<T: Resource>(supplier: &dyn Supplier<T>, sent: &Submission, owner: Uuid) -> Outcome<Observation<T>> {
+async fn created<T: Resource>(supplier: &dyn Supplier<T>, sent: &Submission, owner: Uuid) -> Outcome<Observation<T>> {
     let lookup = sent.id.as_deref().map_or(Lookup::Owner(owner), Lookup::Id);
     supplier.read(lookup).await?.ok_or_else(|| "created resource is missing".into())
 }
@@ -164,27 +153,16 @@ where
 {
     orders_once(internet, supplier, &stage, &request).await?;
     let contract = Contract { internet, supplier, stage, request };
-    for &(fault, loss) in internet.losses() {
-        swept(fault, async |point| contract.remove(point, loss).await).await?;
-    }
-    Ok(())
+    internet.sweep(async |line| contract.settle(Act::Remove, line).await).await
 }
 
 pub async fn orders_once<T, Held>(internet: &Internet, supplier: &dyn Supplier<T>, stage: impl AsyncFn() -> Outcome<Held>, request: impl for<'held> Fn(&'held Held) -> T::Request<'held>) -> Outcome
 where T: Resource + PartialEq {
     let contract = Contract { internet, supplier, stage, request };
-    let is_adoptable = supplier.guarantees().ownership == Ownership::Writable && contract.prepare().await?.1.iter().any(|found| found.owner.is_none());
-    for &(fault, loss) in internet.losses() {
-        swept(fault, async |point| contract.create_and_recover(point, loss).await).await?;
-        if supplier.guarantees().ownership == Ownership::Writable {
-            swept(fault, async |point| contract.release(point, loss).await).await?;
-        }
-        if is_adoptable {
-            swept(fault, async |point| contract.adopt(point, loss).await).await?;
-        }
-    }
-    for &(fault, loss) in internet.misreads() {
-        swept(fault, async |point| contract.read_with_faults(point, loss).await).await?;
+    internet.sweep(async |line| contract.create_and_recover(line).await).await?;
+    internet.sweep(async |line| contract.read(line).await).await?;
+    for act in [Act::Adopt, Act::Release].into_iter().filter(|_| supplier.guarantees().ownership == Ownership::Writable) {
+        internet.sweep(async |line| contract.settle(act, line).await).await?;
     }
     Ok(())
 }
@@ -213,5 +191,3 @@ where State: PartialEq + Debug {
     }
     Ok(())
 }
-
-pub async fn swept(fault: Fault, run: impl AsyncFn(&Arc<Failpoint>) -> Outcome) -> Outcome { sweep(fault, 1, run).await.map(drop).map_err(|broken| broken.to_string().into()) }

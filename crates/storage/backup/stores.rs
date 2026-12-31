@@ -1,15 +1,13 @@
 use core::{fmt::Debug, num::NonZero, pin::pin};
-use std::{collections::HashMap, fs::File, path::Path, sync::Arc};
+use std::{fs::File, path::Path, sync::Arc};
 
 use async_trait::async_trait;
 use futures::{Stream, TryStreamExt};
-use http::StatusCode;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
 use tokio::io::AsyncWriteExt;
 use zirbana_accounts::object_store::{Bucket, Service};
-use zirbana_accounts::{Answer, Provider, ProviderError, Refusal};
+use zirbana_accounts::{Answer, Provider, ProviderError, Refusal, Status, present};
 use zirbana_object_storage::ObjectStorage;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -19,7 +17,7 @@ mod azure;
 mod folder;
 #[cfg(feature = "google")]
 mod google;
-pub(super) mod objects;
+mod objects;
 mod s3;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -29,6 +27,7 @@ const DELETE: &str = "delete the archive";
 const DOWNLOAD: &str = "download the archive";
 const LIST: &str = "list the archives";
 const READ: &str = "read the archive's metadata";
+const RECORD: &str = "archive";
 const UPLOAD: &str = "upload the archive";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -65,15 +64,6 @@ pub(crate) trait Backend: Debug + Send + Sync {
 
     async fn create(&self, key: &str, upload: Upload<'_>) -> Result<Option<String>, ProviderError>;
 
-    async fn create_empty(&self, key: &str) -> Result<(), ProviderError> {
-        let file = NamedTempFile::new().map_err(ProviderError::sdk(self.provider(), "stage an empty object"))?;
-        let upload = Upload { file: file.path(), bytes: 0, content_type: "application/octet-stream", metadata: HashMap::new(), retain_until: None };
-        match self.create(key, upload).await {
-            Err(refusal) if is_occupied(&refusal) => Ok(()),
-            answer => answer.map(drop),
-        }
-    }
-
     async fn download(&self, key: &str, version: Option<&str>, file: File) -> Result<bool, ProviderError>;
 
     async fn remove(&self, key: &str, version: Option<&str>) -> Result<(), ProviderError>;
@@ -86,7 +76,7 @@ pub(crate) trait Backend: Debug + Send + Sync {
 
     async fn finished(&self) {}
 
-    async fn discard(&self, _: &str, _: &(dyn for<'key> Fn(&'key str, Timestamp) -> bool + Sync), _: NonZero<usize>) -> Result<Vec<(String, ProviderError)>, ProviderError> { Ok(Vec::new()) }
+    async fn discard(&self, _: &str, _: &(dyn for<'key> Fn(&'key str, Timestamp) -> bool + Sync), _: NonZero<usize>) -> Result<Vec<ProviderError>, ProviderError> { Ok(Vec::new()) }
 }
 
 // --- [OBJECTS]
@@ -127,7 +117,7 @@ impl ObjectVersion {
 pub(crate) struct Object {
     pub(crate) version: Option<String>,
     pub(crate) bytes: u64,
-    pub(crate) metadata: HashMap<String, String>,
+    pub(crate) record: Option<String>,
     pub(crate) hold: Option<Hold>,
 }
 
@@ -136,24 +126,27 @@ pub(crate) struct Upload<'object> {
     pub(crate) file: &'object Path,
     pub(crate) bytes: u64,
     pub(crate) content_type: &'object str,
-    pub(crate) metadata: HashMap<String, String>,
+    pub(crate) record: Option<String>,
     pub(crate) retain_until: Option<Timestamp>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn occupied(provider: Provider) -> ProviderError { Answer { status: Some(StatusCode::PRECONDITION_FAILED), .. }.error(provider, UPLOAD, "its key holds an object already") }
+pub(crate) fn occupied(provider: Provider) -> ProviderError { Answer::from(Status::Changed).error(provider, UPLOAD, "its key holds an object already") }
 
-pub(crate) fn is_occupied(refusal: &ProviderError) -> bool { matches!(refusal.status(), Some(StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED)) }
+pub(crate) fn is_occupied(refusal: &ProviderError) -> bool { matches!(refusal.status(), Status::Conflict | Status::Changed) }
 
 fn part_bytes(length: u64, least: NonZero<u64>, most_parts: NonZero<u64>) -> NonZero<u64> { NonZero::new(length.div_ceil(most_parts.get())).map_or(least, |bytes| bytes.max(least)) }
 
-async fn write_to<Chunk: AsRef<[u8]>>(file: File, contents: impl Stream<Item = Result<Chunk, ProviderError>>, provider: Provider) -> Result<(), ProviderError> {
+async fn write_to<Chunk: AsRef<[u8]>>(file: File, contents: impl Stream<Item = Result<Chunk, ProviderError>>, provider: Provider) -> Result<bool, ProviderError> {
     let failed = ProviderError::sdk(provider, DOWNLOAD);
     let mut contents = pin!(contents);
     let mut file = tokio::fs::File::from_std(file);
-    while let Some(chunk) = contents.try_next().await? {
-        file.write_all(chunk.as_ref()).await.map_err(&failed)?;
-    }
-    file.flush().await.map_err(failed)
+    let writing = async {
+        while let Some(chunk) = contents.try_next().await? {
+            file.write_all(chunk.as_ref()).await.map_err(&failed)?;
+        }
+        file.flush().await.map_err(&failed)
+    };
+    present(writing.await).map(|written| written.is_some())
 }

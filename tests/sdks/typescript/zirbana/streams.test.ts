@@ -16,7 +16,7 @@ interface Page {
 
 interface Row extends Pick<RecordOptions, 'after' | 'from'> {
     readonly name: string;
-    readonly begins?: { readonly from_start: boolean; readonly at_position: number | null; readonly cursor: string } | undefined;
+    readonly begins?: { readonly from: string; readonly cursor: string } | undefined;
     readonly keepalive_milliseconds?: number | undefined;
     readonly pages: readonly Page[];
     readonly events: readonly unknown[];
@@ -42,7 +42,7 @@ const createServer = (pages: readonly Page[], begins?: Row['begins']) => {
         await setImmediate();
         if (text.includes('jobs.channel')) return channel;
         if (text.includes('jobs.stream_cursor')) {
-            assert.deepEqual(parameters, [stream.name, String(begins?.from_start), begins?.at_position?.toString() ?? null]);
+            assert.deepEqual(parameters, [stream.name, begins?.from]);
             return begins?.cursor;
         }
         const page = pages.find(({ after }) => text.includes('jobs.records') && after === parameters[1]);
@@ -143,7 +143,7 @@ await Promise.all([
         assert.deepEqual([await waiting, server.notifications.listenerCount('notification')], [{ done: true, value: undefined }, 0]);
     }),
     ...['jobs.channel', 'jobs.stream_cursor', 'jobs.records'].map((silent) => test(`${name} does not wait for a server that is silent at ${silent}`, TIMEOUT, async () => {
-        const server = createServer([], { from_start: false, at_position: null, cursor: 'g/7' });
+        const server = createServer([], { from: 'end', cursor: 'g/7' });
         const asked = Promise.withResolvers<void>();
         const answer: Server['answer'] = (text, parameters) => {
             if (!text.includes(silent)) return server.answer(text, parameters);
@@ -223,7 +223,7 @@ await test('a session that ends fails the readers that wait on it with the error
 
 await test('a record arrives with every digit, and a position no number holds, a keepalive without a pause and a cursor taken in a transaction are refused before the server is asked', TIMEOUT, async () => {
     const text = '{"records":[{"cursor":"g/9007199254740993","position":9007199254740993,"id":"a","key":null,"sent":"2026-12-24T08:00:01Z","headers":{},"payload":[9007199254740993]}]}';
-    const server = createServer([{ after: 'g/7', answer: text }], { from_start: false, at_position: null, cursor: 'g/7' });
+    const server = createServer([{ after: 'g/7', answer: text }], { from: 'end', cursor: 'g/7' });
     const client = connectPostgres(server);
     const reader = records(client, stream, { after: await streamCursor(client, stream) });
     assert.partialDeepStrictEqual((await reader.next()).value, { position: 9_007_199_254_740_993n, payload: [9_007_199_254_740_993n] });

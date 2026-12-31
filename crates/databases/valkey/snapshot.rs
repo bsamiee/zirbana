@@ -25,11 +25,10 @@ impl Framing {
         while server.read_line(&mut header).await? > 0 && header == "\n" {
             header.clear();
         }
-        match header.strip_prefix('$').and_then(|framing| framing.strip_suffix("\r\n")) {
-            Some(framing) => match framing.strip_prefix("EOF:") {
-                Some(marker) => marker.as_bytes().try_into().map(Self::Marker).map_err(invalid),
-                None => framing.parse().map(Self::Length).map_err(invalid),
-            },
+        let framing = header.strip_prefix('$').and_then(|framing| framing.strip_suffix("\r\n"));
+        match framing.map(|length| length.strip_prefix("EOF:").ok_or(length)) {
+            Some(Ok(marker)) => marker.as_bytes().try_into().map(Self::Marker).map_err(invalid),
+            Some(Err(length)) => length.parse().map(Self::Length).map_err(invalid),
             None => parse_redis_value(header.as_bytes()).and_then(Value::extract_error).and_then(|_| Err(invalid(header.as_str()))),
         }
     }

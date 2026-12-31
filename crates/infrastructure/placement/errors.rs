@@ -3,18 +3,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 
 use bytesize::ByteSize;
-use itertools::{Either, Itertools};
+use itertools::Itertools;
 use nonempty_collections::NEVec;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use url::ParseError;
 use zirbana::errors::{InvalidValue, Refusal, Site, Subject};
+use zirbana::hosting::HostedService;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::resource::connection::Property;
+use zirbana_costs::rates::Currency;
 
+use crate::dependencies::Link;
 use crate::inventory::Resource;
-use crate::links::Link;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -55,17 +57,7 @@ impl PlanError {
 
     pub fn unissued(producer: Address, value: IssuedValue) -> Self { Self::Unissued { producer, values: BTreeSet::from([value]) } }
 
-    pub(crate) fn both<Left, Right>(left: Result<Left, Self>, right: Result<Right, Self>) -> Result<(Left, Right), Self> {
-        match (left, right) {
-            (Ok(left), Ok(right)) => Ok((left, right)),
-            (Err(Self::Unissued { producer, values }), Err(Self::Unissued { producer: other, values: more })) if producer == other => Err(Self::Unissued { producer, values: &values | &more }),
-            (Err(error), _) | (_, Err(error)) => Err(error),
-        }
-    }
-
     pub fn unrecorded(instance: &Name) -> Self { Self::unconnected(Segment::Instance(instance.clone()).into(), UnconnectedReason::Unrecorded) }
-
-    pub fn unpublished(instance: &Name, ports: &[NonZero<u16>]) -> Self { Self::unconnected(Segment::Instance(instance.clone()).into(), UnconnectedReason::Unpublished(ports.to_vec())) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema, zirbana::Rewrite)]
@@ -88,8 +80,6 @@ pub enum UnconnectedReason {
     Entry,
     #[display("is not recorded as deployed")]
     Unrecorded,
-    #[display("publishes no port{}", _0.iter().format_with(",", |port, out| out(&format_args!(" {port}"))))]
-    Unpublished(Vec<NonZero<u16>>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
@@ -112,26 +102,20 @@ pub enum PlacementConflict {
     #[display("{assigned} of {copies} copies of {workload} fit on its machines")]
     Count { workload: Address, copies: usize, assigned: usize },
     #[display("{workload} cannot use {machine}: {reason}")]
-    Unsuitable { workload: Address, machine: Name, reason: String },
+    Unsuitable { workload: Address, machine: Name, reason: UnsuitableReason },
     #[display("{workload} has its data on {at}, and nothing moves it to {to}{}", if workload.kind() == Kind::Volume { ". Archive it, remove it and restore it there" } else { "" })]
-    Stored { workload: Address, at: Address, to: String },
-    #[display(
-        "{workload} runs {}, and {volume}, which it mounts, stands {}. Place both together. To move the files, archive {volume}, remove it and restore it there",
-        placed(cluster.as_ref()),
-        placed(held.as_ref())
-    )]
-    Apart { workload: Address, cluster: Option<Id<{ Kind::Cluster }>>, volume: Address, held: Option<Id<{ Kind::Cluster }>> },
-    #[display("no open path joins {workload} on {machine} and {destination}")]
-    Unreachable { workload: Address, machine: Name, destination: String },
+    Stored { workload: Address, at: Address, to: Location },
+    #[display("{workload} runs on {on}, and {volume}, which it mounts, stands on {held}. Place both together. To move the files, archive {volume}, remove it and restore it there")]
+    Apart { workload: Address, on: Location, volume: Address, held: Location },
+    #[display("no open path joins {workload} on {machine} and {destination}{}", if *is_running { "" } else { " (not running)" })]
+    Unreachable { workload: Address, machine: Name, destination: Address, is_running: bool },
     #[display("{}", fmt::from_fn(|out| {
-        let sum = |amounts: &BTreeMap<Address, u64>| resource.amount(amounts.values().copied().fold(0, u64::saturating_add));
-        let (wanted, shares) = (sum(needed), resource.shares(needed));
+        let (wanted, shares, taken, holders) = (resource.total(needed), resource.shares(needed), resource.total(held), resource.shares(held));
         match observed {
-            None => write!(out, "the {resource} of {machine} could not be read, and the definition states {wanted}{shares}"),
+            None => write!(out, "the {resource} of {machine} could not be read, and the definition states {wanted:#}{shares}"),
             Some(amount) => {
-                let (taken, holders) = (sum(held), resource.shares(held));
-                write!(out, "{machine} is short of {resource}: {wanted} needed{shares}, {taken} held by its other workloads{holders}, {} observed", resource.amount(*amount))?;
-                others.iter().try_for_each(|&bytes| write!(out, " beside {} of other projects and programs", resource.amount(bytes)))
+                write!(out, "{machine} is short of {resource}: {wanted:#} needed{shares}, {taken:#} held by its other workloads{holders}, {:#} observed", resource.amount(*amount))?;
+                others.iter().try_for_each(|&bytes| write!(out, " beside {:#} of other projects and programs", resource.amount(bytes)))
             }
         }
     }))]
@@ -147,7 +131,7 @@ pub enum PlacementConflict {
     #[display("the limit on what {pool} may cost pays for {members} of its members")]
     Spend { pool: Id<{ Kind::MachinePool }>, members: usize },
     #[display("{machine} has no known price in {currency}, in which {pool} limits what its members may cost")]
-    Unpriced { pool: Id<{ Kind::MachinePool }>, machine: Name, currency: String },
+    Unpriced { pool: Id<{ Kind::MachinePool }>, machine: Name, currency: Currency },
     #[display("{database} has connections for {most} copies at once, and {copies} would run")]
     Connections { database: Address, copies: usize, most: usize },
     #[display("no assignment places all of these at once: {}", _0.iter().format(", "))]
@@ -181,32 +165,63 @@ impl PlacementConflict {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema, zirbana::Rewrite)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum UnsuitableReason {
+    #[display("nobody observed it")]
+    Unobserved,
+    #[display("it is unavailable")]
+    Unavailable,
+    #[display("it is cordoned, so it keeps the copies it has and takes no other")]
+    Cordoned,
+    #[display("it cannot meet the requirements of {_0}")]
+    Incompatible(Address),
+    #[display("its cluster leaves room for {copies} copies there")]
+    Shared { copies: usize },
+    #[display("the retained data is on {}", _0.iter().format(", "))]
+    Stored(BTreeSet<Id<{ Kind::Machine }>>),
+    #[display("several machines have it, and one is expected: {}", _0.iter().format(", "))]
+    Ambiguous(BTreeSet<Id<{ Kind::Machine }>>),
+    #[display("the recorded copies conflict with the placement rules")]
+    Recorded,
+    #[display("the volume stands there, outside its placement. Include it and its consumers to move it")]
+    Outside,
+}
 
-fn placed(cluster: Option<&Id<{ Kind::Cluster }>>) -> String { cluster.map_or_else(|| "on a machine".to_owned(), |cluster| format!("in {cluster}")) }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema, zirbana::Rewrite)]
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "PlacementLocation")]
+pub enum Location {
+    #[display("a machine")]
+    Machine,
+    Cluster(Id<{ Kind::Cluster }>),
+    Supplier(Box<HostedService>),
+}
+
+impl From<Option<Id<{ Kind::Cluster }>>> for Location {
+    fn from(cluster: Option<Id<{ Kind::Cluster }>>) -> Self { cluster.map_or(Self::Machine, Self::Cluster) }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn require_empty<T>(faults: impl IntoIterator<Item = T>) -> Result<(), NEVec<T>> { NEVec::try_from_vec(faults.into_iter().collect()).map_or(Ok(()), Err) }
 
-fn cpus(thousandths: u64) -> Decimal { Decimal::from(thousandths) / Decimal::ONE_THOUSAND }
-
 impl Resource {
-    fn shares(self, held: &BTreeMap<Address, u64>) -> impl fmt::Display {
-        let share = move |amount: u64| match self {
-            Self::Memory | Self::Disk => Either::Left(ByteSize(amount)),
-            Self::Cpu => Either::Right(Either::Left(cpus(amount))),
-            Self::Gpu => Either::Right(Either::Right(amount)),
-        };
-        fmt::from_fn(move |out| {
-            let listed = held.iter().format_with(", ", |(workload, &amount), item| item(&format_args!("{workload} {}", share(amount))));
-            if held.is_empty() { Ok(()) } else { write!(out, " ({listed})") }
+    fn amount(self, amount: u64) -> impl fmt::Display {
+        fmt::from_fn(move |out| match self {
+            Self::Memory | Self::Disk if out.alternate() => write!(out, "{} ({amount} bytes)", ByteSize(amount)),
+            Self::Memory | Self::Disk => write!(out, "{}", ByteSize(amount)),
+            Self::Cpu => write!(out, "{}", Decimal::from(amount) / Decimal::ONE_THOUSAND),
+            Self::Gpu => write!(out, "{amount}"),
         })
     }
 
-    fn amount(self, amount: u64) -> impl fmt::Display {
-        fmt::from_fn(move |out| match self {
-            Self::Memory | Self::Disk => write!(out, "{} ({amount} bytes)", ByteSize(amount)),
-            Self::Cpu => write!(out, "{}", cpus(amount)),
-            Self::Gpu => write!(out, "{amount}"),
+    fn total(self, amounts: &BTreeMap<Address, u64>) -> impl fmt::Display { self.amount(amounts.values().copied().fold(0, u64::saturating_add)) }
+
+    fn shares(self, amounts: &BTreeMap<Address, u64>) -> impl fmt::Display {
+        fmt::from_fn(move |out| {
+            let listed = amounts.iter().format_with(", ", |(workload, &amount), item| item(&format_args!("{workload} {}", self.amount(amount))));
+            if amounts.is_empty() { Ok(()) } else { write!(out, " ({listed})") }
         })
     }
 }

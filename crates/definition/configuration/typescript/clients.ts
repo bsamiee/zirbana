@@ -48,8 +48,6 @@ export type Calls<Operations> = {
 
 // --- [EXCHANGES]
 
-type Address = Pick<Process, "authority" | "url">;
-
 type Input = Readonly<Record<string, any>>;
 
 type Body = AsyncIterable<Uint8Array<ArrayBuffer>> | null;

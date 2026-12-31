@@ -1,39 +1,36 @@
 use core::{num::NonZero, slice};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::sync::{Arc, nonpoison::Mutex};
+use std::sync::nonpoison::Mutex;
 
 use futures::future::BoxFuture;
+use ipnet::IpNet;
+use itertools::Itertools;
 use rstest::rstest;
-use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zirbana_accounts::{ObjectReference, ProviderError};
-use zirbana_accounts_tests::{Outcome, Shelf, bought, converges, online};
+use zirbana_accounts_tests::{Outcome, bought, converges};
 use zirbana_provisioning::errors::Failure;
 use zirbana_provisioning::execution::{Ledger, Run};
 use zirbana_provisioning::graph::{Action, Change, Graph, Reason};
 use zirbana_provisioning::outputs::Outputs;
-use zirbana_provisioning::record::Record;
+use zirbana_provisioning::record::{Record, State};
 use zirbana_provisioning::resources::Resources;
-use zirbana_virtual_networks::networks::Networks;
 use zirbana_virtual_networks::parts::Provenance;
-use zirbana_virtual_networks::resources::Network;
-use zirbana_virtual_networks::topology::{Goal, NetworkSpec, Part, ResourceKey, Source, SubnetSpec, Topology};
+use zirbana_virtual_networks::resources::{ExplicitRoutes, Network, NetworkCapabilities};
+use zirbana_virtual_networks::topology::{Goal, NatSpec, NetworkSpec, Observed, Origin, Part, ResourceKey, SubnetSpec, Topology};
 
-use super::fixtures::{azure, digitalocean, google, held, key, opening, outward, rule, settled, spec, suppliers, topology, trading, with_subnet};
+use super::fixtures::{AZURE, Account, DIGITALOCEAN, GOOGLE, WITHIN, key, opening, spec, topology, with_subnet};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct Ordered(Option<ObjectReference>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Parts;
 
 impl Resources for Parts {
     type Address = ResourceKey;
-    type Outputs = Ordered;
+    type Outputs = Option<ObjectReference>;
     type Work = ();
 }
 
@@ -65,18 +62,11 @@ pub(crate) async fn advance(topology: &Topology, goal: Goal, records: &Records) 
     let provenances = Mutex::new(BTreeMap::new());
     let execution = graph.execute(&run, async |step| {
         let rejected = || known.get(&step.change.address)?.current.as_ref()?.object().cloned();
-        let current = step.current().and_then(|outputs| outputs.values.0.clone()).or_else(rejected);
+        let current = step.record.outputs().and_then(|outputs| outputs.values.clone()).or_else(rejected);
         let key = &step.change.address;
-        match (goal, &current) {
-            (Goal::Declared, _) => {
-                let (object, provenance) = topology.settle(step, slice::from_ref(key), current.as_ref()).await?.unzip();
-                provenances.lock().extend(provenance.map(|provenance| (key.clone(), provenance)));
-                return Ok(Outputs::new(Ordered(object)));
-            }
-            (Goal::Released, Some(object)) => topology.release(step, slice::from_ref(key), object).await?,
-            (Goal::Released | Goal::Absent, _) => topology.remove(step, slice::from_ref(key), current.as_ref()).await?,
-        }
-        Ok::<_, Failure<ResourceKey, ProviderError>>(Outputs::default())
+        let (object, provenance) = topology.settle(step, goal, slice::from_ref(key), current.as_ref()).await?.unzip();
+        provenances.lock().extend(provenance.map(|provenance| (key.clone(), provenance)));
+        Ok::<_, Failure<ResourceKey, ProviderError>>(Outputs::new(object))
     });
     let unfinished = execution.await.unfinished.into_iter().next();
     unfinished.map_or(Ok(()), |(key, reason)| Err(format!("{key}: {reason:?}")))?;
@@ -85,25 +75,25 @@ pub(crate) async fn advance(topology: &Topology, goal: Goal, records: &Records) 
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
+// --- [PARTS]
+
 #[rstest]
-fn networks_ordered_part_by_part_end_as_declared_after_a_cut_at_any_write(#[values(azure, digitalocean, google)] networks: fn() -> Outcome<Arc<dyn Networks>>) -> Outcome {
-    online(suppliers(), async |internet| {
-        let networks = networks()?;
-        let before = held(&*networks).await?;
-        let declared = topology(&networks, trading(&*networks)?)?;
+fn networks_ordered_part_by_part_end_as_declared_after_a_cut_at_any_write(#[values(AZURE, DIGITALOCEAN, GOOGLE)] account: Account) -> Outcome {
+    account.opened(async |world| {
+        let (declared, nothing) = (world.declare("shop", Some(world.shop()?))?, Topology::default());
         let order = async |records: &Records| {
             let provenances = advance(&declared, Goal::Declared, records).await?;
             assert!(provenances.values().all(|provenance| *provenance != Provenance::Recovered), "a run finds again what an earlier one ordered: {provenances:?}");
             Ok(())
         };
-        converges(internet, async || Ok(Records::default()), order, async |_| settled(&declared, &*networks).await).await?;
+        converges(world.internet, async || Ok(Records::default()), order, async |_| world.ends(&declared, &nothing).await).await?;
 
-        internet.reset().await?;
+        world.internet.reset().await?;
         order(&Records::default()).await?;
-        internet.written();
+        world.internet.written();
         let recovered = advance(&declared, Goal::Declared, &Records::default()).await?;
         let is_lasting = |key: &ResourceKey| matches!(key.part, Part::Network | Part::Subnet(_));
-        assert_eq!(internet.written(), 0, "a lost record orders nothing twice");
+        assert_eq!(world.internet.written(), 0, "a lost record orders nothing twice");
         assert!(recovered.iter().all(|(key, provenance)| is_lasting(key) == (*provenance != Provenance::Declared)), "networks and subnets nobody recorded are told apart: {recovered:?}");
 
         let built = async || {
@@ -111,50 +101,55 @@ fn networks_ordered_part_by_part_end_as_declared_after_a_cut_at_any_write(#[valu
             order(&records).await?;
             Ok(records)
         };
-        let gone = async |_: &Records| {
-            assert_eq!(held(&*networks).await?, before, "what stood before the networks is left");
-            Ok(())
-        };
-        converges(internet, built, async |records| advance(&declared, Goal::Absent, records).await.map(drop), gone).await
+        converges(world.internet, built, async |records| advance(&declared, Goal::Absent, records).await.map(drop), async |_| world.ends(&nothing, &declared).await).await
     })
 }
 
 #[test]
-fn what_outlives_a_network_that_somebody_deleted_is_named_and_leaves_with_a_removal() -> Outcome {
-    let shelf = Arc::new(Shelf::azure(|_| ()));
-    online(Arc::clone(&shelf), async |_| {
-        let (networks, records) = (azure()?, Records::default());
-        let shop = with_subnet(&spec("10.20.0.0/16", &[])?, "10.20.1.0/24", SubnetSpec { nat: Some(outward(&*networks)), ..SubnetSpec::default() })?;
-        let declared = topology(&networks, [("shop", opening(&shop, &[rule(443, "0.0.0.0/0")?]))])?;
-        let left = || {
-            let place = "subscriptions/prod/resourcegroups/shop/providers/microsoft.network";
-            shelf.change(|objects| ["natgateways", "publicipaddresses", "networksecuritygroups"].map(|kind| objects.rows(&format!("{place}/{kind}")).count()))
-        };
+fn a_gateway_in_another_subnet_waits_for_the_way_out_of_that_subnet() -> Outcome {
+    let [public, private] = ["10.20.1.0/24".parse::<IpNet>()?, "10.20.2.0/24".parse::<IpNet>()?];
+    let shop = opening(&spec("10.20.0.0/16", &["10.20.1.0/24"])?, &[]);
+    let waits_for = |uplink| {
+        let nat = Some(NatSpec { uplink, ..NatSpec::default() });
+        let network = ("shop".to_owned(), NetworkCapabilities { explicit_routes: ExplicitRoutes::All, .. }, with_subnet(&shop, "10.20.2.0/24", SubnetSpec { nat, ..SubnetSpec::default() })?);
+        Outcome::Ok(Topology::outline([network]).dependencies(&key(Part::NatGateway(private))).into_iter().map(|key| key.part).collect::<BTreeSet<_>>())
+    };
+    let alone = BTreeSet::from([Part::Network, Part::Firewall, Part::Subnet(private)]);
+    assert_eq!(waits_for(None)?, alone, "a regional gateway");
+    assert_eq!(waits_for(Some(public))?, &alone | &BTreeSet::from([Part::Subnet(public), Part::RouteTable(public)]), "a gateway in {public}");
+    Ok(())
+}
+
+#[rstest]
+#[case::at_azure(AZURE, "")]
+#[case::at_digitalocean(DIGITALOCEAN, "vpcs/")]
+fn what_outlives_a_network_that_somebody_deleted_is_named_and_leaves_with_a_removal(#[case] account: Account, #[case] collection: &str) -> Outcome {
+    account.opened(async |world| {
+        let (declared, records) = (world.declare("shop", Some(NetworkSpec { peers: BTreeSet::new(), ..world.shop()? }))?, Records::default());
         advance(&declared, Goal::Declared, &records).await?;
-        let network = declared.recorded(&key(Part::Network), None).await?.ok_or("no network was made")?;
-        shelf.change(|objects| objects.remove(network.identity.id.trim_start_matches('/'))).ok_or("the shelf has no such network")?;
-        assert_eq!(left(), [1, 1, 1], "none of them leaves with the network");
-        for part in [Part::NatGateway("10.20.1.0/24".parse()?), Part::Firewall].map(key) {
+        let network = declared.recorded(&key(Part::Network), None).await?.ok_or("no network was made")?.identity.id;
+        world.shelf.change(|objects| objects.remove(&format!("{collection}{network}"))).ok_or("the shelf has no such network")?;
+        for part in [Part::NatGateway("10.20.2.0/24".parse()?), Part::Firewall].map(key) {
             assert!(declared.recorded(&part, None).await?.is_some(), "{part} stands without its network");
         }
         advance(&declared, Goal::Absent, &records).await?;
-        assert_eq!(left(), [0, 0, 0], "a removal leaves nothing behind");
-        Ok(())
+        world.ends(&Topology::default(), &declared).await.map(drop)
     })
 }
+
+// --- [ADOPTIONS]
 
 #[rstest]
 #[case::settled(|_: &mut Record<Parts>| ())]
 #[case::rejected(|record: &mut Record<Parts>| {
-    let outcome = record.current.as_mut().and_then(|request| request.outcome.as_mut());
-    outcome.into_iter().for_each(|outcome| outcome.result = Err("its settings were refused".to_owned()));
+    record.current.iter_mut().for_each(|request| request.state = State::Rejected { at: request.at, reason: "its settings were refused".to_owned() });
 })]
 fn an_adoption_that_is_taken_back_leaves_the_network_without_a_mark(#[case] end: fn(&mut Record<Parts>)) -> Outcome {
-    online(Shelf::azure(|_| ()), async |_| {
-        let (networks, [lost, owner]) = (azure()?, [7, 8].map(Uuid::from_u128));
-        let id = bought::<Network>(&*networks, &spec("10.20.0.0/16", &[])?, lost).await?.identity.id;
-        let adopted = NetworkSpec { owner, source: Source::Adopt { id: id.clone(), mark: Some(lost) }, ..spec("10.20.0.0/16", &[])? };
-        let (declared, records) = (topology(&networks, [("shop", adopted)])?, Records::default());
+    AZURE.opened(async |world| {
+        let [lost, owner] = [7, 8].map(Uuid::from_u128);
+        let id = bought::<Network>(&*world.networks, &spec("10.20.0.0/16", &[])?, lost).await?.identity.id;
+        let adopted = NetworkSpec { owner, origin: Origin::Adopt { id: id.clone(), mark: Some(lost) }, ..spec("10.20.0.0/16", &[])? };
+        let (declared, records) = (topology(&world.networks, [("shop", adopted)])?, Records::default());
         let marks = async || {
             let found = declared.observe(declared.keys()).await?.remove(&key(Part::Network)).ok_or("the network is gone")?;
             Outcome::Ok((found.owning_request().filter(|owner| !owner.is_nil()), found.identity.id))
@@ -164,6 +159,19 @@ fn an_adoption_that_is_taken_back_leaves_the_network_without_a_mark(#[case] end:
         records.0.lock().values_mut().for_each(end);
         advance(&declared, Goal::Released, &records).await?;
         assert_eq!(marks().await?, (None, id));
+        Ok(())
+    })
+}
+
+#[test]
+fn an_adopted_network_whose_supplier_keeps_no_marks_is_left_as_it_is_and_leaves_with_a_removal() -> Outcome {
+    DIGITALOCEAN.opened(async |world| {
+        let network = NetworkSpec { origin: Origin::Adopt { id: "other".to_owned(), mark: None }, ..spec("10.10.10.0/24", &[])? };
+        let adopted = topology(&world.networks, [("shop", network)])?;
+        let observed = adopted.reconcile(None, WITHIN).await?;
+        let owners = observed.values().map(|found| found.owner.clone()).collect_vec();
+        assert_eq!((owners, world.internet.written()), (vec![None], 0), "adoption by native ID leaves the supplier's mark alone");
+        assert_eq!(Topology::default().removals(&adopted, &Observed::default()).await?, observed, "the recorded adoption permits removal");
         Ok(())
     })
 }

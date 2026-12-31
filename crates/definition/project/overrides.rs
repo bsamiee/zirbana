@@ -55,7 +55,15 @@ impl Binding {
         }
     }
 
-    pub const fn keeps_schema(&self) -> bool {
+    pub(crate) fn owner(&self) -> Option<DataOwner> {
+        match self {
+            Self::Existing(_) | Self::Adopt(_) => None,
+            Self::Granted(contract) => Some(contract.producer.clone().into()),
+            Self::Endpoint(endpoint) => Some(endpoint.owner.clone()),
+        }
+    }
+
+    pub(crate) const fn keeps_schema(&self) -> bool {
         match self {
             Self::Existing(_) | Self::Granted(_) | Self::Endpoint(ExternalEndpoint { schema: SchemaAuthority::Read, .. }) => true,
             Self::Adopt(_) | Self::Endpoint(ExternalEndpoint { schema: SchemaAuthority::Reconcile, .. }) => false,
@@ -70,9 +78,7 @@ text! {
     ) where |name: &str| !matches!(name, "." | "..");
 }
 
-crate::Rewrite! { ObjectName }
-
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub(crate) use endpoint::uncertified;
-pub use endpoint::{DataOwner, EndpointAuthority, EndpointField, ExternalEndpoint, SchemaAuthority, TeamName};
+pub use endpoint::{DataOwner, EndpointAuthority, ExternalEndpoint, SchemaAuthority, TeamName};
+pub(crate) use endpoint::{EndpointField, uncertified};

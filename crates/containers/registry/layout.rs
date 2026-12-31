@@ -1,7 +1,7 @@
 use core::future::ready;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::{fs::File, sync::Arc};
 
 use bytes::Bytes;
@@ -10,8 +10,8 @@ use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
 use futures::{Stream, StreamExt, TryStreamExt, stream};
 use itertools::{Either, Itertools};
 use oci_spec::distribution::Reference;
-use oci_spec::image::{Config, Descriptor, Digest, ImageConfiguration, ImageManifestBuilder, MediaType, Platform, RootFs, SCHEMA_VERSION, Sha256Digest};
-use sha2::{Sha256, digest::Update};
+use oci_spec::image::{Config, Descriptor, Digest, ImageConfiguration, MediaType, Platform, RootFs, Sha256Digest};
+use sha2::Sha256;
 use tar::{Archive, Builder, Header, HeaderMode};
 use tempfile::{NamedTempFile, TempPath};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, BufWriter, copy_buf};
@@ -20,7 +20,7 @@ use tokio_util::io::ReaderStream;
 
 use crate::content::{BlobStream, Content, all};
 use crate::errors::RegistryError;
-use crate::manifest::{Document, Manifest, Variant, encoded, sha256};
+use crate::manifest::{Contents, Document, Variant, encoded, sha256};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -48,8 +48,8 @@ pub struct Layout {
     pub(crate) root: Document,
     blobs: HashMap<Digest, Blob>,
     referrers: HashMap<Digest, Vec<Descriptor>>,
-    names: Vec<String>,
-    variants: Vec<Variant>,
+    names: Vec<String> = Vec::new(),
+    variants: Vec<Variant> = Vec::new(),
 }
 
 impl Layout {
@@ -59,14 +59,11 @@ impl Layout {
         let mut output = BufWriter::with_capacity(TRANSFER_BUFFER, tokio::fs::File::from_std(spool.reopen()?));
         copy_buf(&mut BufReader::with_capacity(TRANSFER_BUFFER, archive), &mut output).await?;
         output.flush().await?;
-        let mut members = task::spawn_blocking(move || members(spool.into_temp_path())).await.map_err(io::Error::from)??;
-        let index = members.remove(Path::new(INDEX)).ok_or_else(|| missing(INDEX))?.open().await?.map_ok(Vec::<u8>::from).try_concat().await?;
-        let root = Document::decode(sha256(&index), index.into())?;
-        let digest = |path: &Path| Some(Digest::from(path.strip_prefix(BLOBS).ok()?.to_str()?.parse::<Sha256Digest>().ok()?));
-        let blobs = members.into_iter().filter_map(|(path, blob)| Some((digest(&path)?, blob))).collect::<HashMap<_, _>>();
+        let (index, blobs) = task::spawn_blocking(move || members(spool.into_temp_path())).await.map_err(io::Error::from)??;
+        let index = Document::decode(sha256(&index), index)?;
 
         let annotation = |entry: &Descriptor, name: &str| entry.annotations().as_ref()?.get(name).cloned();
-        let entries = root.manifest.children();
+        let entries = index.manifest.contents.children();
         let names = entries.iter().filter_map(|entry| annotation(entry, NAME)).filter(|name| !name.contains('@')).collect();
         let (images, artifacts): (Vec<_>, Vec<_>) = entries.iter().partition_map(|entry| match annotation(entry, SUBJECT) {
             None => Either::Left(entry.digest()),
@@ -74,13 +71,18 @@ impl Layout {
         });
         let image = images.into_iter().unique().exactly_one().ok().cloned();
         let referrers = artifacts.into_iter().filter(|(_, artifact)| blobs.contains_key(artifact.digest())).filter_map(|(subject, artifact)| Some((subject.parse().ok()?, artifact))).into_group_map();
-        let layout = Self { root, blobs, referrers, names, variants: Vec::new() };
+        let layout = Self { root: index, blobs, referrers, names, .. };
         let root = match image {
             Some(image) => layout.manifest(&image).await?,
             None => layout.root.clone(),
         };
-        let variants = layout.variants(&root).await?;
-        Ok(Self { root, variants, ..layout })
+        Self { root, ..layout }.rooted().await
+    }
+
+    async fn rooted(mut self) -> Result<Self, RegistryError> {
+        self.blobs.insert(self.root.digest.clone(), Blob::Memory(self.root.bytes.clone()));
+        let variants = self.variants(&self.root).await?;
+        Ok(Self { variants, ..self })
     }
 
     pub async fn pack<F>(images: impl IntoIterator<Item = (Platform, Config, F)>) -> Result<Self, RegistryError>
@@ -98,42 +100,39 @@ impl Layout {
                 .set_os_features(platform.os_features().clone())
                 .set_config(Some(config))
                 .set_rootfs(root);
-            Self::new(MediaType::ImageConfig, serde_jcs::to_vec(&configuration).map_err(io::Error::from)?, vec![layer], Some(platform))
+            Self::new(MediaType::ImageConfig, serde_jcs::to_vec(&configuration).map_err(io::Error::from)?, vec![layer]).await
         });
         match <[_; 1]>::try_from(all(packing).await?) {
             Ok([layout]) => Ok(layout),
-            Err(layouts) => Self::join(layouts, None),
+            Err(layouts) => Self::join(layouts, None).await,
         }
     }
 
     pub async fn artifact<F>(media_type: MediaType, configuration: Vec<u8>, layers: impl IntoIterator<Item = F>) -> Result<Self, RegistryError>
     where F: FnOnce(&mut Layer<'_>) -> io::Result<()> + Send + 'static {
-        Self::new(media_type, configuration, all(layers.into_iter().map(pack_layer)).await?, None)
+        Self::new(media_type, configuration, all(layers.into_iter().map(pack_layer)).await?).await
     }
 
-    fn new(media_type: MediaType, configuration: Vec<u8>, layers: Vec<PackedLayer>, platform: Option<Platform>) -> Result<Self, RegistryError> {
+    async fn new(media_type: MediaType, configuration: Vec<u8>, layers: Vec<PackedLayer>) -> Result<Self, RegistryError> {
         let config = Descriptor::new(media_type, u64::try_from(configuration.len()).map_err(io::Error::other)?, sha256(&configuration));
-        let descriptors = layers.iter().map(|layer| layer.descriptor.clone()).collect::<Vec<_>>();
-        let blobs = layers.into_iter().map(|layer| (layer.descriptor.digest().clone(), layer.content)).chain([(config.digest().clone(), Blob::Memory(configuration.into()))]).collect();
-        let manifest = ImageManifestBuilder::default().schema_version(SCHEMA_VERSION).media_type(MediaType::ImageManifest).config(config).layers(descriptors).build().map_err(io::Error::other)?;
-        let root = Document::encode(Manifest::Image(Box::new(manifest)))?;
-        let variants = platform.map(|platform| Variant { platform, manifest: root.digest.clone() }).into_iter().collect();
-        Ok(Self { root, blobs, referrers: HashMap::new(), names: Vec::new(), variants })
+        let configuration = (config.digest().clone(), Blob::Memory(configuration.into()));
+        let (descriptors, contents): (Vec<_>, Vec<_>) = layers.into_iter().map(|layer| (layer.descriptor, layer.content)).unzip();
+        let blobs = descriptors.iter().map(|layer| layer.digest().clone()).zip(contents).chain([configuration]).collect();
+        let root = Document::encode(Contents::Image { config: Box::new(config), layers: descriptors }.into())?;
+        Self { root, blobs, referrers: HashMap::new(), .. }.rooted().await
     }
 
-    pub fn join(layouts: Vec<Self>, name: Option<&Reference>) -> Result<Self, RegistryError> {
-        let (root, variants) = Document::join(layouts.iter().map(|layout| (&layout.root, layout.variants.as_slice())), BTreeMap::new())?;
-        let (variants, names) = (variants.into_iter().cloned().collect(), name.map(Reference::whole).into_iter().collect());
-        let blobs = layouts.iter().flat_map(Self::contents).map(|(id, blob)| (id.clone(), blob)).collect();
-        Ok(Self { root, blobs, referrers: layouts.into_iter().flat_map(|layout| layout.referrers).collect(), names, variants })
+    pub async fn join(layouts: Vec<Self>, name: Option<&Reference>) -> Result<Self, RegistryError> {
+        let root = Document::join(layouts.iter().map(|layout| (&layout.root, layout.variants.as_slice())), BTreeMap::new())?;
+        let (blobs, referrers): (Vec<_>, Vec<_>) = layouts.into_iter().map(|layout| (layout.blobs, layout.referrers)).unzip();
+        let (blobs, referrers) = (blobs.into_iter().flatten().collect(), referrers.into_iter().flatten().collect());
+        Self { root, blobs, referrers, names: name.map(Reference::whole).into_iter().collect(), .. }.rooted().await
     }
 
-    pub fn annotated(self, annotations: BTreeMap<String, String>) -> Result<Self, RegistryError> {
-        let former = self.root.digest.clone();
-        let root = self.root.annotated(annotations)?;
-        let current = |variant: Variant| if variant.manifest == former { Variant { manifest: root.digest.clone(), ..variant } } else { variant };
-        let variants = self.variants.into_iter().map(current).collect();
-        Ok(Self { root, variants, ..self })
+    pub async fn annotated(mut self, annotations: BTreeMap<String, String>) -> Result<Self, RegistryError> {
+        self.blobs.remove(&self.root.digest);
+        let root = Document::encode(self.root.manifest.clone().annotated(annotations))?;
+        Self { root, ..self }.rooted().await
     }
 
     pub fn archive(&self) -> Result<impl Stream<Item = Result<Bytes, RegistryError>> + Send + use<>, RegistryError> {
@@ -142,10 +141,10 @@ impl Layout {
             entry.set_annotations(name.map(|name| HashMap::from([(NAME.to_owned(), name.clone())])));
             entry
         });
-        let documents = [("oci-layout", Bytes::from_static(br#"{"imageLayoutVersion":"1.0.0"}"#)), (INDEX, Document::index(entries.collect(), BTreeMap::new())?.bytes)];
-        let documents = documents.map(|(path, bytes)| (path.to_owned(), sha256(&bytes), Blob::Memory(bytes)));
-        let members = self.contents().map(|(id, blob)| (format!("{BLOBS}/{}", id.digest()), id.clone(), blob)).chain(documents).collect::<Vec<_>>();
-        Ok(stream::iter(members).then(|(path, id, blob)| member(path, id, blob)).try_flatten().chain(stream::iter([Ok(Bytes::from_static(&[0; 1024]))])))
+        let documents = [("oci-layout", Bytes::from_static(br#"{"imageLayoutVersion":"1.0.0"}"#)), (INDEX, Document::encode(Contents::Index { manifests: entries.collect() }.into())?.bytes)];
+        let documents = documents.map(|(path, bytes)| (path.to_owned(), Blob::Memory(bytes)));
+        let members = self.blobs.iter().map(|(id, blob)| (format!("{BLOBS}/{}", id.digest()), blob.clone())).chain(documents).collect::<Vec<_>>();
+        Ok(stream::iter(members).then(|(path, blob)| member(path, blob)).try_flatten().chain(stream::iter([Ok(Bytes::from_static(&[0; 1024]))])))
     }
 
     pub const fn digest(&self) -> &Digest { &self.root.digest }
@@ -154,15 +153,7 @@ impl Layout {
 
     pub fn variant(&self, machine: &Platform) -> Result<&Variant, RegistryError> { Variant::best(&self.variants, machine) }
 
-    fn contents(&self) -> impl Iterator<Item = (&Digest, Blob)> {
-        let blobs = self.blobs.iter().filter(|(id, _)| **id != self.root.digest).map(|(id, blob)| (id, blob.clone()));
-        blobs.chain([(&self.root.digest, Blob::Memory(self.root.bytes.clone()))])
-    }
-
-    fn get(&self, id: &Digest) -> Result<Blob, RegistryError> {
-        let root = || (*id == self.root.digest).then(|| Blob::Memory(self.root.bytes.clone()));
-        self.blobs.get(id).cloned().or_else(root).ok_or_else(|| missing(id.as_ref()))
-    }
+    fn get(&self, id: &Digest) -> Result<&Blob, RegistryError> { self.blobs.get(id).ok_or_else(|| missing(id.as_ref())) }
 }
 
 impl Content for Layout {
@@ -170,7 +161,7 @@ impl Content for Layout {
 
     fn referrers(&self, subject: &Digest) -> impl Future<Output = Result<Vec<Descriptor>, RegistryError>> + Send { ready(Ok(self.referrers.get(subject).cloned().unwrap_or_default())) }
 
-    async fn blob(&self, id: &Digest) -> Result<BlobStream, RegistryError> { Ok(verified(self.get(id)?.open().await?, id.clone()).boxed()) }
+    async fn blob(&self, id: &Digest) -> Result<BlobStream, RegistryError> { self.get(id)?.open().await }
 }
 
 #[derive(Debug, Clone)]
@@ -207,22 +198,35 @@ struct PackedLayer {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn missing(entry: &str) -> RegistryError { RegistryError::Layout { entry: entry.to_owned() } }
+fn missing(entry: &str) -> RegistryError { RegistryError::malformed(format!("`{entry}` of the OCI layout"), io::Error::from(ErrorKind::NotFound)) }
 
 // --- [ARCHIVE]
 
-fn members(archive: TempPath) -> io::Result<HashMap<PathBuf, Blob>> {
+fn members(archive: TempPath) -> Result<(Bytes, HashMap<Digest, Blob>), RegistryError> {
     let archive = Arc::new(archive);
     let mut members = Archive::new(fs_err::File::open(archive.to_path_buf())?);
-    let files = members.entries_with_seek()?.map(|entry| {
-        let entry = entry?;
-        let path = entry.path()?;
-        Ok((path.strip_prefix(".").unwrap_or(&path).to_owned(), Blob::File { archive: Arc::clone(&archive), offset: entry.raw_file_position(), size: entry.size() }))
-    });
-    files.collect()
+    let named = |path: &Path| Some(Digest::from(path.strip_prefix(BLOBS).ok()?.to_str()?.parse::<Sha256Digest>().ok()?));
+    let (mut index, mut blobs) = (None, HashMap::new());
+    for member in members.entries_with_seek()? {
+        let mut member = member?;
+        let path = member.path()?.into_owned();
+        let path = path.strip_prefix(".").unwrap_or(&path);
+        if let Some(expected) = named(path) {
+            let blob = Blob::File { archive: Arc::clone(&archive), offset: member.raw_file_position(), size: member.size() };
+            let mut content = HashWriter::<Sha256, _>::new(io::sink());
+            io::copy(&mut member, &mut content)?;
+            match encoded(content.into_hasher()) {
+                found if found == expected => blobs.insert(found, blob),
+                found => return Err(RegistryError::Content { expected, found }),
+            };
+        } else if path == Path::new(INDEX) {
+            index = Some(io::read_to_string(&mut member)?.into());
+        }
+    }
+    Ok((index.ok_or_else(|| missing(INDEX))?, blobs))
 }
 
-async fn member(path: String, id: Digest, blob: Blob) -> Result<impl Stream<Item = Result<Bytes, RegistryError>> + Send, RegistryError> {
+async fn member(path: String, blob: Blob) -> Result<impl Stream<Item = Result<Bytes, RegistryError>> + Send, RegistryError> {
     let (mut header, size) = (Header::new_gnu(), blob.size());
     header.set_path(path)?;
     header.set_size(size);
@@ -230,20 +234,7 @@ async fn member(path: String, id: Digest, blob: Blob) -> Result<impl Stream<Item
     header.set_cksum();
     let padding = vec![0; usize::try_from(size.next_multiple_of(512) - size).map_err(io::Error::other)?];
     let [header, padding] = [Bytes::copy_from_slice(header.as_bytes()), padding.into()].map(|bytes| stream::iter([Ok(bytes)]));
-    Ok(header.chain(verified(blob.open().await?, id)).chain(padding))
-}
-
-fn verified(chunks: BlobStream, id: Digest) -> impl Stream<Item = Result<Bytes, RegistryError>> + Send {
-    stream::try_unfold((chunks, Sha256::default(), id), async |(mut rest, hash, expected)| match rest.try_next().await? {
-        Some(bytes) => {
-            let hash = hash.chain(&bytes);
-            Ok(Some((bytes, (rest, hash, expected))))
-        }
-        None => match encoded(hash) {
-            found if found == expected => Ok(None),
-            found => Err(RegistryError::Content { expected, found }),
-        },
-    })
+    Ok(header.chain(blob.open().await?).chain(padding))
 }
 
 // --- [LAYERS]

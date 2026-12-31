@@ -13,7 +13,7 @@ use zirbana_telemetry::metrics::Instrument::{Counter, Gauge, UpDownCounter};
 use zirbana_telemetry::metrics::{Observation, Series, metrics, number};
 use zirbana_telemetry::signals::unix_nanos;
 
-use super::{ContainerState, ContainerUsage, Measurements, device_number};
+use super::{ContainerState, ContainerUsage, Measurements, Memory, device_number};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -50,21 +50,23 @@ impl Measurements {
         let observation = Observation { time: self.time, start: started };
         let seconds = |nanos: Option<u64>| nanos.map(|nanos| Value::AsDouble(Duration::from_nanos(nanos).as_secs_f64()));
         let throttling = |count: fn(&ContainerThrottlingData) -> Option<u64>| self.throttling.as_ref().and_then(count).map(number);
-        let available = container.and_then(|held| held.memory_limit_bytes).zip(self.working_set_bytes).map(|(limit, used)| limit.saturating_sub(used));
+        let memory = |count: fn(&Memory) -> Option<u64>| self.memory.as_ref().and_then(count);
+        let working_set = memory(|memory| memory.working_set_bytes);
+        let available = container.and_then(|held| held.memory_limit_bytes).zip(working_set).map(|(limit, used)| limit.saturating_sub(used));
         let whole = observation.points([], [
             (CONTAINER_UPTIME, "s", Gauge, started.map(|at| Value::AsDouble(self.time.duration_since(at).as_secs_f64()))),
             ("container.cpu.logical.count", "{cpu}", Gauge, self.online_cpus.map(|count| Value::AsInt(count.into()))),
             ("container.cpu.throttling_data.periods", "{period}", Counter, throttling(|data| data.periods)),
             ("container.cpu.throttling_data.throttled_periods", "{period}", Counter, throttling(|data| data.throttled_periods)),
             ("container.cpu.throttling_data.throttled_time", "ns", Counter, throttling(|data| data.throttled_time)),
-            (CONTAINER_MEMORY_USAGE, "By", UpDownCounter, self.memory_bytes.map(number)),
-            (CONTAINER_MEMORY_WORKING_SET, "By", UpDownCounter, self.working_set_bytes.map(number)),
-            (CONTAINER_MEMORY_RSS, "By", UpDownCounter, self.rss_bytes.map(number)),
+            (CONTAINER_MEMORY_USAGE, "By", UpDownCounter, memory(|memory| Some(memory.used_bytes)).map(number)),
+            (CONTAINER_MEMORY_WORKING_SET, "By", UpDownCounter, working_set.map(number)),
+            (CONTAINER_MEMORY_RSS, "By", UpDownCounter, memory(|memory| memory.anonymous_bytes).map(number)),
             (CONTAINER_MEMORY_AVAILABLE, "By", UpDownCounter, available.map(number)),
-            ("container.memory.fails", "{fail}", Counter, self.memory_limit_hits.map(number)),
+            ("container.memory.fails", "{fail}", Counter, memory(|memory| Some(memory.limit_hits)).map(number)),
             ("container.pids.count", "{pid}", UpDownCounter, self.tasks.map(number)),
         ]);
-        let faults = [("minor", self.minor_faults), ("major", self.major_faults)].into_iter().flat_map(move |(kind, count)| {
+        let faults = [("minor", memory(|memory| memory.minor_faults)), ("major", memory(|memory| memory.major_faults))].into_iter().flat_map(move |(kind, count)| {
             let reading = ("container.paging.faults", "{fault}", Counter, count.map(number));
             observation.points([KeyValue::new(SYSTEM_PAGING_FAULT_TYPE, kind)], [reading])
         });

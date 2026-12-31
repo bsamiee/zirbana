@@ -23,12 +23,6 @@ impl Isolation {
     }
 }
 
-#[derive(Debug)]
-pub enum Read<'connection> {
-    Here(Transaction<'connection, Postgres>),
-    OnWriter(Unreached),
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum Unreached {
     #[error("this server did not replay the write in time")]
@@ -36,7 +30,7 @@ pub enum Unreached {
     #[error("this server is on another timeline or in another cluster than the write")]
     History,
     #[error(transparent)]
-    Failed(#[from] PostgresError),
+    Failed(#[from] sqlx::Error),
 }
 
 #[derive(Debug, strum::EnumString)]
@@ -56,24 +50,22 @@ impl Position {
         Ok(position)
     }
 
-    pub async fn wait(self, connection: &mut PgConnection, isolation: Isolation, within: Duration) -> Read<'_> {
-        let waiting = async move {
-            let mut transaction = connection.begin_with(isolation.begin()).await?;
-            let timeout = milliseconds(within).clamp(1, i32::MAX.cast_unsigned().into());
-            let wait = AssertSqlSafe(format!("WAIT FOR LSN '{}' WITH (TIMEOUT {timeout}, NO_THROW)", self.lsn));
-            let Text(status) = sqlx::query_scalar(wait).persistent(false).fetch_one(&mut *transaction).await?;
-            let unreached = match status {
-                Status::Timeout => Some(Unreached::Timeout),
-                Status::Success | Status::NotInRecovery => {
-                    let is_reached = sqlx::query_scalar::<_, bool>("SELECT wal_positions.is_reached($1)").bind(Text(self)).fetch_one(&mut *transaction).await?;
-                    (!is_reached).then_some(Unreached::History)
-                }
-            };
-            match unreached {
-                None => Ok(Read::Here(transaction)),
-                Some(reason) => transaction.rollback().await.map(|()| Read::OnWriter(reason)),
+    pub async fn wait(self, connection: &mut PgConnection, isolation: Isolation, within: Duration) -> Result<Transaction<'_, Postgres>, Unreached> {
+        let mut transaction = connection.begin_with(isolation.begin()).await?;
+        let timeout = milliseconds(within).clamp(1, i32::MAX.cast_unsigned().into());
+        let waiting = AssertSqlSafe(format!("WAIT FOR LSN '{}' WITH (TIMEOUT {timeout}, NO_THROW)", self.lsn));
+        let Text(status) = sqlx::query_scalar(waiting).persistent(false).fetch_one(&mut *transaction).await?;
+        let reached = match status {
+            Status::Timeout => Err(Unreached::Timeout),
+            Status::Success | Status::NotInRecovery => {
+                let is_reached = sqlx::query_scalar::<_, bool>("SELECT wal_positions.is_reached($1)").bind(Text(self)).fetch_one(&mut *transaction).await?;
+                is_reached.ok_or(Unreached::History)
             }
         };
-        waiting.await.unwrap_or_else(|failure: sqlx::Error| Read::OnWriter(Unreached::Failed(failure.into())))
+        if let Err(reason) = reached {
+            transaction.rollback().await?;
+            return Err(reason);
+        }
+        Ok(transaction)
     }
 }

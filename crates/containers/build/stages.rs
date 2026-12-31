@@ -4,9 +4,10 @@ use std::sync::LazyLock;
 use parse_dockerfile::{Flag, Instruction, Source};
 use regex::{Captures, Regex};
 
-use crate::definition::{BuildDefinition, DeclaredDockerfile, familiar_name};
-use crate::ecosystems::{EcosystemError, reachable_from};
+use crate::definition::{Definition, familiar_name};
+use crate::ecosystems::{EcosystemError, closure};
 use crate::errors::BuildError;
+use crate::variables::Variable;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -18,13 +19,12 @@ enum Read {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn images(BuildDefinition { dockerfile: text, variables, .. }: &BuildDefinition, declared: &DeclaredDockerfile) -> Result<Vec<String>, BuildError> {
-    let DeclaredDockerfile { filename, target, contexts, .. } = declared;
-    let dockerfile = parse_dockerfile::parse(text).map_err(EcosystemError::malformed(format!("`{filename}`")))?;
+pub(crate) fn images(Definition { dockerfile: text, target, contexts, variables, .. }: &Definition) -> Result<Vec<String>, BuildError> {
+    let dockerfile = parse_dockerfile::parse(text).map_err(EcosystemError::malformed("the Dockerfile"))?;
     let known = dockerfile.global_args().fold(BTreeMap::new(), |mut known, argument| {
         let stated = argument.arguments.value.trim();
         let (name, default) = stated.split_once('=').map_or((stated, None), |(name, default)| (name, Some(default)));
-        let value = variables.arguments.get(name).cloned().or_else(|| Some(expanded(&known, default?.trim_matches('"'))));
+        let value = variables.get(name).and_then(Variable::argument).map(str::to_owned).or_else(|| Some(expanded(&known, default?.trim_matches('"'))));
         let is_unset = !known.contains_key(name) && !["BUILD", "TARGET"].iter().any(|prefix| name.starts_with(prefix));
         known.extend(value.or_else(|| is_unset.then(String::new)).map(|value| (name.to_owned(), value)));
         known.extend(stated.split_whitespace().skip(1).filter_map(|word| word.split('=').next()).map(|other| (other.to_owned(), format!("${other}"))));
@@ -51,11 +51,12 @@ pub(crate) fn images(BuildDefinition { dockerfile: text, variables, .. }: &Build
         base.into_iter().chain(steps).collect::<Vec<_>>()
     };
     let start = match target {
-        Some(target) => Some(named(target, stages.len()).ok_or_else(|| format!("no stage has the name `{target}`")).map_err(EcosystemError::malformed(format!("`{filename}`")))?),
+        Some(target) => Some(named(target, stages.len()).ok_or_else(|| format!("no stage has the name `{target}`")).map_err(EcosystemError::malformed("the Dockerfile"))?),
         None => stages.len().checked_sub(1),
     };
-    let needed = reachable_from(start, |&index| read(index).into_iter().filter_map(|read| if let Read::Stage(stage) = read { Some(stage) } else { None }).collect());
-    let images = needed.into_keys().flat_map(read).filter_map(|read| match read {
+    let stages_of = |reads: &Vec<Read>| reads.iter().filter_map(|read| if let Read::Stage(stage) = read { Some(*stage) } else { None }).collect::<Vec<_>>();
+    let Ok(needed) = closure(start, |&index| Ok::<_, !>(read(index)), stages_of);
+    let images = needed.into_values().flatten().filter_map(|read| match read {
         Read::Stage(_) => None,
         Read::Image(image) if image == "scratch" || is_context(&image) => None,
         Read::Image(input) if input.contains(|character: char| character.is_whitespace() || "$\\`\"'".contains(character)) => Some(Err(BuildError::Unresolved { input })),

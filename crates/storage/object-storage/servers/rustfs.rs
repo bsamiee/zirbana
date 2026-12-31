@@ -143,8 +143,6 @@ impl Users for Rustfs {
         self.write(Method::PUT, "add-service-accounts", &[], Some(json!({ "targetUser": name, "accessKey": id, "secretKey": secret }))).await
     }
 
-    async fn activate_key(&self, _: &str, id: &str) -> Result<(), ProviderError> { self.write(Method::POST, "update-service-account", &[("accessKey", id)], Some(json!({ "newStatus": "on" }))).await }
-
     async fn delete_key(&self, _: &str, id: &str) -> Result<(), ProviderError> { present(self.write(Method::DELETE, "delete-service-accounts", &[("accessKey", id)], None).await).map(drop) }
 
     async fn delete(&self, name: &str) -> Result<(), ProviderError> {

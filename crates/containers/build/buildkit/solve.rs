@@ -1,67 +1,89 @@
 use core::future::ready;
 use core::pin::pin;
 use core::time::Duration;
+use std::io::{self, ErrorKind};
+use std::sync::Arc;
 
 use bollard_buildkit_proto::moby::buildkit::v1::control_client::ControlClient;
-use bollard_buildkit_proto::moby::buildkit::v1::{SolveRequest, SolveResponse, StatusRequest};
+use bollard_buildkit_proto::moby::buildkit::v1::{SolveRequest, SolveResponse, StatusRequest, frontend};
+use futures::future::{Either, select};
 use futures::{StreamExt, TryFutureExt};
+use oci_spec::distribution::Reference;
+use tokio::sync::Mutex;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
-use tonic::{Response, Status, transport::Channel};
+use tonic::{Response, Status};
+use tracing::Instrument;
+use uuid::Uuid;
 
-use super::progress::Progress;
-use super::session::Session;
+use super::gateway::Gateway;
+use super::progress::{Progress, reason};
+use super::session::{Archive, Session};
+use super::{Build, Builder, Request, repository};
 use crate::errors::BuildError;
 
-// --- [VALUES] --------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) const INACTIVITY: Duration = Duration::from_secs(5);
+impl Builder {
+    pub(super) async fn solve<T>(
+        &self,
+        Request { capture, build: Build { registry, observer, .. }, folders, secrets }: &Request<'_>,
+        control: SolveRequest,
+        image: Option<&Reference>,
+        archive: Option<Archive>,
+        evaluation: impl AsyncFnOnce(Gateway) -> Result<(frontend::Result, T), Status>,
+    ) -> Result<(SolveResponse, T), BuildError> {
+        const INACTIVITY: Duration = Duration::from_secs(5);
+        let lost = |status: Status| BuildError::Connection { reason: reason(&status).into() };
+        let slot = Arc::clone(&self.slots).acquire_owned().await.map_err(io::Error::other)?;
+        let [build, session_id] = [(); 2].map(|()| Uuid::new_v4().simple().to_string());
+        let session = Session { credentials: registry.credentials(), folders: folders.clone(), secrets: secrets.clone(), shared_key: image.map_or_default(repository), archive: Mutex::new(archive) };
+        let serving = session.serve(&session_id, ControlClient::new(self.channel.clone())).await.map_err(lost)?;
+        let native = self.offers.first().map(|offer| offer.native.clone());
+        let gateway = Gateway::new(self.channel.clone(), &build, session_id.clone(), native).map_err(io::Error::other)?;
+        let mut progress = Progress::new(&image.map_or_else(|| capture.digest().to_string(), Reference::whole), observer.clone(), secrets.mask());
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-pub(super) struct Solve<Serving = Session> {
-    pub(super) request: SolveRequest,
-    pub(super) session: Serving,
-    pub(super) progress: Progress,
-}
-
-impl Solve {
-    pub(super) async fn open(self, channel: Channel) -> Solve<Result<impl Future<Output = Status>, Status>> {
-        let Self { request, session, progress } = self;
-        let session = session.serve(&request.session, ControlClient::new(channel)).await;
-        Solve { request, session, progress }
-    }
-}
-
-impl<Serving: Future<Output = Status>> Solve<Result<Serving, Status>> {
-    pub(super) async fn run(self, channel: Channel, cancellation: CancellationToken) -> Result<SolveResponse, BuildError> {
-        let Self { request, session, mut progress } = self;
-        let [mut control, mut watching] = [channel.clone(), channel].map(ControlClient::new);
-        let status = StatusRequest { r#ref: request.r#ref.clone() };
-        let mut reports = pin!(watching.status(status).map_ok(Response::into_inner).try_flatten_stream().scan((), |(), report| ready(report.ok())).fuse());
-        let answer = {
-            let mut solving = pin!(async {
-                let serving = session?;
-                let mut solving = pin!(control.solve(request));
-                let answer = tokio::select! {
-                    biased;
-                    answer = &mut solving => answer,
-                    ended = serving => timeout(INACTIVITY, solving).await.unwrap_or(Err(ended)),
-                };
-                answer.map(Response::into_inner)
-            });
-            loop {
-                tokio::select! {
-                    biased;
-                    () = cancellation.cancelled() => break Err(Status::cancelled("nobody waits for this build any more")),
-                    answer = &mut solving => break answer,
-                    Some(report) = reports.next() => progress.record(report),
+        let cancellation = CancellationToken::new();
+        let _caller = cancellation.clone().drop_guard();
+        let [mut solver, mut watcher] = [(); 2].map(|()| ControlClient::new(self.channel.clone()));
+        let solving = async move {
+            let _slot = slot;
+            let status = StatusRequest { r#ref: build.clone() };
+            let mut reports = pin!(watcher.status(status).map_ok(Response::into_inner).try_flatten_stream().scan((), |(), report| ready(report.ok())).fuse());
+            let mut serving = pin!(serving);
+            let answer = {
+                let mut solving = pin!(solver.solve(SolveRequest { r#ref: build, session: session_id, ..control }).map_ok(Response::into_inner));
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = cancellation.cancelled() => break Err(Status::cancelled("nobody waits for this build any more")),
+                        answer = &mut solving => break answer,
+                        ended = &mut serving => break timeout(INACTIVITY, &mut solving).await.unwrap_or(Err(ended)),
+                        Some(report) = reports.next() => progress.record(report),
+                    }
                 }
+            };
+            while let Ok(Some(report)) = timeout(INACTIVITY, reports.next()).await {
+                progress.record(report);
             }
+            progress.finish(answer)
         };
-        while let Ok(Some(report)) = timeout(INACTIVITY, reports.next()).await {
-            progress.record(report);
+        let solving = tokio::spawn(Box::pin(solving.in_current_span()));
+        let running = async { solving.await.map_err(io::Error::from)? };
+        let evaluating = async {
+            let (answer, value) = evaluation(gateway.clone()).await.map_or_else(|status| (Err(status.clone()), Err(status)), |(answer, value)| (Ok(answer), Ok(value)));
+            gateway.finish(answer).await.and(value)
+        };
+        let outcome = match select(pin!(running), pin!(evaluating)).await {
+            Either::Left((Ok(answer), evaluating)) => evaluating.await.map(|value| (answer, value)).map_err(lost),
+            Either::Left((Err(failure), _)) => Err(failure),
+            Either::Right((Ok(value), running)) => running.await.map(|answer| (answer, value)),
+            Either::Right((Err(status), running)) => Err(timeout(INACTIVITY, running).await.ok().and_then(Result::err).unwrap_or_else(|| lost(status))),
+        };
+        let unread = if let Err(BuildError::Dockerfile { image: Some(image), .. }) = &outcome { registry.resolve(image).await.err() } else { None };
+        match unread.filter(|refused| matches!(refused.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::ResourceBusy)) {
+            Some(refused) => Err(refused.into()),
+            None => outcome,
         }
-        progress.finish(answer)
     }
 }

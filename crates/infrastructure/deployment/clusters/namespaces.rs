@@ -1,6 +1,5 @@
 use core::mem;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
 
 use futures::future::join_all;
 use itertools::Itertools;
@@ -26,7 +25,8 @@ use crate::host::boxed;
 use crate::network::connectivity::Connectivity;
 use crate::operator::{Claimed, Operator};
 use crate::state::Snapshot;
-use crate::state::work::clusters::{ClusterDetails, ClusterTokens};
+use crate::state::volumes::VolumeEntry;
+use crate::state::work::clusters::{ClusterDetails, ClusterIdentity};
 use crate::state::work::routes::Publication;
 use crate::state::work::workloads::TaskRun;
 use crate::state::work::{self, Infrastructure};
@@ -68,12 +68,12 @@ impl Operator<'_> {
         let is_here = |run: &TaskRun| run.target.as_ref().and_then(ComputeTarget::try_as_cluster_ref) == Some(cluster);
         let latest = state.records.iter().filter_map(|(process, record)| Some((TaskRun::latest(record).filter(is_here)?.id, process))).collect::<BTreeMap<_, _>>();
         let tasks = tasks.into_iter().map(|(task, progress)| {
-            let attempt = task.attempt().clone();
+            let attempt = task.attempt;
             let present = latest.get(&attempt.to_string()).copied();
             let process = present.or_else(|| processes.iter().rfind(|(program, _)| attempt.name.starts_with(program.as_str())).map(|(_, process)| process)).cloned();
             ProgramTask { process, attempt, progress, is_latest: present.is_some() }
         });
-        let versions = versions.into_iter().map(|rollout| (processes.get(rollout.version.program()).cloned(), rollout));
+        let versions = versions.into_iter().map(|rollout| (processes.get(&rollout.version.program).cloned(), rollout));
         let (versions, tasks) = (versions.collect(), tasks.collect());
         Ok(Programs { namespace, versions, tasks })
     }
@@ -86,7 +86,7 @@ impl Operator<'_> {
             return Ok((ObservedState::Absent.into(), None));
         }
         let silent = |failure: DeploymentError| {
-            tracing::warn!(cluster = %cluster.id, error = %Report::new(failure), "does not answer, so `apply` looks after its members first");
+            tracing::warn!(cluster = %cluster.id, error = %failure, "does not answer, so `apply` looks after its members first");
             Ok((ObservedState::Differs(nebts! { "server".to_owned() }).into(), None))
         };
         let namespace = match self.namespace(&cluster.id, state).await {
@@ -102,9 +102,9 @@ impl Operator<'_> {
     async fn read_namespace(&self, cluster: &Cluster, namespace: &Namespace, state: &Snapshot) -> Result<(ResourceObservation, Contents), DeploymentError> {
         let address = Address::from(&cluster.id);
         let recorded = state.outputs::<work::clusters::Cluster>(&address);
-        let (server, status) = (namespace.cluster().server().to_string(), namespace.observe().await?);
+        let (server, status) = (namespace.cluster.server().to_string(), namespace.observe().await?);
         let found = status.as_ref().map(|status| status.uid.as_str());
-        let is_elsewhere = |held: &&ClusterDetails| (held.server.as_str(), held.namespace.as_str()) != (server.as_str(), namespace.name()) && found != Some(held.uid.as_str());
+        let is_elsewhere = |held: &&ClusterDetails| (held.server.as_str(), held.namespace.as_str()) != (server.as_str(), namespace.name.as_str()) && found != Some(held.uid.as_str());
         if let Some(ClusterDetails { server, namespace, .. }) = recorded.filter(is_elsewhere)
             && let Some(held) = state.placed_in(&cluster.id).into_iter().next()
         {
@@ -124,14 +124,14 @@ impl Operator<'_> {
             (Some(_), Some(held)) if held.server != server => ObservedState::Differs(nebts! { "server".to_owned() }),
             (Some(_), _) => ObservedState::Current,
         };
-        Ok((ResourceObservation { fields: BTreeMap::from([(None, fields.into_iter().filter(Field::is_drifted).collect())]), ..state.into() }, contents))
+        Ok((ResourceObservation::from(state).with_fields(fields.into_iter().filter(Field::is_drifted)), contents))
     }
 }
 
 async fn contents(namespace: &Namespace, cluster: &Id<{ Kind::Cluster }>, state: &Snapshot) -> Result<Contents, DeploymentError> {
-    let held = state.volumes.named.iter().filter_map(|(id, volume)| {
+    let held = state.volumes.iter().filter_map(|volume| {
         let (_, uid) = volume.claim().filter(|(on, _)| *on == cluster)?;
-        Some((Address::from(id), volume.volume.as_str(), uid))
+        Some((volume.owner(), volume.name(), uid))
     });
     let claims = held.map(async |(volume, name, uid)| {
         let reason = match namespace.claim(name).await? {
@@ -142,18 +142,18 @@ async fn contents(namespace: &Namespace, cluster: &Id<{ Kind::Cluster }>, state:
         Ok::<_, KubernetesError>(reason.map(|reason| (volume, reason)))
     });
     let (programs, lost) = tokio::join!(namespace.versions(), join_all(claims));
-    let lost = DeploymentError::collected(lost.into_iter().map(|claim| claim.map_err(DeploymentError::from)));
+    let lost = DeploymentError::collected(lost.into_iter().flatten_ok().map(|claim| claim.map_err(DeploymentError::from)));
     let (programs, lost) = both(programs.map_err(DeploymentError::from), lost)?;
-    Ok(Contents { programs, lost: lost.into_iter().flatten().collect() })
+    Ok(Contents { programs, lost })
 }
 
 async fn admitted(address: &Address, cluster: &Cluster, namespace: &Namespace, status: Option<&NamespaceStatus>) -> Result<(), DeploymentError> {
-    let name = namespace.name();
+    let name = &namespace.name;
     match (&cluster.namespace, status) {
         (Some(_), None) => Err(refused(address, format!("has no namespace `{name}`. Create it there, or leave out `namespace` for one of this environment alone"))),
         (Some(_), Some(NamespaceStatus { is_ending: true, .. })) => Err(DeploymentError::reported(FailureClass::Unavailable, format!("the cluster is removing namespace `{name}`"))),
         (Some(_), Some(_)) => Ok(()),
-        (None, Some(NamespaceStatus { owner, .. })) if owner.as_ref() != Some(namespace.owner()) => {
+        (None, Some(NamespaceStatus { owner, .. })) if owner.as_ref() != Some(&namespace.owner) => {
             let owner = owner.as_ref().map_or_else(|| "somebody else".to_owned(), |owner| format!("{} of {}", owner.project(), owner.manager()));
             Err(refused(address, format!("has a namespace `{name}` that belongs to {owner}. State it as `namespace` to use it, or rename this environment")))
         }
@@ -169,9 +169,9 @@ async fn admitted(address: &Address, cluster: &Cluster, namespace: &Namespace, s
 impl Claimed<'_> {
     pub(crate) async fn converge_cluster(&self, connectivity: Option<&Connectivity<'_>>, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let address = step.change.address.clone();
-        let cluster = self.environment.clusters.iter().find(|cluster| Address::from(&cluster.id) == address).ok_or_else(|| refused(&address, "has no recorded declaration"))?;
+        let cluster = self.find::<Cluster>(&address).ok_or_else(|| refused(&address, "has no recorded declaration"))?;
         match (&cluster.distribution, connectivity) {
-            (Distribution::Kubernetes(_), _) => Ok(Outputs::confidential::<work::clusters::Cluster>(self.provide_namespace(cluster, step).await?, ClusterTokens::default())),
+            (Distribution::Kubernetes(_), _) => Ok(Outputs::confidential::<work::clusters::Cluster>(self.provide_namespace(cluster, step).await?, ClusterIdentity::default())),
             (Distribution::K3s(k3s), Some(connectivity)) => boxed(|| self.converge_k3s(connectivity, cluster, k3s, step)).await,
             (Distribution::K3s(_), None) => Err(refused(&address, "is installed by `apply` alone")),
         }
@@ -184,9 +184,9 @@ impl Claimed<'_> {
             if cluster.namespace.is_none() {
                 namespace.create(deadline).await?;
             }
-            let absent = || refused(&(&cluster.id).into(), format!("has no namespace `{}`. Create it there, or leave out `namespace`", namespace.name()));
+            let absent = || refused(&(&cluster.id).into(), format!("has no namespace `{}`. Create it there, or leave out `namespace`", namespace.name));
             let status = namespace.observe().await?.ok_or_else(absent)?;
-            let (server, namespace) = (namespace.cluster().server().to_string(), namespace.name().to_owned());
+            let (server, namespace) = (namespace.cluster.server().to_string(), namespace.name.clone());
             Ok(ClusterDetails { server, namespace, uid: status.uid, .. })
         };
         step.bounded(providing).await?
@@ -208,7 +208,7 @@ impl Claimed<'_> {
             let ending = async {
                 let namespace = self.namespace(&id).await?;
                 match namespace.observe().await? {
-                    Some(status) if status.owner.as_ref() == Some(namespace.owner()) && uid.is_none_or(|uid| uid == status.uid) => Ok::<_, DeploymentError>(namespace.terminate(deadline).await?),
+                    Some(status) if status.owner.as_ref() == Some(&namespace.owner) && uid.is_none_or(|uid| uid == status.uid) => Ok::<_, DeploymentError>(namespace.terminate(deadline).await?),
                     Some(_) | None => Ok(()),
                 }
             };
@@ -225,7 +225,7 @@ impl Snapshot {
         let target = ComputeTarget::from(cluster.clone());
         let copies = self.replicas.iter().filter(|(_, replicas)| replicas.present().any(|member| member.on == target)).map(|(process, _)| process.clone());
         let tasks = self.records.iter().filter(|(_, record)| TaskRun::latest(record).is_some_and(|run| run.exit.is_none() && run.target.as_ref() == Some(&target))).map(|(task, _)| task.clone());
-        let volumes = self.volumes.named.iter().filter(|(_, volume)| volume.on.contains(&target)).map(|(volume, _)| volume.into());
+        let volumes = self.volumes.iter().filter(|volume| volume.on.contains(&target)).map(VolumeEntry::owner);
         copies.chain(tasks).chain(volumes).collect()
     }
 
@@ -240,7 +240,7 @@ impl Snapshot {
         let target = ComputeTarget::from(cluster.clone());
         let volumes = self.placed_in(cluster).into_iter().filter(|held| held.kind() == Kind::Volume).collect::<BTreeSet<_>>();
         self.records.retain(|address, _| !volumes.contains(address));
-        self.volumes.named.retain(|volume, _| !volumes.contains(&Address::from(volume)));
+        self.volumes.retain(|volume| !volumes.contains(&volume.owner()));
         for replicas in self.replicas.values_mut() {
             replicas.members.retain(|_, member| member.on != target);
             replicas.places.remove(&target);

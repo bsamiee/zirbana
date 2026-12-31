@@ -1,17 +1,17 @@
-use core::ops::{ControlFlow, RangeInclusive};
-use core::{iter, net::IpAddr, time::Duration};
+use core::{iter, net::IpAddr, ops::ControlFlow, ptr, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use futures::{TryFutureExt, TryStreamExt};
 use ipnet::IpNet;
-use itertools::iproduct;
+use itertools::{Itertools, iproduct};
 use nonempty_collections::NEBTreeSet;
 use secrecy::{ExposeSecret, SecretString};
+use serde::Deserialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
-use zirbana_accounts::{Deadline, Identity, Intent, Mutations, ObjectReference, Observation, Owner, Pending, ProviderError, Supplier};
+use zirbana_accounts::{Deadline, Identity, Mutations, ObjectReference, Observation, Owner, Pending, ProviderError, Supplier};
 use zirbana_machine::commands::shell;
 use zirbana_machine::facts::Distribution;
 use zirbana_machine::facts::network::{Address, Interface};
@@ -19,19 +19,23 @@ use zirbana_machine::files::Content;
 use zirbana_machine::packages::{Repository, Software};
 use zirbana_machine::{Machine, sysctl};
 
-use crate::access::{Caller, Connection, Protocol};
-use crate::mesh::{Departure, Detachment, Driver, Enrollment, Membership, MeshError, Policies, Prerequisite};
+use crate::access::{Caller, Connection, Protocol, Rules};
+use crate::mesh::{Departure, Detachment, Driver, Enrollment, Membership, MeshError, Prerequisite, Revision};
 use crate::peers::{Change, Peer};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [CLIENTS]
 
+#[derive(Deserialize)]
+pub(crate) struct EnrollmentKey {
+    key: SecretString,
+}
+
 pub(crate) struct Client {
     pub(crate) software: Software<'static>,
     pub(crate) repository: fn(&Distribution) -> Option<Repository>,
     pub(crate) unit: &'static str,
-    pub(crate) resume: &'static [&'static str],
     pub(crate) status: &'static [&'static str],
     pub(crate) state: &'static str,
     pub(crate) remains: &'static [&'static str],
@@ -63,7 +67,7 @@ impl Client {
         }
     }
 
-    pub(crate) async fn log_in(machine: &Machine, command: impl IntoIterator<Item = String>, key: &SecretString) -> Result<(), MeshError> {
+    pub(crate) async fn log_in(machine: &Machine, command: impl IntoIterator<Item = String>, EnrollmentKey { key }: EnrollmentKey) -> Result<(), MeshError> {
         Ok(machine.root().open(shell(r#"cat | "$@""#).args(command)).await?.success(key.expose_secret().as_bytes()).await.map(drop)?)
     }
 
@@ -78,39 +82,82 @@ impl Client {
 
 // --- [ACCESS]
 
-#[derive(Debug, Clone)]
-pub(crate) struct Opening {
-    pub(crate) protocol: Option<Protocol>,
-    pub(crate) ports: RangeInclusive<u16>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+#[display("{from} to {to} on {protocol}")]
+pub(crate) struct Way<'peer> {
+    pub(crate) from: &'peer str,
+    pub(crate) to: &'peer str,
+    pub(crate) protocol: Protocol,
 }
 
-pub(crate) fn listed<Native>(
-    stated: &BTreeSet<Connection<Caller>>,
-    peers: &[Native],
-    id: impl Fn(&Native) -> &str,
-    is_at: impl Fn(&Native, IpAddr) -> bool,
-) -> (BTreeSet<Connection>, BTreeSet<Connection>) {
-    let resolved = stated.iter().filter_map(|Connection { from, to, protocol, first_port, last_port }| {
-        let from = match from {
-            Caller::Member(member) => member.clone(),
-            Caller::At(address) => peers.iter().find(|peer| is_at(peer, *address)).map(|peer| Identity { id: id(peer).to_owned(), immutable: id(peer).to_owned() })?,
+pub(crate) struct Rule {
+    pub(crate) owner: Option<Uuid>,
+    pub(crate) openings: Vec<([BTreeSet<String>; 2], Vec<Protocol>)>,
+    pub(crate) id: String,
+    pub(crate) name: String,
+}
+
+impl Rule {
+    fn ways(&self, is_included: impl Fn(&str) -> bool) -> impl Iterator<Item = Way<'_>> {
+        self.openings.iter().flat_map(move |(ends, protocols)| {
+            let [from, to] = ends.each_ref().map(|peers| peers.iter().map(String::as_str).filter(|peer| is_included(peer)).collect::<Vec<_>>());
+            iproduct!(from, to, protocols).filter(|(from, to, _)| from != to).map(|(from, to, &protocol)| Way { from, to, protocol })
+        })
+    }
+}
+
+pub(crate) struct Access<Document> {
+    pub(crate) peers: BTreeMap<String, BTreeSet<IpAddr>>,
+    pub(crate) rules: Vec<Rule>,
+    pub(crate) document: Document,
+}
+
+pub(crate) struct Difference<'access> {
+    pub(crate) owner: Uuid,
+    pub(crate) declared: BTreeSet<Way<'access>>,
+    pub(crate) missing: BTreeSet<Way<'access>>,
+    pub(crate) obsolete: Vec<&'access Rule>,
+}
+
+impl<Document> Access<Document> {
+    fn compare<'access>(&'access self, owner: Uuid, connections: &'access BTreeSet<Connection>) -> (Difference<'access>, Rules) {
+        let resolved = connections.iter().filter_map(|connection| {
+            let from = match &connection.from {
+                Caller::Member(member) => &member.id,
+                Caller::At(address) => self.peers.iter().find(|(_, addresses)| addresses.contains(address))?.0,
+            };
+            (*from != connection.to.id).then_some((Way { from, to: &connection.to.id, protocol: connection.protocol }, connection))
+        });
+        let (declared, unlisted) = resolved.partition::<BTreeMap<_, _>, _>(|(way, _)| [way.from, way.to].iter().all(|peer| self.peers.contains_key(*peer)));
+        let own = self.rules.iter().filter(|rule| rule.owner == Some(owner));
+        let granted = own.clone().filter_map(|rule| Some((rule.ways(|_| true).exactly_one().ok()?, rule))).filter(|(way, _)| declared.contains_key(way)).collect::<BTreeMap<_, _>>();
+        let obsolete = own.filter(|rule| !granted.values().any(|granting| ptr::eq(*granting, *rule))).collect::<Vec<_>>();
+        let missing = declared.iter().filter(|(way, _)| !granted.contains_key(way)).map(|(way, connection)| (*way, *connection)).collect::<BTreeMap<_, _>>();
+
+        let members = declared.keys().flat_map(|way| [way.from, way.to]).collect::<BTreeSet<_>>();
+        let is_declared = |way: Way<'_>| {
+            let open = declared.keys().filter(|open| [open.from, open.to] == [way.from, way.to]).map(|open| open.protocol);
+            way.protocol.without(open.chain([Protocol::Icmp])).is_empty()
         };
-        Some(Connection { from, to: to.clone(), protocol: *protocol, first_port: *first_port, last_port: *last_port })
-    });
-    let is_listed = |member: &Identity| peers.iter().any(|peer| id(peer) == member.id);
-    resolved.partition(|Connection { from, to, .. }| is_listed(from) && is_listed(to))
+        let wider = self.rules.iter().filter(|rule| rule.owner.is_none() && !rule.ways(|peer| members.contains(peer)).all(is_declared));
+        let rules = Rules {
+            missing: missing.values().copied().cloned().collect(),
+            unlisted: unlisted.into_values().cloned().collect(),
+            obsolete: obsolete.iter().map(|rule| rule.name.clone()).collect(),
+            wider: wider.map(|rule| rule.name.clone()).collect(),
+            external: None,
+        };
+        (Difference { owner, declared: declared.into_keys().collect(), missing: missing.into_keys().collect(), obsolete }, rules)
+    }
 }
 
-pub(crate) fn members<Native>(connections: &BTreeSet<Connection>, find: impl Fn(&Identity) -> Option<Native>) -> BTreeMap<&Identity, Native> {
-    connections.iter().flat_map(|Connection { from, to, .. }| [from, to]).filter_map(|member| Some((member, find(member)?))).collect()
-}
+#[async_trait]
+pub(crate) trait Policies: Supplier<Peer> {
+    type Document: Send + Sync;
 
-pub(crate) fn exceed(connections: &BTreeSet<Connection>, sources: &[&Identity], targets: &[&Identity], openings: &[Opening]) -> bool {
-    let is_declared = |source: &Identity, target: &Identity, Opening { protocol, ports }: &Opening| {
-        let mut between = connections.iter().filter(|connection| connection.from == *source && connection.to == *target && *protocol == Some(connection.protocol));
-        between.any(|connection| connection.first_port <= *ports.start() && *ports.end() <= connection.last_port)
-    };
-    iproduct!(sources, targets, openings).any(|(source, target, opening)| source != target && !is_declared(source, target, opening))
+    async fn access(&self) -> Result<Access<Self::Document>, ProviderError>;
+
+    async fn write(&self, access: &Access<Self::Document>, difference: Difference<'_>, rules: Rules) -> Result<Revision<'_>, ProviderError>;
 }
 
 // --- [NETWORKS]
@@ -127,6 +174,8 @@ pub(crate) trait ControlPlane: Policies {
     async fn log_in(&self, machine: &Machine, enrollment: &Enrollment<'_>) -> Result<(), MeshError>;
 
     async fn configure(&self, machine: &Machine, enrollment: &Enrollment<'_>, member: &Identity) -> Result<(), MeshError>;
+
+    async fn take_over(&self, machine: &Machine, owner: Uuid, request: Uuid) -> Result<(), MeshError>;
 
     async fn log_out(&self, machine: &Machine, requests: &BTreeSet<Uuid>, is_member: bool) -> Result<bool, MeshError>;
 
@@ -180,8 +229,8 @@ impl<Network: ControlPlane> Driver for Network {
             None => BTreeSet::new(),
         };
         let login = match machine.filter(|_| member.is_none() || !users.is_empty()) {
-            Some(machine) => match self.identify(machine).await {
-                Ok(peer) => Some(supplier.record(&peer, peer.owning_request()).await?),
+            Some(machine) => match self.observe(machine).await {
+                Ok(membership) => Some(membership.member),
                 Err(MeshError::Detached { reason: Detachment::Absent | Detachment::Elsewhere(_), .. }) => None,
                 Err(MeshError::Detached { member: login, .. }) => login.map(|login| *login).or_else(|| member.cloned()),
                 Err(error) => return Err(error),
@@ -189,21 +238,24 @@ impl<Network: ControlPlane> Driver for Network {
             None => None,
         };
         let shared = login.as_ref().filter(|_| !users.is_empty()).map(|login| login.identity.clone());
-        let member = member.or(login.as_ref()).filter(|member| member.owner.is_some() && shared.as_ref() != Some(&member.identity));
-        let requests = member.and_then(|member| member.owner).into_iter().chain([request]).collect::<BTreeSet<_>>();
-        if let Some(member) = member {
-            supplier.remove(member, request).await?;
+        let ending = member.or(login.as_ref()).filter(|ending| ending.owner.is_some() && shared.as_ref() != Some(&ending.identity));
+        let owner = ending.and_then(|ending| ending.owner);
+        let requests = owner.into_iter().chain([request]).collect::<BTreeSet<_>>();
+        match (member.and(ending), owner.filter(|owner| *owner != request).zip(machine)) {
+            (Some(recorded), _) => supplier.remove(recorded, request).await.map(drop)?,
+            (None, Some((owner, machine))) => self.take_over(machine, owner, request).await?,
+            (None, None) => (),
         }
         let peers = supplier.discover().try_collect::<Vec<_>>().await?;
         let enrolled = peers.iter().filter(|peer| peer.owning_request().is_some_and(|owner| requests.contains(&owner)) && shared.as_ref() != Some(&peer.identity));
         let removals = enrolled.map(async |peer| {
             let member = ObjectReference::new::<Peer>(peer.identity.clone(), peer.owning_request());
-            supplier.submit(&Intent::Remove(&member), Some(peer), request).await
+            supplier.remove(&member, request).await
         });
         Mutations::new().then(removals).await?;
         if let Some(machine) = machine
             && shared.is_none()
-            && self.log_out(machine, &requests, member.is_some()).await?
+            && self.log_out(machine, &requests, ending.is_some()).await?
         {
             Self::CLIENT.clear(machine).await?;
         }
@@ -213,7 +265,13 @@ impl<Network: ControlPlane> Driver for Network {
         Ok(Departure { shared_by: shared.map_or_default(|_| users), ..Departure::default() })
     }
 
-    fn policies(&self) -> Option<&dyn Policies> { Some(self) }
+    fn supplier(&self) -> Option<&dyn Supplier<Peer>> { Some(self) }
+
+    async fn revise(&self, owner: Uuid, connections: &BTreeSet<Connection>) -> Result<Revision<'_>, ProviderError> {
+        let access = self.access().await?;
+        let (difference, rules) = access.compare(owner, connections);
+        if difference.missing.is_empty() && difference.obsolete.is_empty() { Ok(Revision { rules, write: None }) } else { self.write(&access, difference, rules).await }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -224,7 +282,8 @@ async fn attach<Network: ControlPlane>(network: &Network, machine: &Machine, enr
         let observed = match network.observe(machine).await {
             Err(MeshError::Detached { member: None, reason: Detachment::Absent | Detachment::Stopped, .. }) =>
                 login.get_or_try_init(|| network.log_in(machine, enrollment)).and_then(|()| network.observe(machine)).await,
-            Err(MeshError::Detached { member: Some(_), reason: Detachment::Stopped, .. }) => machine.root().exec(Network::CLIENT.resume).err_into().and_then(|_| network.observe(machine)).await,
+            Err(MeshError::Detached { member: Some(_), reason: Detachment::Stopped, .. }) =>
+                machine.root().exec([Network::CLIENT.software.name, "up"]).err_into().and_then(|_| network.observe(machine)).await,
             Err(MeshError::Detached { member: Some(member), reason: Detachment::Unapproved, .. }) if member.owner == Some(request) =>
                 supplier.change(&member, &Change::Approval(true), request).err_into().and_then(|_| network.observe(machine)).await,
             observed => observed,

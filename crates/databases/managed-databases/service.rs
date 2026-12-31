@@ -1,18 +1,15 @@
-use core::future::ready;
 use core::{ops::RangeInclusive, time::Duration};
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
-use futures::{StreamExt, future::join};
-use itertools::Itertools;
 use jiff::Timestamp;
 use secrecy::SecretString;
 use uuid::Uuid;
-use zirbana_accounts::{Discovery, Observation, Operation, ProviderError, Refusal, Supplier};
+use zirbana_accounts::{Observation, Operation, ProviderError, Refusal, Supplier};
 
 use crate::offers::{Offer, Terms};
 use crate::pools::Pool;
-use crate::servers::{AdministratorLogin, AdministratorSource, Backup, Copying, Endpoint, Login, Point, Route, Server};
+use crate::servers::{Backup, Copying, Endpoint, Login, Point, Server};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -40,11 +37,9 @@ mod neon;
 pub trait DatabaseService: Supplier<Server> {
     // --- [CONNECTIONS]
 
-    async fn find_host(&self, name: &str) -> Result<Option<Observation<Server>>, ProviderError> { find_endpoint(self.list(), name).await }
-
     async fn trust(&self, _: &Observation<Server>) -> Result<Trust, ProviderError> { Ok(Trust::PublicRoots) }
 
-    async fn administrator_login(&self, _: &Observation<Server>, _: &Endpoint) -> Result<Option<Login>, ProviderError> { Ok(None) }
+    async fn administrator_password(&self, _: &Observation<Server>) -> Result<Option<SecretString>, ProviderError> { Ok(None) }
 
     async fn identity_login(&self, server: &Observation<Server>, _: &Endpoint, _: &str) -> Result<Login, ProviderError> {
         Err(self.provider().refuse(&server.identity.id, Refusal::Unsupported("its roles sign in with passwords alone")))
@@ -54,9 +49,7 @@ pub trait DatabaseService: Supplier<Server> {
 
     // --- [POOLS]
 
-    fn pools(&self) -> Option<&dyn Supplier<Pool>> { None }
-
-    async fn pools_of(&self, _: &str) -> Result<Vec<Observation<Pool>>, ProviderError> { Ok(Vec::new()) }
+    fn pools<'server>(&'server self, _: &'server Observation<Server>) -> Option<Box<dyn Supplier<Pool> + 'server>> { None }
 
     // --- [COPIES]
 
@@ -91,38 +84,9 @@ impl dyn DatabaseService + '_ {
         self.capabilities().engines.contains(&terms.engine).ok_or_else(unavailable)?;
         Ok(self.find_offer(terms).await?.ok_or_else(unavailable)?.reviewed(terms))
     }
-
-    pub async fn administrator(&self, server: &Observation<Server>, route: Route<'_>, password: Option<&SecretString>) -> Result<Administrator, ProviderError> {
-        let AdministratorLogin { user, database, password: source } = self.named_administrator(server)?;
-        let endpoint = server.observed.endpoint(route).ok_or_else(|| self.provider().refuse(&server.identity.id, Refusal::State("it has no endpoint on the selected network")))?;
-        let (login, trust) = join(self.administrator_login(server, endpoint), self.trust(server)).await;
-        let login = login?.or_else(|| Some(Login { user: user.clone(), password: password?.clone() })).ok_or_else(|| self.unsigned(server, *source))?;
-        Ok(Administrator { endpoint: endpoint.clone(), trust: trust?, login, database: database.clone() })
-    }
-
-    pub(crate) fn unsigned(&self, server: &Observation<Server>, source: AdministratorSource) -> ProviderError {
-        let reason = match source {
-            AdministratorSource::Caller => "its supplier never returns the password of its administrator, and none is recorded",
-            AdministratorSource::SecretStore | AdministratorSource::Supplier => "its supplier returned no password. The credential in use needs the right to read the credentials of databases",
-        };
-        self.provider().refuse(&server.identity.id, Refusal::State(reason))
-    }
-
-    pub(crate) fn named_administrator<'server>(&self, server: &'server Observation<Server>) -> Result<&'server AdministratorLogin, ProviderError> {
-        let unnamed = Refusal::State("its supplier names no administrator. The credential in use needs the right to read the connection of the server");
-        server.observed.administrator.as_ref().ok_or_else(|| self.provider().refuse(&server.identity.id, unnamed))
-    }
 }
 
 // --- [LOGINS]
-
-#[derive(Debug)]
-pub struct Administrator {
-    pub endpoint: Endpoint,
-    pub trust: Trust,
-    pub login: Login,
-    pub database: String,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Trust {
@@ -137,11 +101,4 @@ pub enum Trust {
 #[cfg(any(feature = "azure", feature = "digitalocean"))]
 fn nonempty<'wire, D: serde::Deserializer<'wire>>(field: D) -> Result<Option<String>, D::Error> {
     serde::Deserialize::deserialize(field).map(|text: Option<String>| text.filter(|text| !text.is_empty()))
-}
-
-async fn find_endpoint(discovery: Discovery<'_, Server>, name: &str) -> Result<Option<Observation<Server>>, ProviderError> {
-    let reports = |server: &Server| server.endpoint(Route::Host(name)).or_else(|| server.pooler(Route::Host(name))).is_some();
-    let answers = discovery.filter(|answer| ready(answer.as_ref().map_or(true, |server| reports(&server.observed))));
-    let (servers, failures): (Vec<_>, Vec<_>) = answers.collect::<Vec<_>>().await.into_iter().partition_result();
-    servers.into_iter().next().map(Ok).or_else(|| failures.into_iter().next().map(Err)).transpose()
 }

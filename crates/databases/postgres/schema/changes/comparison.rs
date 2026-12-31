@@ -1,298 +1,244 @@
-use core::iter;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{EitherOrBoth, Itertools, chain};
-use nonempty_collections::NEVec;
 
-use super::names::Rename;
-use super::objects::Generation;
-use super::{Conflict, Disposition, Objects, Retention, reach};
+use super::{Conflict, Disposition, Live, reach};
 use crate::hazards::{Hazard, HazardKind};
-use crate::schema::catalog::{Alteration, Column, ColumnValue, Compatibility, Constraint, Detail, Id, IndexedKey, Interface, Kind, Object, Origin, RuleClass, Sequence, Type, View, Work, lineage};
+use crate::schema::catalog::{Alteration, Detail, Id, Kind, Object, Origin, Sequence, Type, Work, lineage};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug)]
-pub(super) enum Fate<'schema> {
-    Created,
-    Extended(Vec<String>),
-    Altered { release: Option<String>, statement: Option<Cow<'schema, str>>, work: Work },
-    Finished,
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Change<'schema> {
+    Altered { statements: Vec<Cow<'schema, str>>, work: Work },
+    Validated,
     Exchanged,
-    Replaced,
-    Dropped,
+    Prepared,
 }
 
-impl Fate<'_> {
-    pub(super) const fn leaves(&self) -> bool { matches!(self, Self::Exchanged | Self::Replaced | Self::Dropped) }
-
-    pub(super) const fn arrives(&self) -> bool { matches!(self, Self::Created | Self::Exchanged | Self::Replaced) }
-}
-
-impl<'schema> From<&'schema Alteration> for Fate<'schema> {
-    fn from(alteration: &'schema Alteration) -> Self { Self::Altered { release: None, statement: Some(Cow::Borrowed(alteration.statement.as_str())), work: alteration.work } }
+impl<'schema> From<&'schema Alteration> for Change<'schema> {
+    fn from(alteration: &'schema Alteration) -> Self { Self::Altered { statements: vec![alteration.statement.as_str().into()], work: alteration.work } }
 }
 
 pub(super) struct Comparison<'schema> {
-    pub(super) live: &'schema Objects,
-    pub(super) declared: &'schema Objects,
-    pub(super) renames: &'schema [Rename],
-    pub(super) dependents: HashMap<&'schema Id, Vec<&'schema Id>>,
+    pub(super) live: &'schema Live<'schema>,
+    pub(super) desired: &'schema BTreeMap<&'schema Id, &'schema Object>,
     pub(super) dispositions: BTreeMap<&'schema Id, Disposition>,
-    pub(super) fates: BTreeMap<&'schema Id, Fate<'schema>>,
-    pub(super) recomputed: BTreeMap<&'schema Id, BTreeSet<&'schema Id>>,
+    pub(super) changes: BTreeMap<&'schema Id, Change<'schema>>,
+    pub(super) recomputed: BTreeSet<(&'schema Id, &'schema Id)>,
+    pub(super) taken: BTreeMap<&'schema Id, &'schema Id>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [FATES]
+// --- [OBJECTS]
 
-impl Object {
-    fn fate<'schema>(&'schema self, id: &Id, declared: &'schema Self) -> Option<Fate<'schema>> {
-        if self.definition == declared.definition {
-            return (self.is_unfinished && !declared.is_unfinished).then_some(Fate::Finished);
-        }
-        let altered = || self.alter.as_ref().zip(declared.alter.as_ref()).filter(|(held, alteration)| held.within == alteration.within).map(|(_, alteration)| Fate::from(alteration));
-        let fate = match (&self.detail, &declared.detail) {
-            (Detail::Column(held), Detail::Column(column)) if held.value == ColumnValue::Stored && !column.is_computed() => {
-                let alteration = declared.alter.as_ref().filter(|_| held.data_type != column.data_type);
-                Some(Fate::Altered {
-                    release: self.parent.as_ref().map(|table| format!("ALTER TABLE {} ALTER COLUMN {} DROP EXPRESSION", table.path, held.name)),
-                    statement: alteration.map(|alteration| Cow::Borrowed(alteration.statement.as_str())),
-                    work: alteration.map_or_default(|alteration| alteration.work),
-                })
-            }
-            (Detail::Type(Type::Enum(held)), Detail::Type(Type::Enum(labels))) => extension(&id.path, held, labels).map(Fate::Extended),
-            (Detail::Sequence(held), Detail::Sequence(sequence)) => declared.alter.as_ref().map(|alteration| Fate::Altered {
-                release: None,
-                statement: Some(if held.is_unused || held.passes(sequence) { format!("{} RESTART", alteration.statement).into() } else { alteration.statement.as_str().into() }),
-                work: Work::Definition,
-            }),
-            (Detail::View(held), Detail::View(view)) => altered().filter(|_| {
-                iter::zip(&held.columns, &view.columns).all(|(held, column)| (&held.name, &held.data_type) == (&column.name, &column.data_type)) && held.columns.len() <= view.columns.len()
-            }),
-            (Detail::Routine(held), Detail::Routine(routine)) => altered().filter(|_| held.call.defaults <= routine.call.defaults),
-            _ => altered(),
-        };
-        Some(fate.unwrap_or(Fate::Replaced))
+impl Sequence {
+    fn passes(&self, desired: &Self) -> bool {
+        let [least, most] = desired.bounds;
+        self.position.is_some_and(|position| !(least..=most).contains(&position))
     }
 }
 
-fn extension(path: &str, held: &[String], labels: &[String]) -> Option<Vec<String>> {
-    let is_kept = !held.is_empty() && labels.iter().filter(|label| held.contains(label)).eq(held);
-    let first = held.first().map(|label| format!("BEFORE {label}"));
-    let places = first.into_iter().chain(labels.iter().map(|label| format!("AFTER {label}")));
-    let added = iter::zip(labels, places).filter(|(label, _)| !held.contains(label)).map(|(label, place)| format!("ALTER TYPE {path} ADD VALUE {label} {place}"));
-    is_kept.then(|| added.collect())
+impl Object {
+    fn change<'schema>(&'schema self, kind: Kind, desired: &'schema Self) -> Option<Change<'schema>> {
+        let alteration = desired.alter.as_ref().filter(|alteration| self.alter.as_ref().is_some_and(|held| alteration.within.starts_with(&held.within)));
+        let renaming = self.renaming.as_deref().map(Cow::Borrowed);
+        let is_restarted = matches!((&self.detail, &desired.detail), (Detail::Sequence(held), Detail::Sequence(sequence)) if held.is_unused || held.passes(sequence));
+        match (&self.detail, &desired.detail) {
+            _ if self.definition == desired.definition => {
+                let finished = if kind == Kind::Index { Change::Exchanged } else { Change::Validated };
+                let renamed = renaming.map(|statement| Change::Altered { statements: vec![statement], work: Work::Definition });
+                (self.is_unfinished && !desired.is_unfinished).then_some(finished).or(renamed)
+            }
+            (Detail::Type(Type::Enum(held)), Detail::Type(Type::Enum(labels))) if !held.is_empty() && labels.iter().filter(|label| held.contains(label)).eq(held) => None,
+            _ => Some(alteration.map_or(Change::Exchanged, |Alteration { statement, work, .. }| {
+                let statement = if is_restarted { format!("{statement} RESTART").into() } else { Cow::from(statement) };
+                Change::Altered { statements: renaming.into_iter().chain([statement]).collect(), work: *work }
+            })),
+        }
+    }
+
+    const fn is_made_with_its_parent(&self) -> bool { self.is_inline && self.create.is_none() }
 }
 
-// --- [COMPARISON]
+// --- [CHANGES]
 
 impl<'schema> Comparison<'schema> {
-    pub(super) fn new(live: &'schema Objects, declared: &'schema Objects, renames: &'schema [Rename], retention: &Retention<'_>) -> Result<Self, Conflict> {
-        let dependents = live.iter().flat_map(|(id, held)| held.requirements().map(move |need| (need, id))).into_group_map();
-        let mut compared = Self { live, declared, renames, dependents, dispositions: BTreeMap::new(), fates: BTreeMap::new(), recomputed: BTreeMap::new() };
-        compared.dispositions = compared.dispositions(retention)?;
-        let differing = live.iter().merge_join_by(declared, |(held, _), (declared, _)| held.cmp(declared)).filter_map(|entry| match entry {
-            EitherOrBoth::Left((id, _)) => compared.dispositions.get(id).filter(|disposition| !disposition.stays()).map(|_| (id, Fate::Dropped)),
-            EitherOrBoth::Right((id, object)) => (object.origin == Origin::Declared).then_some((id, Fate::Created)),
-            EitherOrBoth::Both((id, held), (_, object)) => (held.is_declared(declared) && object.origin == Origin::Declared).then(|| held.fate(id, object)).flatten().map(|fate| (id, fate)),
+    pub(super) fn new(live: &'schema Live<'schema>, desired: &'schema BTreeMap<&'schema Id, &'schema Object>, dispositions: BTreeMap<&'schema Id, Disposition>) -> Result<Self, Conflict> {
+        let differing = live.objects.iter().merge_join_by(desired, |(held, _), (id, _)| (*held).cmp(id)).filter_map(|entry| match entry {
+            EitherOrBoth::Left((id, _)) => matches!(dispositions.get(id), Some(Disposition::Relaxed | Disposition::Dropped)).then_some((id, Change::Exchanged)),
+            EitherOrBoth::Right((&id, object)) => object.is_declared(|link| live.objects.contains_key(link)).then_some((id, Change::Exchanged)),
+            EitherOrBoth::Both((id, held), (_, object)) => {
+                let is_taken_over = held.origin == Origin::Declared && object.inherited().next().is_some();
+                let is_compared = held.origin != Origin::Managed && (is_taken_over || object.is_declared(|link| live.objects.contains_key(link)));
+                is_compared.then(|| held.change(id.kind, object)).flatten().map(|change| (id, change))
+            }
         });
-        compared.fates = differing.collect();
+        let differing = differing.collect::<Vec<_>>();
+        let mut compared = Self { live, desired, dispositions, changes: BTreeMap::new(), recomputed: BTreeSet::new(), taken: BTreeMap::new() };
+        for (id, change) in differing {
+            compared.mark(id, change);
+        }
         compared.recompute()?;
-        compared.replace_dependents()?;
-        let exchanged = compared.fates.iter().filter(|(id, fate)| matches!(fate, Fate::Replaced) && compared.is_exchanged(id)).map(|(&id, _)| (id, Fate::Exchanged)).collect::<Vec<_>>();
-        compared.fates.extend(exchanged);
+        compared.exchange_dependents()?;
+        compared.prepare();
         Ok(compared)
     }
 
-    fn dispositions(&self, retention: &Retention<'_>) -> Result<BTreeMap<&'schema Id, Disposition>, Conflict> {
-        let (live, declared) = (self.live, self.declared);
-        let prepared = declared.iter().filter_map(|(id, object)| self.preparation(id, object));
-        let prepared = prepared.filter(|(id, definition)| live.get(id).is_some_and(|held| held.definition == *definition)).map(|(id, _)| id).collect::<BTreeSet<_>>();
-        let lacking = live
-            .iter()
-            .filter(|(id, held)| !declared.contains_key(*id) && held.is_declared(declared) && !lineage(live, id).any(|held| prepared.contains(held)))
-            .map(|(id, _)| id)
-            .collect::<BTreeSet<_>>();
-        let next = |id: &'schema Id| {
-            let parts = self.dependents.get(id).into_iter().flatten().copied().filter(move |part| live[*part].parent.as_ref() == Some(id) || id.kind == Kind::Column && part.kind.is_part_of_columns());
-            live[id].requirements().chain(live[id].links()).chain(parts).filter(|id| lacking.contains(*id))
-        };
-        let starting = |is_start: &dyn Fn(&Id) -> bool| reach(lacking.iter().copied().filter(|id| is_start(id)), next);
-        let excluded = starting(&|id| lineage(live, id).any(|held| retention.excluded.contains(held)));
-        let compatible = starting(&|id| retention.renamed.contains(id));
-        let versions = retention.versions.iter().flat_map(|(version, interface)| starting(&|id| interface.names(id)).into_iter().map(move |id| (id, version.clone()))).into_group_map();
-        let is_relaxed = |id: &Id| {
-            let held = &live[id];
-            let refuses = held.rule.as_ref().filter(|rule| rule.is_enforced() && rule.rejects_null);
-            let is_open = |column: &Id| versions.contains_key(column) && !compatible.contains(column) && live[column].parent.as_ref().is_some_and(|table| declared.contains_key(table));
-            let is_filled = |column: &Id| live[column].column().is_some_and(|column| column.value != ColumnValue::Absent);
-            refuses.is_some_and(|rule| held.requirements().any(|need| need.kind == Kind::Column && is_open(need) && !(rule.class == RuleClass::NotNull && is_filled(need))))
-        };
-        let is_leaving = |id: &Id| lacking.contains(id) && !excluded.contains(id) && !compatible.contains(id);
-        let disposed = lacking.iter().map(|&id| {
-            let disposition = match versions.get(id).cloned().and_then(NEVec::try_from_vec) {
-                _ if excluded.contains(id) => Disposition::Excluded,
-                _ if compatible.contains(id) => Disposition::Compatibility,
-                Some(_) if is_relaxed(id) => Disposition::Relaxed,
-                Some(versions) => {
-                    let occupied = declared.keys().find(|other| id.kind.shares_names() && other.kind.shares_names() && other.path == id.path);
-                    occupied.map_or(Ok(()), |other| Err(Conflict::Occupied { object: id.clone(), declared: other.clone(), versions: versions.clone() }))?;
-                    Disposition::Deferred { versions, hazard: self.loss(id, is_leaving) }
-                }
-                None => Disposition::Dropped,
-            };
-            Ok((id, disposition))
-        });
-        disposed.collect()
-    }
-
-    pub(super) fn preparation(&self, id: &Id, object: &Object) -> Option<(Id, String)> {
-        match &object.detail {
-            Detail::View(View { is_online: true, .. }) => Some((object.beside(id), object.definition.clone())),
-            Detail::Constraint(Constraint { is_online: true, key: Some(IndexedKey { index, .. }), .. }) => {
-                let name = self.live.get(id).map_or_else(|| index.name.clone(), |_| index.temporary_name(Generation::Next));
-                Some((index.id(&name), index.definition()))
-            }
-            _ => None,
+    fn mark(&mut self, id: &'schema Id, change: Change<'schema>) {
+        let (held, desired) = (self.live.objects.get(id), self.desired.get(id).copied());
+        let is_bound = held.is_some_and(|held| held.is_inline && held.drop.is_none()) || desired.is_some_and(Object::is_made_with_its_parent);
+        let parent = desired.or(held).and_then(|object| object.parent.as_ref()).filter(|_| is_bound && change == Change::Exchanged);
+        self.changes.insert(id, change);
+        if let Some(parent) = parent {
+            self.mark(parent, Change::Exchanged);
         }
     }
 
     fn recompute(&mut self) -> Result<(), Conflict> {
-        let (live, declared) = (self.live, self.declared);
+        let (live, desired) = (self.live, self.desired);
         let body = |object: Option<&'schema Object>| if let Detail::Routine(routine) = &object?.detail { Some(routine.body.as_str()) } else { None };
-        let changed = self.fates.iter().filter(|(id, fate)| matches!(fate, Fate::Altered { .. }) && body(live.get(**id)) != body(declared.get(**id))).map(|(id, _)| *id);
-        let dependents = |id: &'schema Id| self.dependents.get(id).into_iter().flatten().copied();
-        let results = changed.flat_map(|routine| {
-            let callers = reach([routine], |id| dependents(id).filter(|caller| matches!(caller.kind, Kind::Routine | Kind::Aggregate)));
-            callers.into_iter().flat_map(dependents).map(move |result| (routine, result))
+        let is_changed = |id: &Id, change: &Change<'_>| matches!(change, Change::Altered { .. }) && body(live.objects.get(id)) != body(desired.get(id).copied());
+        let results = self.changes.iter().filter(|(id, change)| is_changed(id, change)).flat_map(|(&routine, _)| {
+            let callers = reach([routine], |id| live.dependents(id).filter(|caller| matches!(caller.kind, Kind::Routine | Kind::Aggregate)));
+            callers.into_iter().flat_map(|caller| live.dependents(caller)).map(move |result| (routine, result))
         });
-        let recomputed = results.filter(|(_, result)| !self.is_inherited(&live[*result])).map(|(routine, result)| {
-            let is_stored = |column: &Id| live.get(column).is_some_and(Object::is_stored);
-            let fate = match (result.kind, self.wanted(result)) {
-                (Kind::Table, _) => return Err(Conflict::Dependent { object: routine.clone(), dependent: result.clone() }),
-                (Kind::Index | Kind::Constraint, Some(_)) => Some(Fate::Replaced),
-                (Kind::Default, Some(Object { alter: Some(alteration), .. })) if live[result].parent.as_ref().is_some_and(is_stored) => Some(Fate::from(alteration)),
-                _ => None,
+        let recomputed = results.filter(|(_, result)| !self.is_inherited(result)).filter_map(|(routine, result)| {
+            let change = match (result.kind, desired.get(result)) {
+                (Kind::Table, _) => Err(Conflict::Dependent { object: routine.clone(), dependent: result.clone() }),
+                (Kind::Index | Kind::Constraint, Some(_)) => Ok(Change::Exchanged),
+                (Kind::Default, Some(Object { is_inline: true, alter: Some(alteration @ Alteration { work: Work::Rewrite, .. }), .. })) => Ok(Change::from(alteration)),
+                _ => return None,
             };
-            Ok(fate.map(|fate| (routine, result, fate)))
+            Some(change.map(|change| (routine, result, change)))
         });
-        for (routine, result, fate) in recomputed.filter_map(Result::transpose).collect::<Result<Vec<_>, _>>()? {
-            self.recomputed.entry(result).or_default().insert(routine);
-            if !self.leaves(result) && (fate.leaves() || !self.fates.contains_key(result)) {
-                self.fates.insert(result, fate);
+        for (routine, result, change) in recomputed.collect::<Result<Vec<_>, _>>()? {
+            self.recomputed.insert((routine, result));
+            if !self.leaves(result) && (change == Change::Exchanged || !self.changes.contains_key(result)) {
+                self.mark(result, change);
             }
         }
         Ok(())
     }
 
-    fn replace_dependents(&mut self) -> Result<(), Conflict> {
+    fn exchange_dependents(&mut self) -> Result<(), Conflict> {
         let live = self.live;
-        let mut disturbed = self.fates.keys().copied().filter(|id| self.leaves(id) || self.converts(id)).collect::<Vec<_>>();
-        while let Some(id) = disturbed.pop() {
-            let replaced = self.dependents.get(id).into_iter().flatten().filter_map(|&dependent| self.disturbed(id, dependent)).collect::<Vec<_>>();
-            for dependent in replaced {
-                let held = &live[dependent];
-                let is_within = held.parent.as_ref() == Some(id);
-                if held.origin == Origin::Managed || !is_within && (held.loss(dependent.kind, self.wanted(dependent)).is_some() || held.drop.is_none()) {
+        let started = self.changes.keys().copied().filter(|id| self.leaves(id) || self.converts(id));
+        let mut pending = started.map(|id| (id, self.converts(id).then_some(id))).collect::<Vec<_>>();
+        while let Some((id, converted)) = pending.pop() {
+            for (copy, is_exchanged) in self.copies(id, converted) {
+                self.changes.extend(is_exchanged.then_some((copy, Change::Exchanged)));
+                pending.push((copy, converted));
+            }
+            if let Some(cause) = converted {
+                let carried = live.dependents(id).filter(|dependent| dependent.kind.follows_columns() && !self.leaves(dependent)).collect::<Vec<_>>();
+                pending.extend(carried.iter().filter(|dependent| dependent.kind == Kind::Index).map(|&index| (index, converted)));
+                for dependent in carried {
+                    if let Some(Object { is_reset: true, alter: Some(alteration), .. }) = self.desired.get(dependent) {
+                        self.recomputed.insert((cause, dependent));
+                        self.changes.entry(dependent).or_insert_with(|| Change::from(alteration));
+                    }
+                }
+            }
+            let disturbed = live.dependents(id).filter_map(|dependent| self.disturbed(id, dependent, converted)).collect::<Vec<_>>();
+            for dependent in disturbed {
+                let held = &live.objects[dependent];
+                let is_lost = || live.loss(dependent, self.desired.get(dependent).copied(), |_| false).is_some();
+                if held.origin == Origin::Managed || held.parent.as_ref() != Some(id) && is_lost() {
                     return Err(Conflict::Dependent { object: id.clone(), dependent: dependent.clone() });
                 }
-                self.fates.insert(dependent, if self.wanted(dependent).is_some() { Fate::Replaced } else { Fate::Dropped });
-                disturbed.push(dependent);
+                self.changes.insert(dependent, Change::Exchanged);
+                pending.push((dependent, None));
             }
         }
         Ok(())
     }
 
-    fn disturbed(&self, id: &'schema Id, dependent: &'schema Id) -> Option<&'schema Id> {
-        let live = self.live;
-        let is_computed = |column: &&Id| dependent.kind == Kind::Default && self.converts(id) && live.get(*column).is_some_and(Object::is_generated);
-        let computed = live[dependent].parent.as_ref().filter(is_computed);
-        let is_released = match computed {
-            Some(column) => column == id || matches!(self.fates.get(column), Some(Fate::Altered { release: Some(_), .. })),
-            None => self.converts(dependent) && !self.declared[dependent].needs.contains(id),
-        };
-        let dependent = computed.unwrap_or(dependent);
-        let is_rebuilt = dependent.kind.is_rebuilt_with_columns() && !self.leaves(id);
-        (!self.leaves(dependent) && !self.is_inherited(&live[dependent]) && !is_released && !is_rebuilt).then_some(dependent)
+    fn copies(&self, id: &Id, converted: Option<&Id>) -> Vec<(&'schema Id, bool)> {
+        let copies = self.live.copies.get(id).into_iter().flatten().copied().filter(|copy| self.is_inherited(copy));
+        let followed = copies.filter_map(|copy| {
+            let (held, object) = (&self.live.objects[copy], self.desired.get(copy));
+            let Some((link, _)) = held.inherited().find(|(_, source)| converted.is_none() && *source == id) else { return Some((copy, false)) };
+            let is_own = object.is_some_and(|object| object.origin == Origin::Declared);
+            let is_separate = link.kind == Kind::Inheritance;
+            let stays = is_separate && (is_own || copy.kind != Kind::Column && object.is_some_and(|object| object.definition == held.definition));
+            let is_last = !self.leaves(copy) && held.inherited().all(|(_, source)| source == id || self.leaves(source));
+            (is_last && !stays).then_some((copy, is_separate || is_own))
+        });
+        followed.collect()
     }
 
-    fn is_exchanged(&self, id: &Id) -> bool {
-        self.live.get(id).zip(self.declared.get(id)).is_some_and(|(held, object)| {
-            let needed = reach(object.requirements(), |id| self.declared.get(id).into_iter().flat_map(Object::requirements));
-            self.preparation(id, object).is_some() && held.definition != object.definition && !needed.iter().any(|need| self.fates.contains_key(need))
+    fn disturbed(&self, id: &Id, dependent: &'schema Id, converted: Option<&Id>) -> Option<&'schema Id> {
+        let desired = self.desired.get(dependent);
+        let holder = self.live.objects[dependent].parent.as_ref().filter(|parent| desired.is_some_and(|object| object.is_made_with_its_parent()) && !self.leaves(parent));
+        let is_released = self.converts(dependent) && desired.is_some_and(|object| !object.needs.contains(id));
+        let is_carried = dependent.kind.follows_columns() && converted.is_some();
+        let disturbed = holder.unwrap_or(dependent);
+        (disturbed != id && !self.leaves(disturbed) && !self.is_inherited(disturbed) && !is_released && !is_carried).then_some(disturbed)
+    }
+
+    // --- [PREPARATION]
+
+    fn prepare(&mut self) {
+        let prepared = self.changes.iter().filter(|(id, change)| **change == Change::Exchanged && self.is_prepared(id)).map(|(&id, _)| id).collect::<Vec<_>>();
+        let live = self.live;
+        let taken = prepared.iter().filter_map(|&id| Some((&self.desired.get(id)?.beside.as_ref()?.place, id))).filter(|(place, _)| live.objects.contains_key(*place)).collect::<BTreeMap<_, _>>();
+        let is_taken = |id: &Id| lineage(|id| live.objects.get(id), id).any(|held| taken.contains_key(held) && (held == id || held.kind != Kind::Index));
+        self.changes.retain(|id, _| !is_taken(id));
+        self.dispositions.retain(|id, _| !is_taken(id));
+        self.changes.extend(prepared.into_iter().map(|id| (id, Change::Prepared)));
+        self.taken = taken;
+    }
+
+    fn is_prepared(&self, id: &Id) -> bool {
+        self.desired.get(id).filter(|object| object.beside.is_some()).is_some_and(|object| {
+            let needed = || reach(object.requirements(), |id| self.desired.get(id).into_iter().flat_map(|object| object.requirements()));
+            let is_replaceable = || !needed().into_iter().any(|need| self.changes.contains_key(need));
+            let is_addable = || object.parent.as_ref().is_some_and(|table| !self.arrives(table));
+            if self.live.objects.contains_key(id) { is_replaceable() } else { is_addable() }
         })
     }
 
     // --- [QUESTIONS]
 
-    pub(super) fn wanted(&self, id: &Id) -> Option<&'schema Object> { self.declared.get(id).or_else(|| self.stays(id).then(|| self.live.get(id)).flatten()) }
+    fn is_exchanged(&self, id: &Id) -> bool { matches!(self.changes.get(id), Some(Change::Exchanged | Change::Prepared)) }
 
-    pub(super) fn stays(&self, id: &Id) -> bool { self.dispositions.get(id).is_some_and(Disposition::stays) }
+    pub(super) fn leaves(&self, id: &Id) -> bool { self.live.objects.contains_key(id) && self.is_exchanged(id) }
 
-    pub(super) fn leaves(&self, id: &Id) -> bool { self.fates.get(id).is_some_and(Fate::leaves) }
+    pub(super) fn arrives(&self, id: &Id) -> bool { self.desired.contains_key(id) && self.is_exchanged(id) }
 
-    pub(super) fn arrives(&self, id: &Id) -> bool { self.fates.get(id).is_some_and(Fate::arrives) }
+    pub(super) fn converts(&self, id: &Id) -> bool { matches!(id.kind, Kind::Column | Kind::Attribute) && matches!(self.changes.get(id), Some(Change::Altered { .. })) }
 
-    fn is_inherited(&self, held: &Object) -> bool { matches!(held.origin, Origin::Inherited(_)) && !held.is_declared(self.declared) }
-
-    pub(super) fn converts(&self, id: &Id) -> bool { matches!(id.kind, Kind::Column | Kind::Attribute) && matches!(self.fates.get(id), Some(Fate::Altered { statement: Some(_), .. })) }
-
-    fn loss(&self, id: &Id, is_leaving: impl Fn(&Id) -> bool) -> Option<Hazard> {
-        let held = &self.live[id];
-        let owner = if let Detail::Sequence(Sequence { owner, .. }) = &held.detail { owner.as_ref() } else { None };
-        let is_within = [held.parent.as_ref(), owner].into_iter().flatten().any(|holder| lineage(self.live, holder).any(&is_leaving));
-        held.loss(id.kind, self.wanted(id)).filter(|_| !is_within).map(|kind| Hazard { kind, path: id.path.clone() })
+    pub(super) fn is_inherited(&self, id: &Id) -> bool {
+        let held = &self.live.objects[id];
+        matches!(held.origin, Origin::Inherited(_)) && !held.is_declared(|link| self.desired.contains_key(link))
     }
 
-    pub(super) fn relation(&self, id: &'schema Id) -> Option<&'schema str> {
-        let holds_rows = |held: &&'schema Id| matches!(held.kind, Kind::Table | Kind::MaterializedView);
-        let objects = [self.declared, self.live].into_iter().find(|objects| objects.contains_key(id))?;
-        lineage(objects, id).find(holds_rows).map(|table| table.path.as_str())
+    pub(super) fn is_given(&self, object: &Object) -> bool { !object.is_declared(|link| self.live.objects.contains_key(link)) }
+
+    pub(super) fn held_needs(&self, id: &Id) -> BTreeSet<&'schema Id> { self.needs(self.live.objects.get(id), |need| self.live.objects.get(need).filter(|_| self.is_inherited(need))) }
+
+    pub(super) fn desired_needs(&self, id: &Id) -> BTreeSet<&'schema Id> { self.needs(self.desired.get(id).copied(), |need| self.desired.get(need).copied()) }
+
+    fn needs(&self, object: Option<&'schema Object>, copy: impl Fn(&Id) -> Option<&'schema Object>) -> BTreeSet<&'schema Id> {
+        let givers = |need: &'schema Id| copy(need).filter(|_| !self.changes.contains_key(need)).into_iter().flat_map(Object::givers);
+        reach(object.into_iter().flat_map(Object::requirements), givers)
     }
 
     // --- [HAZARDS]
 
     pub(super) fn hazards(&self) -> BTreeSet<Hazard> {
-        let lost = self.fates.iter().filter_map(|(&id, fate)| match fate {
-            Fate::Altered { statement: Some(_), .. } => {
-                let restarts = match (&self.live.get(id)?.detail, &self.declared.get(id)?.detail) {
-                    (Detail::Sequence(held), Detail::Sequence(sequence)) => held.passes(sequence).then_some(HazardKind::RestartSequence),
-                    _ => None,
-                };
-                let kind = self.converts(id).then_some(HazardKind::AlterColumnType).or(restarts)?;
-                Some(Hazard { kind, path: id.path.clone() })
-            }
-            Fate::Exchanged | Fate::Replaced | Fate::Dropped if self.live.contains_key(id) => self.loss(id, |held| self.leaves(held)),
-            Fate::Created | Fate::Extended(_) | Fate::Altered { .. } | Fate::Finished | Fate::Exchanged | Fate::Replaced | Fate::Dropped => None,
+        let lost = self.changes.keys().filter(|id| self.leaves(id) && !self.is_inherited(id)).filter_map(|id| self.live.loss(id, self.desired.get(id).copied(), |held| self.leaves(held)));
+        let altered = self.changes.iter().filter(|(_, change)| matches!(change, Change::Altered { .. })).filter_map(|(id, _)| {
+            let kind = match (&self.live.objects.get(*id)?.detail, &self.desired.get(id)?.detail) {
+                (Detail::Sequence(held), Detail::Sequence(sequence)) if held.passes(sequence) => HazardKind::RestartSequence,
+                _ if self.converts(id) => HazardKind::AlterColumnType,
+                _ => return None,
+            };
+            Some(Hazard { kind, path: id.path.clone() })
         });
-        chain!(lost, self.dispositions.values().filter_map(Disposition::hazard).cloned(), self.exposures()).collect()
-    }
-
-    // --- [VERSIONS]
-
-    pub(super) fn compatibility(&self, retention: &Retention<'_>) -> Result<BTreeMap<String, Compatibility>, Conflict> {
-        let is_relaxed = |id: &Id| {
-            self.dependents
-                .get(id)
-                .into_iter()
-                .flatten()
-                .any(|part| self.dispositions.get(*part) == Some(&Disposition::Relaxed) && self.live[*part].rule.as_ref().is_some_and(|rule| rule.class == RuleClass::NotNull))
-        };
-        let kept = self.live.iter().filter(|(id, _)| self.stays(id));
-        let kept = kept.map(|(id, held)| match held.column().filter(|_| is_relaxed(id)) {
-            Some(column) => (id.clone(), Object { detail: Detail::Column(Column { is_not_null: false, ..column.clone() }), ..held.clone() }),
-            None => (id.clone(), held.clone()),
-        });
-        let kept = kept.collect::<Objects>();
-        let left = Interface::new(self.declared.iter().chain(&kept));
-        if self.dispositions.values().any(Disposition::stays)
-            && let Compatibility::Incompatible(obstacles) = Interface::new(self.declared.iter()).compatibility(&left, retention.renamed)
-        {
-            return Err(Conflict::Obstructed(obstacles));
-        }
-        Ok(retention.versions.iter().map(|(version, interface)| (version.clone(), interface.compatibility(&left, retention.renamed))).collect())
+        chain!(lost, altered, self.dispositions.values().filter_map(Disposition::hazard).cloned(), self.exposures()).collect()
     }
 }

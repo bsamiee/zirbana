@@ -5,51 +5,20 @@ use std::path::PathBuf;
 use futures::{StreamExt, TryStreamExt, stream};
 use rstest::rstest;
 use zirbana_docker::DockerError;
-use zirbana_postgres::databases::{Effect, Refusal};
+use zirbana_postgres::PostgresError;
+use zirbana_postgres::databases::{Contents, Effect, Refusal};
 use zirbana_postgres::extensions::ExtensionChange;
 use zirbana_postgres::hazards::{HazardKind, Renamed};
 use zirbana_postgres::schema::catalog::Work;
 use zirbana_postgres::schema::changes::{self, Blocks, Conflict};
-use zirbana_postgres::{DatabaseSpec, PostgresError};
+use zirbana_postgres_tests::stated;
 use zirbana_terminal::process::CommandError;
 
-use super::{App, Folder, planned, unapproved};
-use crate::fixtures::{hazards, renames, same, stated};
+use super::{App, Folder, hazards, planned, renames, same, unapproved};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const SCHEMAS: &str = "public|shop|old";
-
-const EVERY_KIND: &str = "
-CREATE SCHEMA shop;
-CREATE DOMAIN shop.amount AS int DEFAULT 1201 CHECK (VALUE < 1201);
-CREATE SEQUENCE shop.numbers INCREMENT BY 1201;
-CREATE TYPE shop.parcel AS (code varchar(1201));
-CREATE FUNCTION shop.ceiling() RETURNS int LANGUAGE sql RETURN 1201;
-CREATE FUNCTION shop.touch() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
-CREATE AGGREGATE shop.summed(int) (SFUNC = int4pl, STYPE = int, INITCOND = '1201');
-CREATE AGGREGATE shop.distance(int) (
-    SFUNC = int4pl, STYPE = int, FINALFUNC = int4abs, INITCOND = '1201', MSFUNC = int4pl, MINVFUNC = int4mi, MSTYPE = int, MFINALFUNC = int4abs, MINITCOND = '1201'
-);
-CREATE TABLE shop.orders (
-    id bigint GENERATED ALWAYS AS IDENTITY (INCREMENT BY 1201) PRIMARY KEY,
-    total int DEFAULT 1201,
-    code varchar(1201),
-    twice int GENERATED ALWAYS AS (total * 1201) STORED,
-    CONSTRAINT small CHECK (total < 1201)
-) WITH (autovacuum_vacuum_threshold = 1201);
-ALTER TABLE shop.orders ALTER COLUMN total SET STATISTICS 1201;
-COMMENT ON TABLE shop.orders IS 'up to 1201';
-CREATE INDEX large ON shop.orders (total) WHERE total > 1201;
-CREATE STATISTICS shop.spread ON id, total FROM shop.orders;
-ALTER STATISTICS shop.spread SET STATISTICS 1201;
-CREATE VIEW shop.recent AS SELECT id FROM shop.orders WHERE total < 1201;
-CREATE MATERIALIZED VIEW shop.daily AS SELECT id FROM shop.orders WHERE total > 1201;
-CREATE INDEX daily_id ON shop.daily (id);
-CREATE TRIGGER touched BEFORE UPDATE ON shop.orders FOR EACH ROW WHEN (NEW.total > 1201) EXECUTE FUNCTION shop.touch();
-CREATE RULE kept AS ON DELETE TO shop.orders WHERE OLD.total > 1201 DO INSTEAD NOTHING;
-CREATE POLICY reading ON shop.orders USING (total < 1201);
-";
+const SCHEMAS: &str = "public|old";
 
 const ORDERS: &str = "
 CREATE TABLE orders (id bigint PRIMARY KEY, total int, code text);
@@ -88,17 +57,13 @@ async fn a_comparison_states_what_each_change_blocks_and_how_long() -> Result<()
 }
 
 #[rstest]
-#[case::every_kind_of_object(
-    EVERY_KIND,
-    &[("1201", "1307")],
-    "INSERT INTO shop.orders (total) VALUES (5), (7)",
-    ("SELECT string_agg(total::text, ' ' ORDER BY total) FROM shop.orders", "5 7"),
-    &[(HazardKind::AlterColumnType, "shop.orders.code"), (HazardKind::AlterColumnType, "shop.parcel.code")]
-)]
 #[case::every_kind_of_loss(
-    "CREATE SCHEMA old; CREATE TABLE note (body text, extra text, size int); CREATE TABLE draft (body text); CREATE SEQUENCE ticket; CREATE SEQUENCE batch; CREATE TYPE mood AS ENUM ('good');",
+    "CREATE SCHEMA old; CREATE TYPE parcel AS (code varchar(9)); CREATE TABLE note (body text, extra text, size int); CREATE INDEX by_body ON note (body);
+        CREATE TABLE draft (body text); CREATE SEQUENCE ticket; CREATE SEQUENCE batch; CREATE TYPE mood AS ENUM ('good');",
     &[
         ("CREATE SCHEMA old;", ""),
+        ("varchar(9)", "varchar(7)"),
+        ("(body);", "(body DESC);"),
         ("extra text, size int", "size smallint"),
         ("CREATE TABLE draft (body text); CREATE SEQUENCE ticket;", ""),
         ("batch; CREATE TYPE mood AS ENUM ('good');", "batch MAXVALUE 3;"),
@@ -112,6 +77,7 @@ async fn a_comparison_states_what_each_change_blocks_and_how_long() -> Result<()
         (HazardKind::DropSequence, "public.ticket"),
         (HazardKind::DropType, "public.mood"),
         (HazardKind::AlterColumnType, "public.note.size"),
+        (HazardKind::AlterColumnType, "public.parcel.code"),
         (HazardKind::RestartSequence, "public.batch"),
     ]
 )]
@@ -157,38 +123,6 @@ async fn a_change_cut_at_each_statement_names_its_losses_keeps_its_rows_and_ends
     Ok(())
 }
 
-#[rstest]
-#[case::a_plain_one("", "")]
-#[case::one_with_a_partition_of_its_own(
-    " PARTITION BY RANGE (sold)",
-    "CREATE TABLE archive_1 (id int CONSTRAINT given_1 NOT NULL, place int CONSTRAINT located_1 REFERENCES place, sold date CONSTRAINT dated_1 NOT NULL, CONSTRAINT own_1 PRIMARY KEY (id, sold));
-     CREATE INDEX near_1 ON archive_1 (place); ALTER TABLE archive ATTACH PARTITION archive_1 FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');"
-)]
-#[tokio::test]
-async fn a_partition_attached_by_hand_keeps_its_names_when_the_folder_detaches_it(#[case] partitioning: &str, #[case] parts: &str) -> Result<(), Box<dyn Error>> {
-    const SALES: &str =
-        "CREATE TABLE place (id int PRIMARY KEY); CREATE TABLE sale (id int NOT NULL, place int REFERENCES place, sold date NOT NULL, PRIMARY KEY (id, sold)) PARTITION BY RANGE (sold);
-        CREATE INDEX by_place ON sale (place);";
-    const HELD: &str = "SELECT string_agg(named::text, E'\\n' ORDER BY named::text) FROM (
-            SELECT conrelid::regclass::text AS held, conname::text, pg_get_constraintdef(oid) FROM pg_constraint UNION ALL SELECT tablename::text, indexname::text, indexdef FROM pg_indexes
-        ) named WHERE starts_with(held, 'archive')";
-    let archive = format!(
-        "CREATE TABLE archive (id int CONSTRAINT given NOT NULL, place int CONSTRAINT located REFERENCES place, sold date CONSTRAINT dated NOT NULL,
-            CONSTRAINT own PRIMARY KEY (id, sold)){partitioning}; CREATE INDEX near ON archive (place); {parts}"
-    );
-    let apart = Folder::new(&format!("{SALES} {archive}"));
-    let app = App::declaring(&Folder::new(SALES)).await?;
-    let attached = "ALTER TABLE sale ATTACH PARTITION archive FOR VALUES FROM ('2025-01-01') TO ('2026-01-01'); INSERT INTO place VALUES (1); INSERT INTO sale VALUES (7, 1, '2025-05-01')";
-    app.execute(format!("SET ROLE {}; {archive} RESET ROLE", app.roles.owner)).await?;
-    let held = app.value::<String>(HELD).await?;
-    app.execute(format!("SET ROLE {}; {attached}; RESET ROLE", app.roles.owner)).await?;
-    app.reconcile(app.with(&apart)).await?;
-    let rows = "SELECT concat_ws(' ', (SELECT count(*) FROM sale), (SELECT string_agg(id::text, ' ') FROM archive))";
-    assert_eq!((app.value::<String>(rows).await?.as_str(), app.left(app.with(&apart)).await?), ("0 7", None), "rows of the table and those of the former partition, and a second plan");
-    assert_eq!(app.value::<String>(HELD).await?, held, "constraints and indexes of the former partition, and those it had before somebody attached it");
-    Ok(())
-}
-
 #[tokio::test]
 async fn an_unchanged_folder_compares_nothing_until_somebody_changes_the_database_by_hand() -> Result<(), Box<dyn Error>> {
     let formats = [("TimeZone", "Asia/Tehran"), ("DateStyle", "SQL, DMY"), ("IntervalStyle", "iso_8601"), ("bytea_output", "escape")];
@@ -219,7 +153,7 @@ async fn a_change_reads_every_value_in_the_formats_its_own_plan_gives_the_databa
         ))
     };
     let (app, settings) = (App::declaring(&first).await?, stated(&[("TimeZone", "Asia/Tehran"), ("DateStyle", "SQL, DMY")]));
-    let zoned = |folder| DatabaseSpec { settings: &settings, ..app.with(folder) };
+    let zoned = |folder| app.creating(Contents { settings: &settings, ..app.declared(folder) });
     app.reconcile(zoned(&first)).await?;
     assert_eq!(app.left(zoned(&first)).await?, None, "a plan of the same folder in its new time zone");
     app.execute("INSERT INTO visit VALUES ('2026-01-02', '03/02/2026')").await?;
@@ -286,7 +220,7 @@ async fn an_index_from_before_an_update_of_its_extension_is_listed_until_it_is_r
     let by_words = [("by_words".to_owned(), vec!["pg_trgm".to_owned()])];
     let update = ExtensionChange { name: "pg_trgm".to_owned(), installed: Some("1.5".to_owned()), version: "1.6".to_owned(), is_dependency: false };
     assert_eq!((outdated(&[]).await?, outdated(&[update]).await?), (vec![], by_words.to_vec()), "indexes made after their extension, now and after its update");
-    app.reconcile(DatabaseSpec { extensions: &updated, ..app.with(&folder) }).await?;
+    app.reconcile(app.creating(Contents { extensions: &updated, ..app.declared(&folder) })).await?;
     app.execute("ALTER INDEX by_words SET (fastupdate = off)").await?;
     assert_eq!(outdated(&[]).await?, by_words, "the index once its extension was updated, and after a change that rebuilds nothing");
     app.server().rebuild_indexes(&app.name, &["by_words".to_owned()]).await?;

@@ -2,16 +2,16 @@ use core::{iter, num::NonZero, time::Duration};
 use std::collections::BTreeMap;
 
 use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType, RestartPolicy, RestartPolicyNameEnum};
-use itertools::Itertools;
 use nonempty_collections::{NEVec, nev};
 use secrecy::SecretString;
 use zirbana_docker::containers::files::{FileOwner, Upload, UploadChange};
 use zirbana_docker::containers::health::{Check, Probe};
-use zirbana_docker::{ContainerSpec, DockerError, containers::exec::Limits};
+use zirbana_docker::{ContainerSpec, DockerError};
 
-use super::{Configuration, Container, pooler, standbys, tls, tls::ServerTls};
+use super::{Configuration, Container, Instance, standbys, tls, tls::ServerTls};
+use crate::connection::Connection;
 use crate::installation::{ADMINISTRATOR, PORT};
-use crate::{configuration, errors::PostgresError, pgbouncer::OPEN_FILES, pgbouncer::PoolerLimits, roles::Login};
+use crate::{configuration, errors::PostgresError, roles::Login};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -95,40 +95,31 @@ pub(super) fn server(data_directory: &str, parameters: &BTreeMap<String, String>
 
 impl Container<'_> {
     pub async fn administrator(&self) -> Result<Option<(String, SecretString)>, DockerError> {
-        let pooler = self.pooler_name();
-        let read = async |unit: &str, path: &str| self.docker.read_file(unit, path, Limits { .. }).await;
-        if self.docker.container(&pooler).await?.is_some_and(|held| self.docker.project.owns(held.labels()))
-            && let Some(file) = read(&pooler, pooler::LOGINS).await?
-        {
-            return Ok(pooler::users(&String::from_utf8_lossy(&file)).next());
-        }
         let primary = self.primary_name();
-        let (role, password) = tokio::join!(read(&primary, ADMINISTRATOR_FILE), read(&primary, PASSWORD_FILE));
+        let (role, password) = tokio::join!(self.docker.read_file(&primary, ADMINISTRATOR_FILE), self.docker.read_file(&primary, PASSWORD_FILE));
         Ok(role?.zip(password?).and_then(|(role_bytes, password_bytes)| Some((String::from_utf8(role_bytes).ok()?, String::from_utf8(password_bytes).ok()?.into()))))
     }
+}
 
-    pub(super) fn specs(
-        &self,
-        (administrator, former): (Login<'_>, Option<Login<'_>>),
-        configuration: &Configuration,
-        (server_port, pooler_port): (NonZero<u16>, Option<NonZero<u16>>),
-        owner: &str,
-    ) -> Result<NEVec<ContainerSpec>, PostgresError> {
-        let Self { docker, name, data_directory } = *self;
+impl Instance<'_> {
+    pub fn spec(&self, configuration: &Configuration) -> Result<ContainerSpec, PostgresError> {
+        let Container { docker, name, data_directory } = self.container;
+        let Connection { port, user, password, .. } = self.administrator;
+        let (administrator, former) = (Login { user, password }, configuration.former_administrator.as_ref().map(|(user, password)| Login { user, password }));
         let HostConfig { auto_remove, restart_policy, .. } = configuration.storage.lifetime();
         let (command, uploads) = server(data_directory, &configuration.parameters()?, configuration.tls.as_ref(), &[]);
         let environment = [format!("PGDATA={data_directory}"), format!("POSTGRES_PASSWORD_FILE={PASSWORD_FILE}")].into_iter().chain(configuration.storage.initialization().map(str::to_owned));
         let archiving = configuration.archiving.as_ref().map(|archiving| archiving.uploads(data_directory)).transpose()?;
-        let uploads = uploads.into_iter().chain(super::administration::bootstrap(administrator, former, owner)).chain(archiving.into_iter().flatten()).collect();
+        let uploads = uploads.into_iter().chain(super::administration::bootstrap(administrator, former, self.owner)).chain(archiving.into_iter().flatten()).collect();
         let host = HostConfig {
-            mounts: configuration.storage.mount(Some(self.primary_name())),
+            mounts: configuration.storage.mount(Some(self.container.primary_name())),
             auto_remove,
-            restart_policy: configuration.membership.as_ref().map(|_| RestartPolicy { name: Some(RestartPolicyNameEnum::NO), ..RestartPolicy::default() }).or_else(|| restart_policy.clone()),
+            restart_policy: configuration.membership.as_ref().map(|_| RestartPolicy { name: Some(RestartPolicyNameEnum::NO), ..RestartPolicy::default() }).or(restart_policy),
             init: Some(true),
             shm_size: i64::try_from(configuration.rounded_memory_bytes().unwrap_or(1 << 30)).ok(),
             ..HostConfig::default()
         };
-        let primary = ContainerSpec::service(&docker.project, name, configuration.image.clone(), &[(PORT, Some(server_port))], ContainerCreateBody {
+        let service = ContainerSpec::service(&docker.project, name, configuration.image.clone(), &[(PORT, Some(port))], ContainerCreateBody {
             cmd: Some(command),
             env: Some(environment.collect()),
             stop_timeout: i64::try_from(STOPPING.as_secs()).ok(),
@@ -136,18 +127,6 @@ impl Container<'_> {
             ..ContainerCreateBody::default()
         });
         let probe = Probe { check: Some(Check::Command(readiness(PORT, ADMINISTRATOR))), within: READY, .. };
-        let primary = ContainerSpec { started: configuration.membership.is_none(), probe, uploads, ..primary };
-        let limits = PoolerLimits { clients: OPEN_FILES / 2, ..PoolerLimits::default() };
-        let files = self.pooler_files(administrator, former).into_iter().chain([upload(pooler::LIMITS, limits.to_string())]);
-        let lifetime = ContainerCreateBody { host_config: Some(HostConfig { auto_remove, restart_policy, ..HostConfig::default() }), ..ContainerCreateBody::default() };
-        let pooler = self.pooler_spec(configuration.image.clone(), pooler_port, ADMINISTRATOR, files.chain(tls::pooler(configuration.tls.as_ref(), ["all"])), lifetime);
-        Ok(nev![primary, pooler])
-    }
-
-    pub(super) fn pooler_files(&self, active: Login<'_>, former: Option<Login<'_>>) -> [Upload; 2] {
-        let logins = || iter::once(active).chain(former);
-        let databases = format!("* = host={} port={PORT} auth_user={}", self.name, active.user);
-        let own = format!("auth_dbname = {ADMINISTRATOR}\npool_mode = transaction\nserver_login_retry = 1\n");
-        [pooler::user_list(logins()), pooler::settings(databases, logins().map(|login| login.user).format(","), own)].map(|file| Upload { on_change: UploadChange::Keep, ..file })
+        Ok(ContainerSpec { started: configuration.membership.is_none(), probe, uploads, ..service })
     }
 }

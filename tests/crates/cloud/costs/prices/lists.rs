@@ -1,156 +1,127 @@
-use std::collections::BTreeMap;
-
-use itertools::Itertools;
-use jiff::Timestamp;
-use reqwest::Url;
-use serde_json::{Value, json};
-use zirbana_accounts::{Location, aws, aws_sdk::AccessKey, digitalocean};
-use zirbana_accounts_tests::{Answers, Bytes, Outcome, Request, online};
+use rstest::rstest;
+use serde_json::json;
+use zirbana_accounts::Provider;
+use zirbana_accounts_tests::{Objects, Outcome, Shelf, accounts, online};
 use zirbana_costs::prices::Measure::{self, Gibibyte, Gigabyte};
-use zirbana_costs::prices::{Charge, PriceList, Query, azure::RetailPrices};
+use zirbana_costs::prices::{PriceList, Query, Tier, UnitPrice, azure::RetailPrices};
+use zirbana_costs::rates::Currency;
 use zirbana_costs::rates::Period::{self, Hour, Month, Second};
-use zirbana_costs::rates::{Currency, Rate};
 
-use super::usage;
+use super::tiers;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const TODAY: &str = "2026-12-24T00:00:00Z";
 
-fn aws(request: &Request<Bytes>) -> Option<Value> {
-    let product = |(field, sold, market, unit, currency, tiers): (&str, &str, &str, &str, &str, &[[&str; 3]])| {
-        let dimensions = tiers.iter().map(|[first, last, price]| {
-            let rate = json!({ "rateCode": first, "description": sold, "beginRange": first, "endRange": last, "unit": unit, "pricePerUnit": { currency: price }, "appliesTo": [] });
-            ((*first).to_owned(), rate)
-        });
-        let attributes = [(field, sold), ("marketoption", market)].into_iter().filter(|(_, value)| !value.is_empty()).collect::<BTreeMap<_, _>>();
-        json!({ "product": { "attributes": attributes }, "terms": { "OnDemand": { "term": { "priceDimensions": dimensions.collect::<Value>(), "termAttributes": {} } } } })
-    };
-    let listed = [
-        ("instanceType", "p5.4xlarge", "CapacityBlock", "Hrs", "USD", [["0", "Inf", "0.0000000000"]].as_slice()),
-        ("instanceType", "p5.4xlarge", "OnDemand", "Hrs", "USD", &[["0", "Inf", "8.6000000000"]]),
-        ("volumeApiName", "gp2", "", "GB-Mo", "USD", &[["0", "Inf", "0.1190000000"]]),
-        ("volumeApiName", "gp3", "", "GB-Mo", "USD", &[["", "Inf", "0.0952000000"]]),
-        ("volumeType", "Standard", "", "GB-Mo", "USD", &[["0", "51200", "0.0245000000"], ["51200", "Inf", "0.0235000000"]]),
-    ];
-    let query = str::from_utf8(request.body()).ok()?.parse::<Value>().ok()?;
-    let filters = query.get("Filters")?.as_array()?;
-    let matches_filter = |row: &Value| filters.iter().all(|filter| filter.get("Field").and_then(Value::as_str).and_then(|field| row.pointer("/product/attributes")?.get(field)) == filter.get("Value"));
-    let first = query.get("NextToken").and_then(Value::as_str).map_or(Some(0), |token| token.parse::<usize>().ok())?;
-    let mut rows = listed.into_iter().map(product).filter(matches_filter).skip(first);
-    let page = rows.next().map(|row| row.to_string());
-    Some(json!({ "FormatVersion": "aws_v1", "PriceList": page.into_iter().collect::<Vec<_>>(), "NextToken": rows.next().map(|_| (first + 1).to_string()) }))
+fn unit(tiers: Outcome<Vec<Tier>>, measure: Option<Measure>, per: Period) -> Outcome<UnitPrice> { Ok(UnitPrice { currency: Currency::USD, measure, per: Some(per), tiers: tiers? }) }
+
+fn usage(amount: &str, measure: Option<Measure>, per: Period) -> Outcome<UnitPrice> { unit(tiers(&[("0", amount)]), measure, per) }
+
+fn capped(from: &str, amount: &str, measure: Option<Measure>, per: Period, cap: &str) -> Outcome<UnitPrice> {
+    unit(tiers(&[(from, amount)]).and_then(|tiers| tiers.into_iter().map(|tier| Ok(Tier { monthly_cap: Some(cap.parse()?), ..tier })).collect()), measure, per)
 }
 
-fn azure(request: &Request<Bytes>) -> Option<Value> {
-    let listed = [
-        ("Virtual Machines", "westeurope", "Standard_D2s_v5", "Standard_D2s_v5", "2021-11-01T00:00:00Z", "1 Hour", 0.0, 0.115),
-        ("Virtual Machines", "westeurope", "Standard_D2s_v5", "Standard_D2s_v5", "2027-02-01T00:00:00Z", "1 Hour", 0.0, 0.125),
-        ("Virtual Machines", "westeurope", "Standard_D2s_v5 Spot", "Standard_D2s_v5", "2026-02-01T00:00:00Z", "1 Hour", 0.0, 0.021_252),
-        ("Storage", "westeurope", "Backup LRS", "", "2021-06-01T00:00:00Z", "1 GB/Month", 0.0, 0.1369),
-        ("Storage", "northeurope", "Backup LRS", "", "2021-06-01T00:00:00Z", "1 GB/Month", 0.0, 0.11),
-        ("Automation", "westeurope", "Basic", "", "2017-09-01T00:00:00Z", "1 Hour", 0.0, 0.0),
-        ("Automation", "westeurope", "Basic", "", "2017-09-01T00:00:00Z", "1 Hour", 744.0, 0.002),
+fn list_aws(objects: &mut Objects) {
+    let products = [
+        (json!({ "instanceType": "p5.4xlarge", "marketoption": "CapacityBlock" }), "Hrs", [(0, "0.0000000000")].as_slice()),
+        (json!({ "instanceType": "p5.4xlarge", "marketoption": "OnDemand" }), "Hrs", &[(0, "8.6000000000")]),
+        (json!({ "volumeApiName": "gp2" }), "GB-Mo", &[(0, "0.1190000000")]),
+        (json!({ "volumeType": "Standard" }), "GB-Mo", &[(0, "0.0245000000"), (51_200, "0.0235000000")]),
     ];
-    let rows = listed.map(|(service, region, sku, size, since, unit, tier, price)| {
-        json!({
-            "serviceName": service, "productName": service, "skuName": sku, "meterName": sku, "armSkuName": size, "skuId": sku, "meterId": sku, "armRegionName": region,
-                "priceType": "Consumption",
-            "effectiveStartDate": since, "currencyCode": "USD", "unitOfMeasure": unit, "tierMinimumUnits": tier, "retailPrice": price,
-        })
-    });
-    let address = Url::parse("https://prices.azure.com").ok()?.join(&request.uri().to_string()).ok()?;
-    let (_, filter) = address.query_pairs().find(|(name, _)| name == "$filter")?;
-    let terms = filter.split(" and ").map(|term| term.split_once(" eq ")).collect::<Option<Vec<_>>>()?;
-    let matches_filter = |row: &&Value| {
-        terms.iter().all(|(field, value)| {
-            let lowered = field.strip_prefix("tolower(").and_then(|field| field.strip_suffix(')'));
-            let held = row.get(lowered.unwrap_or(field)).and_then(Value::as_str).unwrap_or_default();
-            value.trim_matches('\'') == if lowered.is_some() { held.to_ascii_lowercase() } else { held.to_owned() }
-        })
-    };
-    Some(json!({ "Items": rows.iter().filter(matches_filter).collect::<Vec<_>>(), "NextPageLink": null }))
+    products.into_iter().for_each(|(attributes, unit, tiers)| objects.publish_product("AmazonEC2", &attributes, unit, tiers));
+    let unreadable = json!({ "description": "gp3", "unit": "GB-Mo", "beginRange": "", "pricePerUnit": { "USD": "0.0952000000" } });
+    objects
+        .stock("products/AmazonEC2/unreadable", &json!({ "product": { "attributes": { "volumeApiName": "gp3" } }, "terms": { "OnDemand": { "term": { "priceDimensions": { "1": unreadable } } } } }));
 }
 
-fn digitalocean(request: &Request<Bytes>) -> Option<Value> {
-    let price = |unit: &str, rate: &str, cap: &str| json!({ "currency": "USD", "unit": unit, "rate": rate, "monthly_cap": cap });
-    let sku = |id: &str, size: &str, prices: Value| json!({ "sku": id, "attributes": [{ "name": "size_slug", "value": size }], "prices": prices });
-    let page = |skus: Value, next: &str| Some(json!({ "skus": skus, "next_page_token": next }));
-    let large = || json!([sku("1-DR-DROPL-00641", "c5-2vcpu", json!([price("ITEM_PER_SECOND", "0.000021188023", "56.75")]))]);
-    let is_second = request.uri().query().is_some_and(|query| query.contains("page_token=second"));
-    match request.uri().path().strip_prefix("/v2/catalog/product-groups/")?.strip_suffix("/skus")? {
-        "droplets" if is_second => page(large(), ""),
-        "droplets" => page(json!([sku("1-DR-DROPL-00105", "s-1vcpu-1gb", json!([price("ITEM_PER_SECOND", "0.0000024801587302", "6.00")]))]), "second"),
-        "droplet-snapshots" => page(json!([sku("1-DR-DROPL-0SNAP", "", json!([price("GB_PER_HOUR", "0.00009", "0.06")]))]), ""),
-        "container-registry" => page(json!([sku("1-CN-0DOCR-PSTRT", "", json!([price("ITEM_PER_HOUR", "0", "0.00")]))]), ""),
-        "secrets-manager" => {
-            let tier = |limit: &str, count: &str, rate: &str| {
-                json!({ "currency": "USD", "unit": "ITEM_PER_SECOND", "rate": rate, "monthly_cap": "0.40",
-                "price_attributes": [{ "name": limit, "value": count, "unit": "ITEM" }] })
-            };
-            page(json!([sku("1-DO-SMANG-SG001", "", json!([tier("min", "26", "0.000000165344"), tier("max", "25", "0")]))]), "")
-        }
-        _ => None,
+fn list_azure(objects: &mut Objects) {
+    let meters = [
+        ("Virtual Machines", "westeurope", "D2s v5", "2021-11-01T00:00:00Z", "1 Hour", [(0.0, 0.115)].as_slice()),
+        ("Virtual Machines", "westeurope", "D2s v5", "2027-02-01T00:00:00Z", "1 Hour", &[(0.0, 0.125)]),
+        ("Virtual Machines", "westeurope", "D2s v5 Spot", "2026-02-01T00:00:00Z", "1 Hour", &[(0.0, 0.021_252)]),
+        ("Storage", "westeurope", "Backup LRS", "2021-06-01T00:00:00Z", "1 GB/Month", &[(0.0, 0.1369)]),
+        ("Storage", "northeurope", "Backup LRS", "2021-06-01T00:00:00Z", "1 GB/Month", &[(0.0, 0.11)]),
+        ("Automation", "westeurope", "Basic", "2017-09-01T00:00:00Z", "1 Hour", &[(0.0, 0.0), (744.0, 0.002)]),
+    ];
+    for (service, region, meter, since, unit, tiers) in meters {
+        let named = json!({ "serviceName": service, "productName": service, "armRegionName": region, "meterName": meter, "armSkuName": "Standard_D2s_v5", "effectiveStartDate": since });
+        objects.publish_meter(&named, unit, tiers);
     }
 }
 
-async fn listed(prices: &impl PriceList, query: Query<'_>, at: &str) -> Outcome<Vec<Option<Charge>>> {
-    let products = prices.products(query, at.parse::<Timestamp>()?).await?;
-    Ok(products.iter().map(|product| product.price.as_ref().ok().map(|price| price.charge.clone())).collect())
-}
-
-fn capped(amount: &str, measure: Option<Measure>, period: Period, cap: &str) -> Outcome<Charge> {
-    Ok(Charge::Usage { rate: Rate::new(amount.parse()?, Currency::USD, period)?.capped(cap.parse()?)?, measure })
+fn list_digitalocean(objects: &mut Objects) {
+    objects.publish_rate("droplets", "1-DR-DROPL-00105", &[("size_slug", "s-1vcpu-1gb")], "ITEM_PER_SECOND", "0.0000024801587302", "6.00");
+    objects.publish_rate("droplets", "1-DR-DROPL-00641", &[("size_slug", "c5-2vcpu")], "ITEM_PER_SECOND", "0.000021188023", "56.75");
+    objects.publish_rate("droplet-snapshots", "1-DR-DROPL-0SNAP", &[], "GB_PER_HOUR", "0.00009", "0.06");
+    objects.publish_rate("container-registry", "1-CN-0DOCR-PSTRT", &[], "ITEM_PER_HOUR", "0", "0.00");
+    let tiers = [("min", "26", "0.000000165344"), ("max", "25", "0")].map(|(limit, count, rate)| {
+        let condition = json!({ "name": limit, "value": count, "unit": "ITEM" });
+        json!({ "currency": "USD", "unit": "ITEM_PER_SECOND", "rate": rate, "monthly_cap": "0.40", "price_attributes": [condition] })
+    });
+    objects.stock("catalog/secrets-manager/1-DO-SMANG-SG001", &json!({ "sku": "1-DO-SMANG-SG001", "prices": tiers }));
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[test]
-fn aws_lists_the_rates_on_demand_of_every_page() -> Outcome {
-    online(Answers(aws), async |internet| {
-        let config = aws::connect(aws::Credential::Key(AccessKey { id: "testing", secret: "testing", session_token: None }), Some("eu-central-1")).await;
-        let account = aws::Account::new(&config.into_builder().endpoint_url(&internet.address).build(), Location::default());
-        let found = async |term| listed(&account, Query { service: "AmazonEC2", terms: &[term], .. }, TODAY).await;
-        assert_eq!(found(("instanceType", "p5.4xlarge")).await?, [Some(usage("8.6", None, Hour)?)], "a capacity block is no rate on demand");
-        assert_eq!(found(("volumeApiName", "gp2")).await?, [Some(usage("0.119", Some(Gibibyte), Month)?)], "a GB of AWS has 2^30 bytes");
-        assert_eq!(found(("volumeType", "Standard")).await?, [None], "the price of storage depends on its amount");
-        let whole = listed(&account, Query { service: "AmazonEC2", .. }, TODAY).await?;
-        assert_eq!(whole, [Some(usage("8.6", None, Hour)?), Some(usage("0.119", Some(Gibibyte), Month)?), None, None], "an entry nobody can read ends no list");
-        Ok(())
-    })
-}
-
-#[test]
-fn azure_lists_the_rates_in_force_on_a_day() -> Outcome {
-    online(Answers(azure), async |_| {
-        let prices = RetailPrices::connect()?;
-        let found = async |service, terms| listed(&prices, Query { service, region: Some("West Europe"), terms }, TODAY).await;
-        let sizes = Query { service: "Virtual Machines", region: Some("West Europe"), terms: &[("armSkuName", "standard_D2S_v5")] };
-        for (at, on_demand) in [(TODAY, "0.115"), ("2027-01-31T23:59:59Z", "0.115"), ("2027-02-01T00:00:00Z", "0.125")] {
-            let servers = [Some(usage(on_demand, None, Hour)?), Some(usage("0.021252", None, Hour)?)];
-            assert_eq!(listed(&prices, sizes, at).await?, servers, "on demand and Spot at {at}, from one client");
-        }
-        assert_eq!(found("Storage", &[]).await?, [Some(usage("0.1369", Some(Gibibyte), Month)?)], "a GB of Azure has 2^30 bytes");
-        assert_eq!(found("Automation", &[]).await?, [Some(usage("0.002", None, Hour)?)], "the first 744 hours are free");
-        let everywhere = prices.products(Query { service: "Storage", .. }, TODAY.parse()?).await?;
-        let sold = everywhere.iter().map(|product| (product.regions.iter().flatten().join(","), product.price.as_ref().ok().map(|price| price.charge.clone())));
-        let want = [("northeurope".to_owned(), Some(usage("0.11", Some(Gibibyte), Month)?)), ("westeurope".to_owned(), Some(usage("0.1369", Some(Gibibyte), Month)?))];
-        assert_eq!(sold.collect::<Vec<_>>(), want, "one meter in two regions is two products");
-        Ok(())
-    })
-}
-
-#[test]
-fn digitalocean_lists_rates_with_their_monthly_cap() -> Outcome {
-    online(Answers(digitalocean), async |_| {
-        let client = digitalocean::Client::connect("token")?;
-        let found = async |service, terms| listed(&client, Query { service, terms, .. }, TODAY).await;
-        let [small, large] = [capped("0.0000024801587302", None, Second, "6")?, capped("0.000021188023", None, Second, "56.75")?];
-        assert_eq!(found("droplets", &[("size_slug", "c5-2vcpu")]).await?, [Some(large.clone())]);
-        assert_eq!(found("droplets", &[]).await?, [Some(small), Some(large)], "both pages");
-        assert_eq!(found("droplet-snapshots", &[]).await?, [Some(capped("0.00009", Some(Gigabyte), Hour, "0.06")?)], "a GB of DigitalOcean has 10^9 bytes");
-        assert_eq!(found("container-registry", &[]).await?, [Some(usage("0", None, Hour)?)], "a cap of zero is none");
-        assert_eq!(found("secrets-manager", &[]).await?, [Some(capped("0.000000165344", None, Second, "0.40")?)], "the first 25 are free");
+#[rstest]
+#[case::aws_rate_on_demand_beside_a_capacity_block(Provider::Aws, Query { service: "AmazonEC2", terms: &[("instanceType", "p5.4xlarge")], .. }, vec![Some(usage("8.6", None, Hour))])]
+#[case::aws_pages_with_a_rate_by_amount_and_one_nobody_can_read(
+    Provider::Aws,
+    Query { service: "AmazonEC2", .. },
+    vec![Some(usage("8.6", None, Hour)), Some(usage("0.119", Some(Gibibyte), Month)), Some(unit(tiers(&[("0", "0.0245"), ("51200", "0.0235")]), Some(Gibibyte), Month)), None]
+)]
+#[case::azure_meter_in_one_region(Provider::Azure, Query { service: "Storage", region: Some("West Europe"), .. }, vec![Some(usage("0.1369", Some(Gibibyte), Month))])]
+#[case::azure_meter_in_two_regions(
+    Provider::Azure,
+    Query { service: "Storage", .. },
+    vec![Some(usage("0.11", Some(Gibibyte), Month)), Some(usage("0.1369", Some(Gibibyte), Month))]
+)]
+#[case::azure_rate_after_free_hours(Provider::Azure, Query { service: "Automation", .. }, vec![Some(unit(tiers(&[("744", "0.002")]), None, Hour))])]
+#[case::azure_size_and_its_spot_rate_on_the_last_day_of_a_price(
+    Provider::Azure,
+    Query { service: "Virtual Machines", terms: &[("armSkuName", "standard_D2S_v5")], .. },
+    vec![Some(usage("0.115", None, Hour)), Some(usage("0.021252", None, Hour))],
+    "2027-01-31T23:59:59Z"
+)]
+#[case::azure_size_and_its_spot_rate_on_the_first_day_of_a_price(
+    Provider::Azure,
+    Query { service: "Virtual Machines", terms: &[("armSkuName", "standard_D2S_v5")], .. },
+    vec![Some(usage("0.125", None, Hour)), Some(usage("0.021252", None, Hour))],
+    "2027-02-01T00:00:00Z"
+)]
+#[case::digitalocean_size(Provider::Digitalocean, Query { service: "droplets", terms: &[("size_slug", "c5-2vcpu")], .. }, vec![Some(capped("0", "0.000021188023", None, Second, "56.75"))])]
+#[case::digitalocean_pages(
+    Provider::Digitalocean,
+    Query { service: "droplets", .. },
+    vec![Some(capped("0", "0.0000024801587302", None, Second, "6")), Some(capped("0", "0.000021188023", None, Second, "56.75"))]
+)]
+#[case::digitalocean_gigabytes_of_ten_to_the_ninth(Provider::Digitalocean, Query { service: "droplet-snapshots", .. }, vec![Some(capped("0", "0.00009", Some(Gigabyte), Hour, "0.06"))])]
+#[case::digitalocean_plan_without_a_cap(Provider::Digitalocean, Query { service: "container-registry", .. }, vec![Some(usage("0", None, Hour))])]
+#[case::digitalocean_rate_after_free_pieces(Provider::Digitalocean, Query { service: "secrets-manager", .. }, vec![Some(capped("26", "0.000000165344", None, Second, "0.40"))])]
+fn one_client_lists_the_rates_in_force_on_each_day(
+    #[case] provider: Provider,
+    #[case] query: Query<'static>,
+    #[case] want: Vec<Option<Outcome<UnitPrice>>>,
+    #[case(default(TODAY))] day: &str,
+) -> Outcome {
+    let shelf = match provider {
+        Provider::Aws => Shelf::aws(list_aws),
+        Provider::Azure => Shelf::azure(list_azure),
+        _ => Shelf::digitalocean(|objects| {
+            objects.publish("pageSize", &json!(1));
+            list_digitalocean(objects);
+        }),
+    };
+    online(shelf, async |internet| {
+        let prices: Box<dyn PriceList> = match provider {
+            Provider::Aws => Box::new(accounts::aws(internet, "eu-central-1").await),
+            Provider::Azure => Box::new(RetailPrices::connect()?),
+            _ => Box::new(accounts::digitalocean(None)?),
+        };
+        prices.products(query, TODAY.parse()?).await?;
+        let listed = prices.products(query, day.parse()?).await?;
+        let want = want.into_iter().map(Option::transpose).collect::<Outcome<Vec<_>>>()?;
+        assert_eq!(listed.iter().map(|product| product.unit_price.clone()).collect::<Vec<_>>(), want, "{query:?} on {day}");
         Ok(())
     })
 }

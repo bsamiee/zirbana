@@ -1,10 +1,13 @@
-use core::{fmt, iter, net::IpAddr};
+use core::net::{IpAddr, SocketAddr};
+use core::{fmt, iter, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
-use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use ipnet::IpNet;
 use itertools::Itertools;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+use crate::rules::{INTERNET, Source};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -29,9 +32,9 @@ impl NetworkIdentity {
 pub struct Network {
     pub name: String,
     pub declared_by: String,
-    pub identity: Option<NetworkIdentity>,
-    pub prefixes: BTreeSet<IpNet>,
-    pub peers: BTreeMap<String, Peer>,
+    pub identity: Option<NetworkIdentity> = None,
+    pub prefixes: BTreeSet<IpNet> = BTreeSet::new(),
+    pub peers: BTreeMap<String, Peer> = BTreeMap::new(),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -41,8 +44,6 @@ pub struct Peer {
 }
 
 impl Network {
-    pub const fn new(name: String, declared_by: String) -> Self { Self { name, declared_by, identity: None, prefixes: BTreeSet::new(), peers: BTreeMap::new() } }
-
     pub const fn is_encrypted(&self) -> bool { matches!(self.identity, Some(NetworkIdentity::Mesh(_))) }
 
     fn is_named_as(&self, other: &Self) -> bool { self.name == other.name && self.declared_by == other.declared_by }
@@ -70,7 +71,7 @@ pub struct Attachment {
 }
 
 impl Attachment {
-    pub fn extent(&self) -> IpNet { self.address.map_or(self.range, IpNet::from) }
+    pub(crate) fn extent(&self) -> IpNet { self.address.map_or(self.range, IpNet::from) }
 }
 
 impl fmt::Display for Attachment {
@@ -114,28 +115,27 @@ impl<H> Interface<H> {
 
     pub(crate) const fn is_ipv4(&self) -> bool { matches!(self.attachment.range, IpNet::V4(_)) }
 
-    pub fn visitors(&self) -> impl Iterator<Item = Opening> {
+    pub fn visitors(&self, port: NonZero<u16>) -> impl Iterator<Item = (SocketAddr, Source)> {
         let Network { identity, prefixes, peers, .. } = &self.network;
-        let (device, sources) = match identity {
-            Some(NetworkIdentity::Mesh(_)) => (self.device.clone(), self.device.iter().flat_map(|_| [Ipv4Net::default().into(), Ipv6Net::default().into()]).collect::<Vec<IpNet>>()),
+        let (interface, sources) = match identity {
+            Some(NetworkIdentity::Mesh(_)) => (self.device.clone(), self.device.iter().flat_map(|_| INTERNET).collect::<Vec<_>>()),
             Some(NetworkIdentity::Cloud { .. }) | None => (None, iter::chain(prefixes, peers.values().flat_map(|peer| &peer.prefixes)).copied().collect()),
         };
-        let addressed = sources.into_iter().cartesian_product(self.attachment.address).filter(|(source, address)| source.addr().is_ipv4() == address.is_ipv4());
-        addressed.map(move |(source, address)| Opening { source, device: device.clone(), address })
+        let addressed = sources.into_iter().cartesian_product(self.attachment.address).filter(|(range, address)| range.addr().is_ipv4() == address.is_ipv4());
+        addressed.map(move |(range, address)| (SocketAddr::new(address, port.get()), Source { range, interface: interface.clone() }))
     }
 }
 
+#[expect(unevaluated_default_field_value, reason = "the defaults are the same for every type of ID")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Host<H> {
     pub id: H,
-    pub addresses: BTreeSet<IpAddr>,
-    pub egress: Option<BTreeSet<IpNet>>,
-    pub interfaces: Vec<Interface<H>>,
+    pub addresses: BTreeSet<IpAddr> = BTreeSet::new(),
+    pub egress: Option<BTreeSet<IpNet>> = None,
+    pub interfaces: Vec<Interface<H>> = Vec::new(),
 }
 
 impl<H> Host<H> {
-    pub const fn new(id: H) -> Self { Self { id, addresses: BTreeSet::new(), egress: None, interfaces: Vec::new() } }
-
     pub fn identified<I>(self, mut by: impl FnMut(H) -> I) -> Host<I> {
         let id = by(self.id);
         let interfaces = self.interfaces.into_iter().map(|interface| Interface { routes: interface.routes.into_iter().map(|(to, host)| (to, by(host))).collect(), ..interface });
@@ -234,13 +234,6 @@ pub struct Route<H> {
     pub from: Option<BTreeSet<IpNet>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Opening {
-    pub source: IpNet,
-    pub device: Option<String>,
-    pub address: IpAddr,
-}
-
 impl<H> Route<H> {
     pub const fn new(carrier: Carrier) -> Self { Self { through: None, carrier, to: None, from: None } }
 
@@ -255,10 +248,10 @@ impl<H> Route<H> {
         }
     }
 
-    pub fn opening(&self) -> Option<Opening> {
+    pub fn opening(&self) -> Option<(IpAddr, Source)> {
         let to = self.to?;
-        let device = if let Carrier::Mesh { device, .. } = &self.carrier { Some(device.clone()?) } else { None };
-        Some(Opening { source: self.from.iter().flatten().copied().find(|source| *source != to.extent())?, device, address: to.address? })
+        let interface = if let Carrier::Mesh { device, .. } = &self.carrier { Some(device.clone()?) } else { None };
+        Some((to.address?, Source { range: self.from.iter().flatten().copied().find(|range| *range != to.extent())?, interface }))
     }
 }
 

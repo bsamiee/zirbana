@@ -2,12 +2,11 @@ use core::net::{Ipv4Addr, SocketAddr};
 use core::{num::NonZero, time::Duration};
 use std::{collections::BTreeMap, io, thread};
 
-use oci_spec::image::Os;
 use sysinfo::{Disks, LoadAvg, MemoryRefreshKind, Networks, RefreshKind, System};
 use uuid::Uuid;
 
 use super::network::{Program, Socket};
-use super::{DiskActivity, Distribution, Fact, Host, InterfaceActivity, Memory, Swap, architecture, storage::Filesystem};
+use super::{DiskActivity, Distribution, Fact, Host, InterfaceActivity, Memory, Platform, Swap, storage::Filesystem};
 use crate::commands::shell;
 use crate::errors::MachineError;
 use crate::machine::Machine;
@@ -15,14 +14,11 @@ use crate::machine::Machine;
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[expect(clippy::cast_possible_truncation, reason = "Host reports load averages as single-precision numbers across platforms")]
-pub(super) async fn observe(machine: &Machine) -> Host {
+pub(super) async fn observe(machine: &Machine) -> Result<Host, MachineError> {
     fn read<T, E: Into<Box<dyn core::error::Error + Send + Sync>>>(machine: &Machine, subject: &str, reading: Result<T, E>) -> Fact<T> {
         reading.map_err(|source| machine.malformed(subject, Some(source.into()))).into()
     }
-    let boot = machine.exec(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"]).await;
-    let native = rustix::system::uname();
-    let [operating_system, kernel, processor] = [native.sysname(), native.release(), native.machine()].map(|name| name.to_string_lossy());
-    let (operating_system, architecture) = (Os::from(&*operating_system.to_ascii_lowercase()), architecture(&processor));
+    let (platform, boot) = tokio::join!(Platform::observe(machine), machine.exec(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"]));
     let disks = read(machine, "disks", Disks::new_with_refreshed_list());
     let interface = |network: &sysinfo::NetworkData| InterfaceActivity {
         received_bytes: network.total_received(),
@@ -30,10 +26,8 @@ pub(super) async fn observe(machine: &Machine) -> Host {
         sent_bytes: network.total_transmitted(),
         send_errors: network.total_errors_on_transmitted(),
     };
-    Host {
-        architecture,
-        operating_system,
-        kernel: kernel.into_owned(),
+    Ok(Host {
+        platform: platform?,
         distribution: read(
             machine,
             "distribution",
@@ -73,7 +67,7 @@ pub(super) async fn observe(machine: &Machine) -> Host {
             });
             Ok(filesystems.collect())
         }),
-    }
+    })
 }
 
 pub(super) async fn sockets(machine: &Machine) -> Result<Vec<Socket>, MachineError> {

@@ -221,6 +221,7 @@ Rounds end when the recorded number serves and nothing is left to replace. The `
 - Copies on a drained machine stay and serve when no other machine has room for them
 - When fewer copies have a place than the process asks for, the others serve, and a release waits for the missing ones
 - On a machine that returns, copies start before it is in service again, and get visitors after that
+- Copies that Docker started there by itself count once their readiness probe passes, or once they have run for 5 seconds without one
 - Copies go back to it where some are missing, where each machine has one, or where their process [gains a place](machines.md#06-placement) by that
 - All other copies stay where they are when a machine returns
 - Copies that no record names end before that, such as those Docker starts again on a machine that was lost
@@ -239,7 +240,7 @@ Rounds end when the recorded number serves and nothing is left to replace. The `
 - Copies on other machines go on with that filesystem
 - Former copies never decide over a release. One that ends loses its visitors, and is started again while a step still needs it
 
-Versions that need the same fixed port, GPU or volume do not overlap on a machine. Former copies lose their routes, get up to `keep.stop.within` to finish open connections, and stop before new ones start there. Where the new version takes over whole, a copy on a machine that the process leaves serves until then. Visitors get status 503 while no other copy serves.
+Versions that need the same fixed port, GPU or volume do not overlap on a machine. Former copies lose their routes, get up to `keep.stop.within` to finish open connections, and stop before new ones start there. Copies on a machine that the process leaves serve on until others do elsewhere, and a step starts the new version where the process moves to. Visitors get status 503 while no other copy serves.
 
 Copies go down while the data they use is restored or their environment is stopped. They lose their routes, get `keep.stop.within` to end and are removed, without time for open connections. Visitors get status 503. A restore goes on once none is left:
 - When a machine is lost, its copies count as ended only once it is proven off, as they could still write before that
@@ -346,7 +347,7 @@ During catch-up, `overlap: 'skip'` also skips times that fell within a previous 
 
 Each invocation gets a fresh container or service unit with its recorded configuration. Containers use pinned images. Host-supplied programs can change at their installed paths.
 
-When a scheduled daemon uses an uploaded binary, the engine records its path and digest as it queues the work. Each invocation gets a hard link where possible or a copy. While the run is queued, the engine can restore a missing file from the original path. It compares the invocation's file with the recorded digest before it records the start. If the file is missing there as well or its digest differs, the run never starts and its receipt shows `unknown`.
+When a scheduled daemon uses an uploaded binary, the engine records its path and digest as it queues the work. Each invocation gets a hard link where possible or a copy. While the run is queued, the engine copies a missing or changed file from the original path again. It compares the invocation's file with the recorded digest before it records the start. If the original is missing as well or its digest differs, the run never starts and its receipt shows `unknown`.
 
 Set `run: 'manual'` on an app process or standalone container to register a command without starting it. Omit the port, readiness probe and any expiry policy. An app registration becomes active with its release. Use these commands to start the example export and read its history.
 
@@ -369,11 +370,11 @@ Machines can stay in the environment without taking new work, for example while 
 
 Receipts give the workload, UUID, request time and status. Scheduled runs include the due time and named environments include where the command runs, such as `machine:web`. Pending runs show `queued`, `starting` while awaiting confirmation, `running`, or `stopping` with the reason: the time limit, a removal or data recovery.
 
-For manual, extra and scheduled container runs, the engine records the container ID before launching a worker on the host. The worker [runs that container once](../../crates/containers/docker/README.md#051-commands). One worker at a time holds the lock for that attempt. It attaches to stdout and stderr, subscribes to exit notifications and records its decision to start before sending Docker the request. It can kill an overdue container and save the result with the container ID on the host even after the caller disconnects.
+For manual, extra and scheduled container runs, the engine records the container ID before launching a worker on the host. The worker [runs that container once](../../crates/containers/docker/README.md#051-commands). One worker at a time holds the lock for that attempt. It attaches to stdout and stderr and records its decision to start before sending Docker the request. It can kill an overdue container and save the result on the host even after the caller disconnects.
 
-After an interruption, the engine first looks for a saved result for that container ID. Otherwise a replacement worker can start a prepared command, follow a running container or read its exit status and retained logs. It never repeats a recorded start. If Docker still shows an unstarted container without a start error after that decision, the worker tries to remove it without force. Without evidence of the outcome, the receipt shows `unknown`.
+After an interruption, the engine first looks for a saved result of that attempt. Otherwise a replacement worker can start a prepared command, follow a running container or read its exit status and retained logs. It never repeats a recorded start. If Docker still shows an unstarted container without a start error after that decision, the worker tries to remove it without force. For a container that is gone, it reads the end from Docker's recent events. Without evidence of the outcome, the receipt shows `unknown`.
 
-Workers count runtime from Docker's recorded start time across worker restarts. When Docker reports both timestamps, a command that finished before `timeout` counts as on time even if the exit notification arrived late. If Docker confirms a forced stop at the deadline, the worker always records a timeout.
+Workers count runtime from Docker's recorded start time across worker restarts. When Docker reports both timestamps, a command that finished before `timeout` counts as on time even if the exit notification arrived late. If Docker confirms a forced stop at the deadline, the worker records a timeout. A command that ended with status 0 all the same has finished, and its receipt shows no timeout.
 
 For scheduled daemons, systemd enforces the runtime limit. On macOS, launchd starts a supervisor that sends `SIGKILL` to the child at expiry and exits by `SIGALRM`. The engine treats that signal as a timeout. It also asks an overdue daemon to stop when it observes one. When a removal or recovery stops a daemon, the receipt keeps its exit code or signal. If the machine kept neither, it shows `exited` and says so in `reason`.
 
@@ -387,7 +388,7 @@ Both record `stopping` with their reason before they stop the first command, so 
 
 Before removing finished containers, units and temporary files, the engine records the outcome in the journal. Later passes retry pending cleanup. Repeating a request with its `--id` can retry cleanup without running the command again.
 
-`workload runs` reads history without dispatching work, updating the journal or retrying cleanup. For a pending container it can show the host's saved result before the journal records it. If the host is unreachable or the saved result does not match the container ID, it shows the journal entry. Canceling the request or reaching its deadline interrupts the history read.
+`workload runs` reads history without dispatching work, updating the journal or retrying cleanup. For a pending container it can show the host's saved result before the journal records it. If the host is unreachable, it shows the journal entry. Canceling the request or reaching its deadline interrupts the history read.
 
 Each workload keeps all active runs and the 128 newest finished receipts by scheduled or request time, including skips. It also keeps the last 128 `exited` or `unknown` outcomes the journal recorded. Later skips cannot displace those results. Higher UUIDs take precedence for equal times or outcomes in the same journal write.
 

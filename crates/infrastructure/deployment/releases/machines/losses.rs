@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::error::Report;
 
 use futures::{StreamExt, stream};
 use itertools::{Either, Itertools};
@@ -27,24 +26,24 @@ impl Operator<'_> {
         let is_serving = |machine: &Id<{ Kind::Machine }>| routes.iter().any(|(route, contact)| matches!(contact, Contact::Reachable { .. }) && Address::from(machine).contains(route));
         let contacts = contacts.into_iter().map(|(machine, contact)| match contact {
             Contact::Silent(silence) => {
-                let since = state.returning_since(machine.name()).map_or(silence.since, |returned| silence.since.max(StoreTime(returned)));
+                let since = state.target(machine.name()).returning_since().map_or(silence.since, |returned| silence.since.max(StoreTime(returned)));
                 (machine, Contact::Silent(Silence { since, ..silence }))
             }
             contact @ (Contact::Reachable { .. } | Contact::Unknown { .. }) => (machine, contact),
         });
         let contacts = contacts.collect::<BTreeMap<_, _>>();
         let is_missed = |machine: &&Machine| {
-            let stage = state.machine_operation(machine.id.name()).and_then(|open| open.stage);
-            let is_silent = match (contacts.get(&machine.id), stage.map_or(Downtime::Unplanned, |stage| stage.properties().downtime)) {
+            let downtime = state.machine_operation(machine.id.name()).map_or(Downtime::Unplanned, |open| open.stage.downtime());
+            let is_silent = match (contacts.get(&machine.id), downtime) {
                 (None | Some(Contact::Reachable { .. }), _) | (_, Downtime::Indefinite) | (Some(Contact::Unknown { .. }), Downtime::Limited) => false,
                 (Some(Contact::Silent(silence)), Downtime::Limited) => is_overdue(machine, silence.since.0, now.0),
                 (Some(Contact::Silent(_) | Contact::Unknown { .. }), Downtime::Unplanned) => true,
             };
-            is_silent && state.availability(machine).retains_work()
+            is_silent && state.target(*machine).retains_work()
         };
         let confirming = stream::iter(self.environment.machines.iter().filter(is_missed)).map(async |machine| {
             let reason = self.confirmed_loss(state, machine).await.unwrap_or_else(|error| {
-                tracing::warn!(machine = %machine.id, error = %Report::new(error), "the supplier of a silent machine did not say how it is");
+                tracing::warn!(machine = %machine.id, %error, "the supplier of a silent machine did not say how it is");
                 None
             });
             (&machine.id, reason)
@@ -66,11 +65,10 @@ impl Operator<'_> {
 
     pub(crate) async fn confirmed_loss(&self, state: &Snapshot, machine: &Machine) -> Result<Option<String>, DeploymentError> {
         let Some(server) = state.server(&machine.id) else { return Ok(None) };
-        let account = self.accounts.compute(&machine.capacity, Some(&server.identity.id)).await?;
+        let account = self.accounts.compute(state.capacity(machine), Some(&server.identity.id)).await?;
         let health = match Halted::read(account.machines(), server).await? {
-            (_, Some(halted)) => return Ok(Some(halted.to_string())),
-            (Some(observed), None) => account.compute().health(&observed).await?.host,
-            (None, None) => Health::Unreported,
+            Ok(halted) => return Ok(Some(halted.to_string())),
+            Err(running) => account.compute().health(&running).await?.host,
         };
         Ok(match health {
             Health::Impaired { reason, .. } => Some(reason.unwrap_or_else(|| format!("the host of server {} is impaired", server.identity.id))),

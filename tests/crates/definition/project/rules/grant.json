@@ -29,6 +29,15 @@
                 { "from": "machine:web", "to": { "refused": ["other/production"] } },
                 { "from": { "refused": "machine:quoted" }, "to": ["other/production"] }
             ]
+        },
+        {
+            "id": "environment:clustered",
+            "apps": ["app:shop"],
+            "zone": { "cloudflare.zone": { "id": "zone:example.com" } },
+            "clusters": [{ "id": "cluster:main", "distribution": { "kubernetes": {} } }],
+            "ingress": { "entrances": { "cluster": "cluster:main", "name": "public", "listener": "https" } },
+            "routes": [{ "target": "app:shop/process:web" }],
+            "grants": [{ "from": { "refused": "app:shop/process:web" }, "to": ["other/production"] }]
         }
     ]
 }

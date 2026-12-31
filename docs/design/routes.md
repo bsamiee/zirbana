@@ -63,7 +63,7 @@ Entrances can also be a `Gateway` of a declared Kubernetes cluster, named with t
 - Give the kubeconfig of the cluster the right to read the gateway
 - Without that right, `apply` stops at the hostname, unless an [`externalZone`](#03-dns_records) answers for it
 - Apps get the `host` of a route there. Its `url` needs a machine among the entrances, as only the listener knows whether it serves HTTPS
-- Plans name a gateway that is absent or not ready, and an older route of somebody else for the same hostname and path
+- Plans refuse an absent or unready gateway, an older route of somebody else for the same hostname and path, and a route the login may not create
 - Gateways that leave `ingress` keep their routes until resolvers have forgotten their addresses
 - After that, the next `apply` or a [controller](releases.md#041-controllers) removes those routes
 - `certificates` and `trustedProxies` hold for machines. Evaluation refuses them when every entrance is a gateway
@@ -140,7 +140,7 @@ Rust programs ask `Environment::certificates` for the answer per hostname.
 
 ### [02.2]-[ORDERS_OF_THE_ENGINE]
 
-Certificates proven over DNS depend on no entrance. `apply` orders them before it publishes the hostname, so a name leads nowhere until its certificate is there. Each has a step at `route:<hostname>/certificate`. A preview has one certificate for all its hostnames, as authorities limit new certificates per week.
+Certificates proven over DNS depend on no entrance. `apply` orders them before it publishes the hostname, so a name leads nowhere until its certificate is there. Each has a step at `route:<hostname>/certificate`. A preview has one certificate for all its hostnames, whichever of its apps an `apply` takes, as authorities limit new certificates per week.
 
 Before the first order, `apply` registers an account at the authority with a key of its own at `ingress/certificate`, and keeps both in the state. Another `email` changes the account. Another `directory` or `externalAccount` gets a new one, and the former is closed.
 
@@ -189,7 +189,7 @@ Plans show public addresses from the host and supplier or SSH connection. Assign
 
 Records of other names and types stay. An old `AAAA` can still attract IPv6 visitors. Cloudflare proxies all addresses of one name together. Publication refuses to proxy one family when the other would stay direct. Foreign records at the same name and type or a conflicting `CNAME` can block publication even when values match. If a recorded set changed outside the engine, restore its previous value or delete it to let the engine publish it again.
 
-Each hostname has a record in the state at `operation/route:<hostname>`, apart from the step of the deployment. It holds the answers, the ones before them and how far the change is, saved before each request to the supplier. Commands claim it for a minute at a time, so others can change the same name while the name servers catch up. After an interruption, the next command goes on there, also when the answers changed meanwhile. `state repair` confirms answers that are written and not served everywhere yet.
+Each hostname has a record in the state at `operation/route:<hostname>`, apart from the step of the deployment. It holds the answers, the ones before them and how far the change is, saved before each request to the supplier. Commands claim it for a minute at a time, so others can change the same name while the name servers catch up. After an interruption, the next command or a [controller](releases.md#041-controllers) goes on there, also when the answers changed meanwhile. `state repair` confirms answers that are written and not served everywhere yet.
 
 Plans open each zone once and read the records of all its hostnames together. `apply` uses the same reading and asks again only for a hostname it changes. Records that somebody changed at the supplier show as [drift](releases.md) and bring no change by themselves.
 
@@ -216,9 +216,6 @@ Declare the former supplier again to turn back. The move then leads the other wa
 - `destroy` withdraws a hostname from both copies. The move ends with the last hostname of the zone
 - Delete the zone at the former supplier once the move has ended, as the engine deletes nothing there
 - Changes of hostnames fail if that zone goes before the move has ended
-- When requests to a supplier fail during the move, one copy can keep a record that the engine no longer takes for its own
-- `apply` then refuses the hostname as held by another owner, or the record stays after the hostname has left
-- Delete such a record at that supplier and run `apply` again
 - Zones behind a [tunnel](#05-tunnels) first lead their routes directly. Add a tunnel to a zone that comes to Cloudflare after the move has ended
 - Plans refuse to move an adopted zone. First [give it back](definition.md#03-existing_objects) with its ID as `existing`
 - Adopt the new zone once the move has ended, as an adopted zone cannot turn back
@@ -275,7 +272,7 @@ Unchanged proxy services retain the release ID of their last change. In [telemet
 
 Turning certificates on or off moves visitors to another port. The new proxy gets the former routes there as soon as it runs, so they also answer when the `apply` ends before it changes a route.
 
-Changing Traefik's ports, ACME settings, trusted proxies or image can replace the proxy. Its volume and ports require stopping the previous proxy first. All routes through it can go down. Plans report this interruption at the machine of the entrance. Entrances replace their proxies one after the other. Adding the first direct or private route or removing the last one can change those bindings. After the last direct route, ports 80 and 443 close at the end of an `apply` for the whole environment, once no version answers there any more and resolvers have forgotten its hostname.
+Changing Traefik's ports, ACME settings, trusted proxies or image can replace the proxy. Its volume and ports require stopping the previous proxy first. All routes through it can go down. Plans report this interruption at the machine of the entrance. Entrances replace their proxies one after the other. Adding the first direct or private route or removing the last one can change those bindings. They follow every declared route, so ports stay open where an earlier version answers and `apply` finds no place for the next one. After the last direct route, ports 80 and 443 close at the end of an `apply` for the whole environment, once no version answers there any more and resolvers have forgotten its hostname.
 
 [Previews](releases.md#061-previews) for one backend on the same machine share a Traefik proxy. Direct previews use port 80 for HTTP and 443 for HTTPS. Traefik distinguishes them by hostname, joins each preview's Docker network and loads separate route files. Keep ports and ACME settings compatible. The engine refuses to replace a proxy while other previews still use it.
 
@@ -345,7 +342,7 @@ Where another entrance serves, one can leave service without a visitor noticing.
 4. Resolvers forget its addresses. Copies it leads to stay until then
 5. Its open connections end, or the longest `keep.drain` of its apps and containers passes
 
-For a lost machine, each tunnel gets a new token in step 3, the other entrances start their connectors anew in turn, and the connector of the lost one is disconnected. Without the new token, a lost machine that still runs would connect to its tunnels again by itself. Adopted tunnels keep their token, as others can use it.
+For a lost machine, each tunnel gets a new token in step 3, the other entrances start their connectors anew, and the connector of the lost one is disconnected. Without the new token, a lost machine that still runs would connect to its tunnels again by itself. Adopted tunnels keep their token, as others can use it.
 
 `zirbana machine status production` shows what a drain waits for: the answers of each name server, the time until which resolvers can hold the addresses, and the connections at the last look. A hostname that another command is changing waits for that command.
 
@@ -359,7 +356,7 @@ Proxies that close finish what they already answer, such as a download, also whe
 
 When an entrance comes back, it does so as a whole. Its proxy gets the present certificates and routes, and route files that nobody recorded go. The other entrances change nothing for that. During a release it gets the former version as well, at the port that version listens on, so the way back stays open.
 
-Its addresses then join the hostnames whose routes it serves, and a connector starts once it carries every route behind the tunnel. One that does not come up is tried again with each heartbeat of the leader. Connectors of tunnels that nobody declares any more, which a lost machine can still have, end there. An app whose copies do not answer holds up its own hostnames and the tunnel they share. The machine stays in its return until its entrance has all routes, and `zirbana machine status production` names what is missing. `plan` names an entrance in service that lacks some as `routes` at `machine:<name>/ingress`.
+Its addresses then join the hostnames whose routes it serves, and a connector starts once it carries every route behind the tunnel. One that does not come up is tried again with each heartbeat of the leader. Connectors of tunnels that nobody declares any more, which a lost machine can still have, end there. An app whose copies do not answer holds up its own hostnames and the tunnel they share. The machine stays in its return until its entrance has all routes. Its hostnames and connectors follow while it is back in service, so nobody prepares the machine again while a name server lags. `zirbana machine status production` names what is missing. `plan` names an entrance in service that lacks some as `routes` at `machine:<name>/ingress`.
 
 With a [controller](releases.md#041-controllers), nobody has to run a command for this. Once per heartbeat, its leader goes on with each withdrawal that began, also one of an `apply` that was cut off. It brings an entrance back once its machine is in service and its proxy answers there, gives it the routes it lacks and then its hostnames. Its leader also takes out an entrance that stops serving between deployments, as long as another one serves:
 - One controller misses it once, its host answers and no proxy runs there, or none that answers for a minute
@@ -370,7 +367,7 @@ After such a silence, an entrance comes back only once a controller reaches it a
 
 One controller that reaches nothing there proves nothing about visitors, and entrances that fall silent together look like a failure of the network, so nothing leaves then. `zirbana machine status production` says why an entrance is out of service, since when and what brings it back. What a person took out stays out, and while an entrance leaves `ingress`, the next `apply` decides on the hostnames.
 
-Its proxy opens with the addresses the machine has now. A server that is new, or that its supplier started with another address, replaces the former ones in the records, also at the only entrance. The state also holds the certificates that Traefik ordered, since the last order or `apply`. A server that replaces another starts with them, so its visitors see no browser warning.
+Its proxy opens with the addresses the machine has now. A server that is new, or that its supplier started with another address, replaces the former ones in the records, also at the only entrance. The state also holds the certificates that Traefik ordered, since the last order or `apply`. A server that replaces another starts with them, and so does a new entrance when the one that leaves `ingress` no longer answers. Their visitors see no browser warning.
 
 ## [07]-[NOT_BUILT]
 

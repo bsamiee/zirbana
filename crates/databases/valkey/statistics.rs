@@ -80,8 +80,6 @@ impl ServerSample {
 
     pub fn keys(&self) -> u64 { self.databases.values().map(|database| database.keys).sum() }
 
-    pub fn used_memory(&self) -> Option<u64> { self.info.get("used_memory")?.number() }
-
     pub fn max_memory(&self) -> Option<u64> { self.info.get("maxmemory")?.number() }
 }
 

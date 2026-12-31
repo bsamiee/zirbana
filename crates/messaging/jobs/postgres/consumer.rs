@@ -1,4 +1,4 @@
-use core::{future::pending, pin::pin, time::Duration};
+use core::{future::pending, num::NonZero, pin::pin, time::Duration};
 
 use futures::future::select;
 use jiff::{SignedDuration, Timestamp};
@@ -16,8 +16,8 @@ use super::{Postgres, REQUEST_LIMIT, RESPONSE_LIMIT, ask, retry_transient, with_
 use crate::configuration::WorkerConfig;
 use crate::errors::JobsError;
 use crate::job::{Envelope, InitialPosition, Lease};
-use crate::operation::Operation;
-use crate::store::{DeliveryChange, LeaseGrant, LeaseRequest, LeaseStatus, Leased, ScheduleState, StepRecord, StepRequest, Store, WorkerActivity, WorkerRecord};
+use crate::operation::{Answer, Operation};
+use crate::store::{DeliveryChange, LeaseGrant, LeaseRequest, LeaseStatus, Leased, ScheduleState, StepRequest, Store, WorkerActivity, WorkerRecord};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -52,13 +52,12 @@ impl Store for Consumer {
             let leasing = match request.submitted() {
                 Some(deliveries) => query("SELECT l.*, CASE WHEN l.id IS NULL THEN 0::bigint END AS due FROM (SELECT) asked LEFT JOIN jobs.recover_lease($1, $2, $3, $4) l ON true", deliveries),
                 None => {
-                    let (from_start, position) = from.map(InitialPosition::parameters).unzip();
                     let leasing = query(
-                        "SELECT l.*, CASE WHEN l.id IS NULL THEN jobs.next_visible($1, $6, $4, $9, $10) END AS due
-                         FROM (SELECT) asked LEFT JOIN jobs.lease($1, $2, $5, $3, $6, $4, $7, $8, $9, $10) l ON true",
+                        "SELECT l.*, CASE WHEN l.id IS NULL THEN jobs.next_visible($1, $6, $4, $8, $9) END AS due
+                         FROM (SELECT) asked LEFT JOIN jobs.lease($1, $2, $5, $3, $6, $4, $7, $8, $9) l ON true",
                         request.submit(),
                     );
-                    let leasing = leasing.bind(i32::try_from(config.retry.attempts.get()).unwrap_or(i32::MAX)).bind(config.version.as_deref()).bind(from_start).bind(position.flatten());
+                    let leasing = leasing.bind(i32::try_from(config.retry.attempts.get()).unwrap_or(i32::MAX)).bind(config.version.as_deref()).bind(from.map(|from| from.to_string()));
                     leasing.bind(config.origin.as_ref().map(|origin| origin.process.as_str())).bind(config.origin.as_ref().map(|origin| origin.release.as_str()))
                 }
             };
@@ -92,11 +91,11 @@ impl Store for Consumer {
         with_connection(self.postgres.leases(), REQUEST_LIMIT, enqueuing).await
     }
 
-    async fn record_step(&self, step: &StepRequest) -> Result<StepRecord, JobsError> {
-        retry_transient(async || with_connection(self.postgres.leases(), REQUEST_LIMIT, async |connection| self.record(connection, step).await).await).await
+    async fn record_step(&self, step: &StepRequest) -> Result<Answer, JobsError> {
+        let recording = retry_transient(async || with_connection(self.postgres.leases(), REQUEST_LIMIT, async |connection| self.record(connection, step).await).await);
+        let (result, unknown, receipt) = recording.await?;
+        step.answer(result, unknown, receipt)
     }
-
-    fn postgres(&self) -> Option<&Postgres> { Some(&self.postgres) }
 
     async fn observe(&self, worker: &WorkerRecord) {
         let mut activity = worker.activity.clone();
@@ -120,7 +119,7 @@ impl Consumer {
         }
     }
 
-    async fn record(&self, executor: impl PgExecutor<'_>, step: &StepRequest) -> Result<StepRecord, JobsError> {
+    async fn record(&self, executor: impl PgExecutor<'_>, step: &StepRequest) -> Result<(Option<Box<RawValue>>, bool, Option<String>), sqlx::Error> {
         let schema = self.postgres.schema();
         let StepRequest { lease, id, operation, parent, result, receipt } = step;
         let kind = match operation {
@@ -131,14 +130,14 @@ impl Consumer {
             Operation::Completion => {
                 let completed = "SELECT coalesce(settled = $2 AND outcome = 'done', false) FROM jobs.job WHERE id = $1 FOR SHARE";
                 let is_completed = sqlx::query_scalar::<_, bool>(schema.sql(completed)).bind(lease.id).bind(lease.delivery).fetch_one(executor).await?;
-                return Ok(step.record(is_completed.then(|| RawValue::NULL.to_owned()), false, None));
+                return Ok((is_completed.then(|| RawValue::NULL.to_owned()), false, None));
             }
         };
         let recording =
             sqlx::query_as::<_, (Option<Json<Box<RawValue>>>, Option<bool>, Option<String>)>(schema.sql("SELECT * FROM jobs.record_step($1, $2, $3, $4::jobs.operation_kind, $5, $6, $7, $8, $9)"));
         let recording = recording.bind(lease.id).bind(lease.delivery).bind(id).bind(kind).bind(operation.name()).bind(parent);
         let (recorded, unknown, receipt) = recording.bind(result.as_deref().map(Json)).bind(operation.delay()).bind(receipt.as_deref()).fetch_one(executor).await?;
-        Ok(step.record(recorded.map(|Json(value)| value), unknown.unwrap_or(false), receipt))
+        Ok((recorded.map(|Json(value)| value), unknown.unwrap_or(false), receipt))
     }
 
     async fn record_worker(&self, WorkerRecord { id, config, .. }: &WorkerRecord, activity: &WorkerActivity, lease: Duration, within: Duration) -> Result<(), JobsError> {
@@ -169,9 +168,16 @@ impl Consumer {
 
 impl FromRow<'_, PgRow> for LeaseGrant {
     fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
-        let deadline = row.try_get::<Option<jiff_sqlx::Timestamp>, _>("deadline")?.map(jiff_sqlx::Timestamp::to_jiff);
-        let remaining = row.try_get::<Option<i64>, _>("remaining")?.map(|micros| Duration::from_micros(micros.unsigned_abs()));
-        Ok(Self { envelope: Envelope { deadline, ..Envelope::from_row(row)? }, remaining })
+        let attempt = NonZero::<u32>::try_from(row.try_get::<NonZero<i32>, _>("attempt")?).map_err(|source| sqlx::Error::ColumnDecode { index: "attempt".to_owned(), source: source.into() })?;
+        let envelope = Envelope {
+            lease: Lease { id: row.try_get("id")?, delivery: row.try_get("delivery")?, attempt },
+            enqueued: row.try_get::<jiff_sqlx::Timestamp, _>("enqueued")?.to_jiff(),
+            deadline: row.try_get::<Option<jiff_sqlx::Timestamp>, _>("deadline")?.map(jiff_sqlx::Timestamp::to_jiff),
+            position: row.try_get("position")?,
+            headers: row.try_get::<Json<_>, _>("headers")?.0,
+            payload: row.try_get("payload")?,
+        };
+        Ok(Self { envelope, remaining: row.try_get::<Option<i64>, _>("remaining")?.map(|micros| Duration::from_micros(micros.unsigned_abs())) })
     }
 }
 

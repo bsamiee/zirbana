@@ -1,9 +1,9 @@
 use core::{error::Error, marker::PhantomData, num::NonZero, str::FromStr, time::Duration};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Report;
 
 use jiff::Timestamp;
-use opentelemetry::propagation::{Extractor, Injector};
+use opentelemetry::propagation::Extractor;
 use opentelemetry::{Context, global::get_text_map_propagator, trace::TraceContextExt};
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, Value, to_raw_value};
@@ -12,7 +12,8 @@ use tracing::Span;
 use tracing_opentelemetry::{OpenTelemetrySpanExt, SetParentError};
 use uuid::Uuid;
 
-use crate::schedule::{NonnegativeDuration, PositiveDuration};
+use crate::operation::NonnegativeDuration;
+use crate::schedule::PositiveDuration;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -43,10 +44,10 @@ pub type NewRecord<M = Value> = NewJob<M, Records>;
 impl<M, Kind> NewJob<M, Kind> {
     pub fn new(message: &M) -> serde_json::Result<Self>
     where M: Serialize {
-        let mut job = Self { payload: to_raw_value(message)?, headers: BTreeMap::new(), .. };
         let context = Some(Span::current().context()).filter(TraceContextExt::has_active_span).unwrap_or_else(Context::current);
-        get_text_map_propagator(|propagator| propagator.inject_context(&context, &mut job));
-        Ok(job)
+        let mut headers = HashMap::new();
+        get_text_map_propagator(|propagator| propagator.inject_context(&context, &mut headers));
+        Ok(Self { payload: to_raw_value(message)?, headers: headers.into_iter().collect(), .. })
     }
 
     pub fn with_key(self, name: String) -> Self { Self { key: Some(JobKey { name, retention: None }), ..self } }
@@ -70,10 +71,6 @@ impl<M> NewJob<M> {
     pub fn with_deadline(self, deadline: PositiveDuration) -> Self { Self { deadline: Some(deadline), ..self } }
 }
 
-impl<M, Kind> Injector for NewJob<M, Kind> {
-    fn set(&mut self, key: &str, value: String) { self.headers.insert(key.to_lowercase(), value); }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct JobKey {
     #[serde(rename = "key")]
@@ -84,33 +81,24 @@ pub(crate) struct JobKey {
 
 // --- [DELIVERIES]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "postgres", derive(sqlx::FromRow))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Lease {
     pub id: Uuid,
     pub delivery: Uuid,
-    #[cfg_attr(feature = "postgres", sqlx(try_from = "NonZero<i32>"))]
     pub attempt: NonZero<u32>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "postgres", derive(sqlx::FromRow))]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct Envelope {
     #[serde(flatten)]
-    #[cfg_attr(feature = "postgres", sqlx(flatten))]
     pub lease: Lease,
-    #[cfg_attr(feature = "bindings", schemars(with = "String"))]
-    #[cfg_attr(feature = "postgres", sqlx(try_from = "jiff_sqlx::Timestamp"))]
+    #[schemars(with = "String")]
     pub enqueued: Timestamp,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "bindings", schemars(with = "Option<String>"))]
-    #[cfg_attr(feature = "postgres", sqlx(skip))]
+    #[schemars(with = "Option<String>")]
     pub deadline: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<i64>,
-    #[cfg_attr(feature = "postgres", sqlx(json))]
     pub headers: BTreeMap<String, String>,
     pub payload: Box<RawValue>,
 }
@@ -130,14 +118,13 @@ impl Extractor for Envelope {
     fn keys(&self) -> Vec<&str> { self.headers.keys().map(String::as_str).collect() }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Outcome {
     Completed,
     Retry {
         #[serde(default, deserialize_with = "As::<Option<NonnegativeDuration>>::deserialize")]
-        #[cfg_attr(feature = "bindings", schemars(with = "Option<crate::schedule::Microseconds>"))]
+        #[schemars(with = "Option<PositiveDuration>")]
         delay: Option<Duration>,
         reason: Option<String>,
     },
@@ -167,57 +154,54 @@ impl<T: IntoOutcome, E: Into<Outcome>> IntoOutcome for Result<T, E> {
     fn into_outcome(self) -> Outcome { self.map_or_else(Into::into, T::into_outcome) }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
 pub enum CancellationReason {
+    Shutdown,
     Timeout,
     Expired,
-    Shutdown,
     Lost,
     Suspended,
 }
 
 // --- [JOB_STATUS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum JobStatus {
     Pending {
         leased: bool,
     },
     Completed {
-        #[cfg_attr(feature = "schema", schemars(with = "String"))]
+        #[schemars(with = "String")]
         at: Timestamp,
     },
     Failed {
-        #[cfg_attr(feature = "schema", schemars(with = "String"))]
+        #[schemars(with = "String")]
         at: Timestamp,
         cause: DeadLetterCause,
         #[serde(skip_serializing_if = "Option::is_none")]
         failure: Option<String>,
     },
     Cancelled {
-        #[cfg_attr(feature = "schema", schemars(with = "String"))]
+        #[schemars(with = "String")]
         at: Timestamp,
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DeadLetter {
     pub id: Uuid,
     pub attempt: u32,
     pub cause: DeadLetterCause,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
-    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    #[schemars(with = "String")]
     pub enqueued: Timestamp,
-    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    #[schemars(with = "String")]
     pub finished: Timestamp,
-    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
+    #[schemars(with = "Option<String>")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub released_at: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -230,8 +214,7 @@ pub struct DeadLetter {
     pub pending_effects: Vec<PendingEffect>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PendingEffect {
     pub key: Uuid,
     pub name: String,
@@ -245,8 +228,7 @@ impl DeadLetter {
     pub fn decode<'payload, T: Deserialize<'payload>>(&'payload self) -> Result<T, serde_path_to_error::Error<serde_json::Error>> { serde_path_to_error::deserialize(self.payload.as_ref()) }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, derive_more::FromStr)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, derive_more::FromStr, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
 #[from_str(rename_all = "lowercase")]
@@ -259,8 +241,8 @@ pub enum DeadLetterCause {
     Invalid,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, derive_more::Display, SerializeDisplay, DeserializeFromStr)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(with = "String"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, derive_more::Display, SerializeDisplay, DeserializeFromStr, schemars::JsonSchema)]
+#[schemars(with = "String")]
 #[display("{finished}/{id}")]
 pub struct Occurrence {
     pub(crate) finished: Timestamp,
@@ -268,18 +250,21 @@ pub struct Occurrence {
 }
 
 impl FromStr for Occurrence {
-    type Err = OccurrenceError;
+    type Err = ParseError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let parts = text.split_once('/').and_then(|(finished, id)| Some((finished.parse::<Timestamp>().ok()?, id.parse().ok()?)));
         let stored = parts.filter(|(finished, _)| finished.subsec_nanosecond().unsigned_abs().is_multiple_of(1_000));
-        stored.map(|(finished, id)| Self { finished, id }).ok_or_else(|| OccurrenceError(text.to_owned()))
+        stored.map(|(finished, id)| Self { finished, id }).ok_or_else(|| ParseError { text: text.to_owned(), expected: "the finish time in microseconds and the ID of a dead letter, joined by `/`" })
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("`{0}` is not the finish time in microseconds and the ID of a dead letter, joined by `/`")]
-pub struct OccurrenceError(String);
+#[error("`{text}` is not {expected}")]
+pub struct ParseError {
+    text: String,
+    expected: &'static str,
+}
 
 #[derive(Debug, Clone)]
 pub struct DeadLetterFilter {
@@ -294,8 +279,7 @@ impl From<NonZero<u16>> for DeadLetterFilter {
     fn from(limit: NonZero<u16>) -> Self { Self { limit, .. } }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Replay {
     Queued,
@@ -305,41 +289,36 @@ pub enum Replay {
 
 // --- [STREAMS]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum InitialPosition {
     #[default]
+    #[display("start")]
     Start,
+    #[display("end")]
     End,
     At(u64),
 }
 
 impl FromStr for InitialPosition {
-    type Err = PositionError;
+    type Err = ParseError;
 
-    fn from_str(text: &str) -> Result<Self, PositionError> {
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
         match text {
             "start" => Ok(Self::Start),
             "end" => Ok(Self::End),
-            position => position.parse().map(Self::At).map_err(|_| PositionError(text.to_owned())),
+            position => position.parse().map(Self::At).map_err(|_| ParseError { text: text.to_owned(), expected: "`start`, `end` or the number of a position in a stream" }),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("`{0}` is no position in a stream. Use start, end or an unsigned number")]
-pub struct PositionError(String);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct StreamOrigin {
     pub group: String,
     pub position: i64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum GroupChange {
     Applied,

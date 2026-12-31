@@ -4,9 +4,8 @@
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod access;
+mod fixtures;
 mod host;
 mod membership;
-mod netbird;
 mod routes;
-mod tailscale;
 mod wireguard;

@@ -104,8 +104,9 @@ def client(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Build the C# program once for all suites."""
     folder = tmp_path_factory.mktemp("dotnet")
     (folder / "Client.csproj").write_text(PROJECT, encoding="utf-8")
-    subprocess.run(("dotnet", "build", "--nologo", "--disable-build-servers", "-warnaserror", folder), check=True, env={**os.environ, "DOTNET_CLI_HOME": str(folder)})
-    return folder / "bin/Debug/net11.0/Client.dll"
+    build = ("dotnet", "build", "--nologo", "--disable-build-servers", "-warnaserror", "--artifacts-path", folder / "built", folder)
+    subprocess.run(build, check=True, env={**os.environ, "DOTNET_CLI_HOME": str(folder)})
+    return folder / "built/bin/Client/debug/Client.dll"
 
 
 @pytest.fixture(scope="session")

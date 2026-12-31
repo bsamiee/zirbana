@@ -1,16 +1,18 @@
 use core::error::Error;
 use core::future::pending;
+use core::ops::ControlFlow;
 use core::time::Duration;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 
-use futures::FutureExt;
+use futures::{FutureExt, stream};
 use rstest::rstest;
 use rustix::io::{Errno, read};
 use rustix::termios::{InputModes, LocalModes, OutputModes, tcgetattr};
 use tokio::io::duplex;
 use tokio::time::timeout;
-use zirbana_terminal::console::Console;
+use zirbana_terminal::TerminalError;
+use zirbana_terminal::console::{Console, OutputStream};
 use zirbana_terminal::raw_mode::Terminal;
 
 use crate::{open_terminal, resize};
@@ -27,10 +29,10 @@ fn modes(peer: &OwnedFd) -> rustix::io::Result<(InputModes, OutputModes, LocalMo
 
 #[rstest]
 #[case::returned(async || Ok(()), false)]
-#[case::failed(async || Err(io::ErrorKind::Other.into()), true)]
+#[case::failed(async || Err(TerminalError { operation: "read the transport", source: io::ErrorKind::Other.into() }), true)]
 #[case::dropped(async || pending().await, true)]
 #[tokio::test]
-async fn a_console_gives_the_terminal_back_however_it_ends(#[case] transport: impl AsyncFn() -> io::Result<()>, #[case] is_broken: bool) -> Result<(), Box<dyn Error>> {
+async fn a_console_gives_the_terminal_back_however_it_ends(#[case] transport: impl AsyncFn() -> Result<(), TerminalError>, #[case] is_broken: bool) -> Result<(), Box<dyn Error>> {
     let (controller, peer) = open_terminal()?;
     let before = modes(&peer)?;
     let (input, _typing) = duplex(64);
@@ -40,11 +42,21 @@ async fn a_console_gives_the_terminal_back_however_it_ends(#[case] transport: im
         during = modes(&peer).ok();
         transport().await
     };
-    let ended = console.interact(Vec::new(), receive, async |_| Ok(()), |failure| failure.source).now_or_never();
+    let ended = console.interact(Vec::new(), receive, async |_| ()).now_or_never();
     let mut shown = [0; 256];
     let length = read(&controller, &mut shown).or_else(|error| (error == Errno::AGAIN).then_some(0).ok_or(error))?;
     let is_left = String::from_utf8_lossy(&shown).contains("\x1b[?1049l");
     assert_eq!((during.is_some_and(|raw| raw != before), modes(&peer)?, is_left), (true, before, is_broken), "{ended:?}, {length} bytes shown");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_console_passes_over_an_output_it_lacks_and_stops_once_a_reader_left() -> Result<(), TerminalError> {
+    let frames = || stream::iter([(OutputStream::Stdout, "out"), (OutputStream::Stderr, "problem")].map(Ok::<_, TerminalError>));
+    let (mut shown, (_, abandoned)) = (Vec::new(), duplex(64));
+    let whole = Console { stdout: None, ..Console::new(Vec::new(), &mut shown) }.relay(frames()).await?;
+    let cut = Console::new(abandoned, &mut shown).relay(frames()).await?;
+    assert_eq!((whole, cut, shown.as_slice()), (ControlFlow::Continue(()), ControlFlow::Break(()), b"problem".as_slice()));
     Ok(())
 }
 

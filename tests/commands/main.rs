@@ -1,37 +1,42 @@
-#![feature(default_field_values, deref_patterns)]
+#![feature(array_try_map, default_field_values, deref_patterns, exit_status_error)]
 
-use core::error::Error;
+use core::fmt::Debug;
 use core::time::Duration;
 use std::env;
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, Seek, Write};
+use std::io::{self, PipeWriter, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::Stdio;
 
 use jiff::Timestamp;
 use rustix::fs::{CWD, Mode, mkfifoat};
-use rustix::io::{Errno, read};
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
-use sysexits::{ExitCode, error::TryFromExitStatusError};
+use serde_json::Value;
+use sysexits::ExitCode;
 use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
 use tokio::net::unix::pipe::{OpenOptions, Receiver, Sender};
-use tokio::time::{sleep, timeout};
+use tokio::process::Command;
+use tokio::time::timeout;
 use zirbana::{literal, reference::LOCAL};
-use zirbana_deployment::RunHandle;
-use zirbana_deployment::host::ownership::checkout;
+use zirbana_accounts_tests::Outcome;
+use zirbana_declarations::Backend;
+use zirbana_deployment::Failure;
+use zirbana_deployment::host::ownership;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::requests::OperationResult;
 use zirbana_deployment::state::{Claim, ClaimStore, Snapshot};
 use zirbana_monitoring::probes::ProbeIdentity;
 use zirbana_state::{Files, Holder, Scope};
 
+use self::commands::{Invocation, Running, Variant};
+
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod checkouts;
+#[path = "../host/support/commands.rs"]
+mod commands;
 mod definition;
 mod delivery;
 mod exec;
@@ -42,153 +47,118 @@ mod outcomes;
 mod restores;
 mod secrets;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const WITHIN: Duration = Duration::from_secs(15);
 
 const PROBE: ProbeIdentity<'static> = ProbeIdentity { namespace: "tools", environment: "production", name: "cart", location: "office" };
+
+// --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [PROJECTS]
 
 struct Project {
     folder: TempDir,
     home: TempDir,
-    compiled: Option<PathBuf>,
+    definition: Option<PathBuf>,
 }
 
 impl Project {
     fn new(files: &[(&str, &str)]) -> io::Result<Self> {
-        let project = Self { folder: tempfile::Builder::new().prefix("team's checkout #").tempdir()?, home: TempDir::new_in("/tmp")?, compiled: None };
+        let project = Self { folder: tempfile::Builder::new().prefix("team's checkout #").tempdir()?, home: TempDir::new_in("/tmp")?, definition: None };
         fs_err::os::unix::fs::symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks/typescript/zirbana/evaluation.ts"), project.evaluator())?;
-        files.iter().try_for_each(|(name, text)| {
-            let path = project.path(name);
-            fs_err::create_dir_all(path.with_file_name(""))?;
-            fs_err::write(path, text.replace("<version>", env!("CARGO_PKG_VERSION")))
-        })?;
+        files.iter().try_for_each(|(name, text)| project.write(name, text))?;
         Ok(project)
     }
 
-    fn declaring(definition: &Value) -> io::Result<Self> {
-        let project = Self::new(&[("backend.json", &document(definition))])?;
-        ["site", "web", "worker"].into_iter().try_for_each(|app| fs_err::create_dir(project.path(app)))?;
-        Ok(Self { compiled: Some(project.path("backend.json")), ..project })
+    fn declaring(backend: &Backend) -> io::Result<Self> {
+        let document = backend.document()?;
+        let project = Self::new(&[("backend.json", &document.to_string())])?;
+        let mut apps = document.get("apps").and_then(Value::as_array).into_iter().flatten().filter_map(|app| app["id"].as_str()?.strip_prefix("app:"));
+        apps.try_for_each(|app| fs_err::create_dir(project.path(app)))?;
+        Ok(Self { definition: Some(project.path("backend.json")), ..project })
     }
 
+    // --- [FILES]
+
     fn path(&self, name: &str) -> PathBuf { self.folder.path().join(name) }
+
+    fn write(&self, name: &str, text: &str) -> io::Result<()> {
+        let path = self.path(name);
+        fs_err::create_dir_all(path.with_file_name(""))?;
+        fs_err::write(path, text.replace("<version>", env!("CARGO_PKG_VERSION")))
+    }
 
     fn evaluator(&self) -> PathBuf { self.home.path().join("bundle #1.ts") }
 
     fn docker(&self) -> PathBuf { self.home.path().join("docker.sock") }
 
-    fn probing<'argument>(&self, arguments: impl IntoIterator<Item = &'argument str>) -> Command {
-        let mut command = self.engine(&["telemetry"]);
-        command.args(arguments).args(["--namespace", PROBE.namespace, "--environment", PROBE.environment, "--name", PROBE.name, "--location", PROBE.location]);
-        command
-    }
+    // --- [COMMANDS]
 
     fn engine(&self, arguments: &[&str]) -> Command {
+        const INHERITED: [&str; 4] = ["PATH", "CARGO_HOME", "https_proxy", "SSL_CERT_FILE"];
         let mut command = Command::new(env!("CARGO_BIN_EXE_zirbana"));
-        let compiled = self.compiled.iter().flat_map(|definition| [OsStr::new("--directory"), self.folder.path().as_os_str(), OsStr::new("--definition"), definition.as_os_str()]);
+        let compiled = self.definition.iter().flat_map(|definition| [OsStr::new("--directory"), self.folder.path().as_os_str(), OsStr::new("--definition"), definition.as_os_str()]);
         command
             .args(compiled)
             .args(arguments)
             .current_dir(&self.folder)
             .env_clear()
-            .envs(env::vars_os().filter(|(name, _)| name.to_str().is_some_and(|name| ["PATH", "CARGO_HOME"].contains(&name) || name.starts_with("RUSTUP_"))))
+            .envs(env::vars_os().filter(|(name, _)| name.to_str().is_some_and(|name| INHERITED.contains(&name) || name.starts_with("RUSTUP_"))))
             .env("HOME", self.home.path())
-            .env("DOCKER_HOST", format!("unix://{}", self.docker().display()))
             .env("ZIRBANA_DEFINITION_CRATE", concat!(env!("CARGO_MANIFEST_DIR"), "/../crates/definition/declarations"))
             .env("ZIRBANA_EVALUATOR", self.evaluator())
             .env("PYTHONPATH", concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks/python/zirbana/python"))
             .env("PYTHONDONTWRITEBYTECODE", "1")
-            .stdin(Stdio::null());
+            .through(&self.docker())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
         command
     }
 
-    fn engine_within(&self, limit: Duration, arguments: &[&str]) -> Command { self.engine(&[&["--timeout", &format!("{}ms", limit.as_millis())], arguments].concat()) }
-
-    fn invoke<T: DeserializeOwned>(&self, name: &str, arguments: &Value) -> io::Result<OperationResult<T>> {
-        CommandOutput::capture(self.engine(&["internal", "operation", name]).stdin(input(&arguments.to_string())?))?.report(ExitCode::Ok)
+    fn at_home(&self, arguments: &[&str]) -> Command {
+        let mut command = self.engine(arguments);
+        command.current_dir(&self.home);
+        command
     }
 
+    fn probing(&self, arguments: &[&str]) -> Command {
+        let mut command = self.engine(&["telemetry"]);
+        command.args(arguments).args(["--namespace", PROBE.namespace, "--environment", PROBE.environment, "--name", PROBE.name, "--location", PROBE.location]);
+        command
+    }
+
+    async fn invoke<T: DeserializeOwned>(&self, operation: &str, arguments: &Value) -> Outcome<OperationResult<T>> {
+        self.engine(&["internal", "operation", operation]).stdin(input(&arguments.to_string())?).start()?.answer().await
+    }
+
+    // --- [STATE]
+
+    fn checkout(&self) -> io::Result<zirbana_docker::Project> { Ok(ownership::checkout(&literal!(Name, "tools"), &fs_err::canonicalize(&self.folder)?)) }
+
+    fn place(&self, location: Location<'_>) -> PathBuf { EngineHome::User(self.home.path()).path(location) }
+
     fn state_folder(&self, environment: &str) -> io::Result<PathBuf> {
-        let home = EngineHome::User(self.home.path());
         Ok(match environment {
-            LOCAL => home.path(Location::Checkout { project: &checkout(&literal!(Name, "tools"), &fs_err::canonicalize(&self.folder)?).name }),
-            _ => home.path(Location::Store),
+            LOCAL => self.place(Location::Checkout { project: &self.checkout()?.name }),
+            _ => self.place(Location::Store),
         })
     }
 
     fn store(&self, environment: &str) -> io::Result<ClaimStore> { Ok(ClaimStore::new(Files::new(self.state_folder(environment)?), &literal!(Name, "tools"), None)) }
 
-    async fn claim(&self, environment: &str) -> Result<Claim, Box<dyn Error>> {
+    async fn claim(&self, environment: &str) -> Outcome<Claim> {
         let holder = Holder { user: "1000".to_owned(), host: "laptop".to_owned(), program: "zirbana".to_owned(), command: "up".to_owned(), started: Timestamp::now() };
         Ok(self.store(environment)?.open(&environment.parse()?, Scope::everything(), &holder).await?)
     }
 
-    async fn update_state(&self, environment: &str, change: impl FnOnce(&mut Snapshot) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
+    async fn update_state(&self, environment: &str, change: impl FnOnce(&mut Snapshot)) -> Outcome {
         let claim = self.claim(environment).await?;
         let updated = claim.update(change).await;
-        updated.and(claim.release().await.map_err(Into::into))
+        Ok(updated.and(claim.release().await)?)
     }
-}
-
-fn document(definition: &Value) -> String {
-    let parts = [json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": "tools" }), definition.clone()];
-    parts.into_iter().filter_map(|part| part.as_object().cloned()).flatten().collect::<Value>().to_string()
-}
-
-fn input(text: &str) -> io::Result<File> {
-    let mut file = tempfile::tempfile()?;
-    file.write_all(text.as_bytes())?;
-    file.rewind()?;
-    Ok(file)
-}
-
-// --- [COMMAND_OUTPUT]
-
-#[derive(Debug, PartialEq, Eq)]
-struct CommandOutput {
-    status: Result<ExitCode, TryFromExitStatusError>,
-    stdout: String,
-    stderr: String,
-}
-
-impl From<Output> for CommandOutput {
-    fn from(Output { status, stdout, stderr }: Output) -> Self {
-        Self { status: ExitCode::try_from(status), stdout: String::from_utf8_lossy_owned(stdout), stderr: String::from_utf8_lossy_owned(stderr) }
-    }
-}
-
-impl CommandOutput {
-    fn capture(command: &mut Command) -> io::Result<Self> { command.output().map(Self::from) }
-
-    #[track_caller]
-    fn report<T: DeserializeOwned>(&self, status: ExitCode) -> io::Result<T> {
-        assert_eq!(self.status, Ok(status), "{self:?}");
-        zirbana::decoding::read(self.stdout.as_bytes()).map_err(io::Error::other)
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
-enum Submission {
-    Receipt(RunHandle),
-}
-
-fn parse_json(text: &str) -> io::Result<Value> { zirbana::decoding::read(text.as_bytes()).map_err(io::Error::other) }
-
-async fn given_time<T>(attempt: impl AsyncFn(Duration) -> io::Result<Option<T>>) -> io::Result<T> {
-    let growing = async {
-        let mut limit = Duration::from_millis(125);
-        loop {
-            match attempt(limit).await? {
-                Some(reached) => break Ok(reached),
-                None => limit *= 2,
-            }
-        }
-    };
-    timeout(WITHIN, growing).await?
 }
 
 // --- [PROCESS_TREES]
@@ -221,14 +191,50 @@ struct ProcessTree {
 }
 
 impl ProcessTree {
-    async fn ended(self) -> io::Result<()> {
-        loop {
-            match read(&self.alive, &mut [0_u8; 64]) {
-                Ok(0) => break Ok(()),
-                Ok(_) => (),
-                Err(Errno::AGAIN) => sleep(Duration::from_millis(10)).await,
-                Err(failure) => break Err(failure.into()),
-            }
+    async fn ended(mut self) -> Outcome {
+        timeout(WITHIN, self.alive.read_to_end(&mut Vec::new())).await??;
+        Ok(())
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [COMMANDS]
+
+impl Running {
+    async fn unanswered(self, status: ExitCode) -> Outcome<String> {
+        let output = self.ended(WITHIN).await?;
+        let is_unanswered = ExitCode::try_from(output.status) == Ok(status) && output.stdout.is_empty() && !output.stderr.is_empty();
+        is_unanswered.ok_or_else(|| format!("{status:?} with a reason and without an answer is expected: {output:?}"))?;
+        Ok(String::from_utf8(output.stderr)?)
+    }
+}
+
+async fn hurried<T>(command: &mut Command, event: impl AsyncFn() -> io::Result<T>) -> Outcome<(Duration, Running, T)> {
+    let mut limit = Duration::from_millis(125);
+    loop {
+        let mut running = command.env("ZIRBANA_TIMEOUT", format!("{}ms", limit.as_millis())).start()?;
+        match running.until(event()).await {
+            Ok(reached) => break Ok((limit, running, reached?)),
+            Err(ended) if limit > WITHIN / 4 => break Err(ended),
+            Err(_) => limit *= 2,
         }
     }
 }
+
+// --- [ANSWERS]
+
+fn failure<T: Debug>(answer: OperationResult<T>) -> Outcome<Box<Failure<T>>> { answer.into_result().map_or_else(Ok, |completed| Err(format!("a failure is expected: {completed:?}").into())) }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn module(backend: &Backend) -> io::Result<String> { Ok(format!("export default {};\n", backend.document()?)) }
+
+fn input(text: &str) -> io::Result<File> {
+    let mut file = tempfile::tempfile()?;
+    file.write_all(text.as_bytes())?;
+    file.rewind()?;
+    Ok(file)
+}
+
+fn unread() -> io::Result<PipeWriter> { io::pipe().map(|(_, writer)| writer) }

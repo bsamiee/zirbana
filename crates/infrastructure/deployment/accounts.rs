@@ -3,16 +3,15 @@ use std::io;
 use std::sync::Arc;
 
 use itertools::Itertools;
-use reqwest::StatusCode;
 use tokio::sync::OnceCell;
 use zirbana::{names::VariableName, provider::incus::Endpoint, secrets::Source};
-use zirbana_accounts::{Cache, ProviderError, aws, incus};
+use zirbana_accounts::{Cache, ProviderError, Status, aws, incus};
 use zirbana_dns::DnsError;
 use zirbana_state::StateFailure;
 
 use self::credentials::{Aws, Incus, Login, Secret, Variables};
-use crate::host::Host;
-use crate::{DeploymentError, FailureClass};
+use crate::host::{Host, Run};
+use crate::{Classified, DeploymentError, FailureClass};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -46,47 +45,45 @@ pub enum AccountError {
 }
 
 impl AccountError {
-    pub fn status(&self) -> Option<StatusCode> {
+    pub fn status(&self) -> Option<Status> {
         match self {
             Self::Source(error) => error.status(),
             Self::Dns(source) => source.status(),
-            Self::Provider(source) => source.status(),
-            Self::Unissued { source, .. } | Self::Unusable { source, .. } => source.downcast_ref::<ProviderError>().and_then(ProviderError::status),
+            Self::Provider(source) => Some(source.status()),
+            Self::Unissued { source, .. } | Self::Unusable { source, .. } => source.downcast_ref().map(ProviderError::status),
             Self::MissingCredential { .. } | Self::Unavailable { .. } => None,
         }
     }
 }
 
-impl From<&AccountError> for FailureClass {
-    fn from(error: &AccountError) -> Self {
-        match error {
-            AccountError::Source(source) => source.as_ref().into(),
-            AccountError::MissingCredential { .. } => Self::Forbidden,
-            AccountError::Unissued { .. } => error.status().into(),
-            AccountError::Unusable { source, .. } => match error.status() {
-                None => source.downcast_ref::<StateFailure>().map(Self::from).or_else(|| source.downcast_ref::<io::Error>().map(Self::from)).unwrap_or(Self::Refused),
-                status => status.into(),
+impl Classified for AccountError {
+    fn class(&self) -> FailureClass {
+        match self {
+            Self::Source(source) => source.class(),
+            Self::MissingCredential { .. } => FailureClass::Forbidden,
+            Self::Unissued { .. } => self.status().unwrap_or_default().kind().into(),
+            Self::Unusable { source, .. } => match self.status().filter(|status| !status.is_open()) {
+                None => source.downcast_ref::<StateFailure>().map(Classified::class).or_else(|| source.downcast_ref::<io::Error>().map(Classified::class)).unwrap_or(FailureClass::Refused),
+                Some(status) => status.kind().into(),
             },
-            AccountError::Unavailable { .. } => Self::Refused,
-            AccountError::Provider(source) => source.into(),
-            AccountError::Dns(source) => source.into(),
+            Self::Unavailable { .. } => FailureClass::Refused,
+            Self::Provider(source) => source.class(),
+            Self::Dns(source) => source.class(),
         }
     }
-}
 
-impl From<AccountError> for DeploymentError {
-    fn from(error: AccountError) -> Self {
-        match error {
-            AccountError::Provider(source) => source.into(),
-            AccountError::Dns(source) => source.into(),
-            error => Self::foreign(FailureClass::from(&error), error),
+    fn raised(self) -> DeploymentError {
+        match self {
+            Self::Provider(source) => source.into(),
+            Self::Dns(source) => source.into(),
+            error @ (Self::Source(_) | Self::MissingCredential { .. } | Self::Unissued { .. } | Self::Unusable { .. } | Self::Unavailable { .. }) => Arc::new(error).into(),
         }
     }
 }
 
 #[derive(Debug, Default)]
 struct Supply {
-    origin: Option<(Source, Host)>,
+    origin: Option<(Source, Cache, Host)>,
     secrets: OnceCell<Secrets>,
 }
 
@@ -97,19 +94,15 @@ pub struct Accounts {
     clients: Cache,
 }
 
-impl From<Secrets> for Accounts {
-    fn from(secrets: Secrets) -> Self { Self::over(Supply { origin: None, secrets: OnceCell::new_with(Some(secrets)) }) }
-}
-
 impl Accounts {
     fn over(supply: Supply) -> Self { Self { supply: Arc::new(supply), prefix: None, clients: Cache::default() } }
 
-    pub(crate) fn read(source: &Source, host: &Host) -> Self { Self::over(Supply { origin: Some((source.clone(), host.clone())), secrets: OnceCell::new() }) }
+    pub(crate) fn read(source: &Source, run: &Run, host: &Host) -> Self { Self::over(Supply { origin: Some((source.clone(), run.reads.clone(), host.clone())), secrets: OnceCell::new() }) }
 
     pub(crate) async fn credentials(&self) -> Result<&Secrets, AccountError> {
         let Supply { origin, secrets } = &*self.supply;
         let reading = async || match origin {
-            Some((source, host)) => Secrets::read(source, host).await,
+            Some((source, reads, host)) => Secrets::read(source, reads, host).await,
             None => Ok(Secrets::default()),
         };
         secrets.get_or_try_init(reading).await
@@ -144,13 +137,13 @@ impl Accounts {
         self.clients.get(&self.key(region), connect).await
     }
 
-    async fn incus(&self, endpoint: &Endpoint, project: &str) -> Result<incus::Client, AccountError> {
+    async fn incus(&self, endpoint: &Endpoint, project: &str) -> Result<incus::Project, AccountError> {
         match endpoint {
-            Endpoint::Unix(socket) => Ok(self.clients.get(&format!("{}/{project}", socket.display()), async || incus::Client::unix(socket, project)).await?),
+            Endpoint::Unix(socket) => Ok(self.clients.get(&format!("{}/{project}", socket.display()), async || incus::Project::unix(socket, project)).await?),
             Endpoint::Https(url) => {
                 let connect = async || {
                     let (identity, authority) = self.login(Incus, url).await?;
-                    incus::Client::https(url.as_ref().clone(), identity.as_bytes(), authority.map(str::as_bytes), project).map_err(self.unusable::<Incus>(url))
+                    incus::Project::https(url.as_ref().clone(), identity.as_bytes(), authority.map(str::as_bytes), project).map_err(self.unusable::<Incus>(url))
                 };
                 self.clients.get(&self.key([url.as_ref().as_str(), project]), connect).await
             }

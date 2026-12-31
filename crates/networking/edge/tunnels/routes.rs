@@ -2,12 +2,12 @@ use core::ptr;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use url::{Position, Url};
+use zirbana_accounts::cloudflare::PROVIDER;
 use zirbana_accounts::{Difference, ProviderError};
 
-use crate::PROVIDER;
 use crate::zones::{EVERY, hostname};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -58,9 +58,10 @@ impl Configuration {
     pub(super) fn routes(&self) -> BTreeSet<Route> {
         let routed = self.ingress.iter().filter(|rule| !(rule.covers(EVERY) && rule.service == Rule::UNROUTED));
         let reached = routed.filter_map(|rule| {
-            let first = self.ingress.iter().find(|other| ptr::eq(*other, rule) || other.covers(&rule.hostname))?;
+            let hostname = rule.host();
+            let first = self.ingress.iter().find(|other| ptr::eq(*other, rule) || other.covers(&hostname))?;
             let is_reached = rule.is_whole() || ptr::eq(first, rule);
-            is_reached.then(|| Route { hostname: rule.hostname.clone(), path: rule.path.clone().filter(|path| !path.is_empty()), origin: first.service.clone() })
+            is_reached.then(|| Route { hostname, path: rule.path.clone().filter(|path| !path.is_empty()), origin: first.service.clone() })
         });
         reached.collect()
     }
@@ -69,15 +70,15 @@ impl Configuration {
         let withdrawals_first = changes.iter().sorted_by_key(|(_, origin)| origin.is_some());
         let ingress = withdrawals_first.fold(self.ingress, |rules, (host, origin)| replace(rules, host, origin.as_deref()));
         let is_closed = ingress.last().is_some_and(|rule| rule.covers(EVERY));
-        let last = (!is_closed).then(|| Rule { hostname: every(), path: None, service: Rule::UNROUTED.to_owned(), options: Map::new() });
+        let last = (!is_closed).then(|| Rule { hostname: None, path: None, service: Rule::UNROUTED.to_owned(), options: Map::new() });
         Self { ingress: ingress.into_iter().chain(last).collect(), ..self }
     }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct Rule {
-    #[serde(default = "every", deserialize_with = "normalized", skip_serializing_if = "is_every")]
-    hostname: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hostname: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<String>,
     service: String,
@@ -88,23 +89,19 @@ struct Rule {
 impl Rule {
     const UNROUTED: &str = "http_status:404";
 
+    fn host(&self) -> String {
+        let name = self.hostname.as_deref().filter(|name| !name.is_empty()).unwrap_or(EVERY);
+        hostname(name).unwrap_or_else(|_| name.to_owned())
+    }
+
     fn is_whole(&self) -> bool { self.path.as_deref().is_none_or(str::is_empty) }
 
-    fn covers(&self, host: &str) -> bool { self.is_whole() && covers(&self.hostname, host) }
+    fn covers(&self, host: &str) -> bool { self.is_whole() && covers(&self.host(), host) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [HOSTNAMES]
-
-fn every() -> String { EVERY.to_owned() }
-
-fn is_every(hostname: &str) -> bool { hostname == EVERY }
-
-fn normalized<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    let name = Option::<String>::deserialize(deserializer)?.filter(|name| !name.is_empty());
-    Ok(name.map_or_else(every, |name| hostname(&name).unwrap_or(name)))
-}
 
 fn covers(wide: &str, host: &str) -> bool { wide.strip_prefix(EVERY).map_or(wide == host, |suffix| host.ends_with(suffix)) }
 
@@ -117,8 +114,8 @@ fn service(origin: &Url) -> Result<String, ProviderError> {
 
 fn replace(mut rules: Vec<Rule>, host: &str, origin: Option<&str>) -> Vec<Rule> {
     let first = rules.iter().position(|rule| rule.covers(host)).unwrap_or(rules.len());
-    let (replaced, later): (Vec<_>, Vec<_>) = rules.split_off(first).into_iter().partition(|rule| rule.is_whole() && rule.hostname == host);
+    let (replaced, later): (Vec<_>, Vec<_>) = rules.split_off(first).into_iter().partition(|rule| rule.is_whole() && rule.host() == host);
     let options = replaced.into_iter().next().map_or_default(|rule| rule.options);
-    let route = origin.map(|service| Rule { hostname: host.to_owned(), path: None, service: service.to_owned(), options });
+    let route = origin.map(|service| Rule { hostname: Some(host.to_owned()).filter(|host| host != EVERY), path: None, service: service.to_owned(), options });
     rules.into_iter().chain(route).chain(later).collect()
 }

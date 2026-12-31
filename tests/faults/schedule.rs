@@ -7,6 +7,7 @@ use proptest::arbitrary::Arbitrary;
 use proptest::collection::vec;
 use proptest::prelude::{BoxedStrategy, Strategy, any, prop_oneof};
 use proptest::sample::Index;
+use tokio::task::yield_now;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -30,6 +31,7 @@ impl Schedule {
             if poll_immediate(next.get_mut(&mut programs)).await.is_some() && programs.iter().all(FusedFuture::is_terminated) {
                 break;
             }
+            yield_now().await;
         }
         join_all(&mut programs).await;
         programs.iter_mut().filter_map(|program| Pin::new(program).take_output()).collect()
@@ -46,13 +48,4 @@ pub async fn cancel_after<T>(polls: usize, work: impl Future<Output = T>) -> Opt
         Poll::Pending => Poll::Ready(None),
     })
     .await
-}
-
-pub async fn preempt_after<First, Second>(polls: usize, first: impl Future<Output = First>, second: impl Future<Output = Second>) -> (First, Second, bool) {
-    let mut first = pin!(first);
-    let (early, second) = (cancel_after(polls, first.as_mut()).await, second.await);
-    match early {
-        Some(output) => (output, second, true),
-        None => (first.await, second, false),
-    }
 }

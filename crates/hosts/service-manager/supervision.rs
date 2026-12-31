@@ -122,12 +122,10 @@ impl From<Period> for Duration {
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
 pub enum Start {
-    #[cfg_attr(feature = "schema", schemars(description = "Start at system boot."))]
-    Boot,
-    #[cfg_attr(feature = "schema", schemars(description = "Start when the user signs in."))]
-    Login,
-    #[cfg_attr(feature = "schema", schemars(description = "Start on request."))]
+    #[cfg_attr(feature = "schema", schemars(description = "Start by itself, at boot in system scope and at login in user scope."))]
     #[default]
+    Automatic,
+    #[cfg_attr(feature = "schema", schemars(description = "Start on request."))]
     Manual,
 }
 
@@ -154,12 +152,6 @@ pub enum Attempts {
     Unlimited,
     #[serde(untagged)]
     Count(NonZero<u32>),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Dispatch {
-    Start,
-    Retire,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, derive_more::Display)]
@@ -228,7 +220,7 @@ pub enum ServiceReload {
     Program(Reload),
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "What a program needs when this file alone changes."))]
 #[serde(rename_all = "lowercase")]
 pub enum OnChange {

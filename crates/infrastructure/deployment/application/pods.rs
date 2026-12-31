@@ -1,11 +1,10 @@
-use core::num::NonZero;
-use core::time::Duration;
+use core::{convert, num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use bollard::models::{HealthConfig, ImageConfig};
-use futures::future::{LocalBoxFuture, OptionFuture, join, join3};
+use futures::future::{LocalBoxFuture, join};
 use itertools::Itertools;
 use jiff::Timestamp;
 use secrecy::ExposeSecret;
@@ -13,27 +12,27 @@ use tokio::time::Instant;
 use uuid::Uuid;
 use zirbana::app::App;
 use zirbana::app::api;
-use zirbana::app::process::{Lifecycle, Process};
+use zirbana::app::process::{Live, Probed, Process, UnknownPort};
 use zirbana::app::source::Source;
 use zirbana::declaration::Lookup;
 use zirbana::errors::grouped;
 use zirbana::quantities::Cpus;
 use zirbana::reference::{Address, ComputeTarget, Id, Kind};
 use zirbana_docker::containers::health::check;
-use zirbana_kubernetes::program::{Exposure, File, Listener, Login, Mount, Probe, Program, Protocol, User};
-use zirbana_kubernetes::tasks::{self, Attempt, Dispatch, ExitCause};
+use zirbana_kubernetes::program::{Exposure, File, Listener, Login, Mount, Probe, Program, Protocol, User, Workload};
+use zirbana_kubernetes::tasks::{Attempt, Progress};
 use zirbana_kubernetes::versions::{self, PodStatus};
 use zirbana_kubernetes::{KubernetesError, Namespace, ObjectName};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::resources::Run;
 use zirbana_registry::{Client, PinnedImage};
 use zirbana_reverse_proxy::traefik;
-use zirbana_service_manager::supervision::{Check, Stop};
+use zirbana_service_manager::runs::{Dispatch, Outcome};
+use zirbana_service_manager::supervision::Stop;
 use zirbana_telemetry::ServiceIdentity;
 
-use super::configuration::Configuration;
 use super::image::Runnable;
-use super::{Attempts, Outcome, Output, Presence, Progress, Resumed, Runtime, Version};
+use super::{Attempts, Presence, Resumed, Runtime, Version};
 use crate::DeploymentError;
 use crate::clusters::{claim_name, named_version, service_name, version};
 use crate::containers::volumes::claims;
@@ -46,8 +45,7 @@ use crate::observation::workload;
 use crate::operator::{Claimed, Operator};
 use crate::state::release::ReleaseVersion;
 use crate::state::replicas::{Copies, Member};
-use crate::state::volumes::{NamedVolume, VolumeSource, Volumes};
-use crate::state::work::workloads::Exit;
+use crate::state::volumes::{StoredVolume, VolumeSource, Volumes};
 use crate::state::{Claim, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -78,7 +76,7 @@ impl Operator<'_> {
     pub(crate) fn unclustered(&self, placement: &Placement) -> Vec<DeploymentError> {
         let clustered = placement.processes.iter().flat_map(|run| run.on.clusters().map(move |cluster| (run, cluster)));
         let processes = clustered.flat_map(|(run, cluster)| {
-            let app = self.document.apps.find(run.process.app.name());
+            let app = self.document.apps.find(&run.process.app);
             let is_built = app.is_some_and(|app| !matches!(app.source, Source::Image(_)));
             let files = app.and_then(|app| Some((app, app.process(&run.process.process)?))).into_iter();
             let files = files.flat_map(|(app, process)| app.files.iter().filter(|(path, _)| !process.files.contains_key(*path)).chain(&process.files));
@@ -93,7 +91,7 @@ impl Operator<'_> {
             reasons.into_iter().flatten().map(|reason| refused(&run.address(), reason)).collect_vec()
         });
         let volumes = placement.resources.volumes.iter().filter(|volume| volume.on.clusters().next().is_some());
-        processes.chain(volumes.filter_map(claims::unsupported)).collect()
+        processes.chain(volumes.filter_map(|volume| claims::requested(volume).err())).collect()
     }
 }
 
@@ -104,18 +102,19 @@ pub(crate) fn outline(app: &App, run: &Run<()>, image: PinnedImage, config: &Ima
         Some(api::Protocol::Http1) | None => Protocol::Http1,
         Some(api::Protocol::Http2) => Protocol::Http2,
     };
-    let probes = (!run.trigger.is_task()).then_some(&run.keep);
+    let lasting = (!run.trigger.is_task()).then_some(run);
+    let unasked = |unknown: UnknownPort| refused(&run.address(), unknown);
     let mounts = run.mounts.iter().map(|(path, volume)| {
-        let source = volumes.named.get(volume).map_or_else(|| VolumeSource::whole(claim_name(volumes, volume)), NamedVolume::source);
+        let source = volumes.declared(volume).map_or_else(|| VolumeSource::whole(claim_name(volumes, volume)), StoredVolume::source);
         (path.to_string(), Mount { claim: source.volume, folder: source.subpath, read_only: source.read_only })
     });
     Ok(Program {
         image,
         command: run.command(&app.source)?,
         listener: run.port.map(|port| Listener { port, protocol, exposure, drain: run.keep.drains_within().into() }),
-        readiness: probes.and_then(|keep| readiness(keep, config)),
-        ready_within: probes.map(|keep| keep.starts_within().into()),
-        liveness: probes.and_then(liveness),
+        readiness: lasting.map(|run| readiness(run, config)).transpose().map_err(unasked)?.flatten(),
+        ready_within: lasting.map(|run| run.keep.starts_within().into()),
+        liveness: lasting.map(liveness).transpose().map_err(unasked)?.flatten(),
         stop: Stop { signal: run.keep.stop.signal, within: run.keep.stop.within.into() },
         user: user(config),
         memory: run.memory.map(|memory| memory.0),
@@ -126,23 +125,25 @@ pub(crate) fn outline(app: &App, run: &Run<()>, image: PinnedImage, config: &Ima
     })
 }
 
-fn readiness(keep: &Lifecycle<NonZero<u16>>, image: &ImageConfig) -> Option<Probe> {
+fn readiness(Run { keep, port, .. }: &Run<()>, image: &ImageConfig) -> Result<Option<Probe>, UnknownPort> {
     const INTERVAL: Duration = Duration::from_secs(2);
-    match &keep.ready {
-        Some(ready) => Some(Probe { check: Check::from(&ready.probe), interval: INTERVAL, .. }),
+    Ok(match &keep.ready {
+        Some(ready) => Some(Probe { check: ready.probe.check(*port)?, interval: INTERVAL, .. }),
         None => check(image).map(|check| {
             let HealthConfig { timeout, retries, .. } = image.healthcheck.clone().unwrap_or_default();
             let timeout = timeout.and_then(|nanoseconds| u64::try_from(nanoseconds).ok()).filter(|nanoseconds| *nanoseconds > 0);
             let failures = retries.and_then(|retries| NonZero::new(u16::try_from(retries).ok()?));
             Probe { check, interval: INTERVAL, timeout: timeout.map_or(Duration::from_secs(30), Duration::from_nanos), failures: failures.unwrap_or(const { NonZero::new(3).unwrap() }), .. }
         }),
-    }
+    })
 }
 
-fn liveness(keep: &Lifecycle<NonZero<u16>>) -> Option<Probe> {
-    let live = keep.live.as_ref()?;
-    let failures = NonZero::<u16>::try_from(live.failures).unwrap_or(NonZero::<u16>::MAX);
-    Some(Probe { check: Check::from(&live.probe), interval: live.every.into(), delay: keep.starts_within().into(), timeout: live.within.into(), failures })
+fn liveness(Run { keep, port, .. }: &Run<()>) -> Result<Option<Probe>, UnknownPort> {
+    let live = keep.live.as_ref().map(|Probed { probe, times: Live { every, within, failures } }| {
+        let failures = NonZero::<u16>::try_from(*failures).unwrap_or(NonZero::<u16>::MAX);
+        Ok(Probe { check: probe.check(*port)?, interval: (*every).into(), delay: keep.starts_within().into(), timeout: (*within).into(), failures })
+    });
+    live.transpose()
 }
 
 fn user(image: &ImageConfig) -> Option<User> {
@@ -154,9 +155,8 @@ fn user(image: &ImageConfig) -> Option<User> {
 }
 
 impl PodRuntime<'_> {
-    async fn program(&self, version: &Version<'_>, member: Option<&Member>) -> Result<Program, DeploymentError> {
-        let Version { app, run, image, configuration, .. } = version;
-        let Configuration { inputs: Inputs { variables, files, hosts, .. }, site, .. } = configuration;
+    async fn program(&self, version: &Version, member: Option<&Member>) -> Result<Program, DeploymentError> {
+        let Version { app, run, image, inputs: Inputs { variables, files, hosts, .. }, site, .. } = version;
         let release = member.map(|member| member.release).or_else(|| version.release());
         let component = Component::Process { process: run.process.clone(), replica: None };
         let service = workload(&self.origin, Some(&component), None, release.map(|release| release.to_string()).as_deref());
@@ -191,23 +191,27 @@ impl Runtime for PodRuntime<'_> {
     fn probe(&self) -> connectivity::Probe<'_> { connectivity::Probe::Pod }
 
     async fn image(&self, release: &ReleaseVersion<'_>) -> Result<Option<Runnable>, DeploymentError> {
-        let published = release.published(&self.cluster.clone().into());
-        OptionFuture::from(published.map(async |image| Runnable::published(&self.registry, &image.reference).await)).await.transpose()
+        let Some(image) = release.published(&self.cluster.clone().into()) else { return Ok(None) };
+        Runnable::published(&self.registry, &image.reference).await.map(Some)
     }
 
-    async fn prepare(&self, version: &Version<'_>) -> Result<String, DeploymentError> {
-        const TASK: &str = "task";
+    async fn create(&self, version: &Version, copy: Option<(&str, &Member)>) -> Result<String, DeploymentError> {
         const DIGITS: usize = 10;
-        let program = service_name(&version.run.process);
-        let name = format!("{program}-{:.DIGITS$}", Uuid::new_v4().simple().to_string());
-        let labels = self.namespace.version(program, TASK).labels();
-        let workload = self.program(version, None).await?.workload(&name, &labels);
-        Ok(self.namespace.prepare_task(&name, workload).await?.attempt().to_string())
+        let program = self.program(version, copy.map(|(_, member)| member)).await?;
+        let Some((name, member)) = copy else {
+            let process = service_name(&version.run.process);
+            let name = format!("{process}-{:.DIGITS$}", Uuid::new_v4().simple().to_string());
+            let workload = program.workload(&name, &self.namespace.version(process, "task").labels());
+            return Ok(self.namespace.prepare_task(workload).await?.attempt.to_string());
+        };
+        let running = self.version(name)?;
+        running.apply(running.workload(&program), wanted(member)).await?;
+        Ok(name.to_owned())
     }
 
     fn draw(&self, run: &Run<()>, release: Uuid, copies: usize, _: &BTreeSet<NonZero<u16>>, _: &Snapshot) -> Vec<(String, Member)> {
-        let counted = Copies::Counted { wanted: copies, ready: 0, until: None };
-        let name = version(&self.namespace, &run.process, release).name().to_owned();
+        let counted = Copies { wanted: copies, ready: 0, .. };
+        let name = version(&self.namespace, &run.process, release).name;
         vec![(name, Member::starting(run, release, self.cluster.clone().into(), counted, BTreeMap::new()))]
     }
 
@@ -224,30 +228,23 @@ impl Runtime for PodRuntime<'_> {
         Ok(rollout.map(|rollout| Presence { is_active: rollout.available > 0, started: Some(started(&rollout.pods)), id: copy.to_owned() }))
     }
 
-    async fn run(&self, version: &Version<'_>, name: &str, member: &Member) -> Result<Resumed, DeploymentError> {
-        let (running, program) = (self.version(name)?, self.program(version, Some(member)).await?);
-        running.apply(running.workload(&program), wanted(member)).await?;
-        self.resume(name, member, None).await
-    }
-
     async fn resume(&self, copy: &str, member: &Member, until: Option<Timestamp>) -> Result<Resumed, DeploymentError> {
         let version = self.version(copy)?;
-        if version.observe().await?.is_some_and(|rollout| rollout.copies != u32::from(wanted(member))) {
-            version.resize(wanted(member)).await?;
-        }
+        version.resize(wanted(member)).await?;
         let (is_ready, ports) = join(version.is_ready(until), version.node_ports()).await;
         Ok(Resumed { id: copy.to_owned(), ports: ports?, is_ready: is_ready? })
     }
 
-    async fn adopt(&self, version: &Version<'_>, name: &str, member: &Member, applies: bool) -> Result<bool, DeploymentError> {
+    async fn adopt(&self, version: &Version, name: &str, member: &Member, applies: bool) -> Result<bool, DeploymentError> {
         let (running, program) = (self.version(name)?, self.program(version, Some(member)).await?);
-        let rendered = |exposure: Exposure| running.workload(&Program { listener: program.listener.map(|listener| Listener { exposure, ..listener }), ..program.clone() });
-        let current = running.workload(&program);
-        let [closed, open] = [Exposure::Cluster, Exposure::Nodes].map(rendered);
-        let [current_runs, closed_runs, open_runs] = [&current, &closed, &open].map(|workload| Box::pin(running.runs(workload)));
-        let (is_current, was_closed, was_open) = join3(current_runs, closed_runs, open_runs).await;
-        let (is_current, fits) = (is_current?, was_closed? | was_open?);
-        if fits && applies && !is_current {
+        let (current, rollout) = (running.workload(&program), running.observe().await?);
+        let runs = |workload: &Workload| rollout.as_ref().is_some_and(|rollout| rollout.runs(workload));
+        if runs(&current) {
+            return Ok(true);
+        }
+        let turned = |listener: Listener| Listener { exposure: if listener.exposure == Exposure::Cluster { Exposure::Nodes } else { Exposure::Cluster }, ..listener };
+        let fits = runs(&running.workload(&Program { listener: program.listener.map(turned), ..program }));
+        if fits && applies {
             running.apply(current, wanted(member)).await?;
         }
         Ok(fits)
@@ -265,7 +262,7 @@ impl Runtime for PodRuntime<'_> {
     }
 }
 
-fn wanted(member: &Member) -> u16 { u16::try_from(member.copies.wanted()).unwrap_or(u16::MAX) }
+fn wanted(member: &Member) -> u16 { u16::try_from(member.copies.wanted).unwrap_or(u16::MAX) }
 
 // --- [ATTEMPTS]
 
@@ -273,33 +270,17 @@ fn wanted(member: &Member) -> u16 { u16::try_from(member.copies.wanted()).unwrap
 impl Attempts for Namespace {
     async fn supervise(&self, attempt: &str, limit: Option<Duration>, before_start: LocalBoxFuture<'_, Result<Dispatch, DeploymentError>>) -> Result<Outcome, DeploymentError> {
         let deadline = Instant::now() + Copies::PROGRESS_DEADLINE;
-        Ok(self.task(attempt.parse::<Attempt>()?).supervise(deadline, limit, async || before_start.await).await?.into())
+        Ok(self.task(attempt.parse::<Attempt>()?).supervise(deadline, limit, async || before_start.await).await?.map(convert::identity, |obstacle| obstacle.to_string()))
     }
 
-    async fn progress(&self, attempt: &str) -> Result<Progress, DeploymentError> {
+    async fn outcome(&self, attempt: &str) -> Result<Option<Outcome>, DeploymentError> {
         Ok(match self.task(attempt.parse::<Attempt>()?).progress().await? {
-            tasks::Progress::Prepared | tasks::Progress::Pending(_) => Progress::Waiting,
-            tasks::Progress::Running { .. } | tasks::Progress::Ending { .. } => Progress::Running,
-            tasks::Progress::Ended(outcome) => Progress::Ended(outcome.into()),
+            Progress::Prepared | Progress::Pending(_) | Progress::Failed(_) | Progress::Running { .. } | Progress::Ending { .. } | Progress::Silent { .. } => None,
+            Progress::Ended(outcome) => Some(outcome.map(convert::identity, |obstacle| obstacle.to_string())),
         })
     }
 
-    async fn output(&self, attempt: &str, lines: usize) -> Result<Option<Output>, DeploymentError> {
-        let text = self.task(attempt.parse::<Attempt>()?).output(lines).await?;
-        Ok(text.map(|text| Output { name: attempt.to_owned(), text }))
-    }
+    async fn output(&self, attempt: &str, lines: usize) -> Result<Option<String>, DeploymentError> { Ok(self.task(attempt.parse::<Attempt>()?).output(lines).await?) }
 
     async fn discard(&self, attempt: &str) -> Result<(), DeploymentError> { Ok(self.task(attempt.parse::<Attempt>()?).remove().await?) }
-}
-
-impl From<tasks::Outcome> for Outcome {
-    fn from(outcome: tasks::Outcome) -> Self {
-        match outcome {
-            tasks::Outcome::Exited(tasks::Exit { status, cause, .. }) =>
-                Self::Exited { timed_out: cause == Some(ExitCause::TimeLimit), exit: Exit { status, cause: cause.map(|cause| cause.to_string()) } },
-            tasks::Outcome::Refused(obstacle) => Self::Refused { reason: obstacle.to_string(), is_gone: true },
-            tasks::Outcome::Retired => Self::Retired,
-            tasks::Outcome::Unknown | tasks::Outcome::Missing => Self::Missing,
-        }
-    }
 }

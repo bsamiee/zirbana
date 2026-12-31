@@ -15,7 +15,7 @@ use zirbana_service_manager::supervision::Check;
 
 use crate::configuration::NodeName;
 use crate::errors::K3sError;
-use crate::membership::EtcdMember;
+use crate::observation::EtcdMember;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

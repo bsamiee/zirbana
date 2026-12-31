@@ -19,7 +19,7 @@ use serde_json::Number;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use url::Url;
 use uuid::Uuid;
-use zirbana_costs::rates::Rate;
+use zirbana_costs::rates::{Currency, Rate};
 use zirbana_jobs::{Cron, MissedTimes};
 use zirbana_monitoring::alerts::{Rule, Severity};
 use zirbana_monitoring::thresholds::Threshold;
@@ -27,9 +27,10 @@ use zirbana_postgres::hazards::HazardKind;
 use zirbana_rollouts::{autoscaling::Policy, rollout::Strategy};
 use zirbana_service_manager::supervision::{Attempts, Limits, Logs, OnChange, Reload, Restart, Scope, ServiceReload, Start, Stop};
 use zirbana_telemetry::Protocol;
+use zirbana_volumes::Throughput;
 
 use crate::errors::{InvalidValue, prefixed};
-use crate::names::{ContainerVariable, Domain, Email, Folder, HeaderName, Host, Hostname, Key, Label, NAME, Name, Platform, PrivateText, RoutePath, TailscaleTag, UserName, VariableName, domain};
+use crate::names::{Domain, Hostname, Key, Label, NAME, Name, PrivateText, domain};
 use crate::quantities::{ComputeUnits, Cpus, Days, Duration, Interval, Size};
 use crate::schema::{Annotation, group, record};
 
@@ -54,6 +55,13 @@ macro_rules! segments {
                     $(Self::$single)|+ => None,
                 }
             }
+
+            const fn id(&self) -> Option<&Name> {
+                match self {
+                    $($(Self::$named(${ignore($id)} name) => Some(name),)?)+
+                    _ => None,
+                }
+            }
         }
 
         impl FromStr for Segment {
@@ -73,17 +81,6 @@ macro_rules! segments {
         $($(
             impl From<&$id<{ Kind::$named }>> for Address {
                 fn from(value: &$id<{ Kind::$named }>) -> Self { Segment::$named(value.name().clone()).into() }
-            }
-
-            impl TryFrom<&Address> for $id<{ Kind::$named }> {
-                type Error = InvalidValue;
-
-                fn try_from(value: &Address) -> Result<Self, Self::Error> {
-                    match value.segments() {
-                        [Segment::$named(name)] => name.clone().try_into(),
-                        _ => Err(Kind::$named.refused(value.to_string())),
-                    }
-                }
             }
         )?)+
     };
@@ -118,17 +115,18 @@ impl Address {
 
     pub fn operation(&self) -> Self { Self::from(Segment::Operation).join(self.segments().iter().cloned()) }
 
-    pub fn subject(&self) -> Self {
-        match self.segments() {
-            [Segment::Operation, root, below @ ..] => Self::from(root.clone()).join(below.iter().cloned()),
-            _ => self.clone(),
-        }
-    }
+    fn path(&self) -> &[Segment] { self.segments().strip_prefix(&[Segment::Operation]).unwrap_or(self.segments()) }
 
-    pub fn root(&self) -> &Segment {
+    pub fn subject(&self) -> Self { NEVec::try_from_slice(self.path()).map_or_else(|| self.clone(), Self) }
+
+    pub fn root(&self) -> &Segment { self.path().first().unwrap_or(self.0.first()) }
+
+    pub fn owner(&self) -> Self { self.root().clone().into() }
+
+    pub(crate) fn identity(&self, kind: Kind) -> Option<&Name> {
         match self.segments() {
-            [Segment::Operation, root, ..] => root,
-            _ => self.0.first(),
+            [only] if Kind::from(only) == kind => only.id(),
+            _ => None,
         }
     }
 
@@ -156,9 +154,7 @@ impl Address {
         }
     }
 
-    pub fn contains(&self, other: &Self) -> bool {
-        other.segments().starts_with(self.segments()) || matches!(other.segments(), [Segment::Operation, subject @ ..] if subject.starts_with(self.segments()))
-    }
+    pub fn contains(&self, other: &Self) -> bool { [other.segments(), other.path()].iter().any(|path| path.starts_with(self.segments())) }
 
     pub(crate) fn invalid_alias(&self, former: &Self) -> Option<String> {
         let form = |address: &Self| match address.segments() {
@@ -200,38 +196,21 @@ pub struct FormerAddress(pub Address);
 
 // --- [RENAMES]
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Renames {
-    aliases: BTreeMap<Address, Option<Address>>,
+    pub(crate) aliases: BTreeMap<Address, Address>,
 }
 
 impl Renames {
-    pub(crate) fn new<'address>(declared: impl IntoIterator<Item = (&'address Address, &'address [FormerAddress])>) -> Self {
-        let declared = declared.into_iter().collect_vec();
-        let aliases = declared.iter().flat_map(|&(current, former)| former.iter().map(move |former| (former, current)));
-        let mut renames = Self::default();
-        for (former, current) in aliases.sorted_by_key(|(former, _)| former.segments().len()) {
-            let address = renames.rewrite_ancestors(former);
-            if current.invalid_alias(former).is_some() || address != *current && declared.iter().any(|(declared, _)| **declared == address) {
-                renames.aliases.insert(address, None);
-            } else if address != *current {
-                renames.aliases.entry(address).and_modify(|held| *held = held.take().filter(|target| target == current)).or_insert_with(|| Some(current.clone()));
-            }
-        }
-        renames
-    }
-
     pub const fn is_empty(&self) -> bool { self.aliases.is_empty() }
 
     pub fn affects(&self, kinds: &[Kind]) -> bool { self.aliases.keys().any(|address| kinds.contains(&address.kind())) }
 
-    pub fn conflict(&self) -> Option<&Address> { self.aliases.iter().find_map(|(former, target)| target.as_ref().is_none_or(|current| self.current(current) != *current).then_some(former)) }
-
     pub fn current(&self, recorded: &Address) -> Address { Renaming { renames: self, .. }.current(recorded) }
 
     pub fn changes_owner(&self, former: &Address) -> bool {
-        let app = |address: &Address| matches!(address.root(), Segment::App(_)).then(|| Address::from(address.root().clone()));
+        let app = |address: &Address| matches!(address.root(), Segment::App(_)).then(|| address.owner());
         app(&self.current(former)) != app(former).map(|app| self.current(&app))
     }
 
@@ -254,7 +233,7 @@ pub struct Renaming<'renames> {
 impl Renaming<'_> {
     pub fn current(&mut self, recorded: &Address) -> Address {
         let relocated = self.relocated(recorded);
-        let Some(Some(current)) = self.renames.aliases.get(&relocated) else { return relocated };
+        let Some(current) = self.renames.aliases.get(&relocated) else { return relocated };
         self.moves.insert(recorded.clone(), current.clone());
         current.clone()
     }
@@ -358,11 +337,6 @@ impl Kind {
 
     pub(crate) const fn spans_environments(self) -> bool { matches!(self, Self::App | Self::Environment | Self::Machine | Self::MachinePool) }
 
-    fn named(self, identity: &str) -> Result<&str, InvalidValue> {
-        let name = identity.split_once(':').filter(|(kind, _)| kind.parse::<Self>() == Ok(self)).map(|(_, name)| name);
-        name.ok_or_else(|| self.refused(identity))
-    }
-
     fn refused(self, found: impl Into<String>) -> InvalidValue { InvalidValue::new(format!("an identity written `{self}:<name>`{}", self.exception()), found) }
 
     const fn extent(self) -> &'static str { if self.spans_environments() { "the backend" } else { "its environment" } }
@@ -389,22 +363,18 @@ pub struct Id<const KIND: Kind> {
 impl<const KIND: Kind> Id<KIND> {
     pub const fn name(&self) -> &Name { &self.name }
 
-    pub fn parse_name(name: &str) -> Result<Self, InvalidValue> { Name::try_new(name).and_then(Self::try_from) }
+    pub fn parse_name(name: &str) -> Result<Self, InvalidValue> {
+        (KIND.reserved() != Some(name)).ok_or_else(|| KIND.refused(format!("{KIND}:{name}")))?;
+        Name::try_new(name).map(Self::from)
+    }
 }
 
 impl<const KIND: Kind> core::borrow::Borrow<Name> for Id<KIND> {
     fn borrow(&self) -> &Name { self.name() }
 }
 
-impl<const KIND: Kind> TryFrom<Name> for Id<KIND> {
-    type Error = InvalidValue;
-
-    fn try_from(value: Name) -> Result<Self, Self::Error> {
-        match KIND.reserved() {
-            Some(word) if value.as_ref() == word => Err(KIND.refused(format!("{KIND}:{value}"))),
-            Some(_) | None => Ok(Self { name: value }),
-        }
-    }
+impl<const KIND: Kind> From<Name> for Id<KIND> {
+    fn from(name: Name) -> Self { Self { name } }
 }
 
 impl<const KIND: Kind> From<Id<KIND>> for Name {
@@ -414,13 +384,20 @@ impl<const KIND: Kind> From<Id<KIND>> for Name {
 impl<const KIND: Kind> FromStr for Id<KIND> {
     type Err = InvalidValue;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> { KIND.named(s).and_then(Self::parse_name) }
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let name = s.split_once(':').filter(|(kind, _)| kind.parse::<Kind>() == Ok(KIND)).map(|(_, name)| name);
+        name.ok_or_else(|| KIND.refused(s)).and_then(Self::parse_name)
+    }
+}
+
+impl<const KIND: Kind> TryFrom<&Address> for Id<KIND> {
+    type Error = InvalidValue;
+
+    fn try_from(value: &Address) -> Result<Self, Self::Error> { value.identity(KIND).cloned().map(Self::from).ok_or_else(|| KIND.refused(value.to_string())) }
 }
 
 impl<Owner, const KIND: Kind> Rewrite<Owner> for Id<KIND>
-where
-    for<'id> Address: From<&'id Self>,
-    for<'address> Self: TryFrom<&'address Address, Error = InvalidValue>,
+where for<'id> Address: From<&'id Self>
 {
     #[expect(clippy::expect_used, reason = "A rewriter gives back an address of the same kind")]
     fn rewritten(self, rewriter: &mut impl Rewriter) -> Self { Self::try_from(&rewriter.address(Address::from(&self))).expect("an address of the same kind") }
@@ -439,16 +416,6 @@ impl ZoneId {
     pub const fn domain(&self) -> &Domain { &self.domain }
 }
 
-impl FromStr for ZoneId {
-    type Err = InvalidValue;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> { Kind::Zone.named(s).and_then(Domain::try_new).map(Self::from) }
-}
-
-impl From<&ZoneId> for Address {
-    fn from(value: &ZoneId) -> Self { Segment::Zone(value.domain.clone()).into() }
-}
-
 #[expect(clippy::module_name_repetitions, reason = "`Process` is the process itself")]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display, crate::Rewrite)]
 #[schemars(with = "String", description = "Address of an app's process, such as `app:shop/process:web`.", transform = Annotation::Reference(vec!["process"]))]
@@ -462,26 +429,11 @@ impl ProcessReference {
     pub fn hostname(&self) -> impl fmt::Display + '_ { fmt::from_fn(|out| write!(out, "{}.{}", self.app.name(), self.process)) }
 }
 
-impl FromStr for ProcessReference {
-    type Err = InvalidValue;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> { Self::try_from(&s.parse::<Address>()?) }
-}
-
-impl TryFrom<&Address> for ProcessReference {
-    type Error = InvalidValue;
-
-    fn try_from(value: &Address) -> Result<Self, Self::Error> {
-        match value.segments() {
-            [Segment::App(app), Segment::Process(process)] => Ok(Self { app: Id::try_from(app.clone())?, process: process.clone() }),
-            _ => Err(InvalidValue::new("an app's process, such as `app:shop/process:web`", value.to_string())),
-        }
-    }
-}
-
-impl From<&ProcessReference> for Address {
-    fn from(value: &ProcessReference) -> Self { Self::from(&value.app).child(Segment::Process(value.process.clone())) }
-}
+#[expect(clippy::module_name_repetitions, reason = "`Program` alone names what runs, and not its address")]
+#[derive(Debug, JsonSchema)]
+#[schemars(with = "String", description = "Address of a process, container or daemon, such as `app:shop/process:web`. An app stands for its only process.")]
+#[schemars(transform = Annotation::Reference(vec!["process", "container", "daemon"]))]
+pub struct ProgramReference;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display, derive_more::From, strum::EnumTryAs, crate::Rewrite)]
 #[schemars(untagged, inline)]
@@ -490,8 +442,9 @@ pub enum ComputeTarget {
     Cluster(Id<{ Kind::Cluster }>),
 }
 
+#[macro_export]
 macro_rules! references {
-    ($($name:ident { $($case:ident($kind:ident)),+ } $expected:literal;)+) => {$(
+    ($($name:ident as $expected:literal { $([$root:ident $(($owner:ident))? $(/ $kind:ident $(($part:ident))?)*] = { $($value:tt)+ })+ })+) => {$(
         impl core::str::FromStr for $name {
             type Err = $crate::errors::InvalidValue;
 
@@ -501,10 +454,14 @@ macro_rules! references {
         impl TryFrom<&$crate::reference::Address> for $name {
             type Error = $crate::errors::InvalidValue;
 
-            fn try_from(value: &$crate::reference::Address) -> Result<Self, Self::Error> {
-                match value.segments() {
-                    $([$crate::reference::Segment::$kind(_)] => $crate::reference::Id::try_from(value).map(Self::$case),)+
-                    _ => Err($crate::errors::InvalidValue::new($expected, value.to_string())),
+            fn try_from(address: &$crate::reference::Address) -> Result<Self, Self::Error> {
+                match address.segments() {
+                    $([$crate::reference::Segment::$root $(($owner))? $(, $crate::reference::Segment::$kind $(($part))?)*] => {
+                        $(let $owner = $owner.clone().into();)?
+                        $($(let $part = $part.clone().into();)?)*
+                        Ok($($value)+)
+                    })+
+                    _ => Err($crate::errors::InvalidValue::new($expected, address.to_string())),
                 }
             }
         }
@@ -512,17 +469,20 @@ macro_rules! references {
         impl From<&$name> for $crate::reference::Address {
             fn from(value: &$name) -> Self {
                 match value {
-                    $($name::$case(id) => id.into(),)+
+                    $($($value)+ => Self::from($crate::reference::Segment::$root $(($owner.clone().into()))?).join([$($crate::reference::Segment::$kind $(($part.clone().into()))?),*]),)+
                 }
             }
         }
     )+};
 }
 
-pub(crate) use references;
-
 references! {
-    ComputeTarget { Machine(Machine), Cluster(Cluster) } "a machine or a cluster, such as `machine:web`";
+    ZoneId as "a zone, such as `zone:example.com`" { [Zone(domain)] = { ZoneId { domain } } }
+    ProcessReference as "an app's process, such as `app:shop/process:web`" { [App(app) / Process(process)] = { ProcessReference { app, process } } }
+    ComputeTarget as "a machine or a cluster, such as `machine:web`" {
+        [Machine(machine)] = { ComputeTarget::Machine(machine) }
+        [Cluster(cluster)] = { ComputeTarget::Cluster(cluster) }
+    }
 }
 
 // --- [RECORDED_OBJECTS]
@@ -724,14 +684,11 @@ impl<Owner> Rewrite<Owner> for PrivateText {
 
 // --- [LEAVES]
 
-Rewrite! { Definition: Name }
-
 Rewrite! {
     (), bool, i64, u16, u32, u64, usize, NonZero<u8>, NonZero<u16>, NonZero<u32>, NonZero<u64>, NonZero<usize>, Cow<'static, str>, IpAddr, Ipv4Addr, PathBuf, SocketAddr,
     Decimal, Digest, IpNet, Ipv4Net, Number, PathAndQuery, Reference, Timestamp, Uuid, url::Host,
-    Attempts, Cron, HazardKind, Limits<Size>, Logs<Size>, MissedTimes, OnChange, Policy<Duration>, Protocol, Rate, Reload, Restart, Rule<Threshold>, Scope, ServiceReload, Severity, Start,
-    Stop<Duration>, Strategy<Duration>,
-    ContainerVariable, Domain, Email, Folder, HeaderName, Host, Hostname, Key, Label, Platform, RoutePath, TailscaleTag, UserName, VariableName,
+    Attempts, Cron, Currency, HazardKind, Limits<Size>, Logs<Size>, MissedTimes, OnChange, Policy<Duration>, Protocol, Rate, Reload, Restart, Rule<Threshold>, Scope, ServiceReload, Severity,
+    Start, Stop<Duration>, Strategy<Duration>, Throughput,
     ComputeUnits, Cpus, Days, Duration, Interval, Size,
     EnvironmentAddress, FormerAddress, RecordedAddress, RecordedName, ZoneId,
 }

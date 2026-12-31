@@ -2,13 +2,15 @@ use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use core::{assert_matches, error::Error, time::Duration};
 use std::io;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy, repeat, split};
+use rustix::process::Signal;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy, duplex, repeat, sink, split};
 use tokio::net::TcpListener;
 use tokio::time::timeout;
 use zirbana_ssh::{Client, ClientConfig};
-use zirbana_terminal::process::is_closed;
+use zirbana_terminal::console::Console;
+use zirbana_terminal::process::{ExitStatus, is_closed};
 
-use super::gateway::Server;
+use super::server;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -30,21 +32,8 @@ async fn exchange(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), byte: u8) 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_target_that_closes_ends_a_stream_with_pending_writes() -> Result<(), Box<dyn Error>> {
-    let (server, target) = (Server::start(1).await?, TcpListener::bind(LOOPBACK).await?);
-    let client = Client::open(server.config).await?;
-    timeout(DEADLINE, async {
-        let mut stream = client.direct(target.local_addr()?.into()).await?;
-        drop(target.accept().await?);
-        assert_matches!(copy(&mut repeat(0), &mut stream).await, Err(error) if is_closed(&error));
-        Ok(())
-    })
-    .await?
-}
-
-#[tokio::test]
 async fn streams_carry_both_directions_to_their_ends_beside_one_that_nobody_reads() -> Result<(), Box<dyn Error>> {
-    let (server, target) = (Server::start(1).await?, TcpListener::bind(LOOPBACK).await?);
+    let (server, target) = (server(1).await?, TcpListener::bind(LOOPBACK).await?);
     let client = Client::open(server.config).await?;
     timeout(DEADLINE, async {
         let unread = client.direct(target.local_addr()?.into()).await?;
@@ -65,13 +54,21 @@ async fn streams_carry_both_directions_to_their_ends_beside_one_that_nobody_read
 }
 
 #[tokio::test]
-async fn a_silent_host_cannot_block_uploads_or_disconnect_indefinitely() -> Result<(), Box<dyn Error>> {
-    let (server, target) = (Server::start(1).await?, TcpListener::bind(LOOPBACK).await?);
+async fn a_closed_target_a_signal_and_a_silent_host_end_what_is_under_way() -> Result<(), Box<dyn Error>> {
+    let (server, target) = (server(1).await?, TcpListener::bind(LOOPBACK).await?);
     let watched = Client::open(ClientConfig { keepalive: Some(Duration::from_millis(250)), ..server.config.clone() }).await?;
     let silent = Client::open(ClientConfig { timeout: Duration::from_secs(1), ..server.config.clone() }).await?;
-    let mut upload = watched.direct(target.local_addr()?.into()).await?;
-    server.fall_silent();
     timeout(DEADLINE, async {
+        let mut closed = watched.direct(target.local_addr()?.into()).await?;
+        drop(target.accept().await?);
+        assert_matches!(copy(&mut repeat(0), &mut closed).await, Err(error) if is_closed(&error));
+
+        let (_, unread) = duplex(64);
+        let ended = watched.attach(Some(&["job".into()]), Console::new(sink(), unread), "dumb").await?;
+        assert_eq!(ended, ExitStatus::Signalled(Signal::TERM.as_raw()), "nobody reads what the host says about the signal");
+
+        let mut upload = watched.direct(target.local_addr()?.into()).await?;
+        server.fall_silent();
         assert_matches!(copy(&mut repeat(0), &mut upload).await, Err(lost) if is_closed(&lost));
         silent.disconnect().await;
         assert_eq!((watched.is_closed(), silent.is_closed()), (true, true), "both connections are cut");

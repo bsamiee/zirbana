@@ -8,9 +8,9 @@ use futures::future::join_all;
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
 use zirbana_k3s::Members;
-use zirbana_k3s_tests::{Hosts, NEWER, OLDER, converge, policy};
+use zirbana_k3s_tests::{Hosts, NEWER, OLDER, converge, policy, tokens};
 use zirbana_kubernetes::program::{Exposure, Listener, Program};
-use zirbana_kubernetes_tests::{deadline, get_page, project, web};
+use zirbana_kubernetes_tests::{deadline, get_page, project, start, web};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -18,8 +18,8 @@ use zirbana_kubernetes_tests::{deadline, get_page, project, web};
 async fn visitors_are_answered_while_three_servers_move_to_the_next_minor_release() -> Result<(), Box<dyn Error + Send + Sync>> {
     const SERVERS: [&str; 3] = ["a", "b", "c"];
     let (hosts, policy) = (Hosts::launch(SERVERS, &[OLDER, NEWER]).await?, policy());
-    let (current, next) = (hosts.topology(&SERVERS, OLDER, "first", None)?, hosts.topology(&SERVERS, NEWER, "first", None)?);
-    let members = Members { topology: &current, machines: &hosts.machines, policy: &policy, .. };
+    let (current, next) = (hosts.topology(&SERVERS, OLDER, None)?, hosts.topology(&SERVERS, NEWER, None)?);
+    let members = Members { topology: &current, tokens: &tokens("first")?, machines: &hosts.machines, policy: &policy, .. };
     converge(members).await?;
 
     let cluster = members.connect().await?;
@@ -27,7 +27,7 @@ async fn visitors_are_answered_while_three_servers_move_to_the_next_minor_releas
     namespace.create(deadline()).await?;
     let (version, program) = (namespace.version("web", "r1"), web(&hosts.busybox("a")?, "page"));
     let listener = program.listener.map(|listener| Listener { exposure: Exposure::Nodes, drain: Duration::from_secs(5), ..listener });
-    version.start(version.workload(&Program { listener, ..program }), 3, deadline()).await?;
+    start(&version, version.workload(&Program { listener, ..program }), 3).await?;
     let entrances = version.backends().await?.ok_or("the version has no service")?.nodes;
     let silent = async || {
         let visits = entrances.iter().flat_map(|(node, sockets)| sockets.iter().map(move |socket| (node, *socket)));

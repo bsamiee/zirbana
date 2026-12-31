@@ -70,16 +70,16 @@ pub(crate) fn clusters(objects: &mut Objects) {
     objects.publish("databases", &json!({ "region": "fra1", "status": "online", "rules": [], "connection": { "database": "defaultdb" } }));
     let rules = json!([{ "type": "ip_addr", "value": "203.0.113.0/24" }, { "type": "ip_addr", "value": "10.0.0.0/16" }]);
     let other = json!({ "id": CLUSTER, "name": "other", "size": "db-s-1vcpu-1gb", "num_nodes": 2, "storage_size_mib": 102_400, "created_at": "2026-01-01T00:00:00Z", "rules": rules });
-    objects.stock("databases", &format!("databases/{CLUSTER}"), &other);
-    objects.stock("backups", &format!("databases/{CLUSTER}/backups/1"), &json!({ "created_at": TAKEN, "size_gigabytes": 0.5 }));
+    objects.stock(&format!("databases/{CLUSTER}"), &other);
+    objects.stock(&format!("databases/{CLUSTER}/backups/1"), &json!({ "created_at": TAKEN, "size_gigabytes": 0.5 }));
 }
 
 pub(crate) fn instances(objects: &mut Objects) {
     objects.publish("instances", &json!({ "state": "RUNNABLE", "instanceType": "CLOUD_SQL_INSTANCE", "databaseVersion": "POSTGRES_18", "region": "europe-west1", "gceZone": "europe-west1-c" }));
     let access = json!({ "authorizedNetworks": [{ "name": "office", "value": "203.0.113.0/24" }, { "value": "192.0.2.0/24" }] });
     let settings = json!({ "tier": "db-custom-2-7680", "availabilityType": "REGIONAL", "dataDiskSizeGb": "100", "ipConfiguration": access });
-    objects.stock("instances", "v1/projects/shop/instances/other", &json!({ "name": "other", "settings": settings }));
-    objects.stock("backups", &format!("v1/{BACKUP}"), &json!({ "name": BACKUP, "instance": "legacy", "databaseVersion": "POSTGRES_18" }));
+    objects.stock("v1/projects/shop/instances/other", &json!({ "name": "other", "settings": settings }));
+    objects.stock(&format!("v1/{BACKUP}"), &json!({ "name": BACKUP, "instance": "legacy", "databaseVersion": "POSTGRES_18" }));
 }
 
 pub(crate) fn flexible_servers(objects: &mut Objects) {
@@ -87,9 +87,9 @@ pub(crate) fn flexible_servers(objects: &mut Objects) {
     objects.publish("backups", &json!({}));
     objects.publish("flexibleServers", &json!({ "location": "westus", "properties": { "administratorLogin": "deploy" } }));
     let properties = json!({ "highAvailability": { "mode": "ZoneRedundant" }, "storage": { "storageSizeGB": 100 } });
-    objects.stock("flexibleServers", OTHER, &json!({ "id": format!("/{OTHER}"), "name": "other", "sku": { "name": "Standard_D2s_v3" }, "properties": properties }));
+    objects.stock(OTHER, &json!({ "id": format!("/{OTHER}"), "name": "other", "sku": { "name": "Standard_D2s_v3" }, "properties": properties }));
     for (name, first, last) in [("office", "1.2.3.0", "1.2.3.2"), ("runners", "198.51.100.0", "198.51.100.255")] {
-        objects.stock("firewallRules", &format!("{OTHER}/firewallrules/{name}"), &json!({ "name": name, "properties": { "startIpAddress": first, "endIpAddress": last } }));
+        objects.stock(&format!("{OTHER}/firewallrules/{name}"), &json!({ "name": name, "properties": { "startIpAddress": first, "endIpAddress": last } }));
     }
 }
 
@@ -98,10 +98,10 @@ pub(crate) fn projects(objects: &mut Objects) {
     let protected = json!({ "ips": ["203.0.113.0/24"], "protected_branches_only": true });
     for (project, region, allowed) in [("old-sea-7", "aws-eu-central-1", allowed), ("far-hill-8", "aws-us-east-2", protected)] {
         let (place, branch, settings) = (format!("projects/{project}"), format!("br-{project}"), json!({ "allowed_ips": allowed }));
-        objects.stock("projects", &place, &json!({ "id": project, "name": "reports", "region_id": region, "settings": settings, "store_passwords": false }));
-        objects.stock("branches", &format!("{place}/branches/{branch}"), &json!({ "id": branch, "project_id": project, "default": true, "protected": true }));
-        objects.stock("databases", &format!("{place}/branches/{branch}/databases/neondb"), &json!({ "branch_id": branch }));
-        objects.stock("endpoints", &format!("{place}/endpoints/ep-{project}"), &json!({ "id": format!("ep-{project}"), "project_id": project, "branch_id": branch }));
+        objects.stock(&place, &json!({ "id": project, "name": "reports", "region_id": region, "settings": settings, "store_passwords": false }));
+        objects.stock(&format!("{place}/branches/{branch}"), &json!({ "id": branch, "project_id": project, "default": true, "protected": true }));
+        objects.stock(&format!("{place}/branches/{branch}/databases/neondb"), &json!({ "branch_id": branch }));
+        objects.stock(&format!("{place}/endpoints/ep-{project}"), &json!({ "id": format!("ep-{project}"), "project_id": project, "branch_id": branch }));
     }
 }
 
@@ -152,7 +152,7 @@ pub(crate) async fn resizes_and_replaces_firewall_rules(
     for stated in refused {
         internet.written();
         let changed = servers.change(&held, &Change { sources: Some(SourceChange::Replace(&stated)), .. }, Uuid::new_v4()).await;
-        let ordered = servers.check(&Request { sources: Some(&stated), ..order.clone() });
+        let ordered = servers.review(&Request { sources: Some(&stated), ..order.clone() });
         let refusals = [changed.err(), ordered.err()].map(|error| error.and_then(|error| error.refusal()).is_some());
         assert_eq!((refusals, internet.written()), ([true; 2], 0), "a change and an order that state {stated:?}, and what was sent");
     }

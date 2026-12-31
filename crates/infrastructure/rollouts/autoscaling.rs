@@ -5,9 +5,9 @@ use core::time::Duration;
 
 use itertools::Itertools;
 use jiff::Timestamp;
-use nonempty_collections::{NEVec, NonEmptyIterator};
+use nonempty_collections::NEVec;
 use serde::de::Error;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::copies::Weight;
 
@@ -37,8 +37,8 @@ pub enum PolicyError {
     Rate(f64),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Deserialize, Serialize, derive_more::Display, derive_more::Into)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "Requests per second above zero, such as `50` or `0.2`.", extend("exclusiveMinimum" = 0)))]
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Deserialize, Serialize, derive_more::Display, derive_more::Into, schemars::JsonSchema)]
+#[schemars(description = "Requests per second above zero, such as `50` or `0.2`.", extend("exclusiveMinimum" = 0))]
 #[serde(try_from = "f64", into = "f64")]
 pub struct RequestRate(f64);
 
@@ -50,20 +50,20 @@ impl TryFrom<f64> for RequestRate {
     fn try_from(rate: f64) -> Result<Self, Self::Error> { (rate > 0.0 && rate.is_finite()).then_some(Self(rate)).ok_or(PolicyError::Rate(rate)) }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, derive_more::Display)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "ScalingTarget", description = "Use of the copies of a program, and the value to keep it at."))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, derive_more::Display, schemars::JsonSchema)]
+#[schemars(rename = "ScalingTarget", description = "Use of the copies of a program, and the value to keep it at.")]
 #[serde(rename_all = "camelCase")]
 pub enum Target<Time = Duration> {
-    #[cfg_attr(feature = "schema", schemars(description = "Part of its CPU limit that a copy uses, at most 0.9."))]
+    #[schemars(description = "Part of its CPU limit that a copy uses, at most 0.9.")]
     #[display("{_0} of the CPU limit per copy")]
     Cpu(Weight),
-    #[cfg_attr(feature = "schema", schemars(description = "Part of its memory limit that a copy uses, at most 0.9."))]
+    #[schemars(description = "Part of its memory limit that a copy uses, at most 0.9.")]
     #[display("{_0} of the memory limit per copy")]
     Memory(Weight),
-    #[cfg_attr(feature = "schema", schemars(description = "Requests per second that a copy gets."))]
+    #[schemars(description = "Requests per second that a copy gets.")]
     #[display("{_0} requests per second and copy")]
     Requests(RequestRate),
-    #[cfg_attr(feature = "schema", schemars(description = "Age that the oldest job ready for the program may reach."))]
+    #[schemars(description = "Age that the oldest job ready for the program may reach.")]
     #[display("the age of the oldest ready job")]
     QueueAge(Time),
 }
@@ -79,20 +79,17 @@ impl<Time: Copy + Into<Duration>> Target<Time> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "Autoscale", description = "Range of copies whose count follows the use of a program."))]
-#[serde(rename_all = "camelCase", deny_unknown_fields, bound(serialize = "Time: Clone + Serialize"))]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[schemars(rename = "Autoscale", description = "Range of copies whose count follows the use of a program.")]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields, bound(serialize = "Time: Clone + Serialize"))]
 pub struct Policy<Time = Duration> {
-    #[cfg_attr(feature = "schema", schemars(description = "Fewest copies. With `0`, the program has no copy until a job waits for it, which takes a `queueAge` target."))]
+    #[schemars(description = "Fewest copies. With `0`, the program has no copy until a job waits for it, which takes a `queueAge` target.")]
     min: u16,
-    #[cfg_attr(feature = "schema", schemars(description = "Most copies."))]
+    #[schemars(description = "Most copies.")]
     max: NonZero<u16>,
-    #[cfg_attr(
-        feature = "schema",
-        schemars(with = "Vec<Target<Time>>", length(min = 1), description = "Use that the copies should have on average. The target that takes the most copies decides their count.")
-    )]
+    #[schemars(with = "Vec<Target<Time>>", length(min = 1), description = "Use that the copies should have on average. The target that takes the most copies decides their count.")]
     targets: NEVec<Target<Time>>,
-    #[cfg_attr(feature = "schema", schemars(description = "Time for which fewer copies have to suffice before any stops. Defaults to 5 minutes. More copies start at once."))]
+    #[schemars(description = "Time for which fewer copies have to suffice before any stops. Defaults to 5 minutes. More copies start at once.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     stabilization: Option<Time>,
 }
@@ -110,11 +107,6 @@ impl<Time: Copy + Into<Duration>> Policy<Time> {
         let refused = refusals.into_iter().find_map(|(is_refused, refusal)| is_refused.then_some(refusal));
         refused.map_or(Ok(Self { min, max, targets, stabilization }), Err)
     }
-
-    fn resolved(&self) -> Policy {
-        let targets = self.targets.nonempty_iter().map(|target| target.resolved()).collect();
-        Policy { min: self.min, max: self.max, targets, stabilization: Some(self.stabilization.map_or(STABILIZATION, Into::into)) }
-    }
 }
 
 impl<Time> Policy<Time> {
@@ -124,22 +116,18 @@ impl<Time> Policy<Time> {
 
     pub const fn targets(&self) -> &NEVec<Target<Time>> { &self.targets }
 
-    fn bounded(&self, copies: usize) -> usize { copies.clamp(self.min.into(), self.max.get().into()) }
+    fn bounded(&self, desired: Desired) -> Desired { Desired { copies: desired.copies.clamp(self.min.into(), self.max.get().into()), ..desired } }
 }
 
 impl<'de, Time: Copy + Deserialize<'de> + Into<Duration>> Deserialize<'de> for Policy<Time> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        struct Declared<Time> {
-            min: u16,
-            max: NonZero<u16>,
-            targets: NEVec<Target<Time>>,
-            stabilization: Option<Time>,
-        }
-        let Declared { min, max, targets, stabilization } = Declared::deserialize(deserializer)?;
+        let Self { min, max, targets, stabilization } = Self::deserialize(deserializer)?;
         Self::new(min, max, targets, stabilization).map_err(D::Error::custom)
     }
+}
+
+impl<Time: Clone + Serialize> Serialize for Policy<Time> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { Self::serialize(self, serializer) }
 }
 
 // --- [READINGS]
@@ -189,13 +177,13 @@ struct Need {
 
 // --- [COUNTS]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, derive_more::Display)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "DesiredCopies", description = "Number of copies that should serve, since when and why."))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, derive_more::Display, schemars::JsonSchema)]
+#[schemars(rename = "DesiredCopies", description = "Number of copies that should serve, since when and why.")]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[display("{copies} copies since {since} for {cause}")]
 pub struct Desired {
     pub copies: usize,
-    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    #[schemars(with = "String")]
     pub since: Timestamp,
     pub cause: Cause,
 }
@@ -204,8 +192,8 @@ impl Desired {
     const fn changed(self, next: Self) -> Self { if next.copies == self.copies { self } else { next } }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, derive_more::Display)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "ScalingCause"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, derive_more::Display, schemars::JsonSchema)]
+#[schemars(rename = "ScalingCause")]
 #[serde(rename_all = "camelCase")]
 pub enum Cause {
     #[display("the declared number")]
@@ -216,7 +204,6 @@ pub enum Cause {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Autoscaler {
-    policy: Policy,
     desired: Desired,
     recommendations: Vec<Desired>,
 }
@@ -224,25 +211,22 @@ pub struct Autoscaler {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Autoscaler {
-    pub fn new<Time: Copy + Into<Duration>>(policy: &Policy<Time>, recorded: Option<Desired>, serving: usize, now: Timestamp) -> Self {
-        let recorded = recorded.unwrap_or(Desired { copies: serving, since: now, cause: Cause::Declared });
-        let desired = recorded.changed(Desired { copies: policy.bounded(recorded.copies), since: now, cause: Cause::Declared });
-        Self { policy: policy.resolved(), desired, recommendations: vec![Desired { since: now, ..desired }] }
-    }
+    pub fn new(desired: Desired, now: Timestamp) -> Self { Self { desired, recommendations: vec![Desired { since: now, ..desired }] } }
 
     pub const fn desired(&self) -> Desired { self.desired }
 
-    pub fn advance(self, load: &Load, now: Timestamp) -> Self {
-        let Self { policy, desired, recommendations } = self;
-        let needs = policy.targets.iter().map(|&target| (target, load.need(target, desired.copies))).collect_vec();
+    pub fn advance<Time: Copy + Into<Duration>>(self, policy: &Policy<Time>, load: &Load, now: Timestamp) -> Self {
+        let Self { desired, recommendations } = self;
+        let desired = desired.changed(policy.bounded(Desired { since: now, cause: Cause::Declared, ..desired }));
+        let needs = policy.targets.iter().map(|target| target.resolved()).map(|target| (target, load.need(target, desired.copies))).collect_vec();
         let may_fall = needs.iter().all(|(_, need)| need.is_some_and(|need| need.is_whole));
-        let needs = needs.into_iter().filter_map(|(target, need)| Some(Desired { copies: policy.bounded(need?.copies), since: now, cause: Cause::Target(target) }));
+        let needs = needs.into_iter().filter_map(|(target, need)| Some(policy.bounded(Desired { copies: need?.copies, since: now, cause: Cause::Target(target) })));
         let needed = needs.min_by_key(|need| Reverse(need.copies));
-        let oldest = now.saturating_sub(policy.stabilization.unwrap_or(STABILIZATION)).unwrap_or(Timestamp::MIN);
+        let oldest = now.saturating_sub(policy.stabilization.map_or(STABILIZATION, Into::into)).unwrap_or(Timestamp::MIN);
         let larger = recommendations.into_iter().filter(|former| former.since > oldest && needed.is_none_or(|needed| former.copies > needed.copies));
         let recommendations = larger.chain(needed).collect_vec();
-        let largest = recommendations.first().copied().filter(|largest| may_fall || largest.copies > desired.copies).unwrap_or(desired);
-        Self { policy, desired: desired.changed(Desired { since: now, ..largest }), recommendations }
+        let largest = recommendations.first().map(|largest| policy.bounded(*largest)).filter(|largest| may_fall || largest.copies > desired.copies).unwrap_or(desired);
+        Self { desired: desired.changed(Desired { since: now, ..largest }), recommendations }
     }
 }
 

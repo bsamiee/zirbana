@@ -1,8 +1,8 @@
-use core::{iter, time::Duration};
+use core::{assert_matches, iter, time::Duration};
 use std::collections::BTreeSet;
 
-use jiff::{SignedDuration, Timestamp};
 use proptest::collection::vec;
+use proptest::prelude::any;
 use proptest::sample::select;
 use proptest::strategy::Just;
 use proptest::{prop_assert, prop_assert_eq, prop_assume, prop_oneof, property_test};
@@ -13,35 +13,38 @@ use zirbana_monitoring::ServiceLevelObjective;
 use zirbana_monitoring::alerts::{AlertState, Rule, Severity};
 use zirbana_monitoring::comparison::{Histogram, Outcomes, Traffic};
 use zirbana_monitoring::objectives::{Availability, BurnRate, Outage};
-use zirbana_monitoring::probes::{CheckResult, FailureKind};
+use zirbana_monitoring::probes::{CheckResult, FailureKind, ProbeIdentity};
+use zirbana_monitoring::storage::{RetentionSubject, StoreError};
 
-use crate::{Failure, PROBE, at, decided};
+use crate::{Failure, PROBE, Site, Transport, at, decided};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const MINUTE: Duration = Duration::from_mins(1);
 const UNAVAILABLE: FailureKind = FailureKind::Status(StatusCode::SERVICE_UNAVAILABLE);
 
-fn checks_before(through: Timestamp, failed: impl IntoIterator<Item = Option<bool>>) -> Vec<CheckResult> {
-    let starts = (1..).map(|minutes| through - SignedDuration::from_mins(minutes));
-    starts.zip(failed).filter_map(|(started, failed)| Some(CheckResult::probe(started, failed?.then_some(UNAVAILABLE)))).collect()
-}
-
 // --- [TESTS] ---------------------------------------------------------------------------
 
+// --- [CHECKS]
+
 #[property_test]
-fn an_objective_is_decided_once_no_missing_check_can_change_it(
-    #[strategy = (1..30_i64, 0..60_u64)] window: (i64, u64),
-    #[strategy = prop_oneof![Just(500), Just(750), Just(900), Just(999), 1..1_000_i64]] target: i64,
-    #[strategy = vec((-3..33_i64, 0..60_i64, prop_oneof![3 => Just(None), 1 => Just(Some(UNAVAILABLE)), 1 => Just(Some(FailureKind::Timeout))]), 0..60)] checks: Vec<(i64, i64, Option<FailureKind>)>,
+fn an_objective_and_its_rule_are_decided_once_no_missing_check_can_change_them(
+    #[strategy = (1..=30_i64).prop_flat_map(|slots| (Just(slots), 1..=slots)).prop_flat_map(|(slots, long)| (Just(slots), Just(long), 1..=long))] windows: (i64, i64, i64),
+    #[strategy = 0..60_u64] spare: u64,
+    #[strategy = prop_oneof![select(vec![500, 750, 900, 999]), 1..1_000_i64]] target: i64,
+    #[strategy = select(vec![20, 50, 100, 500])] budget: i64,
+    #[strategy = vec((-3..33_i64, 0..60_i64, select(vec![None, None, None, Some(UNAVAILABLE), Some(FailureKind::Timeout)]), any::<bool>()), 0..60)] checks: Vec<(i64, i64, Option<FailureKind>, bool)>,
 ) {
-    let (slots, spare) = window;
-    let at = |slot: i64, second: i64| Timestamp::UNIX_EPOCH + SignedDuration::from_secs(720_000 + 60 * slot + second);
-    let objective = ServiceLevelObjective::new("pages".to_owned(), Decimal::new(target, 3), Duration::from_secs(60 * slots.cast_unsigned() + spare), Duration::from_mins(1), [])?;
-    let report = objective.evaluate(PROBE, checks.iter().map(|&(slot, second, failure)| CheckResult::probe(at(slot, second), failure)), at(slots, 30));
+    let (slots, long, short) = windows;
+    prop_assume!(budget * (1_000 - target) * slots < long * 1_000_000, "the rule could never fire");
+    let (at, minutes) = (|slot: i64, second: i64| at(720_000 + 60 * slot + second), |count: i64| Duration::from_secs(60 * count.cast_unsigned()));
+    let rule = Rule { name: "page".to_owned(), severity: Severity::Error, condition: BurnRate { budget: Decimal::new(budget, 3), short: minutes(short), long: minutes(long) } };
+    let objective = ServiceLevelObjective::new("pages".to_owned(), Decimal::new(target, 3), minutes(slots) + Duration::from_secs(spare), MINUTE, [rule])?;
+    let results = checks.iter().map(|&(slot, second, failure, is_imported)| CheckResult { is_imported, ..CheckResult::probe(at(slot, second), failure) });
+    let report = objective.evaluate(PROBE, results, at(slots, 30));
 
     let outcomes = (0..slots).filter_map(|slot| {
-        let (is_up, second) = checks.iter().filter(|(checked, ..)| *checked == slot).map(|(_, second, failure)| (failure.is_none(), *second)).min()?;
+        let (_, is_up, second) = checks.iter().filter(|(checked, ..)| *checked == slot).map(|(_, second, failure, is_imported)| (*is_imported, failure.is_none(), *second)).min()?;
         Some((slot, at(slot, second), is_up))
     });
     let outcomes = outcomes.collect::<Vec<_>>();
@@ -50,10 +53,16 @@ fn an_objective_is_decided_once_no_missing_check_can_change_it(
         [available, failed, until - from - available - failed]
     };
     let measured = |Availability { available, failed, unobserved }| [available, failed, unobserved].map(u64::cast_signed);
-    let [available, _, missing] = counted(0, slots);
+    let spends = |budget: i64, long: i64, short: i64| {
+        decided(|missing| {
+            [long, short].into_iter().all(|window| {
+                let [_, failed, unobserved] = counted(slots - window, slots);
+                (failed + if missing { unobserved } else { 0 }) * long * 1_000_000 > budget * (1_000 - target) * slots * window
+            })
+        })
+    };
     prop_assert_eq!(measured(report.measured), counted(0, slots));
-    let is_missed = |passed: i64| (available + passed) * 1_000 < target * slots;
-    prop_assert_eq!(report.state, decided(|failed| is_missed(if failed { 0 } else { missing })), "over every way the missing checks could have ended");
+    prop_assert_eq!((report.state, report.alerts.iter().map(|alert| alert.state).collect::<Vec<_>>()), (spends(1_000, slots, slots), vec![spends(budget, long, short)]));
 
     let outages = iter::once(true).chain(outcomes.iter().map(|(.., is_up)| *is_up)).zip(&outcomes).filter(|(was_up, (.., is_up))| *was_up && !is_up).map(|(_, (slot, began, _))| {
         let recovery = outcomes.iter().find(|(later, _, is_up)| later > slot && *is_up);
@@ -61,30 +70,6 @@ fn an_objective_is_decided_once_no_missing_check_can_change_it(
     });
     prop_assert!(report.outages.iter().all(|outage| !outage.causes.is_empty()));
     prop_assert_eq!(report.outages.iter().map(|outage| (outage.began, outage.recovered, measured(outage.measured))).collect::<Vec<_>>(), outages.collect::<Vec<_>>());
-}
-
-#[property_test]
-fn a_burn_rate_is_decided_once_no_missing_check_can_change_it(
-    #[strategy = select(vec![500, 900, 990, 999])] target: u64,
-    #[strategy = select(vec![20, 50, 100, 500])] budget: u64,
-    #[strategy = (1..=20_u32).prop_flat_map(|long| (1..=long, Just(long)))] windows: (u32, u32),
-    #[strategy = prop_oneof![1..4_u32, 1..100_u32]] multiple: u32,
-    #[strategy = vec(prop_oneof![4 => Just(Some(true)), 3 => Just(Some(false)), 1 => Just(None)], 20)] checks: Vec<Option<bool>>,
-) {
-    let (short, long) = windows;
-    let share = budget * (1_000 - target) * u64::from(long * multiple);
-    prop_assume!(share < u64::from(long) * 1_000_000, "the rule could never fire");
-    let condition = BurnRate { budget: Decimal::new(budget.cast_signed(), 3), short: MINUTE * short, long: MINUTE * long };
-    let rule = Rule { name: "page".to_owned(), severity: Severity::Error, condition };
-    let objective = ServiceLevelObjective::new("pages".to_owned(), Decimal::new(target.cast_signed(), 3), MINUTE * (long * multiple), MINUTE, [rule])?;
-    let through = Timestamp::UNIX_EPOCH + SignedDuration::from_secs(600_000);
-    let report = objective.evaluate(PROBE, checks_before(through, checks.iter().copied()), through);
-
-    let fires = |missing: bool| {
-        let failed = |window: u32| checks.iter().take(window as usize).filter(|failed| failed.unwrap_or(missing)).count() as u64;
-        [short, long].into_iter().all(|window| failed(window) * u64::from(long) * 1_000_000 > share * u64::from(window))
-    };
-    prop_assert_eq!(report.alerts.iter().map(|alert| alert.state).collect::<Vec<_>>(), [decided(fires)]);
 }
 
 // --- [REQUESTS]
@@ -118,5 +103,25 @@ fn an_outage_lasts_until_requests_are_answered_in_time_again() -> Result<(), Fai
     let late = BTreeSet::from([FailureKind::Late]);
     assert_eq!(report.outages, [Outage { began: at(60), recovered: Some(at(180)), measured: Availability { available: 900, failed: 100, unobserved: 0 }, causes: late }]);
     assert_eq!(CheckResult::requests(at(0), &Traffic { outcomes: Outcomes { unknown: 1, .. }, ..served(1, 0) }, None), None, "nobody knows which failed");
+    Ok(())
+}
+
+// --- [STORED_CHECKS]
+
+#[tokio::test]
+async fn an_objective_over_stored_checks_reads_the_checks_of_its_probe_alone() -> Result<(), Failure> {
+    let site = Site::open(Transport::Webhook).await?;
+    let store = site.monitor("only").store;
+    let [cart, mail] = ["cart", "mail"].map(|name| ProbeIdentity { name, ..PROBE });
+    for (probe, second, failure) in [(cart, 480, None), (cart, 481, Some(UNAVAILABLE)), (cart, 540, None), (mail, 420, None), (cart, 600, Some(UNAVAILABLE))] {
+        store.record_checks(probe, [CheckResult::probe(at(second), failure)]).await?;
+    }
+    let objective = ServiceLevelObjective::new("pages".to_owned(), "0.5".parse()?, 3 * MINUTE, MINUTE, [])?;
+    let report = store.evaluate(cart, &objective, at(600), at(600)).await?;
+    assert_eq!((report.measured, report.state), (Availability { available: 1, failed: 1, unobserved: 1 }, AlertState::Undetermined));
+
+    store.retain([(RetentionSubject::Checks, 2 * MINUTE)], at(0)).await?;
+    assert_matches!(store.evaluate(cart, &objective, at(600), at(600)).await, Err(StoreError::Query(_)), "the window reaches past what the store keeps");
+    assert_matches!(store.evaluate(cart, &objective, at(601), at(600)).await, Err(StoreError::Query(_)), "the end lies ahead");
     Ok(())
 }

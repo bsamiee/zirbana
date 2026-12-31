@@ -1,22 +1,24 @@
 use core::borrow::Borrow;
 use core::fmt::{self, Display};
 use core::ops::Deref;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
 use tokio::sync::{Mutex, OnceCell};
+use uuid::Uuid;
+use zirbana::declaration::Lookup;
 use zirbana::diagnostics::SourceMap;
 use zirbana::environment::Environment;
-use zirbana::literal;
 use zirbana::machine::Machine;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Address, Id, Kind, LOCAL};
+use zirbana::reference::{Address, Id, Kind};
 use zirbana::values::View;
 use zirbana_accounts::fail_fast;
 use zirbana_docker::{Docker, Project, ProjectClient};
 use zirbana_kubernetes::Cluster;
-use zirbana_placement::catalog::database_images;
+use zirbana_mesh_networks::access::Connection;
 use zirbana_provisioning::execution::Ledger;
 use zirbana_registry::Client;
 use zirbana_registry::credentials::InvalidHost;
@@ -27,9 +29,10 @@ use crate::accounts::{Accounts, Secrets};
 use crate::definition::target::Target;
 use crate::definition::values::Values;
 use crate::host::docker::LocalEngine;
-use crate::host::ownership::{checkout, declared_project};
+use crate::host::ownership::{self, checkout, declared_project};
 use crate::host::paths::EngineHome;
 use crate::host::{Host, Run, boxed};
+use crate::plan::notes::Note;
 use crate::state::{self, Claim, ClaimStore, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -42,7 +45,7 @@ pub(crate) struct Shared {
     registry: OnceLock<Arc<Client>>,
     public_registry: OnceLock<Arc<Client>>,
     pub(crate) clusters: Mutex<BTreeMap<Id<{ Kind::Cluster }>, Cluster>>,
-    pub(crate) meshes: Mutex<()>,
+    pub(crate) meshes: Mutex<BTreeMap<Uuid, (BTreeSet<Connection>, Option<Note>)>>,
     pub(crate) poolers: Mutex<()>,
 }
 
@@ -69,10 +72,10 @@ impl<'run> Deref for Context<'run> {
 }
 
 impl<'run> Context<'run> {
-    pub fn new(run: &'run Run, host: &'run Host, document: &'run Document) -> Self { Self::over(run, host, View { document, environment: None }, checkout(&document.backend, &host.root)) }
+    pub fn new(run: &'run Run, host: &'run Host, document: &'run Document) -> Self { Self::over(run, host, View::local(document), checkout(&document.backend, &host.root)) }
 
     fn over(run: &'run Run, host: &'run Host, view: View<'run>, project: Project) -> Self {
-        let accounts = Accounts::read(view.secret_sources().suppliers, host);
+        let accounts = Accounts::read(view.secret_sources().suppliers, run, host);
         Self { run, host, view, positions: None, project, secrets: Secrets::default(), accounts, shared: Arc::default() }
     }
 
@@ -82,9 +85,8 @@ impl<'run> Context<'run> {
 
     pub(crate) fn recorded<'other>(&self, environment: &'other Environment) -> Operator<'other>
     where 'run: 'other {
-        let view = View { document: self.document, environment: Some(environment) };
-        let placed = Context::over(self.run, self.host, view, declared_project(&self.document.backend, environment));
-        Operator { context: placed.with_positions(self.positions), environment }
+        let placed = Context::over(self.run, self.host, View::new(self.document, environment), declared_project(&self.document.backend, environment));
+        Operator { context: placed.with_positions(self.positions) }
     }
 
     pub fn at(self, target: &Target) -> Result<Self, DeploymentError> {
@@ -94,7 +96,7 @@ impl<'run> Context<'run> {
         }
     }
 
-    pub(crate) fn to_operator(&self) -> Option<Operator<'run>> { self.view.environment.map(|environment| Operator { context: self.clone(), environment }) }
+    pub(crate) fn to_operator(&self) -> Option<Operator<'run>> { (!self.environment.is_local()).then(|| Operator { context: self.clone() }) }
 
     pub(crate) fn with_run<'other>(&self, run: &'other Run) -> Context<'other>
     where 'run: 'other {
@@ -109,9 +111,13 @@ impl<'run> Context<'run> {
 
     pub(crate) fn with_project(self, project: Project, store: ClaimStore) -> Self { Self { project, shared: Arc::new(Shared { store: OnceCell::new_with(Some(store)), ..Shared::default() }), ..self } }
 
-    pub(crate) fn name(&self) -> Name { self.view.environment.map_or_else(|| literal!(Name, LOCAL), |environment| environment.id.name().clone()) }
+    pub(crate) const fn name(&self) -> &'run Name { self.view.environment.id.name() }
 
-    pub(crate) fn values(&self) -> Values<'_> { Values { document: self.document, environment: self.view.environment, secrets: &self.secrets.names } }
+    pub(crate) fn preview(&self) -> Option<&'run Name> { self.view.environment.preview.then(|| self.name()) }
+
+    pub(crate) fn entrance(&self) -> Cow<'_, Project> { self.preview().map_or(Cow::Borrowed(&self.project), |_| Cow::Owned(ownership::preview(&self.document.backend, "ingress"))) }
+
+    pub(crate) fn values(&self) -> Values<'_> { Values { view: &self.view, secrets: &self.secrets.names } }
 
     // --- [REGISTRY]
 
@@ -119,7 +125,7 @@ impl<'run> Context<'run> {
         let opened = self.shared.registry.get_or_try_init(|| {
             let client = self.accounts.registry(self.document, self.host)?;
             Ok(Arc::new(match self.repository() {
-                Some(repository) => client.with_copies(database_images().map(|image| image.digest.clone()), repository.as_ref()),
+                Some(repository) => client.with_copies(repository.as_ref().clone()),
                 None => client,
             }))
         });
@@ -133,31 +139,29 @@ impl<'run> Context<'run> {
     // --- [STATE]
 
     pub(crate) async fn store(&self) -> Result<&ClaimStore, DeploymentError> {
-        let opening = async || match self.view.environment {
-            Some(environment) =>
-                ClaimStore::declared(self.document, self.host, Some(environment)).await.map(|store| if environment.preview { store.previews().renaming(self.document) } else { store }),
-            None => Ok(ClaimStore::local(self.document, self.host)),
+        let opening = async || match self.environment {
+            local if local.is_local() => Ok(ClaimStore::local(self.document, self.host)),
+            named => ClaimStore::declared(self, self.run, self.host).await.map(|store| if named.preview { store.previews() } else { store }),
         };
         self.shared.store.get_or_try_init(async || self.run.bounded(opening).await).await
     }
 
-    pub(crate) async fn partition(&self) -> Result<Partition, DeploymentError> { Ok(self.store().await?.environment(&self.name())) }
+    pub(crate) async fn partition(&self) -> Result<Partition, DeploymentError> { Ok(self.store().await?.environment(self.name())) }
 
-    pub(crate) async fn state(&self) -> Result<Snapshot, DeploymentError> { self.run.bounded(async || Ok(self.store().await?.read(&self.name()).await?)).await }
+    pub(crate) async fn state(&self) -> Result<Snapshot, DeploymentError> { self.run.bounded(async || Ok(self.store().await?.read(self.name()).await?)).await }
 
     pub(crate) async fn claimed<T>(&self, scope: Scope, command: impl Display, work: impl AsyncFnOnce(&Claimed<'_, Self>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let (store, name, holder) = (self.store().await?, self.name(), self.host.claimant(command));
-        boxed(|| store.claimed(self.run, &name, scope, &holder, async |claim| work(&Claimed { at: self, claim }).await)).await
+        self.overlapping(scope, command, async |review| work(&Claimed { at: self, claim: review.pending.rename().await? }).await).await
     }
 
     pub(crate) async fn overlapping<T>(&self, scope: Scope, command: impl Display, work: impl AsyncFnOnce(Review<'_, Self>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         let (store, name, holder) = (self.store().await?, self.name(), self.host.claimant(command));
-        boxed(|| store.reviewed(self.run, &name, scope, &holder, async |review| work(Review { at: self, pending: review }).await)).await
+        boxed(|| store.reviewed(self.run, name, scope, &holder, async |review| work(Review { at: self, pending: review }).await)).await
     }
 
     // --- [ENGINES]
 
-    pub(crate) fn home(&self) -> EngineHome<'_> { self.view.environment.map_or(EngineHome::User(&self.host.home), |_| EngineHome::System) }
+    pub(crate) fn home(&self) -> EngineHome<'_> { if self.environment.is_local() { EngineHome::User(&self.host.home) } else { EngineHome::System } }
 
     pub(crate) fn engine(&self, connection: &zirbana_ssh::Client) -> Result<ProjectClient, DeploymentError> { self.client(Docker::connect(zirbana_machine::Machine::from(connection.clone()).into())?) }
 
@@ -176,7 +180,6 @@ impl<'run> Context<'run> {
 #[derive(Clone)]
 pub struct Operator<'run> {
     context: Context<'run>,
-    pub mut(self) environment: &'run Environment,
 }
 
 impl fmt::Debug for Operator<'_> {
@@ -192,30 +195,27 @@ impl<'run> Deref for Operator<'run> {
 impl<'run> Operator<'run> {
     pub(crate) fn with_run<'other>(&self, run: &'other Run) -> Operator<'other>
     where 'run: 'other {
-        Operator { context: self.context.with_run(run), environment: self.environment }
+        Operator { context: self.context.with_run(run) }
     }
 
     pub(crate) fn with_environment<'other>(&self, environment: &'other Environment) -> Operator<'other>
     where 'run: 'other {
-        Operator { context: Context { view: View { environment: Some(environment), ..self.view }, ..self.context.clone() }, environment }
+        Operator { context: Context { view: View::new(self.document, environment), ..self.context.clone() } }
     }
 
     pub(crate) fn with_document<'other>(&self, document: &'other Document) -> Result<Operator<'other>, DeploymentError>
     where 'run: 'other {
-        let environment = View { document, ..self.view }.require::<Environment>(self.name())?;
-        Ok(Operator { context: Context { view: View { document, environment: Some(environment) }, positions: None, ..self.context.clone() }, environment })
+        let environment = document.environments.require(self.name())?;
+        Ok(Operator { context: Context { view: View::new(document, environment), positions: None, ..self.context.clone() } })
     }
 
-    pub(crate) fn with_secrets(self, secrets: Secrets) -> Self { Self { context: self.context.with_secrets(secrets), ..self } }
+    pub(crate) fn with_secrets(self, secrets: Secrets) -> Self { Self { context: self.context.with_secrets(secrets) } }
 
-    pub(crate) fn as_caller(&self) -> Self { Self { context: Context { accounts: Accounts::caller(self.host), ..self.context.clone() }, ..*self } }
-
-    pub(crate) const fn name(&self) -> &'run Name { self.environment.id.name() }
+    pub(crate) fn as_caller(&self) -> Self { Self { context: Context { accounts: Accounts::caller(self.run, self.host), ..self.context.clone() } } }
 
     pub(crate) fn require_own(&self, backend: &Name, environment: &Name) -> Result<(), DeploymentError> {
         let own = (&self.document.backend, self.name());
-        ((backend, environment) == own)
-            .ok_or_else(|| DeploymentError::Destination { name: environment.to_string(), reason: format!("the plan is for {environment} of backend {backend}, and not for {} of {}", own.1, own.0) })
+        ((backend, environment) == own).ok_or_else(|| DeploymentError::refused(environment, format!("the plan is for {environment} of backend {backend}, and not for {} of {}", own.1, own.0)))
     }
 
     pub(crate) async fn claimed<T>(&self, scope: Scope, command: impl Display, work: impl AsyncFnOnce(&Claimed<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
@@ -263,34 +263,13 @@ impl<'claim, At> Claimed<'claim, At> {
 impl<'claim> Claimed<'claim> {
     pub(crate) const fn context(&self) -> Claimed<'claim, Context<'claim>> { Claimed { at: &self.at.context, claim: self.claim } }
 
-    pub(crate) async fn briefly<T>(
-        &self,
-        parts: impl IntoIterator<Item: Borrow<Address>>,
-        command: impl Display,
-        work: impl AsyncFnOnce(&Claimed<'_>) -> Result<T, DeploymentError>,
-    ) -> Result<T, DeploymentError> {
-        let unclaimed = self.unclaimed(parts);
-        if unclaimed.is_empty() {
-            return work(self).await;
-        }
-        let claim = self.store().await?.open(self.name(), Scope::write(&unclaimed), &self.host.claimant(command)).await?;
-        let worked = work(&Claimed { at: self.at, claim: &claim }).await;
-        claim.finish(worked).await
+    pub(crate) async fn briefly<T>(&self, parts: impl IntoIterator<Item: Borrow<Address>>, work: impl AsyncFnOnce(&Claimed<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        self.claim.briefly(parts, async |claim| work(&Claimed { at: self.at, claim }).await).await
     }
 
     pub(crate) async fn beside<T>(&self, parts: impl IntoIterator<Item: Borrow<Address>>, work: impl AsyncFnOnce(&Claimed<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let unclaimed = self.unclaimed(parts);
-        if unclaimed.is_empty() {
-            return work(self).await;
-        }
-        let claim = self.claim.beside(unclaimed).await?;
-        let worked = work(&Claimed { at: self.at, claim: &claim }).await;
-        let worked = claim.finish(worked).await?;
-        self.claim.current().await?;
-        Ok(worked)
+        self.claim.beside(parts, async |claim| work(&Claimed { at: self.at, claim }).await).await
     }
-
-    fn unclaimed(&self, parts: impl IntoIterator<Item: Borrow<Address>>) -> BTreeSet<Address> { parts.into_iter().map(|part| part.borrow().clone()).filter(|part| !self.claim.writes(part)).collect() }
 }
 
 pub(crate) struct Review<'claim, At = Operator<'claim>> {
@@ -317,9 +296,5 @@ impl<'claim, At> Review<'claim, At> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Run {
-    pub async fn connected<T>(&self, work: impl AsyncFnOnce(&Self) -> T) -> T { Secrets::fresh(self.with_connections(work)).await }
-
-    pub(crate) async fn observing<T>(&self, work: impl AsyncFnOnce() -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        self.bounded(async || Secrets::during(fail_fast(work())).await).await
-    }
+    pub(crate) async fn observing<T>(&self, work: impl AsyncFnOnce() -> Result<T, DeploymentError>) -> Result<T, DeploymentError> { self.bounded(async || fail_fast(work()).await).await }
 }

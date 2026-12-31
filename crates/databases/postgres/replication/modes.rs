@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 
-use super::{Lsn, Member, MemberName, Position, Role, Standby};
+use super::{Lsn, Member, MemberName, Objection, Position, Role, Standby};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -39,52 +39,43 @@ pub struct DataDirectory {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Verdict {
-    #[display("no other member is ahead of it")]
-    Latest,
-    #[display("`{member}` is ahead of it")]
-    Behind { member: MemberName },
-    #[display("`{member}` does not have all that was written here")]
-    Diverged { member: MemberName, fork: Option<Position> },
-    #[display("{}", doubts.iter().format_with(", ", |(member, doubt), out| out(&format_args!("`{member}` {doubt}"))))]
-    Undecided { doubts: BTreeMap<MemberName, Doubt> },
+    #[display("writes")]
+    Writing,
+    #[display("is following, as `{ahead}` is ahead of it")]
+    Behind { ahead: MemberName },
+    #[display("is diverged, as `{ahead}` does not have all that was written here")]
+    Diverged { ahead: MemberName, fork: Option<Position> },
+    #[display(
+        "is {mode}, as {}{}",
+        if objections.is_empty() { "no other member is ahead of it" } else { "" },
+        objections.iter().format_with(", ", |(member, objection), out| out(&format_args!("`{member}` {objection}")))
+    )]
+    Undecided { mode: Mode, objections: BTreeMap<MemberName, Objection> },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
-#[serde(rename_all = "camelCase")]
-pub enum Doubt {
-    #[display("is silent: {_0}")]
-    Silent(String),
-    #[display("belongs to cluster {_0}")]
-    Foreign(u64),
-    #[display("still writes on a former timeline")]
-    Writing,
-    #[display("still replays the WAL it received")]
-    Replaying,
-    #[display("is held by another writer or an election")]
-    Held,
+impl Verdict {
+    pub const fn mode(&self) -> Mode {
+        match self {
+            Self::Writing => Mode::Writing,
+            Self::Behind { .. } => Mode::Following,
+            Self::Diverged { .. } => Mode::Diverged,
+            Self::Undecided { mode, .. } => *mode,
+        }
+    }
 }
 
 impl DataDirectory {
     pub fn judge<E: Display>(&self, answers: &BTreeMap<MemberName, Result<Member, E>>) -> Verdict {
         let others = answers.iter().filter_map(|(name, answer)| Some((name, answer.as_ref().ok()?)));
-        let ahead = others.filter(|(_, member)| self.is_passed_by(member)).max_by_key(|(_, member)| (member.position.timeline, member.is_writer(), member.position.lsn));
-        match ahead.map(|(name, member)| (name.clone(), self.fork_from(member))) {
-            Some((member, Some(fork))) if fork == self.position => Verdict::Behind { member },
-            Some((member, fork)) => Verdict::Diverged { member, fork },
-            None => {
-                let doubts = answers.iter().filter_map(|(name, answer)| Some((name.clone(), self.doubt(answer)?))).collect::<BTreeMap<_, _>>();
-                Some(doubts).filter(|doubts| !doubts.is_empty()).map_or(Verdict::Latest, |doubts| Verdict::Undecided { doubts })
-            }
-        }
-    }
-
-    pub const fn next(&self, verdict: &Verdict) -> Mode {
-        match (self.mode, verdict) {
-            (_, Verdict::Behind { .. }) | (Mode::Following, Verdict::Latest | Verdict::Undecided { .. }) => Mode::Following,
-            (_, Verdict::Diverged { .. }) | (Mode::Diverged, Verdict::Latest | Verdict::Undecided { .. }) => Mode::Diverged,
-            (Mode::Writing | Mode::Waiting, Verdict::Latest) => Mode::Writing,
-            (Mode::Writing, Verdict::Undecided { .. }) if self.is_running => Mode::Writing,
-            (Mode::Writing | Mode::Waiting, Verdict::Undecided { .. }) => Mode::Waiting,
+        let ahead = others.filter(|(_, member)| self.is_passed_by(member)).max_by_key(|(_, member)| member.precedence());
+        let objections = || answers.iter().filter_map(|(name, answer)| Some((name.clone(), self.objection(answer)?))).collect::<BTreeMap<_, _>>();
+        match (ahead.map(|(name, member)| (name.clone(), self.fork_from(member))), self.mode) {
+            (Some((ahead, Some(fork))), _) if fork == self.position => Verdict::Behind { ahead },
+            (Some((ahead, fork)), _) => Verdict::Diverged { ahead, fork },
+            (None, Mode::Writing) if self.is_running => Verdict::Writing,
+            (None, Mode::Writing | Mode::Waiting) =>
+                Some(objections()).filter(|objections| !objections.is_empty()).map_or(Verdict::Writing, |objections| Verdict::Undecided { mode: Mode::Waiting, objections }),
+            (None, mode @ (Mode::Following | Mode::Diverged)) => Verdict::Undecided { mode, objections: objections() },
         }
     }
 
@@ -107,7 +98,7 @@ impl DataDirectory {
         other.system == own.system
             && match other.timeline.cmp(&own.timeline) {
                 Ordering::Greater => true,
-                Ordering::Equal => member.is_writer() || has_written_alone && replayed(member) > own.lsn,
+                Ordering::Equal => member.is_writer() || has_written_alone && member.replayed() > own.lsn,
                 Ordering::Less => false,
             }
     }
@@ -116,33 +107,21 @@ impl DataDirectory {
         let (own, other) = (self.position, member.position);
         let is_rival = own.timeline == other.timeline && member.is_writer() && self.mode != Mode::Following;
         let line = iter::chain(self.ancestors.clone(), (!is_rival).then_some((own.timeline, own.lsn)));
-        let shared = iter::zip(line, iter::chain(member.ancestors.clone(), [(other.timeline, replayed(member))]));
+        let shared = iter::zip(line, iter::chain(member.ancestors.clone(), [(other.timeline, member.replayed())]));
         let shared = shared.map_while(|((timeline, end), (same, other))| (timeline == same).then_some((timeline, end, other)));
         let (timeline, end, other) = shared.take_while_inclusive(|(_, end, other)| end == other).last()?;
         Some(Position { timeline, lsn: end.min(other), ..own })
     }
 
-    fn doubt<E: Display>(&self, answer: &Result<Member, E>) -> Option<Doubt> {
+    fn objection<E: Display>(&self, answer: &Result<Member, E>) -> Option<Objection> {
         let own = self.position;
         match answer {
-            Err(reason) => Some(Doubt::Silent(reason.to_string())),
-            Ok(Member { position, .. }) if position.system != own.system => Some(Doubt::Foreign(position.system)),
-            Ok(Member { role: Role::Writer { .. }, .. }) => Some(Doubt::Writing),
-            Ok(Member { is_held: true, .. }) => Some(Doubt::Held),
-            Ok(Member { position, role: Role::Standby(Standby { awaits_wal, .. }), .. }) => (position.timeline == own.timeline && !awaits_wal && position.lsn > own.lsn).then_some(Doubt::Replaying),
+            Err(reason) => Some(Objection::Silent(reason.to_string())),
+            Ok(Member { position, .. }) if position.system != own.system => Some(Objection::Foreign(position.system)),
+            Ok(Member { role: Role::Writer { .. }, .. }) => Some(Objection::Writing),
+            Ok(Member { is_held: true, .. }) => Some(Objection::Held),
+            Ok(Member { position, role: Role::Standby(Standby { awaits_wal, .. }), .. }) =>
+                (position.timeline == own.timeline && !awaits_wal && position.lsn > own.lsn).then_some(Objection::Replaying),
         }
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl Member {
-    pub const fn is_writer(&self) -> bool { matches!(self.role, Role::Writer { .. }) }
-}
-
-const fn replayed(member: &Member) -> Lsn {
-    match &member.role {
-        Role::Writer { .. } => member.position.lsn,
-        Role::Standby(Standby { replayed, .. }) => *replayed,
     }
 }

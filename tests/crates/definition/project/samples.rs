@@ -12,8 +12,6 @@ const ENTRY: &str = "sample";
 
 const PROCESS: &str = "app:app/process:web";
 
-const GRANTED: &str = "studio/production/app:app/database:db@0198c0de-0000-7000-8000-000000000001";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct Sampler<'schema, 'path> {
@@ -56,7 +54,7 @@ impl<'schema> Sampler<'schema, '_> {
             Some("number") => vec![json!(0.5)],
             Some("boolean") => vec![json!(true)],
             Some("null") => vec![Value::Null],
-            _ => vec![Value::String(text(node, name))],
+            _ => texts(node, name).into_iter().take(self.limit()).collect(),
         }
     }
 
@@ -86,68 +84,37 @@ impl<'schema> Sampler<'schema, '_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn documents() -> Vec<Value> {
+pub(crate) fn documents() -> Vec<Value> {
     let schema = Document::schema();
     Sampler { schema: schema.as_value(), expanded: &RefCell::default(), within: None }.samples(schema.as_value(), "document")
 }
 
-pub fn definition<'schema>(schema: &'schema Value, node: &'schema Value) -> Option<(&'schema str, &'schema Value)> {
+fn definition<'schema>(schema: &'schema Value, node: &'schema Value) -> Option<(&'schema str, &'schema Value)> {
     let name = node.get("$ref")?.as_str()?.strip_prefix("#/$defs/")?;
     Some((name, schema.get("$defs")?.get(name)?))
 }
 
-pub fn forms(node: &Value) -> Option<&Vec<Value>> { ["anyOf", "oneOf"].into_iter().find_map(|keyword| node.get(keyword)?.as_array()) }
+fn forms(node: &Value) -> Option<&Vec<Value>> { ["anyOf", "oneOf"].into_iter().find_map(|keyword| node.get(keyword)?.as_array()) }
 
-pub fn is_entry(key: &str) -> bool { key.contains(ENTRY) }
+pub(crate) fn is_entry(key: &str) -> bool { key.contains(ENTRY) }
 
-fn text(node: &Value, name: &str) -> String {
-    let describes = |subject: &str| node.get("description").and_then(Value::as_str).is_some_and(|description| description.contains(subject));
-    let example = match name {
-        _ if let Some(kind) = name.strip_prefix("Id_") => return format!("{kind}:{kind}"),
-        "schema" | "version" if node.get("examples").is_none() => Version::VERSION,
+fn texts(node: &Value, name: &str) -> Vec<Value> {
+    let stated = match name {
+        _ if let Some(kind) = name.strip_prefix("Id_") => return vec![json!(format!("{kind}:{kind}"))],
+        "Address" | "Producer" | "target" | "workload" => PROCESS,
+        _ if let Some(Value::Array(examples)) = node.get("examples") => return examples.clone(),
+        "schema" | "version" => Version::VERSION,
         "ZoneId" => "zone:example.com",
-        "Address" | "Producer" | "target" | "workload" | "ProcessReference" => PROCESS,
-        "RecordedAddress" => GRANTED,
-        "EnvironmentAddress" => "studio/production",
-        "ExportLocation" => "nas.example.com:/archive",
-        "Duration" => "1h 30m",
-        "Days" => "30d",
-        "Interval" => "6h",
-        "Size" => "50 MB",
-        "HttpProbe" => ":9100/metrics?full=1",
-        "callback" => "/orders",
-        "path" if describes("URL path") => "/orders",
-        "document" => "openapi.json",
-        "GrpcProbe" => ":9090/orders.v1.Orders",
-        "image" if node.get("description").is_none() || describes("pinned by digest") => return text(&Value::Null, "reference"),
-        "reference" | "builder" | "runtime" => "ghcr.io/acme/shop@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
-        "ImageRepository" => "ghcr.io/acme/shop",
         "authority" => "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
-        "Cron" | "cron" | "github.Cron" | "opens" => "0 3 * * 1",
+        "builder" | "image" | "reference" | "runtime" => "ghcr.io/acme/shop@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
         "github.Repository" => "acme/shop",
-        "email" | "from" | "to" if node.get("pattern").is_none() => "ops@example.com",
-        "listen" | "SocketAddr" => "192.0.2.7:4318",
-        "DatabaseUrl" => "postgresql://zirbana@state.internal/deployments",
-        "native" => "com.example.shop:/callback",
-        "cwd" => "/srv/shop",
-        "endpoint" if describes("tcp://") => "tcp://builder.internal:1234",
-        "endpoint" => "https://endpoint.example.com/v1",
-        "billingExports" => "shop.billing.gcp_billing_export_v1_0A1B2C",
-        "unix" => "/run/incus.socket",
-        "key" | "hostKey" | "hostAuthority" if node.get("pattern").and_then(Value::as_str).is_some_and(|pattern| pattern.contains("AAAA")) =>
-            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti ops@example.com",
-        "hostKey" => "ssh-ed25519",
-        "certificate" => "ssh-ed25519-cert-v01@openssh.com AAAAIHNz ops",
-        "keyExchange" => "curve25519-sha256",
-        "cipher" => "aes256-ctr",
-        "mac" => "hmac-sha2-256",
-        "compression" => "zlib",
+        "SocketAddr" => "192.0.2.7:4318",
         _ => match node.get("format").and_then(Value::as_str) {
-            Some("uri") => return format!("https://{}.example.com/v1", name.to_ascii_lowercase()),
+            Some("uri") => return vec![json!(format!("https://{}.example.com/v1", name.to_ascii_lowercase()))],
             Some("ip" | "ipv4") => "192.0.2.7",
             Some("uuid") => "0198c0de-0000-7000-8000-000000000001",
-            _ => return node.get("examples").and_then(|examples| examples.as_array()?.last()?.as_str()).map_or_else(|| name.to_ascii_lowercase(), str::to_owned),
+            _ => return vec![json!(name.to_ascii_lowercase())],
         },
     };
-    example.to_owned()
+    vec![json!(stated)]
 }

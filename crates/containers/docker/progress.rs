@@ -5,8 +5,9 @@ use std::sync::{Arc, nonpoison::Mutex};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use zirbana_terminal::console::OutputStream;
 
-use crate::output::{self, LineBuffer, Stream};
+use crate::output::LineBuffer;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -36,7 +37,7 @@ impl Step {
 pub enum Event {
     Started,
     Advanced { done: u64, total: Option<NonZero<u64>> },
-    Output { stream: Stream, text: String },
+    Output { stream: OutputStream, text: String },
     Warning { text: String, url: Option<String> },
     Completed { cached: bool },
     Failed { reason: String },
@@ -72,19 +73,19 @@ pub struct Reporter {
     #[debug(skip)]
     observer: Option<Observer>,
     latest: Mutex<HashMap<String, Event>>,
-    unfinished: Mutex<BTreeMap<(String, Stream), (Step, LineBuffer)>>,
+    unfinished: Mutex<BTreeMap<(String, OutputStream), (Step, LineBuffer)>>,
 }
 
 impl Reporter {
     pub fn new(observer: Option<Observer>) -> Self { Self { observer, latest: Mutex::default(), unfinished: Mutex::default() } }
 
-    pub fn print(&self, step: &Step, stream: Stream, bytes: &[u8]) {
+    pub fn print(&self, step: &Step, stream: OutputStream, bytes: &[u8]) {
         let lines = self.unfinished.lock().entry((step.id.clone(), stream)).or_insert_with(|| (step.clone(), LineBuffer::default())).1.push(bytes);
         lines.iter().for_each(|line| self.line(step, stream, line));
     }
 
-    fn line(&self, step: &Step, stream: Stream, line: &[u8]) {
-        let text = output::text(line);
+    fn line(&self, step: &Step, stream: OutputStream, line: &[u8]) {
+        let text = String::from_utf8_lossy(line).lines().collect::<String>();
         tracing::info!(step = step.name, %stream, "{text}");
         self.report(step, Event::Output { stream, text });
     }

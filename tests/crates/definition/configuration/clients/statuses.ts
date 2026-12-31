@@ -16,7 +16,7 @@ const place = async (orders: OrdersClient, status: number): Promise<string> => {
         if (answer.status === 201) return answer.body.id;
         return answer.body.receipt;
     } catch (error) {
-        if (!isOrdersFailure(error)) throw error;
+        if (!isOrdersFailure(error) || error.operation !== 'placeOrder') throw error;
         if (error.status === 409) return error.body.holder;
         if (error.status === 503) {
             const closed: undefined = error.body;

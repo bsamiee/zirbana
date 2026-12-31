@@ -1,25 +1,28 @@
 use core::net::SocketAddr;
 use core::num::NonZero;
-use core::{pin::pin, time::Duration};
+use core::{future::ready, time::Duration};
 use std::collections::BTreeMap;
 use std::{error::Report, io, sync::Arc};
 
+use backon::Retryable;
+use bollard::container::LogOutput;
 use bollard::models::{ContainerCreateBody, EndpointSettings, HostConfig};
 use bollard::query_parameters::CreateContainerOptions;
-use futures::{FutureExt, StreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt, future::BoxFuture};
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use russh::keys::{Algorithm, PrivateKey};
-use tokio::{sync::Mutex, task::JoinHandle};
+use tokio::{io::join, sync::Mutex, task::JoinHandle};
+use tokio_util::io::StreamReader;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use uuid::Uuid;
 use zirbana_machine::MachineError;
 use zirbana_ssh::{Client, ClientConfig, Endpoint, SshError};
 use zirbana_ssh::{forwarding::Forward, host_keys::HostKeys};
 
-use crate::client::{ProjectClient, joined, pauses};
+use crate::client::{ProjectClient, RESPONSE_LIMIT, joined, repeats};
 use crate::containers::attachment::Attached;
 use crate::containers::files::{FileOwner, Upload};
-use crate::containers::{Container, exec::Limits, temporary::IMAGES};
+use crate::containers::{Container, temporary::IMAGES};
 use crate::errors::DockerError;
 use crate::networks::aliased;
 use crate::ownership::Label;
@@ -46,7 +49,7 @@ impl Relay {
 
     pub async fn stand_in(&self, container: &str) -> Result<(), DockerError> {
         let client = &self.route.client;
-        let current = client.rejoined(container).await?.ok_or_else(|| DockerError::missing(container))?;
+        let current = client.rejoined(container).await?;
         self.route.take(|names| names.extend(aliased(&current))).await?;
         client.drain_and_stop(container, Duration::MAX).await
     }
@@ -111,11 +114,9 @@ impl Route {
         let Self { client, answering, .. } = self;
         let names = answering.lock().await.names.clone();
         let former = client.returning(container).await?;
-        for (network, stated) in names.iter().filter(|_| !former.is_running()) {
-            let unnamed = EndpointSettings { aliases: None, ..stated.clone() };
-            Box::pin(client.rejoin(&former, network, &unnamed, stated.ipam_config.clone())).await?;
-        }
-        let started = client.launch_or_renew(&former, &former.name).await?;
+        let unnamed = names.iter().filter(|_| !former.is_running()).map(|(network, stated)| (network.clone(), EndpointSettings { aliases: None, ..stated.clone() })).collect();
+        client.attach_aliases(&former, &unnamed).await?;
+        let started = client.launch_or_renew(&former).await?;
         let ready = client.wait_ready_as_recorded(&started).await;
         let current = client.container(&started.id).await?.ok_or_else(|| DockerError::missing(container))?;
         DockerError::cleaned(ready.map(|()| started), client.attach_aliases(&current, &names).await)
@@ -123,10 +124,10 @@ impl Route {
 
     // --- [CONNECTION]
 
-    async fn open(&self, stop: &CancellationToken) -> Result<Option<Connection>, DockerError> {
+    async fn open(&self) -> Result<Connection, DockerError> {
         const SERVER: [&str; 8] = ["/usr/sbin/sshd", "-i", "-o", "PermitRootLogin=yes", "-o", "AllowTcpForwarding=remote", "-o", "GatewayPorts=yes"];
         let ProjectClient { docker, project, .. } = &self.client;
-        let Some(image) = stop.run_until_cancelled(docker.acquire(&IMAGES.sshd, None)).await.transpose()? else { return Ok(None) };
+        let image = docker.acquire(&IMAGES.sshd, None).await?;
         let key = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).map_err(io::Error::other)?;
         let authorized = Upload { path: "/root/.ssh/authorized_keys".to_owned(), owner: FileOwner::Ids(0, 0), bytes: key.public_key().to_openssh().map_err(io::Error::other)?.into_bytes().into(), .. };
         let (name, network) = (project.container_name(format_args!("relay.{}", Uuid::new_v4().simple())), project.network().name);
@@ -143,49 +144,50 @@ impl Route {
         let container = attached.id.clone();
         let connecting = async {
             let forward = self.connect(key, attached).await.map_err(MachineError::from)?;
-            self.publish(&container).await?;
-            Ok::<_, DockerError>(forward)
+            self.publish(&container).await.map(|()| forward)
         };
-        match stop.run_until_cancelled(connecting).await.transpose() {
-            Ok(Some(forward)) => Ok(Some(Connection { container, forward })),
-            unconnected => DockerError::cleaned(unconnected.map(|_| None), self.remove(&container).await),
-        }
+        let forward = DockerError::undone(connecting.await, self.remove(&container)).await?;
+        Ok(Connection { container, forward })
     }
 
     async fn remove(&self, container: &str) -> Result<(), DockerError> {
         self.answering.lock().await.container = None;
-        self.client.unfenced().remove_by_force(container).await
+        self.client.unfenced().remove(container).await
     }
 
-    async fn connect(&self, key: PrivateKey, attached: Attached) -> Result<Forward, SshError> {
-        let options = ClientConfig { host: attached.id.clone().into(), user: "root".into(), auth: key.into(), trust: HostKeys { accept_new: true, .. }, timeout: Limits { .. }.within, .. };
-        let client = Client::connect_stream(options, attached.into_stream()).await?;
+    async fn connect(&self, key: PrivateKey, Attached { id, input, output }: Attached) -> Result<Forward, SshError> {
+        let options = ClientConfig { host: id.clone().into(), user: "root".into(), auth: key.into(), trust: HostKeys { accept_new: true, .. }, timeout: RESPONSE_LIMIT, .. };
+        let received = output.map_err(io::Error::other).try_filter_map(move |frame| {
+            ready(Ok(match frame {
+                LogOutput::StdErr { message } => {
+                    tracing::debug!(id, message = %String::from_utf8_lossy(&message), "the server of a relay reports");
+                    None
+                }
+                frame => Some(frame.into_bytes()),
+            }))
+        });
+        let client = Client::connect_stream(options, join(StreamReader::new(received.boxed()), input)).await?;
         let every_address = Endpoint::Tcp { host: "".into(), port: self.port.get() };
         Ok(client.listen(every_address).await?.forward(self.target.into()))
     }
 
-    async fn reopen(&self, stop: &CancellationToken) -> Result<Option<Connection>, DockerError> {
-        let mut retry = pin!(pauses(Duration::from_secs(10)));
-        loop {
-            match self.open(stop).boxed().await {
-                Err(error) if !stop.is_cancelled() => tracing::debug!(address = %self.target, error = %Report::new(error), "a relay could not start again yet"),
-                opened => break opened,
-            }
-            stop.run_until_cancelled(retry.next()).await;
-        }
+    fn reopen(&self) -> BoxFuture<'_, Result<Connection, DockerError>> {
+        let unopened = move |error: &DockerError, _| tracing::debug!(address = %self.target, error = %Report::new(error), "a relay could not start again yet");
+        (move || self.open().boxed()).retry(repeats(Duration::from_secs(10))).notify(unopened).boxed()
     }
 
-    async fn serve(self: Arc<Self>, first: Option<Connection>, stop: CancellationToken) -> Result<(), DockerError> {
+    async fn serve(self: Arc<Self>, first: Connection, stop: CancellationToken) -> Result<(), DockerError> {
         let mut serving = first;
-        while let Some(Connection { container, forward }) = serving {
+        loop {
+            let Connection { container, forward } = serving;
             let lost = stop.run_until_cancelled(forward.ended()).await;
             let closed = forward.close().await.map_err(|error| DockerError::from(MachineError::from(error)));
             let ended = DockerError::cleaned(closed, self.remove(&container).await);
-            let Some(()) = lost else { return ended };
+            let Some(()) = lost else { break ended };
             tracing::warn!(address = %self.target, error = ended.err().map(|error| Report::new(error).to_string()), "a relay lost its connection and starts again");
-            serving = self.reopen(&stop).await?;
+            let Some(next) = stop.run_until_cancelled(self.reopen()).await.transpose()? else { break Ok(()) };
+            serving = next;
         }
-        Ok(())
     }
 }
 
@@ -195,7 +197,7 @@ impl ProjectClient {
     pub async fn relay(&self, port: NonZero<u16>, target: SocketAddr) -> Result<Relay, DockerError> {
         let route = Arc::new(Route { client: self.clone(), port, target, answering: Mutex::default() });
         let stop = CancellationToken::new();
-        let first = Box::pin(route.open(&stop)).await?;
+        let first = Box::pin(route.open()).await?;
         let serving = tokio::spawn(Arc::clone(&route).serve(first, stop.clone()));
         Ok(Relay { route, stop: stop.drop_guard(), serving })
     }

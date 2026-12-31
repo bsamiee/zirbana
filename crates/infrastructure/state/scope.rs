@@ -54,15 +54,9 @@ impl Subtree {
 #[serde(transparent)]
 struct Addresses(BTreeSet<Subtree>);
 
-impl<T: Display> FromIterator<T> for Addresses {
-    fn from_iter<I: IntoIterator<Item = T>>(addresses: I) -> Self { Self(addresses.into_iter().map(|address| Subtree::of(&address)).collect()) }
-}
-
-impl<T: Display> Extend<T> for Addresses {
-    fn extend<I: IntoIterator<Item = T>>(&mut self, addresses: I) { self.0.extend(addresses.into_iter().map(|address| Subtree::of(&address))); }
-}
-
 impl Addresses {
+    fn with(self, addresses: impl IntoIterator<Item: Display>) -> Self { Self(self.0.into_iter().chain(addresses.into_iter().map(|address| Subtree::of(&address))).collect()) }
+
     fn contains(&self, address: &Subtree) -> bool { address.enclosing().any(|parent| self.0.contains(parent)) }
 
     fn common<'scope>(&'scope self, address: &'scope Subtree) -> impl Iterator<Item = &'scope Subtree> {
@@ -89,23 +83,14 @@ impl Scope {
 
     pub fn write(addresses: impl IntoIterator<Item: Display>) -> Self { Self::default().writing(addresses) }
 
-    pub fn writing(mut self, addresses: impl IntoIterator<Item: Display>) -> Self {
-        self.write.extend(addresses);
-        self
-    }
+    pub fn writing(self, addresses: impl IntoIterator<Item: Display>) -> Self { Self { write: self.write.with(addresses), ..self } }
 
-    pub fn reading(mut self, addresses: impl IntoIterator<Item: Display>) -> Self {
-        self.read.extend(addresses);
-        self
-    }
+    pub fn reading(self, addresses: impl IntoIterator<Item: Display>) -> Self { Self { read: self.read.with(addresses), ..self } }
 
-    pub fn except(mut self, addresses: impl IntoIterator<Item: Display>) -> Self {
-        self.except.extend(addresses);
-        self
-    }
+    pub fn except(self, addresses: impl IntoIterator<Item: Display>) -> Self { Self { except: self.except.with(addresses), ..self } }
 
     pub fn map(self, mut rename: impl FnMut(&str) -> String) -> Self {
-        let mut renamed = |addresses: Addresses| addresses.0.iter().map(|address| rename(address.name().unwrap_or_default())).collect();
+        let mut renamed = |addresses: Addresses| Addresses::default().with(addresses.0.iter().map(|address| rename(address.name().unwrap_or_default())));
         Self { write: renamed(self.write), read: renamed(self.read), except: renamed(self.except) }
     }
 
@@ -128,7 +113,7 @@ impl Scope {
         written.chain(read).chain(withheld).find(|address| !self.except.contains(address)).map(ToString::to_string)
     }
 
-    pub(crate) fn unwritten(self) -> Self { Self { write: Addresses::default(), read: Addresses(self.read.0.into_iter().chain(self.write.0).collect()), except: self.except } }
+    pub(crate) fn unwritten(self) -> Self { Self { write: Addresses::default(), read: self.read.with(self.write.0), except: self.except } }
 
     pub(crate) fn conflict<'scope>(&'scope self, other: &'scope Self) -> Option<&'scope Subtree> {
         let pairs = [(&self.write, &other.write), (&self.write, &other.read), (&self.read, &other.write)];

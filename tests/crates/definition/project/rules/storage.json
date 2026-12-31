@@ -82,6 +82,22 @@
             "backup": { "store": { "aws.s3": { "bucket": "requested" } }, "deletion": { "credential": "PRUNE", "on": { "refused": "machine:prune" } } }
         },
         {
+            "id": "environment:kept",
+            "volumes": [{ "id": "volume:data" }],
+            "instances": [
+                { "service": "postgres", "id": "instance:main", "volume": { "related": "volume:data" } },
+                { "service": "kv", "id": "instance:keys", "volume": { "refused": "volume:data" } },
+                { "service": "bucket", "id": "instance:objects", "volume": { "refused": "volume:gone" } }
+            ],
+            "containers": [{ "id": "container:search", "image": "busybox:1.37.0", "mounts": { "/data": { "refused": "volume:gone" } } }],
+            "backup": {
+                "store": { "cloudflare.r2": { "bucket": "kept", "credential": "ARCHIVE" } },
+                "branches": { "refused": { "aws.rds": { "region": "eu-west-1", "class": "db.t4g.medium" } } },
+                "lock": { "refused": "7d" },
+                "deletion": { "credential": { "refused": "ARCHIVE" } }
+            }
+        },
+        {
             "id": "environment:nested",
             "backup": {
                 "store": { "s3Compatible": { "bucket": "archives", "endpoint": { "related": "https://objects.example.com/storage/v1/s3" }, "region": "eu-west-1" } },

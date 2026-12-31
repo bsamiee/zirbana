@@ -156,10 +156,9 @@ async fn deploy(token: &SecretString) -> Result<(), GitHubError> {
 - `Event::WorkflowDispatch` has the inputs as text. Take them from here rather than through an expression in a script
 - `Event::Other` holds the name of an event without a case of its own
 - `run.url` stays the same across attempts. `run.attempt_url()` leads to the log of this one
-- `set_output`, `export` and `add_path` write for later steps and accept values with line breaks
+- `set_output` and `export` write for later steps and accept values with line breaks
 - `summarize` adds Markdown to the summary of the step. The runner drops a summary of more than `Context::SUMMARY_LIMIT` bytes
-- `export_secret` hides the value in every log before it exports it
-- `mask` only hides it, over standard error, and leaves standard output to the program
+- `mask` hides a value in every log, over standard error, and leaves standard output to the program. Call it before you `export` a secret
 
 With `id-token: write`, `zirbana_accounts::github::Identity::actions()?.token(audience)` returns an identity token of the job. The Azure client of that crate takes the same `Identity`.
 

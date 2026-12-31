@@ -7,7 +7,7 @@ use url::Host;
 use crate::errors::InvalidValue;
 use crate::file::FilePath;
 use crate::names::text;
-use crate::provider::{ProviderScope, aws, azure, google};
+use crate::provider::{ProviderAccount, ProviderScope, aws, azure, google};
 use crate::reference::{Id, Kind, Origin, ResourceOptions};
 use crate::schema::{builder, record};
 
@@ -45,20 +45,25 @@ pub enum Source {
 }
 
 impl Source {
-    pub const fn origin(&self) -> &Origin {
-        match self {
-            Self::AwsEfs(aws::Efs { origin, .. }) | Self::AzureFiles(azure::Files { origin, .. }) | Self::GoogleFilestore(google::Filestore { origin, .. }) => origin,
-            Self::Nfs { .. } | Self::NfsExport { .. } => &Origin::Create,
-        }
-    }
+    pub fn origin(&self) -> &Origin { self.supplied().map_or(&Origin::Create, |(_, origin)| origin) }
 
-    pub fn provider_scope(&self) -> Option<ProviderScope<'_>> {
-        match self {
-            Self::AwsEfs(filesystem) => Some(filesystem.scope()),
-            Self::AzureFiles(share) => Some(share.scope()),
-            Self::GoogleFilestore(instance) => Some(instance.scope()),
-            Self::Nfs { .. } | Self::NfsExport { .. } => None,
-        }
+    pub fn provider_scope(&self) -> Option<ProviderScope<'_>> { self.supplied().map(|(scope, _)| scope) }
+
+    fn supplied(&self) -> Option<(ProviderScope<'_>, &Origin)> {
+        Some(match self {
+            Self::AwsEfs(aws::Efs { region, zone, credential, origin, .. }) => (ProviderScope { zone: zone.as_deref(), ..ProviderAccount::Aws.scope(credential.as_ref(), Some(region)) }, origin),
+            Self::AzureFiles(azure::Files { subscription, region, resource_group, credential, origin, .. }) =>
+                (ProviderScope { placement: Some(resource_group), ..ProviderAccount::Azure { subscription }.scope(credential.as_ref(), Some(region)) }, origin),
+            Self::GoogleFilestore(google::Filestore { project, location, credential, origin, .. }) => {
+                let account = ProviderAccount::Google { project };
+                let scope = match location {
+                    google::Location::Region(region) => account.scope(credential.as_ref(), Some(region)),
+                    google::Location::Zone(zone) => ProviderScope { zone: Some(zone), ..account.scope(credential.as_ref(), None) },
+                };
+                (scope, origin)
+            }
+            Self::Nfs { .. } | Self::NfsExport { .. } => return None,
+        })
     }
 }
 
@@ -83,11 +88,9 @@ text! {
     ExportPath(named "the absolute path of an exported directory, such as `/archive`") where |path: &str| path == "/" || path.parse::<FilePath>().is_ok();
 }
 
-crate::Rewrite! { ExportPath }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Server<'environment> {
-    Machine(&'environment Id<{ Kind::Machine }>),
-    Supplier(ProviderScope<'environment>),
-    External(&'environment ExportLocation),
+#[record(strum::EnumTryAs)]
+pub enum Server {
+    Machine(Id<{ Kind::Machine }>),
+    Supplier,
+    External(ExportLocation),
 }

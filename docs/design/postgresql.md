@@ -11,19 +11,30 @@ For resource `db`, [generated access](../SHAPE.md#03-app_access) reads the follo
 | [INDEX] | [VARIABLE]            | [REACHES]            | [USE]                                                                     |
 | :-----: | :-------------------- | :------------------- | :------------------------------------------------------------------------ |
 |  [01]   | `ZIRBANA_DB_POOL_URL` | PgBouncer            | Queries and short transactions                                            |
-|  [02]   | `ZIRBANA_DB_URL`      | Server               | `LISTEN`, `SET`, advisory locks, temporary tables and other session state |
-|  [03]   | `ZIRBANA_DB_READ_URL` | Server, as read-only | Code that must not write                                                  |
+|  [02]   | `ZIRBANA_DB_URL`      | PgBouncer or server  | `LISTEN`, `SET`, advisory locks, temporary tables and other session state |
+|  [03]   | `ZIRBANA_DB_READ_URL` | PgBouncer, read-only | Code that must not write                                                  |
 
-PgBouncer lends a connection for one transaction and supports statements prepared through the PostgreSQL protocol. The read URL reaches the primary with a reader login.
-
-With [standbys](#044-standbys), all these URLs reach a PgBouncer on the machine of the program, and name no server:
-- `ZIRBANA_DB_POOL_URL` names the database `<name>~tx`, whose transactions share connections to the server that writes
+All of them support statements prepared through the PostgreSQL protocol, and name a database of PgBouncer:
+- `ZIRBANA_DB_POOL_URL` names `<name>~tx`, whose transactions share connections to the server that writes
 - `ZIRBANA_DB_URL` names `<name>`, where each session keeps a connection to that server until it ends
-- `ZIRBANA_DB_READ_URL` names `<name>~ro`, for the nearest standby within [`maxStaleness`](../SHAPE.md#012-environments), or the writer without one
+- `ZIRBANA_DB_READ_URL` names `<name>~ro` and has a reader login
+- It leads to the nearest [standby](#044-standbys) within [`maxStaleness`](../SHAPE.md#012-environments), or to the writer without one
 - Apps that share a database read by the strictest `maxStaleness` among them, and at the writer once one of them states none
 
-Apps connect without TLS on the machine of their server and over a [mesh](networks.md), which encrypts by itself. When an app of the environment, or of a backend with a grant, reaches the server from another machine over any other network, the server gets a certificate from the environment. PostgreSQL and PgBouncer then answer on the ports they had:
-- URLs of these apps ask for `verify-full`, so the client checks the address it dials against the authority of the environment
+Each machine whose programs use the instance gets a PgBouncer of its own, and their URLs lead there:
+- It takes the logins of every app on the instance, so a copy can move between these machines. Connections of a login are divided among them
+- Copies that start on a machine without a PgBouncer wait until it stands there, also when the controller has just ordered that machine
+- Other PgBouncers give up their part of the connections first, and `max_connections` stays as it is
+- While a deployment holds the instance, such a copy waits for the end of the deployment
+- `apply` for selected apps brings every PgBouncer of the instance up to date, and names a machine it cannot reach
+- One that nobody could reach during a change gets the present logins, and new sessions, before the next copy starts there
+- Machines keep their PgBouncer until an `apply` of the whole environment finds no program there that uses the instance
+
+Programs in a cluster and apps of [other backends](security.md#051-other_backends) have none beside them. They use the one on the machine of the server, and their `ZIRBANA_DB_URL` leads to the server itself. So does that of a program on a development computer, where PgBouncer runs beside the server.
+
+Apps connect without TLS to the PgBouncer of their machine, on the machine of their server and over a [mesh](networks.md), which encrypts by itself. When an app of the environment, or of a backend with a grant, reaches the server from another machine over any other network, the server gets a certificate from the environment. PostgreSQL and the PgBouncer beside it then answer on the ports they had:
+- PgBouncers of other machines check that certificate, so nothing changes for the apps there
+- URLs of apps without a PgBouncer beside them ask for `verify-full`, so clients check the address they dial against the authority of the environment
 - On that network, both refuse a connection without TLS before they ask for a password
 - Apps that run when the first certificate comes can connect without TLS until they get their new URLs
 - Apps of [other backends](security.md#051-other_backends) can do the same, until the next `apply` here closes this way
@@ -32,11 +43,11 @@ Apps connect without TLS on the machine of their server and over a [mesh](networ
 - `connect` and backups come from the machine of the server, so nothing changes for them
 - [Relays](jobs-and-streams.md#023-between_machines) on another machine use TLS as apps do
 
-Zirbana budgets one direct session per app copy for each of the writer and reader logins, with `limits.reservedConnections` extra sessions each (one by default). Each [direct queue sender](jobs-and-streams.md#01-declaration) gets a separate producer role on the receiver's database. Its direct budget is one connection per sender copy, with a minimum of one per role. PgBouncer counts the sender's clients separately from the receiver's.
+Zirbana budgets one session per app copy for the writer login, and `limits.reservedConnections` extra ones for writer and reader each (one by default). Transactions and readers share connections, which count for as many machines as can have a copy at once. Each [direct queue sender](jobs-and-streams.md#01-declaration) gets a separate producer role on the receiver's database. Its direct budget is one connection per sender copy, with a minimum of one per role. PgBouncer counts the sender's clients separately from the receiver's.
 
 PostgreSQL's `max_connections` and PgBouncer's file descriptor budget both limit capacity. The engine accounts for server reservations, administration, readers, schema owners, queue producers and relays before dividing the remaining sessions in proportion to each database's copy count plus one. Each share covers direct writer sessions, extra copies during release and pooling. The database needs at least one pooled connection or planning refuses it.
 
-During a release the engine budgets extra direct sessions for writers first, then readers. For an existing database the plan reports shortfalls by login and the required `max_connections` when known. Direct and pooled sessions share a login's PostgreSQL limit. Extra copies can start and then fail to connect. When the pooler's file descriptor budget limits capacity, raising `max_connections` alone cannot help. Give new requests a separate server.
+During a release the engine budgets an extra session for each copy it starts. For an existing database the plan reports shortfalls by login and the required `max_connections` when known. Direct and pooled sessions share a login's PostgreSQL limit. Extra copies can start and then fail to connect. When the pooler's file descriptor budget limits capacity, raising `max_connections` alone cannot help. Give new requests a separate server.
 
 ## [02]-[LOGINS]
 
@@ -138,18 +149,18 @@ After preparing the database, `apply` takes a lock on its schema, reads the live
 At an endpoint, extensions and settings change behind the same lock, in one transaction before the first step. A refusal leaves them as they were. The login of an endpoint cannot read the files of the server. When a time zone or date style stands there alone, the engine converts values as if it were UTC and `ISO, MDY`, so state both for the database or the role. Poolers that share sessions between clients cannot hold the lock, so the engine refuses their address.
 
 Steps that open [renames](#037-renames) and fill their columns come first, and those that close them last. In between:
-1. Add enum values and remove obsolete invalid indexes in separate statements
+1. Add enum values in separate statements
 2. Build what replaces a materialized view, or the index of a primary key or unique constraint, beside the one in use
 3. Change objects that depend on each other in one transaction. Additions confined to new top-level objects commit in groups of 64 statements
-4. Build eligible indexes concurrently and validate eligible constraints separately
+4. Build eligible indexes concurrently, validate eligible constraints separately and remove obsolete indexes
 
 After the last step, the engine compares the catalog with the rehearsed one. If somebody changed it meanwhile, `apply` fails with the statements that are missing for the declared schema. It records the digest of the SQL filenames and bytes in the database, with everything a release of these files can name, and creates missing [partitions](#036-partitions). PgBouncer reconnects and waits up to 30 seconds for active transactions. Connections that are busy for longer are replaced when their transaction ends.
 
-Unrelated objects change in transactions of their own, so rewriting one table holds no lock on another. Objects that replace each other share a transaction, such as policies of one table or its former and new primary key. Transactions that add columns and tables come first, then those that change routines, then removals, as PostgreSQL does not know which columns the text of a function names.
+Unrelated objects change in transactions of their own, so rewriting one table holds no lock on another. Objects that replace each other share a transaction, such as policies of one table or its former and new primary key. Tables that change their parent leave the former one before both change, so a detached partition keeps a column that its former table drops in the same apply. They join the next one after both have changed. A table that becomes a partition gets the columns, constraints and indexes it lacks first, and is attached last. Transactions that add columns and tables come first, then those that change routines, then removals, as PostgreSQL does not know which columns the text of a function names.
 
 Constraints, indexes, statistics, triggers, rules, policies and owned sequences with a new name and an unchanged definition are renamed, so an index keeps its file. Indexes and keys that a partition has from its table are no part of the comparison. A new database gives them PostgreSQL's names, also where a file states others.
 
-New materialized views take the names of the former ones in a short transaction, together with the views that read them. If the new definition reads something else the same apply changes, PostgreSQL fills it inside the transaction and its readers wait. A key takes over its new index the same way, and builds it inside the transaction when one of its columns changes too. Whether a materialized view holds rows is up to the app: one declared `WITH NO DATA` stays filled once somebody refreshed it, also under another definition.
+New materialized views take the names of the former ones in a short transaction, together with the views that read them. If the new definition reads something else the same apply changes, PostgreSQL fills it inside the transaction and its readers wait. A key takes over its new index the same way, and builds it inside the transaction when one of its columns changes too. If the app already has a unique index of the same form, under any name, the key takes that one and nothing is built. Whether a materialized view holds rows is up to the app: one declared `WITH NO DATA` stays filled once somebody refreshed it, also under another definition.
 
 Indexes, stored generated columns and checks keep what a function answered when they were made, and PostgreSQL says nothing when its body changes. So the engine builds these indexes again, computes these columns and validates these checks in the same apply, also behind functions that call the changed one. The plan has a statement for each of them.
 
@@ -183,6 +194,7 @@ Schema plans identify refused losses and increases in row access by kind and obj
 - `alter-column-type` casts the values. A cast to `varchar(10)` can silently keep only 10 characters. A cast to `date` loses the time
 - `restart-sequence` covers a position outside new bounds, even after `setval` with `false` moves the next value away from the start
 - Tables that stop inheriting lose inherited definitions absent from their own declaration
+- Heirs that declare a column themselves keep it with its values when their parent drops it. Partitions cannot
 - Indexes, constraints, views, functions, triggers and permissive policies absent from the desired catalog can be dropped without `allow`
 - `allow` cannot enable unsupported changes like removing an enum value while a column uses the type
 
@@ -249,7 +261,7 @@ New partitions take the owner, tablespace, access method, row-level security, re
 |  [03]   | `DROP`                | For a moment, reads and writes of tables the partition refers to                                 |
 |  [04]   | Refresh of a view     | Nothing for its readers, with a unique index over plain columns                                  |
 
-Before the detachment, a comment on the partition records its retirement. The next call finishes a detachment that a long query held up. Partitions go once the materialized views that read their table are fresh. The comment also lists the views already refreshed, so an interruption repeats none.
+Before the detachment, a comment on the partition records its retirement. The next call finishes a detachment that a long query held up, or attaches the partition again when `keep` covers its rows by then. Partitions go once the materialized views that read their table are fresh. The comment also lists the views already refreshed, so an interruption repeats none. When a refresh fails, the views that read that one wait with it, and so does the partition.
 
 - Materialized views without such an index keep the rows of dropped partitions until somebody refreshes them
 - These views are in the report as long as their table declares `keep`, already before the first partition goes
@@ -270,7 +282,7 @@ renames: {
 }
 ```
 
-Columns stay in their table. Other objects can move to another schema with `<schema>.<name>`. Keep an entry until every environment has applied it, and that of a stored generated column until no release uses the former name. It can stay after that. The engine refuses one whose new name the folder lacks or whose former name the folder still declares. When a database has an object under neither name, as after a release it never got, the plan says so and the new object is created.
+Columns stay in their table. Other objects can move to another schema with `<schema>.<name>`. Keep an entry until every environment has applied it. It can stay after that. The engine refuses one whose new name the folder lacks or whose former name the folder still declares. When a database has an object under neither name, as after a release it never got, the plan says so and the new object is created.
 
 | [INDEX] | [OBJECT]          | [NEW_NAME]                  | [FORMER_NAME]                                      |
 | :-----: | :---------------- | :-------------------------- | :------------------------------------------------- |
@@ -298,10 +310,10 @@ These columns cannot exist twice, so their rename waits until no release uses th
 
 PostgreSQL computes the values of a generated column, so the engine refuses to rename an ordinary column to one. Its values would be lost.
 
-One trigger per table keeps both columns equal, for every login. An update shows which column changed. For an insert, the trigger compares each column with its own default:
-1. When the former column equals `down` of the new one, both stay as they are. Rows that move between partitions keep exact values this way
-2. When the new column differs from its default and the former one does not, the new release wrote the row
-3. Otherwise the former release wrote it
+One trigger per table keeps all names of a column equal, for every login. It finds the name that was written and passes the value on from there. An update shows which column changed. For an insert, the trigger compares each column with its own default, the former one first:
+1. Whichever column is the first to differ from its default was written
+2. When none does, the former release wrote the row
+3. New columns stay as they are when `down` turns them into the former ones already. Rows that move between partitions keep exact values this way
 
 Inserts that name neither column do not show who wrote them. While both releases write, their values must correspond under `up` or `down`, and no default can differ at each insert as `gen_random_uuid()` does. Without a default the value is null, so `up: coalesce(note, 0)` needs the default 0 on the new column. Change a default in the release after the rename.
 
@@ -342,13 +354,15 @@ renames: { 'public.orders.note': 'comment', 'public.orders.remark': 'comment' }
 
 - Production still at `note`, a preview at `remark` and a new database take the same folder
 - In each database, the entry for the name it holds counts, and the other says nothing
+- Entries for a column count under every name its table has had, whichever of them the database uses now
 - `up` and `down` of an entry read the column it names. Entries for one column with different expressions are refused
-- Where the first rename is still open, the plan waits for the releases that use `note`
-- Once nobody uses `note`, or nobody uses `remark`, the other name leads to `comment`
+- Where releases still use `note` and `remark`, the columns of all names stay equal until those releases retire
 - Where both names are objects of their own, the plan refuses, as only one of them could keep its rows
 - Definitions with `note: 'remark'` beside `remark: 'comment'` are refused, and the message says to lead both to the last name
 
-While no release uses the new column yet, its entry can lead to another name, or have another `up` and `down`. The column is then filled again. Otherwise a further rename of either column waits, and the plan names the releases it waits for.
+While no release uses the new column yet, its entry can lead to another name, or have another `up` and `down`. The column is then filled again. Once a release writes it, another type, `up` or `down` waits, and the plan names the releases it waits for.
+
+Rollbacks can bring a release back while the next name opens, and it shares its column in the same way. A column that no release uses stays for as long as the values of others pass through it, or a view under a former name of its table shows it.
 
 ### [03.8]-[BACKFILLS]
 
@@ -407,6 +421,8 @@ Set `memory` and `cpus` on an instance to limit its server container. The engine
 `postgres` in environment options or in `local(...)` sets startup defaults. Instance `settings` override them. Set `volume` on the instance to mount its data directory on a declared volume. Use `settings` on the database request for session defaults. The engine reserves settings needed to start and manage the server.
 
 - `idle_in_transaction_session_timeout` defaults to one minute. Set it to `0` to allow an idle transaction to continue
+- `wal_compression` defaults to `zstd`, as the first change of a page after a checkpoint writes the whole page to WAL
+- Archives and standbys take that WAL too. Compression saved a third of it in a trial with small JSON records that were sent, read and deleted
 - By default the engine divides half the measured free disk among sessions for temporary files
 - `limits.tempFiles: 0.2` gives one database a part of its own to divide. Queries over their session's limit fail
 - Apply reconnects pooled sessions to change their defaults. Direct sessions take the changes on reconnect
@@ -448,14 +464,8 @@ On the machine of each member, the unit `<instance>.member` starts the server, j
 - Instances do not change while the machine of their writer is lost and no standby has [taken over](#045-failover)
 - `backup restore production main --at <time>` returns [all databases](backup-and-movement.md#051-databases) to an instant and keeps the cluster
 - Relays and scheduled archives run on the machine of the writer. Base backups have a timer on each, which acts where the server writes
-- Each machine whose programs use the instance gets a PgBouncer and the unit `<instance>.router`
-- `<instance>.router` asks every server who writes and how far the others are behind, and leads connections there without the controller
-- PgBouncer takes the logins of every app on the instance, so a copy can move between these machines. Connections of a login are divided among them
-- Copies that start on a machine without a PgBouncer wait until it stands there, also when the controller has just ordered that machine
-- Other PgBouncers give up their part of the connections first, and `max_connections` stays as it is
-- While a deployment holds the instance, such a copy waits for the end of the deployment
-- `apply` for selected apps brings every PgBouncer of the instance up to date, and names a machine it cannot reach
-- Machines keep their PgBouncer until an `apply` of the whole environment finds no program there that uses the instance
+- Beside each PgBouncer of the instance, the unit `<instance>.router` asks every server who writes and how far the others are behind
+- It leads connections there without the controller
 
 ### [04.5]-[FAILOVER]
 
@@ -493,6 +503,8 @@ zirbana database promote production main --apply
 - `database promote` shows which standby can take over and what may be lost. `--apply` does it, and `--max-lag` accepts more loss than the declaration
 - While the writer answers, `database promote` is a planned switchover. `--to machine:web2` chooses the standby
 - In a switchover, poolers let go of their connections, the writer stops, and the standby has everything
+- Without a standby that follows the writer, a switchover is refused before anything stops
+- Once it began, the same command finishes it, also after a crash
 - `machine drain` and updates of a machine switch over in the same way first
 - While no standby may take over, the election is held again for 3 minutes
 - After that, nothing is promoted, the alert opens, and the engine tries to start the lost machine or the failed server again
@@ -505,7 +517,7 @@ zirbana database promote production main --apply
 - Other programs of a returning machine start before its former writer follows. `machine status` names one that cannot, and the controller retries it
 - `connect` leads to the server that writes. Name a machine before the address for another member
 - Apps keep their URLs. Transactions through `ZIRBANA_DB_POOL_URL` wait for the new writer, and sessions of `ZIRBANA_DB_URL` end and connect again
-- Apps in a cluster and apps of [other backends](security.md#051-other_backends) reach the server without such a PgBouncer
+- URLs of apps in a cluster and of [other backends](security.md#051-other_backends) name the machine of the writer
 - Within a minute, the controller's next repair of the release restarts them with the new address. Without a controller, `apply` does it
 
 ## [05]-[EXTENSIONS]
@@ -696,7 +708,7 @@ Types say what the driver delivers. Columns can be null unless [PostgreSQL prove
 - `infinity` fails a query in Node that reads it as a `Date`
 - Numbers inside JSON round where a double cannot hold them, in Node, Python and Rust
 - Psycopg reads an `interval` as `timedelta`, in which a month has 30 days. Cast it to `text` to keep months
-- C# reads `numeric` as `decimal` if its declaration needs 28 digits at most, and as `Queries.Numeric` otherwise
+- C# reads `numeric` as `decimal` if its declaration needs 28 digits at most, and as `Sql.Numeric` otherwise
 - Composite types and most types of extensions arrive as PostgreSQL's text. In Rust, the statement has to cast them to `text`
 - Python's `datetime` with a time zone is refused for a `timestamp` parameter. Without a zone, it is read in the session's zone for `timestamptz`
 - `BigDecimal` of `sqlx` keeps the value of a `numeric` and not its number of decimal places. A 12.5 written back becomes 12.5000
@@ -711,6 +723,4 @@ Types say what the driver delivers. Columns can be null unless [PostgreSQL prove
 - Bound slot retention to protect the primary's disk. A lost slot requires a new snapshot
 - Major upgrades need the [movement protocol](backup-and-movement.md#08-not_built), including a retained source and an explicit cutover
 
-Servers without standbys get the same form: a PgBouncer on each machine with programs that use them, and none beside the server. `apply` still runs one beside each server, and there `ZIRBANA_DB_URL` and `ZIRBANA_DB_READ_URL` pass it by. A server with standbys keeps that one too, for no app.
-
-Programs in a cluster and apps of other backends get a PgBouncer with a router as well, so a failover restarts none of them.
+Programs in a cluster and apps of other backends get a PgBouncer beside them as well, so a failover restarts none of them.

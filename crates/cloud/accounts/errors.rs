@@ -26,9 +26,10 @@ pub struct Call {
 impl Call {
     pub fn parameter(&self, name: &str) -> Option<String> { self.endpoint.query_pairs().find_map(|(key, value)| (key == name).then(|| value.into_owned())) }
 
-    pub fn page(&self) -> u64 { self.parameter("page").and_then(|page| page.parse().ok()).unwrap_or(1) }
-
-    pub fn next_page(&self) -> String { self.with("page", &(self.page() + 1).to_string()) }
+    pub fn next_page(&self, last: u64) -> Option<String> {
+        let page = self.parameter("page").and_then(|page| page.parse().ok()).unwrap_or(1);
+        (page < last).then(|| self.with("page", &(page + 1).to_string()))
+    }
 
     pub fn with(&self, name: &str, value: &str) -> String {
         let mut link = self.endpoint.clone();
@@ -62,14 +63,7 @@ pub enum Refusal {
 impl Refusal {
     pub(crate) const UNOWNED: Self = Self::Invalid("changing it needs its recorded owner");
 
-    pub const fn kind(self) -> ErrorKind {
-        match self {
-            Self::Absent => ErrorKind::NotFound,
-            Self::State(_) => ErrorKind::ResourceBusy,
-            Self::Unsupported(_) => ErrorKind::Unsupported,
-            Self::Replaced | Self::Foreign | Self::Unproven | Self::Invalid(_) => ErrorKind::InvalidInput,
-        }
-    }
+    pub fn kind(self) -> ErrorKind { Status::from(self).kind() }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -92,17 +86,18 @@ pub enum ProviderError {
     #[error("{location} was not read")]
     Unread { location: String, source: Box<Self> },
     #[error("{call} answered {status}{}", fmt::from_fn(|line| if body.is_empty() { Ok(()) } else { write!(line, ": {body}") }))]
-    Answered { call: Box<Call>, status: StatusCode, after: Option<Duration>, codes: Vec<u64>, body: String },
+    Answered { call: Box<Call>, status: StatusCode, answer: Answer, codes: Vec<u64>, body: String },
     #[error("{provider} failed to {operation}")]
     Sdk { provider: Provider, operation: Cow<'static, str>, answer: Answer, source: Box<dyn Error + Send + Sync> },
 }
 
 impl ProviderError {
-    pub fn sdk<E>(provider: Provider, operation: &'static str) -> impl Fn(E) -> Self
+    pub fn sdk<E>(provider: Provider, operation: impl Into<Cow<'static, str>>) -> impl Fn(E) -> Self
     where E: Into<Box<dyn Error + Send + Sync>> {
+        let operation = operation.into();
         move |source| {
             let source = source.into();
-            Answer::of(source.as_ref()).error(provider, operation, source)
+            Answer::of(source.as_ref()).error(provider, operation.clone(), source)
         }
     }
 
@@ -128,6 +123,8 @@ impl ProviderError {
 
     pub const fn is_rejected(&self) -> bool { !matches!(self, Self::Unconfirmed(_)) }
 
+    pub fn is_final(&self) -> bool { self.is_rejected() && self.status().is_final() }
+
     pub fn unconfirmed(self) -> Self {
         match self {
             Self::Unconfirmed(_) => self,
@@ -135,27 +132,13 @@ impl ProviderError {
         }
     }
 
-    pub fn mutation(self) -> Self {
-        let Answer { status, is_unsent, .. } = Answer::of(&self);
-        let is_refused = status.is_some_and(|status| matches!(status.as_u16(), 301 | 307 | 308 | 400..=407 | 409..=498 | 501 | 521 | 523 | 525 | 526));
-        if is_refused || is_unsent || matches!(self, Self::Unreachable { .. } | Self::Refused { .. }) { self } else { self.unconfirmed() }
-    }
+    pub fn mutation(self) -> Self { if self.status().is_open() { self.unconfirmed() } else { self } }
 
     pub fn signed_out(&self) -> Option<Provider> { if let Some(Self::SignedOut { provider, .. }) = Self::shared(self) { Some(provider) } else { None } }
 
-    pub fn kind(&self) -> ErrorKind {
-        match self.origin() {
-            Self::NotSent(failure) => failure.kind(),
-            Self::Refused { refusal, .. } => refusal.kind(),
-            Self::TimedOut => ErrorKind::TimedOut,
-            Self::Sdk { source, .. } if causes(source.as_ref()).filter_map(<dyn Error>::downcast_ref).any(reqwest::Error::is_timeout) => ErrorKind::TimedOut,
-            Self::Unreachable { .. } => ErrorKind::HostUnreachable,
-            Self::Answered { call, status: StatusCode::PRECONDITION_FAILED, .. } if call.provider == Provider::Neon => ErrorKind::Unsupported,
-            answered => answered.answer().kind(),
-        }
-    }
+    pub fn kind(&self) -> ErrorKind { if let Self::NotSent(failure) = self.origin() { failure.kind() } else { self.status().kind() } }
 
-    pub fn status(&self) -> Option<StatusCode> { self.answer().status }
+    pub fn status(&self) -> Status { self.answer().status }
 
     pub fn retry_after(&self) -> Option<Duration> { self.answer().after }
 
@@ -164,12 +147,15 @@ impl ProviderError {
     pub fn refusal(&self) -> Option<Refusal> { if let Self::Refused { refusal, .. } = self.origin() { Some(*refusal) } else { None } }
 
     fn answer(&self) -> Answer {
-        match self.origin() {
-            Self::Answered { status, after, .. } => Answer { status: Some(*status), after: *after, .. },
-            Self::Sdk { answer, .. } => *answer,
-            Self::NotSent(_) => Answer { is_unsent: true, .. },
-            Self::SignedOut { .. } => Answer::unissued(true),
-            _ => Answer::default(),
+        match self {
+            Self::Unconfirmed(source) | Self::Unread { source, .. } => source.answer(),
+            Self::Answered { answer, .. } | Self::Sdk { answer, .. } => *answer,
+            Self::Refused { refusal, .. } => Status::from(*refusal).into(),
+            Self::NotSent(_) => Status::Invalid.into(),
+            Self::SignedOut { .. } => Status::Unauthenticated.into(),
+            Self::TimedOut => Status::TimedOut.into(),
+            Self::Unreachable { .. } => Status::Unsent.into(),
+            Self::Unusable { .. } => Status::Unreadable.into(),
         }
     }
 
@@ -178,27 +164,88 @@ impl ProviderError {
     fn origin(&self) -> &Self { if let Self::Unconfirmed(source) | Self::Unread { source, .. } = self { source.origin() } else { self } }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Answer {
-    pub status: Option<StatusCode> = None,
-    pub after: Option<Duration> = None,
-    pub is_unsent: bool = false,
-    pub remedy: Option<&'static str> = None,
+// --- [ANSWERS]
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Status {
+    Unsent,
+    Unauthenticated,
+    Forbidden,
+    Absent,
+    Conflict,
+    Changed,
+    Locked,
+    Throttled,
+    Exhausted,
+    Unsupported,
+    Invalid,
+    Unreadable,
+    TimedOut,
+    #[default]
+    Unknown,
 }
 
-impl Answer {
-    pub fn kind(self) -> ErrorKind {
-        match self.status.as_ref().map(StatusCode::as_u16) {
-            None if self.is_unsent => ErrorKind::ConnectionRefused,
-            Some(401 | 403) => ErrorKind::PermissionDenied,
-            Some(404 | 410) => ErrorKind::NotFound,
-            Some(408) => ErrorKind::TimedOut,
-            Some(409 | 412 | 423 | 429) => ErrorKind::ResourceBusy,
-            Some(400..500) => ErrorKind::InvalidInput,
-            None | Some(_) => ErrorKind::Other,
+impl Status {
+    pub const fn kind(self) -> ErrorKind {
+        match self {
+            Self::Unsent => ErrorKind::HostUnreachable,
+            Self::Unauthenticated | Self::Forbidden => ErrorKind::PermissionDenied,
+            Self::Absent => ErrorKind::NotFound,
+            Self::Conflict | Self::Changed | Self::Locked | Self::Throttled => ErrorKind::ResourceBusy,
+            Self::Unsupported => ErrorKind::Unsupported,
+            Self::Invalid => ErrorKind::InvalidInput,
+            Self::TimedOut => ErrorKind::TimedOut,
+            Self::Exhausted | Self::Unreadable | Self::Unknown => ErrorKind::Other,
         }
     }
 
+    pub const fn is_open(self) -> bool { matches!(self, Self::Unreadable | Self::TimedOut | Self::Unknown) }
+
+    pub const fn is_final(self) -> bool { matches!(self, Self::Unauthenticated | Self::Forbidden | Self::Absent | Self::Unsupported | Self::Invalid) }
+}
+
+impl From<StatusCode> for Status {
+    fn from(code: StatusCode) -> Self {
+        match code.as_u16() {
+            401 | 407 => Self::Unauthenticated,
+            403 => Self::Forbidden,
+            404 | 410 => Self::Absent,
+            405 | 501 => Self::Unsupported,
+            408 => Self::TimedOut,
+            409 => Self::Conflict,
+            412 => Self::Changed,
+            423 => Self::Locked,
+            429 => Self::Throttled,
+            521 | 523 | 525 | 526 => Self::Unsent,
+            301 | 307 | 308 | 400..=498 => Self::Invalid,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl From<Refusal> for Status {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Absent => Self::Absent,
+            Refusal::State(_) => Self::Conflict,
+            Refusal::Unsupported(_) => Self::Unsupported,
+            Refusal::Replaced | Refusal::Foreign | Refusal::Unproven | Refusal::Invalid(_) => Self::Invalid,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Answer {
+    pub status: Status = Status::Unknown,
+    pub after: Option<Duration> = None,
+    pub remedy: Option<&'static str> = None,
+}
+
+impl From<Status> for Answer {
+    fn from(status: Status) -> Self { Self { status, .. } }
+}
+
+impl Answer {
     pub fn error(self, provider: Provider, operation: impl Into<Cow<'static, str>>, source: impl Into<Box<dyn Error + Send + Sync>>) -> ProviderError {
         let source = source.into();
         ProviderError::shared(source.as_ref()).unwrap_or_else(|| match self.remedy {
@@ -209,7 +256,7 @@ impl Answer {
 
     pub fn of(source: &(dyn Error + 'static)) -> Self {
         let readers: [fn(&(dyn Error + 'static)) -> Option<Self>; _] = [
-            Self::unconnected,
+            Self::exchanged,
             Self::told,
             #[cfg(feature = "aws")]
             crate::aws::answer,
@@ -225,11 +272,19 @@ impl Answer {
         causes(source).find_map(|cause| readers.iter().find_map(|read| read(cause))).unwrap_or_default()
     }
 
-    fn unconnected(cause: &(dyn Error + 'static)) -> Option<Self> { (is_unconnected(cause) || cause.downcast_ref().is_some_and(reqwest::Error::is_builder)).then_some(Self { is_unsent: true, .. }) }
+    fn exchanged(cause: &(dyn Error + 'static)) -> Option<Self> {
+        let status = match cause.downcast_ref::<reqwest::Error>() {
+            Some(request) if request.is_builder() => Status::Invalid,
+            Some(request) if request.is_connect() => Status::Unsent,
+            Some(request) if request.is_timeout() => Status::TimedOut,
+            None if is_unconnected(cause) => Status::Unsent,
+            None if cause.is::<serde_path_to_error::Error<serde_json::Error>>() => Status::Unreadable,
+            Some(_) | None => return None,
+        };
+        Some(status.into())
+    }
 
-    fn told(cause: &(dyn Error + 'static)) -> Option<Self> { cause.downcast_ref().map(ProviderError::answer).filter(|told| told.is_unsent || told.status.is_some() || told.after.is_some()) }
-
-    pub(crate) fn unissued(is_refused: bool) -> Self { Self { status: is_refused.then_some(StatusCode::UNAUTHORIZED), is_unsent: true, .. } }
+    fn told(cause: &(dyn Error + 'static)) -> Option<Self> { cause.downcast_ref().map(ProviderError::answer).filter(|told| told.status != Status::Unknown || told.after.is_some()) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -271,7 +326,7 @@ pub(crate) fn completion<T>(suffix: &str) -> String { format!("complete {}", typ
 
 pub fn present<T>(answer: Result<T, ProviderError>) -> Result<Option<T>, ProviderError> {
     match answer {
-        Err(error) if error.status() == Some(StatusCode::NOT_FOUND) => Ok(None),
+        Err(error) if error.status() == Status::Absent => Ok(None),
         found => found.map(Some),
     }
 }

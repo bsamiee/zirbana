@@ -13,12 +13,11 @@
     "Volumes": {"volumeId": "vol-1234567890abcdef0", "size": 80, "availabilityZone": "us-east-1a", "status": "available", "volumeType": "gp3", "iops": 3000},
     "VolumesModifications": {"volumeId": "vol-1234567890abcdef0", "modificationState": "optimizing", "originalSize": 100, "originalVolumeType": "gp3"},
     "Vpcs": {"vpcId": "vpc-1a2b3c4d", "state": "available", "cidrBlock": "10.0.0.0/16", "cidrBlockAssociationSet": {"item": [{"cidrBlock": "10.0.0.0/16", "cidrBlockState": {"state": "associated"}}]}},
-    "DBEngineVersions": {"Engine": "postgres", "EngineVersion": "18.1", "DBParameterGroupFamily": "postgres18"},
-    "DBInstances": {"Engine": "postgres", "DBInstanceStatus": "available", "DBInstanceClass": "db.t4g.micro", "AvailabilityZone": "us-east-1a"},
-    "DBInstanceAutomatedBackups": {"Engine": "postgres", "Status": "active"},
-    "DBSnapshots": {"Engine": "postgres", "Status": "available", "SnapshotCreateTime": "2026-12-24T00:00:00Z"},
+    "DBInstances": {"DBInstanceIdentifier": "", "Engine": "postgres", "DBInstanceStatus": "available", "DBInstanceClass": "db.t4g.micro", "AvailabilityZone": "us-east-1a"},
+    "DBInstanceAutomatedBackups": {"DBInstanceIdentifier": "", "Engine": "postgres", "Status": "active"},
+    "DBSnapshots": {"DBSnapshotIdentifier": "", "Engine": "postgres", "Status": "available", "SnapshotCreateTime": "2026-12-24T00:00:00Z"},
     "EngineDefaultParameters": {"ParameterName": "rds.extensions", "ParameterValue": "hstore,vector"},
     "OrderableDBInstanceOptions": {"Engine": "postgres", "EngineVersion": "18.1", "DBInstanceClass": "db.t4g.micro", "ReadReplicaCapable": true, "MultiAZCapable": true, "StorageType": "gp3"},
-    "file-systems": {"OwnerId": "123456789012", "CreationTime": 1798000000, "LifeCycleState": "available", "NumberOfMountTargets": 0, "SizeInBytes": {"Value": 6144}, "PerformanceMode": "generalPurpose", "ThroughputMode": "bursting", "Tags": []},
-    "mount-targets": {"OwnerId": "123456789012", "LifeCycleState": "available"}
+    "file-systems": {"FileSystemId": "", "OwnerId": "123456789012", "CreationTime": 1798000000, "LifeCycleState": "available", "NumberOfMountTargets": 0, "SizeInBytes": {"Value": 6144}, "PerformanceMode": "generalPurpose", "ThroughputMode": "bursting", "Tags": []},
+    "mount-targets": {"MountTargetId": "", "OwnerId": "123456789012", "LifeCycleState": "available"}
 }

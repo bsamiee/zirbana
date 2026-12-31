@@ -1,4 +1,4 @@
-#![feature(default_field_values, error_reporter)]
+#![feature(default_field_values, error_reporter, mut_restriction)]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -9,7 +9,7 @@ pub mod files;
 mod namespaces;
 pub mod nodes;
 pub mod objects;
-mod obstacles;
+mod pods;
 pub mod program;
 pub mod proposal;
 mod quotas;
@@ -23,7 +23,7 @@ pub mod versions;
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use client::{Access, Cluster, Namespace, Owner, Scope};
-pub use errors::{FieldConflict, KubernetesError, ObjectName};
+pub use errors::{KubernetesError, ObjectName};
 pub use namespaces::NamespaceStatus;
-pub use obstacles::Obstacle;
-pub use quotas::{Allowance, Amount};
+pub use pods::Obstacle;
+pub use quotas::Room;

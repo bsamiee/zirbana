@@ -1,195 +1,132 @@
-use core::{assert_matches, time::Duration};
-use std::collections::{BTreeMap, BTreeSet};
+use core::net::{IpAddr, Ipv4Addr};
 
-use futures::TryStreamExt;
 use ipnet::IpNet;
-use reqwest::Method;
+use reqwest::StatusCode;
 use rstest::rstest;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::{Condition, Lookup, ObjectReference, Observation, ProviderError, Refusal, Resource, Supplier};
-use zirbana_accounts_tests::{Answers, Bytes, Internet, Outcome, Request, converges, online};
-use zirbana_mesh_networks::peers::{Change, Peer, Routes};
+use zirbana_accounts::{Lookup, ObjectReference, ProviderError};
+use zirbana_accounts_tests::{Bytes, Objects, Outcome, Request, converges};
+use zirbana_mesh_networks::peers::Change;
 
-use crate::netbird::{self, ManagementApi};
-use crate::tailscale::{ControlPlane, device, tailnet};
+use crate::fixtures::{ControlPlane, NETBIRD, ROUTER, TAILSCALE, peer, rule};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const EXIT: IpNet = range([0, 0, 0, 0], 0);
+
+const OFFICE: IpNet = range([10, 9, 0, 0], 16);
+
+const SHOP: [IpNet; 2] = [range([10, 0, 3, 7], 16), range([10, 1, 0, 0], 16)];
+
+const PRINTERS: &str = "networks/office/resources/printers";
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const ROUTER: &str = "n1";
+const fn range([first, second, third, fourth]: [u8; 4], length: u8) -> IpNet { IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(first, second, third, fourth)), length) }
 
-fn discovery(request: &Request<Bytes>) -> Option<Value> {
-    let peer = json!({ "id": ROUTER, "name": "router", "ip": "10.64.0.1", "connected": true, "approval_required": false, "disapproval_reason": "", "groups": null });
-    match request.uri().path() {
-        "/api/peers" => Some(json!([peer])),
-        "/api/peers/n1" => Some(peer),
-        "/api/routes" => Some(json!([])),
-        _ => None,
-    }
-}
+fn routes(ranges: &[IpNet], are_enabled: bool) -> Change { Change::Routes(ranges.iter().map(|range| (*range, are_enabled)).collect()) }
 
-async fn recorded(supplier: &dyn Supplier<Peer>) -> Outcome<ObjectReference> {
-    let observation = supplier.read(Lookup::Id(ROUTER)).await?.ok_or("the control plane lost its peer")?;
-    Ok(supplier.record(&observation, Some(Uuid::new_v4())).await?)
-}
-
-async fn set_routes(supplier: &dyn Supplier<Peer>, record: &ObjectReference, ranges: &[&str], enabled: bool) -> Outcome {
-    let change = ranges.iter().map(|range| range.parse::<IpNet>().map(|prefix| (prefix, enabled))).collect::<Result<BTreeMap<_, _>, _>>()?;
-    supplier.change(record, &Change::Routes(change), Uuid::new_v4()).await?;
-    Ok(())
-}
-
-async fn preserves_unrelated_routes(internet: &Internet, supplier: &dyn Supplier<Peer>) -> Outcome<ObjectReference> {
-    let record = recorded(supplier).await?;
-    let ranges = ["10.0.3.7/16", "10.1.0.0/16"];
-    let all = ["0.0.0.0/0", "10.0.0.0/16", "10.1.0.0/16"];
-    let enabled = async |(): &()| -> Outcome<Vec<String>> {
-        let routes = supplier.require(&record).await?.observed.routes.ok_or("the peer lost its routes")?;
-        Ok(routes.enabled.iter().map(ToString::to_string).collect())
-    };
-    let advertise = async || set_routes(supplier, &record, &ranges, true).await;
-    converges(internet, async || Ok(()), async |()| advertise().await, &enabled).await?;
-    assert_eq!(enabled(&()).await?, all, "the exit route somebody else enabled stays");
-    converges(internet, &advertise, async |()| set_routes(supplier, &record, &ranges, false).await, &enabled).await?;
-    assert_eq!(enabled(&()).await?, ["0.0.0.0/0"], "the withdrawn ranges alone go");
-    advertise().await?;
-    assert_eq!(enabled(&()).await?, all, "a withdrawn range is enabled again");
-    Ok(record)
-}
-
-fn with_management_api(test: impl AsyncFnOnce(&Internet, &ManagementApi) -> Outcome) -> Outcome {
-    let site = ManagementApi { is_near: true, ..ManagementApi::default() };
-    online(site.clone(), async |internet| test(internet, &site).await)
+fn delete_network(request: &Request<Bytes>) -> Option<Request<Bytes>> {
+    let is_next = request.uri().path().ends_with("/networks/routers");
+    is_next.then(|| Request::delete("/api/networks/leaving").body(Bytes::new()).ok()).flatten()
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-// --- [ROUTES]
+#[rstest]
+#[case::enabled(vec![], routes(&SHOP, true), true, &[EXIT, SHOP[0], SHOP[1]])]
+#[case::withdrawn(vec![routes(&SHOP, true)], routes(&SHOP, false), true, &[EXIT])]
+#[case::enabled_again(vec![routes(&SHOP, true), routes(&SHOP, false)], routes(&SHOP, true), true, &[EXIT, SHOP[0], SHOP[1]])]
+#[case::one_that_others_could_route(vec![], routes(&[OFFICE], true), true, &[EXIT, OFFICE])]
+#[case::one_that_somebody_enabled(vec![], routes(&[EXIT], false), true, &[])]
+#[case::one_that_somebody_once_enabled(vec![routes(&[EXIT], false)], routes(&[EXIT], true), true, &[EXIT])]
+#[case::approval_that_is_withdrawn(vec![], Change::Approval(false), false, &[EXIT])]
+#[case::approval_that_is_given(vec![Change::Approval(false)], Change::Approval(true), true, &[EXIT])]
+fn a_change_of_a_peer_leaves_everything_else_as_it_was(
+    #[values(TAILSCALE, NETBIRD)] plane: ControlPlane,
+    #[case] former: Vec<Change>,
+    #[case] change: Change,
+    #[case] is_ready: bool,
+    #[case] enabled: &[IpNet],
+) -> Outcome {
+    plane.opened(async |world| {
+        let supplier = world.supplier()?;
+        let stage = async || -> Outcome<ObjectReference> {
+            let router = world.router().await?;
+            for change in &former {
+                supplier.change(&router, change, Uuid::new_v4()).await?;
+            }
+            Ok(router)
+        };
+        let run = async |router: &ObjectReference| -> Outcome { Ok(supplier.change(router, &change, Uuid::new_v4()).await.map(drop)?) };
+        let observe = async |router: &ObjectReference| -> Outcome<_> {
+            let router = supplier.require(router).await?;
+            Ok((router.is_ready(), router.observed.routes.map(|routes| routes.enabled)))
+        };
+        converges(world.internet, stage, run, &observe).await?;
+        assert_eq!(observe(&world.router().await?).await?, (is_ready, Some(enabled.iter().map(IpNet::trunc).collect())));
+        let is_on = |place: &str| world.shelf.change(|objects| objects.get(place).map(|route| route["enabled"] == true));
+        assert!(is_on("routes/exit").is_none_or(|is_on| is_on == enabled.contains(&EXIT)), "an older route is switched where it stands");
+        assert_ne!(is_on(PRINTERS), Some(true), "a range is enabled on this peer alone");
+        Ok(())
+    })
+}
 
 #[rstest]
-#[case::withdrawn_and_enabled(&[("10.0.0.0/16", false), ("10.0.0.1/16", true)], Err(Refusal::Invalid("one prefix cannot be enabled and withdrawn together")))]
-#[case::host_bits_of_an_enabled_range(&[("10.9.0.7/16", false)], Ok(Some(&["0.0.0.0/0"][..])))]
-#[case::range_that_was_not_enabled(&[("10.1.0.0/16", false)], Ok(None))]
-fn edits_apply_to_whole_prefixes(#[case] edits: &[(&str, bool)], #[case] want: Result<Option<&[&str]>, Refusal>) -> Outcome {
-    let routes = Routes { advertised: BTreeSet::new(), enabled: BTreeSet::from(["0.0.0.0/0".parse()?, "10.9.0.0/16".parse()?]) };
-    let edits = edits.iter().map(|(range, enabled)| Ok((range.parse()?, *enabled))).collect::<Result<BTreeMap<IpNet, bool>, ipnet::AddrParseError>>()?;
-    let peer = Peer { addresses: BTreeSet::new(), groups: BTreeSet::new(), connected: None, approved: true, expires: None, routes: Some(routes) };
-    let comparison = Peer::compare(&Observation::new(ROUTER, ROUTER, None, Condition::Ready, peer), &Change::Routes(edits), ());
-    let changed = comparison.differences.into_iter().map(|difference| difference.desired).collect::<Vec<_>>();
-    assert_eq!(comparison.refusal.map_or(Ok(changed), Err), want.map(|ranges| ranges.into_iter().map(|ranges| json!(ranges)).collect()));
-    Ok(())
-}
-
-#[test]
-fn tailscale_preserves_unrelated_routes() -> Outcome {
-    let site = ControlPlane { devices: vec![device(ROUTER, "100.64.0.1")], is_near: true, ..ControlPlane::default() };
-    online(site, async |internet| preserves_unrelated_routes(internet, &tailnet()?).await.map(drop))
-}
-
-#[test]
-fn netbird_preserves_unrelated_routes() -> Outcome {
-    with_management_api(async |internet, _| {
-        let supplier: &dyn Supplier<Peer> = &netbird::client()?;
-        let record = preserves_unrelated_routes(internet, supplier).await?;
-        internet.written();
-        set_routes(supplier, &record, &["0.0.0.0/0"], false).await?;
-        set_routes(supplier, &record, &["0.0.0.0/0"], true).await?;
-        assert_eq!(internet.written(), 2, "the older route is switched where it stands");
-        let office = "10.9.0.0/16";
-        set_routes(supplier, &record, &[office], true).await?;
-        assert_eq!(internet.written(), 1, "a range that a group of peers could route is enabled on this peer alone");
-        let printers = json!({ "name": "printers", "address": office, "enabled": true, "groups": ["office"] });
-        netbird::api()?.submit(Method::PUT, ["networks", "office", "resources", "printers"], Some(&printers)).await?;
-        internet.written();
-        let withdrawn = BTreeMap::from([(office.parse()?, false)]);
-        assert_matches!(supplier.change(&record, &Change::Routes(withdrawn), Uuid::new_v4()).await, Err(ProviderError::Refused { .. }), "a group of peers routes it");
-        assert_eq!(internet.written(), 0, "a range that a group of peers routes is not taken from them");
-        Ok(())
-    })
-}
-
-// --- [DISCOVERY]
-
-#[test]
-fn netbird_lists_peers_without_the_networks_api() -> Outcome {
-    online(Answers(discovery), async |_| {
-        let supplier: &dyn Supplier<Peer> = &netbird::client()?;
-        let peers = supplier.list().map_ok(|observation| (observation.identity.id, observation.observed.routes)).try_collect::<Vec<_>>().await?;
-        assert_eq!(peers, [(ROUTER.to_owned(), None)], "a peer remains visible without the networks API");
+#[case::enables_and_withdraws_one_range(TAILSCALE, None, Some(Change::Routes([(range([10, 0, 0, 0], 16), false), (range([10, 0, 0, 1], 16), true)].into())), true)]
+#[case::withdraws_a_range_that_is_not_enabled(TAILSCALE, None, Some(routes(&SHOP, false)), false)]
+#[case::takes_a_range_from_a_group(NETBIRD, Some((PRINTERS, json!({}))), Some(routes(&[OFFICE], false)), true)]
+#[case::removes_a_router_of_the_team(NETBIRD, Some(("networks/office/routers/n1", json!({ "peer": ROUTER }))), None, true)]
+#[case::removes_an_exit_node(NETBIRD, Some(("exit-nodes/berlin", json!({ "name": "Berlin", "peers": [{ "peer_id": ROUTER }] }))), None, true)]
+#[case::removes_the_target_of_a_service(NETBIRD, Some(("reverse-proxies/services/shop", json!({ "name": "Shop", "targets": [{ "target_id": ROUTER }] }))), None, true)]
+#[case::removes_a_peer_of_a_policy(NETBIRD, Some(("policies/backup", json!({ "rules": [rule(&json!({ "protocol": "all", "destinationResource": peer(ROUTER) }))] }))), None, true)]
+fn nothing_is_sent_for_a_change_that(#[case] plane: ControlPlane, #[case] beside: Option<(&'static str, Value)>, #[case] change: Option<Change>, #[case] is_refused: bool) -> Outcome {
+    plane.opened(async |world| {
+        world.shelf.change(|objects| beside.iter().for_each(|(place, object)| objects.stock(place, object)));
+        let (supplier, router, request) = (world.supplier()?, world.router().await?, Uuid::new_v4());
+        let answer = match &change {
+            Some(change) => supplier.change(&router, change, request).await,
+            None => supplier.remove(&router, request).await,
+        };
+        let refused = answer.map(|_| false).or_else(|failure| matches!(failure, ProviderError::Refused { .. }).then_some(true).ok_or(failure))?;
+        assert_eq!((refused, world.internet.written()), (is_refused, 0));
         Ok(())
     })
 }
 
 #[test]
-fn a_network_deleted_during_discovery_leaves_other_netbird_routes_visible() -> Outcome {
-    let listed = Answers(|request| match request.uri().path() {
-        "/api/networks" => Some(json!([
-            { "id": "gone", "name": "gone", "routers": ["missing"] },
-            { "id": "leaving", "name": "leaving", "routers": ["old"], "resources": ["taken"] },
-            { "id": "office", "name": "office", "routers": ["current"], "resources": ["printers"] }
-        ])),
-        "/api/networks/routers" => Some(json!([{ "id": "old", "peer": ROUTER, "enabled": true }, { "id": "current", "peer": ROUTER, "enabled": true }])),
-        "/api/networks/resources" => Some(json!([{ "id": "printers", "name": "printers", "address": "10.9.0.0/16", "enabled": true }])),
-        _ => discovery(request),
-    });
-    online(listed, async |_| {
-        let supplier: &dyn Supplier<Peer> = &netbird::client()?;
-        let peer = supplier.read(Lookup::Id(ROUTER)).await?.ok_or("missing peer")?;
-        let routes = peer.observed.routes.ok_or("the office routes were lost with an unrelated network")?;
-        assert_eq!(routes.enabled, BTreeSet::from(["10.9.0.0/16".parse::<IpNet>()?]));
+fn a_removed_peer_takes_all_its_own_route_networks_along_wherever_a_request_is_lost() -> Outcome {
+    NETBIRD.opened(async |world| {
+        let stage = async || {
+            world.shelf.change(|objects| {
+                for id in ["first", "second"] {
+                    objects.stock(&format!("networks/{id}"), &json!({ "name": ROUTER, "description": format!("Routes for peer {ROUTER}") }));
+                    objects.stock(&format!("networks/{id}/routers/{id}"), &json!({ "peer": ROUTER }));
+                }
+            });
+            world.router().await
+        };
+        let run = async |router: &ObjectReference| -> Outcome { Ok(world.supplier()?.remove(router, Uuid::new_v4()).await.map(drop)?) };
+        let left = || (world.names(), world.shelf.change(|objects| objects.rows("networks").map(|(network, _)| network.clone()).collect::<Vec<_>>()));
+        converges(world.internet, stage, run, async |_: &ObjectReference| Ok(left())).await?;
+        assert_eq!(left(), (vec!["data".to_owned()], vec!["networks/office".to_owned()]));
         Ok(())
     })
 }
 
-// --- [APPROVAL]
-
-#[test]
-fn approval_changes_preserve_peer_settings_and_resume_without_another_write() -> Outcome {
-    with_management_api(async |internet, _| {
-        let supplier: &dyn Supplier<Peer> = &netbird::client()?;
-        let (reference, within) = (recorded(supplier).await?, Duration::from_mins(1));
-        for approved in [false, true] {
-            let request = Uuid::new_v4();
-            let change = Change::Approval(approved);
-            internet.written();
-            let first = supplier.settle(&reference, &change, request, within).await?;
-            let second = supplier.settle(&reference, &change, request, within).await?;
-            assert_eq!((first.is_ready(), second.is_ready(), internet.written()), (approved, approved, 1), "only an approved peer can route traffic");
-        }
-        Ok(())
-    })
-}
-
-// --- [REMOVAL]
-
-#[test]
-fn removing_a_peer_reclaims_all_its_own_route_networks() -> Outcome {
-    with_management_api(async |_, _| {
-        let api = netbird::api()?;
-        let network = json!({ "name": ROUTER, "description": "Routes for peer n1" });
-        for _ in 0..2 {
-            let created = api.write::<Value>(Method::POST, ["networks"], &network).await?;
-            let id = created.get("id").and_then(Value::as_str).ok_or("missing network")?;
-            api.submit(Method::POST, ["networks", id, "routers"], Some(&json!({ "peer": ROUTER, "enabled": true }))).await?;
-        }
-        let supplier: &dyn Supplier<Peer> = &netbird::client()?;
-        supplier.remove(&recorded(supplier).await?, Uuid::new_v4()).await?;
-        let networks = api.get::<Vec<Value>>(["networks"], &[]).await?;
-        let names = networks.iter().filter_map(|network| network.get("name")?.as_str()).collect::<Vec<_>>();
-        assert_eq!(names, ["office"], "an unrelated network must remain");
-        Ok(())
-    })
-}
-
-#[test]
-fn a_peer_that_a_policy_of_the_team_names_is_not_removed() -> Outcome {
-    with_management_api(async |internet, site| {
-        let named = json!({ "name": "Backups", "enabled": true, "action": "accept", "bidirectional": true, "protocol": "all", "destinationResource": { "type": "peer", "id": ROUTER } });
-        site.state.lock().objects.insert("policies/backup".to_owned(), json!({ "name": "Backups", "enabled": true, "rules": [named] }));
-        let supplier: &dyn Supplier<Peer> = &netbird::client()?;
-        let record = recorded(supplier).await?;
-        assert_matches!(supplier.remove(&record, Uuid::new_v4()).await, Err(ProviderError::Refused { .. }), "NetBird would delete the policy with the peer");
-        assert_eq!(internet.written(), 0, "the control plane received no change");
+#[rstest]
+#[case::a_server_without_networks(NETBIRD, |objects: &mut Objects| objects.hide("networks", StatusCode::NOT_FOUND), None)]
+#[case::a_network_that_somebody_deletes_meanwhile(ControlPlane { rival: delete_network, ..NETBIRD }, |objects: &mut Objects| {
+    objects.stock("networks/leaving", &json!({}));
+    objects.stock("networks/leaving/routers/old", &json!({ "peer": ROUTER }));
+    objects.stock("networks/leaving/resources/taken", &json!({}));
+}, Some(&[EXIT][..]))]
+fn a_peer_stays_visible_beside(#[case] plane: ControlPlane, #[case] prepare: fn(&mut Objects), #[case] enabled: Option<&[IpNet]>) -> Outcome {
+    plane.opened(async |world| {
+        world.shelf.change(prepare);
+        let router = world.supplier()?.read(Lookup::Id(ROUTER)).await?.ok_or("the peer is gone")?;
+        assert_eq!(router.observed.routes.map(|routes| routes.enabled), enabled.map(|ranges| ranges.iter().copied().collect()));
         Ok(())
     })
 }

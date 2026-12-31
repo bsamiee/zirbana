@@ -106,7 +106,7 @@ pub struct Objective {
 pub enum Indicator {
     #[schemars(description = "Checks of an endpoint, one in each interval. Any failure in an interval counts once.", transform = builder(&["endpoint", "every"]))]
     Probe {
-        #[schemars(description = "An HTTP, HTTPS, TCP, or TLS endpoint. TCP endpoints include the port.")]
+        #[schemars(description = "An HTTP, HTTPS, TCP, or TLS endpoint, or one of the gRPC health protocol such as `grpcs://api.example.com/shop.Orders`. TCP endpoints include the port.")]
         endpoint: Url,
         every: Duration,
         #[schemars(description = "Maximum time to wait for an answer. Defaults to the check interval.")]

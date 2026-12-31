@@ -1,14 +1,11 @@
-use core::future::ready;
 use core::pin::Pin;
-use std::io;
 
 use bollard::container::{AttachContainerResults, LogOutput};
 use bollard::errors::Error;
 use bollard::models::{ContainerCreateBody, ContainerCreateResponse, HostConfig, HostConfigLogConfig};
 use bollard::query_parameters::{AttachContainerOptions, CreateContainerOptions};
-use futures::{Stream, TryStreamExt};
-use tokio::io::{AsyncRead, AsyncWrite, Join, join};
-use tokio_util::io::StreamReader;
+use futures::Stream;
+use tokio::io::AsyncWrite;
 
 use super::{files::Upload, health::unchecked};
 use crate::client::{Docker, warn};
@@ -16,30 +13,10 @@ use crate::errors::DockerError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(derive_more::Debug)]
-pub struct Attached {
-    pub id: String,
-    #[debug(skip)]
-    pub input: Pin<Box<dyn AsyncWrite + Send>>,
-    #[debug(skip)]
-    pub output: Pin<Box<dyn Stream<Item = Result<LogOutput, Error>> + Send>>,
-}
-
-impl Attached {
-    pub fn into_stream(self) -> Join<Pin<Box<dyn AsyncRead + Send>>, Pin<Box<dyn AsyncWrite + Send>>> {
-        let Self { id, input, output } = self;
-        let received = output.map_err(io::Error::other).try_filter_map(move |frame| {
-            ready(Ok(match frame {
-                LogOutput::StdErr { message } => {
-                    tracing::debug!(id, message = %String::from_utf8_lossy(&message), "a program in a container reports");
-                    None
-                }
-                frame => Some(frame.into_bytes()),
-            }))
-        });
-        let output: Pin<Box<dyn AsyncRead + Send>> = Box::pin(StreamReader::new(received));
-        join(output, input)
-    }
+pub(crate) struct Attached {
+    pub(crate) id: String,
+    pub(crate) input: Pin<Box<dyn AsyncWrite + Send>>,
+    pub(crate) output: Pin<Box<dyn Stream<Item = Result<LogOutput, Error>> + Send>>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -64,27 +41,17 @@ impl Docker {
         };
         let (docker, cleanup) = (self.clone(), self.unfenced());
         let starting = async move {
-            let image = body.image.as_deref().unwrap_or_default();
-            loop {
-                let creating = docker.api().create_container(Some(options.clone()), body.clone());
-                let ContainerCreateResponse { id, warnings } = creating.await.map_err(DockerError::operation("create a container from", image))?;
-                warn(&id, warnings);
-                let started = async {
-                    docker.upload(&id, &uploads).await?;
-                    let attached = docker.attach(&id, AttachContainerOptions { stdin: true, ..AttachContainerOptions::default() }).await?;
-                    docker.launch(&id).await.map(|_| attached)
-                };
-                match started.await {
-                    Ok(AttachContainerResults { input, output }) => break Ok(Attached { id, input, output }),
-                    Err(failure) if was_removed(&id, &failure) => cleanup.remove_by_force(&id).await?,
-                    Err(failure) => break DockerError::cleaned(Err(failure), cleanup.remove_by_force(&id).await),
-                }
-            }
+            let created = DockerError::operation("create a container from", body.image.clone().unwrap_or_default());
+            let ContainerCreateResponse { id, warnings } = docker.api().create_container(Some(options), body).await.map_err(created)?;
+            warn(&id, warnings);
+            let started = async {
+                docker.upload(&id, &uploads).await?;
+                let attached = docker.attach(&id, AttachContainerOptions { stdin: true, ..AttachContainerOptions::default() }).await?;
+                docker.launch(&id).await.map(|_| attached)
+            };
+            let AttachContainerResults { input, output } = DockerError::undone(started.await, cleanup.remove(&id)).await?;
+            Ok(Attached { id, input, output })
         };
         self.finishing(Box::pin(starting)).await
     }
-}
-
-fn was_removed(id: &str, failure: &DockerError) -> bool {
-    matches!(failure, DockerError::Operation { source: Error::DockerResponseServerError { status_code: 404 | 409, message }, .. } if message.ends_with(id) || message.contains("is marked for removal"))
 }

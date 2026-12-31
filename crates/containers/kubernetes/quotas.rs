@@ -11,18 +11,18 @@ use kube::api::ListParams;
 use kube::core::{Expression, SelectorExt};
 
 use crate::client::Namespace;
-use crate::errors::KubernetesError;
+use crate::errors::{KubernetesError, ObjectName};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, derive_more::Add, derive_more::Sub)]
-pub struct Amount(i128);
+pub(crate) struct Amount(i128);
 
 impl Amount {
     pub(crate) const ONE: Self = Self(1_000_000_000);
     const THOUSANDTH: i128 = Self::ONE.0 / 1000;
 
-    pub fn divided_by(self, each: Self) -> usize { self.0.checked_div(each.0).map_or(usize::MAX, |times| usize::try_from(times.max(0)).unwrap_or(usize::MAX)) }
+    pub(crate) fn divided_by(self, each: Self) -> usize { self.0.checked_div(each.0).map_or(usize::MAX, |times| usize::try_from(times.max(0)).unwrap_or(usize::MAX)) }
 
     fn unit(suffix: &str) -> Option<i128> {
         const DECIMAL: [&str; 10] = ["n", "u", "m", "", "k", "M", "G", "T", "P", "E"];
@@ -43,7 +43,7 @@ impl FromStr for Amount {
             let digits = format!("{whole}{fraction}").parse::<i128>().ok()?;
             digits.checked_mul(Self::unit(suffix)?)?.checked_div(10_i128.checked_pow(u32::try_from(fraction.len()).ok()?)?)
         };
-        parsed().map(Self).ok_or_else(|| KubernetesError::Quantity { value: text.to_owned() })
+        parsed().map(Self).ok_or_else(|| KubernetesError::Unreadable { value: text.to_owned(), expected: "quantity of a resource" })
     }
 }
 
@@ -63,36 +63,31 @@ impl fmt::Display for Amount {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
-#[display("quota `{quota}` leaves {available} of {resource}, and each copy needs {needed}")]
-pub struct Allowance {
-    pub quota: String,
-    pub resource: String,
-    pub needed: Amount,
-    pub limit: Amount,
-    pub available: Amount,
-}
-
-impl Allowance {
-    pub fn copies(&self) -> usize { self.available.divided_by(self.needed) }
+#[display("{copies} copies fit, as {object} {reason}")]
+pub struct Room {
+    pub copies: usize,
+    pub object: ObjectName,
+    pub reason: String,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Namespace {
-    pub(crate) async fn allowances(&self, pod: &PodSpec) -> Result<Vec<Allowance>, KubernetesError> {
+    pub(crate) async fn quotas(&self, pod: &PodSpec, left: fn(Amount, Amount) -> Amount) -> Result<Vec<Room>, KubernetesError> {
         let (demand, scopes) = (demand(pod)?, scopes(pod));
         let quotas = self.objects::<ResourceQuota>().list(&ListParams::default()).await?;
-        let allowances = quotas.iter().filter(|quota| covers(quota, &scopes)).map(|quota| {
+        let rooms = quotas.iter().filter(|quota| covers(quota, &scopes)).map(|quota| {
             let status = quota.status.clone().unwrap_or_default();
             let (hard, used) = (amounts(status.hard.as_ref())?, amounts(status.used.as_ref())?);
             let limited = hard.into_iter().filter_map(|(resource, limit)| {
                 let needed = *demand.get(&resource)?;
-                let available = limit - used.get(&resource).copied().unwrap_or_default();
-                Some(Allowance { quota: quota.name_any(), resource, needed, limit, available })
+                let left = left(limit, used.get(&resource).copied().unwrap_or_default());
+                let reason = format!("has {left} {resource} for them, and each copy needs {needed}");
+                Some(Room { copies: left.divided_by(needed), object: ObjectName::of::<ResourceQuota>(quota.name_any()), reason })
             });
             Ok::<_, KubernetesError>(limited.collect::<Vec<_>>())
         });
-        allowances.flatten_ok().collect()
+        rooms.flatten_ok().collect()
     }
 }
 

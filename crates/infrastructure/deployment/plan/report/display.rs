@@ -19,6 +19,7 @@ use zirbana_service_manager::supervision::Limits;
 use super::{AppImage, Application, Archiving, BuildSource, MachineImage, ObservedContainer, Plan, Process, Resource, Service, Volume};
 use crate::continuity::Coverage;
 use crate::plan::values::Inputs;
+use crate::plan::{Origin, Provenance, VersionChange};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -26,6 +27,7 @@ use crate::plan::values::Inputs;
 
 impl fmt::Display for Plan {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.provenance(out)?;
         writeln!(out, "{} / {}", self.backend, self.environment)?;
         match &self.changes {
             Some(changes) => write!(out, "Changes\n{changes}")?,
@@ -39,7 +41,7 @@ impl fmt::Display for Plan {
         })?;
         self.selected_apps().filter(|_| !self.selection.is_empty()).try_for_each(|(app, _)| writeln!(out, "Included app {app}"))?;
         self.selection.affected().try_for_each(|(address, reasons)| writeln!(out, "affected {address} outside this change: {}", reasons.iter().format(", ")))?;
-        self.unresolved().try_for_each(|unresolved| writeln!(out, "unresolved: {unresolved}"))?;
+        self.unresolved().try_for_each(|cause| writeln!(out, "unresolved: {cause}"))?;
         self.inventory.notes.iter().try_for_each(|note| writeln!(out, "note: {note}"))?;
         self.drift.iter().filter(|report| !report.differences.is_empty() || !report.unread.is_empty()).try_for_each(|report| write!(out, "{report}"))?;
         self.exec.first_key_value().map_or(Ok(()), |_| writeln!(out, "Up selects [{}]", self.exec.keys().format(", ")))?;
@@ -51,9 +53,9 @@ impl fmt::Display for Plan {
         self.instances.iter().try_for_each(|(name, service)| write!(out, "instance {name} {service}"))?;
         self.volumes.iter().try_for_each(|volume| write!(out, "{volume}"))?;
         self.containers.iter().try_for_each(|container| {
-            let Container { id, image, port, keep, memory, cpus, mounts, run, timeout, .. } = &**container;
+            let Container { id, image, port, keep, memory, cpus, mounts, timeout, .. } = &**container;
             let (on, port) = (prefixed(" on ", container.on.as_ref().map(Id::name)), prefixed(" at port ", *port));
-            writeln!(out, "{id} from {image}{on}{port} runs {run}{}{} ({keep})", timing(None, *timeout), limits(*memory, *cpus))?;
+            writeln!(out, "{id} from {image}{on}{port} runs {}{}{} ({keep})", container.run, timing(None, *timeout), limits(*memory, *cpus))?;
             mounts.iter().try_for_each(|(path, volume)| writeln!(out, "  mounts {volume} at {path}"))?;
             self.program(out, &id.into(), "  ", "environment")
         })?;
@@ -86,15 +88,20 @@ impl fmt::Display for Volume {
 impl fmt::Display for Archiving {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { backup, coverage: Coverage { archived, excluded } } = self;
-        writeln!(out, "Archive bucket {}", backup.store.name())?;
-        match backup.schedule {
-            Some(policy) if !archived.is_empty() => writeln!(out, "Archive each covered resource every {} within {}, with a retention period of {}", policy.every, policy.limit(), policy.keep)?,
-            None if archived.is_empty() => writeln!(out, "No data on a machine to archive")?,
-            Some(_) | None => (),
+        backup.iter().try_for_each(|backup| writeln!(out, "Archive bucket {}", backup.store.name()))?;
+        match (backup.as_ref().map(|backup| backup.schedule), archived.is_empty()) {
+            (Some(Some(policy)), false) => writeln!(out, "Archives every {} within {}, with a retention period of {}, of", policy.every, policy.limit(), policy.keep)?,
+            (Some(None), false) => writeln!(out, "No automatic archive schedule for")?,
+            (None, false) => writeln!(out, "No archive destination for")?,
+            (Some(None), true) => writeln!(out, "No data on a machine to archive")?,
+            (Some(Some(_)) | None, true) => (),
         }
-        archived.iter().try_for_each(|data| writeln!(out, "  Archive {data}"))?;
-        backup.lock.iter().try_for_each(|period| writeln!(out, "  Lock each archive for {period}"))?;
-        excluded.iter().try_for_each(|share| writeln!(out, "  Outside archive coverage, {share}"))
+        archived.iter().try_for_each(|data| writeln!(out, "  {data}"))?;
+        excluded.iter().try_for_each(|share| writeln!(out, "Outside archive coverage, {share}"))?;
+        let Some(backup) = backup else { return Ok(()) };
+        backup.lock.iter().try_for_each(|period| writeln!(out, "Lock each archive for {period}"))?;
+        let keeps_all = backup.schedule.is_some() && backup.deletion.is_none();
+        keeps_all.then(|| writeln!(out, "Nothing deletes earlier archives and unfinished uploads until `deletion` states a credential of its own")).transpose().map(drop)
     }
 }
 
@@ -125,6 +132,32 @@ impl fmt::Display for ObservedContainer {
 }
 
 impl Plan {
+    fn provenance(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (Self { backend, environment, .. }, Provenance { origin, apps, .. }) = (self, &self.provenance);
+        let versions = |out: &mut fmt::Formatter<'_>| {
+            apps.iter().map(|(app, change)| (app.name(), change)).try_for_each(|(app, VersionChange { from, to })| match (from, to) {
+                (Some(from), Some(to)) if from == to => writeln!(out, "  {app} keeps release {to}"),
+                (Some(from), Some(to)) => writeln!(out, "  {app} gets release {to} in place of {from}"),
+                (None, Some(to)) => writeln!(out, "  {app} gets release {to}"),
+                (_, None) => writeln!(out, "  {app} is removed, as that release did not run it"),
+            })
+        };
+        match origin {
+            Origin::Definition => Ok(()),
+            Origin::History { release, .. } => {
+                writeln!(out, "Rollback of {backend}.{environment}{}", prefixed(" to release ", *release))?;
+                versions(out)?;
+                writeln!(out, "Data and the effects of tasks stay as they are. Restoring them is a separate operation.")
+            }
+            Origin::Environment { name, staying } => {
+                writeln!(out, "Promotion of {backend}.{name} to {environment}")?;
+                versions(out)?;
+                staying.iter().try_for_each(|app| writeln!(out, "  {} stays in {name}, as {environment} does not run it", app.name()))?;
+                writeln!(out, "Settings, placement, routes and secrets are those of {environment}.")
+            }
+        }
+    }
+
     fn application(&self, out: &mut fmt::Formatter<'_>, name: &Name, Application { source, access, resources, processes }: &Application) -> fmt::Result {
         writeln!(out, "app {name} from {source}")?;
         self.artifacts.get(name).into_iter().try_for_each(|image| write!(out, "{image}"))?;
@@ -132,7 +165,7 @@ impl Plan {
         resources.iter().try_for_each(|(key, Resource { address, category, role, supplier, .. })| {
             writeln!(out, "  resource {key} ({category}){} {supplier}", prefixed(" as ", role.as_ref()))?;
             let read = self.inputs.get(address).into_iter().flat_map(|inputs| &inputs.variables);
-            let alike = grouped::<_, _, Vec<_>>(read.map(|(variable, input)| ((input.description.encoding, &input.state), [variable])));
+            let alike = grouped::<_, _, Vec<_>>(read.map(|(variable, input)| ((input.encoding, &input.state), [variable])));
             alike.iter().try_for_each(|((encoding, state), variables)| writeln!(out, "    {} ({encoding}){state}", variables.iter().format(", ")))
         })?;
         self.program(out, &Segment::App(name.clone()).into(), "  ", "setting")?;

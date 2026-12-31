@@ -17,6 +17,7 @@ use zirbana_state::records::Fingerprint;
 use zirbana_state::{Blob, Claim, Document, Holder, Partition, Scope, StateFailure};
 
 use super::Snapshot;
+use super::availability::Availability;
 use super::renames::conflict;
 use super::work::{Infrastructure, Rewrite};
 use crate::DeploymentError;
@@ -75,11 +76,11 @@ pub(crate) enum Server {
 
 impl Member {
     pub(crate) fn server(&self, machine: &Id<{ Kind::Machine }>, state: &Snapshot) -> Server {
-        match (state.in_transition(machine.name()), state.hosts.get(machine)) {
-            (Some(availability), _) if !availability.accepts_work() => Server::Unavailable,
-            (_, None) => Server::Gone,
-            (_, Some(host_key)) if *host_key != self.host_key => Server::Replaced,
-            (_, Some(_)) => Server::Current,
+        match (state.target(machine.name()).availability, state.hosts.get(machine)) {
+            (Availability::Absent, _) | (Availability::Active, None) => Server::Gone,
+            (Availability::Active, Some(host_key)) if *host_key != self.host_key => Server::Replaced,
+            (Availability::Active, Some(_)) => Server::Current,
+            (Availability::Ordered { .. } | Availability::Cordoned { .. } | Availability::Off { .. } | Availability::Lost { .. }, _) => Server::Unavailable,
         }
     }
 }
@@ -87,12 +88,9 @@ impl Member {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Update {
+    pub fingerprint: Fingerprint,
     pub bundle: Bundle,
     pub blobs: BTreeMap<String, Blob>,
-}
-
-impl Update {
-    pub(crate) fn version(&self, member: &Member) -> Option<&str> { self.bundle.version(&member.asset).filter(|_| member.obstacle.is_none()) }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -121,22 +119,40 @@ zirbana::Rewrite! { Infrastructure: Member, Update }
 #[serde(deny_unknown_fields)]
 pub(crate) struct Heartbeat {
     pub sequence: u64,
-    pub version: String,
-    pub bundle: Fingerprint,
-    pub role: Role,
-    pub trial: Option<Trial>,
+    pub engine: RunningEngine,
+    pub leadership: Option<Leadership>,
     pub observations: Observations<Address>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunningEngine {
+    pub version: String,
+    pub bundle: Fingerprint,
+    pub trial: Option<Trial>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Trial {
+    pub bundle: Fingerprint,
+    pub version: String,
+    #[schemars(with = "String")]
+    pub since: Timestamp,
+    pub refusal: Option<String>,
+}
+
+impl Trial {
+    pub(crate) const fn is_underway(&self) -> bool { self.refusal.is_none() }
+
+    pub(crate) fn resumed(self) -> Self { Self { refusal: self.refusal.or_else(|| Some("the controller ended while it tried this engine".to_owned())), ..self } }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub(crate) enum Role {
-    #[default]
-    Standby,
-    Leader {
-        failures: BTreeMap<Duty, Failure>,
-        unmet: BTreeMap<Address, UnmetDemand>,
-    },
+#[serde(deny_unknown_fields)]
+pub struct Leadership {
+    pub failures: BTreeMap<Duty, Failure>,
+    pub unmet: BTreeMap<Address, UnmetDemand>,
 }
 
 #[derive(Debug, Clone)]
@@ -162,12 +178,9 @@ impl Roster {
         })
     }
 
-    pub(crate) fn leader(&self) -> Option<(&Id<{ Kind::Machine }>, &BTreeMap<Address, UnmetDemand>)> {
-        let leaders = self.heartbeats().filter(|(_, _, at, _)| self.is_recent(*at)).filter_map(|(machine, _, at, heartbeat)| match &heartbeat.role {
-            Role::Leader { unmet, .. } => Some((at, machine, unmet)),
-            Role::Standby => None,
-        });
-        leaders.max_by_key(|(at, ..)| *at).map(|(_, machine, unmet)| (machine, unmet))
+    pub(crate) fn leader(&self) -> Option<(&Id<{ Kind::Machine }>, &Leadership)> {
+        let leaders = self.heartbeats().filter(|(_, _, at, _)| self.is_recent(*at)).filter_map(|(machine, _, at, heartbeat)| Some((at, machine, heartbeat.leadership.as_ref()?)));
+        leaders.max_by_key(|(at, ..)| *at).map(|(_, machine, leadership)| (machine, leadership))
     }
 
     pub(crate) fn silent(&self, state: &Snapshot) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, Timestamp)> {
@@ -184,7 +197,7 @@ impl Roster {
 
 // --- [DUTIES]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema, strum::VariantArray, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema, strum::VariantArray, derive_more::Display)]
 #[serde(rename_all = "kebab-case")]
 #[display(rename_all = "kebab-case")]
 pub enum Duty {
@@ -229,23 +242,6 @@ pub struct UnmetDemand {
     pub copies: Unmet,
 }
 
-// --- [UPDATES]
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Trial {
-    pub bundle: Fingerprint,
-    pub version: String,
-    pub since: Timestamp,
-    pub refusal: Option<String>,
-}
-
-impl Trial {
-    pub(crate) const fn is_underway(&self) -> bool { self.refusal.is_none() }
-
-    pub(crate) fn resumed(self) -> Self { Self { refusal: self.refusal.or_else(|| Some("the controller ended while it tried this engine".to_owned())), ..self } }
-}
-
 // --- [FLEET]
 
 #[derive(Debug)]
@@ -265,7 +261,7 @@ impl Fleet {
 
     // --- [MEMBERS]
 
-    pub(crate) async fn read(&self) -> Result<Enrollment, StateFailure> { Ok(self.enrollment.inspect::<String, Enrollment>().await?.state.get(&String::new()).cloned().unwrap_or_default()) }
+    pub(crate) async fn read(&self) -> Result<Enrollment, StateFailure> { Ok(enrolled(&self.main).await?.unwrap_or_default()) }
 
     pub(crate) fn members<'fleet>(&self, enrollment: &'fleet Enrollment) -> impl Iterator<Item = (&'fleet Id<{ Kind::Machine }>, &'fleet Member)> + use<'fleet> {
         let location = self.location;
@@ -298,7 +294,7 @@ impl Fleet {
 
     pub(crate) async fn unmet(&self) -> Result<BTreeMap<Address, UnmetDemand>, StateFailure> {
         let roster = self.roster(&self.read().await?).await?;
-        Ok(roster.leader().map_or_default(|(_, unmet)| unmet.clone()))
+        Ok(roster.leader().map_or_default(|(_, leadership)| leadership.unmet.clone()))
     }
 
     // --- [CLAIMS]
@@ -324,7 +320,7 @@ pub(crate) async fn installed(main: &Partition) -> Result<bool, StateFailure> {
 // --- [RENAMES]
 
 pub(super) async fn moves(main: &Partition, renames: &Renames) -> Result<BTreeMap<Address, Address>, StateFailure> {
-    let enrollment = main.child(CONTROLLERS).inspect::<String, Enrollment>().await?.state.get(&String::new()).cloned();
+    let enrollment = enrolled(main).await?;
     renames.apply(|renaming| drop(Rewrite::<Infrastructure>::rewritten(enrollment, renaming))).map(|((), moves)| moves).map_err(conflict)
 }
 
@@ -333,8 +329,7 @@ pub(super) async fn rename(main: &Partition, renames: &Renames, holder: &Holder)
     if enrollments.location().await?.is_none() {
         return Ok(());
     }
-    let claim = enrollments.claim_until::<String, Enrollment>(Scope::everything(), holder, sleep(main.lease)).await?;
-    let renaming = claim.during(async |claim| {
+    let renaming = enrollments.claim::<String, Enrollment>(Scope::everything(), holder).until(sleep(main.lease)).during(async |claim| {
         let enrollment = claim.found().get(&String::new()).cloned();
         let (renamed, _) = renames.apply(|renaming| Rewrite::<Infrastructure>::rewritten(enrollment, renaming)).map_err(conflict)?;
         claim.set(String::new(), renamed).await
@@ -346,7 +341,9 @@ pub(super) async fn rename(main: &Partition, renames: &Renames, holder: &Holder)
 
 pub(crate) fn leadership(main: &Partition) -> Partition { main.child(CONTROLLERS).child(LEADERSHIP) }
 
-pub(crate) async fn has_enrollment(main: &Partition) -> Result<bool, StateFailure> { Ok(!main.child(CONTROLLERS).inspect::<String, Enrollment>().await?.state.is_empty()) }
+async fn enrolled(main: &Partition) -> Result<Option<Enrollment>, StateFailure> { Ok(main.child(CONTROLLERS).inspect::<String, Enrollment>().await?.state.get(&String::new()).cloned()) }
+
+pub(crate) async fn has_enrollment(main: &Partition) -> Result<bool, StateFailure> { Ok(enrolled(main).await?.is_some()) }
 
 pub(crate) async fn observe_enrollment(
     main: &Partition,
@@ -354,8 +351,7 @@ pub(crate) async fn observe_enrollment(
     write: impl AsyncFnOnce(Option<Session>, &Claim<String, Enrollment>) -> Result<(), DeploymentError>,
 ) -> Result<(), DeploymentError> {
     let fleet = Fleet::open(main.clone()).await?;
-    let reader = fleet.enrollment.claim_until::<String, Enrollment>(Scope::default().reading([""]), holder, sleep(main.lease)).await?;
-    let writing = reader.during(async |reader| {
+    let writing = fleet.enrollment.claim::<String, Enrollment>(Scope::default().reading([""]), holder).until(sleep(main.lease)).during(async |reader| {
         let session = reader.found().get(&String::new()).and_then(|enrollment| fleet.session(enrollment));
         write(session, reader).await
     });

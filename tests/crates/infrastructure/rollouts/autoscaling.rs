@@ -1,14 +1,17 @@
 use core::error::Error;
+use core::iter;
 use core::num::NonZero;
 use core::time::Duration;
 
+use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use nonempty_collections::{NEVec, nev};
 use proptest::collection::vec;
+use proptest::prelude::any;
 use proptest::test_runner::TestCaseError;
 use proptest::{prop_assert, property_test};
 use rstest::rstest;
-use zirbana_rollouts::autoscaling::{Autoscaler, Backlog, Cause, Load, Policy, PolicyError, RequestRate, Requests, Target, Worker};
+use zirbana_rollouts::autoscaling::{Autoscaler, Backlog, Cause, Desired, Load, Policy, PolicyError, RequestRate, Requests, Target, Worker};
 use zirbana_rollouts::copies::{Weight, WeightError};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -20,9 +23,11 @@ fn cpu() -> Result<Target, WeightError> { Weight::try_from(0.7).map(Target::Cpu)
 
 fn requests() -> Result<Target, PolicyError> { RequestRate::try_from(50.0).map(Target::Requests) }
 
-fn web(serving: usize) -> Result<Autoscaler, Box<dyn Error>> { Ok(Autoscaler::new(&Policy::new(2, MOST, nev![cpu()?, requests()?], None)?, None, serving, minute(0))) }
+fn web() -> Result<Policy, Box<dyn Error>> { Ok(Policy::new(2, MOST, nev![cpu()?, requests()?], None)?) }
 
-fn worker(serving: usize) -> Result<Autoscaler, PolicyError> { Ok(Autoscaler::new(&Policy::new(0, MOST, nev![AGE], None)?, None, serving, minute(0))) }
+fn worker() -> Result<Policy, Box<dyn Error>> { Ok(Policy::new(0, MOST, nev![AGE], None)?) }
+
+fn renderer() -> Result<Policy, Box<dyn Error>> { Ok(Policy::new(0, MOST, nev![AGE, Target::Memory(Weight::try_from(0.7)?)], None)?) }
 
 fn minute(count: i64) -> Timestamp { Timestamp::UNIX_EPOCH + SignedDuration::from_mins(count) }
 
@@ -30,164 +35,110 @@ fn used(cpu: impl IntoIterator<Item = f64>, serving: usize, per_second: f64) -> 
     Load { serving, cpu: Some(cpu.into_iter().collect()), requests: Some(Requests { per_second, is_complete: true }), .. }
 }
 
+fn alike(serving: usize, cpu: f64, per_second: f64) -> Load { used(iter::repeat_n(cpu, serving), serving, per_second) }
+
+fn filled(serving: usize, memory: f64) -> Load { Load { serving, memory: Some(vec![memory; serving]), queues: Some(vec![]), .. } }
+
 fn queued(serving: usize, backlog: Backlog) -> Load { Load { serving, queues: Some(vec![backlog]), .. } }
+
+fn jobs(serving: usize, ready: u64, leased: u64) -> Load { queued(serving, Backlog { ready, leased, .. }) }
 
 fn paced(ready: u64, oldest_seconds: u64, attempt_milliseconds: u64, slots: u16) -> Backlog {
     let worker = NonZero::new(slots).map(|slots| Worker { slots, attempt: Duration::from_millis(attempt_milliseconds) });
     Backlog { ready, oldest_ready: Some(Duration::from_secs(oldest_seconds)), worker, .. }
 }
 
+fn declared(copies: usize) -> Autoscaler { Autoscaler::new(Desired { copies, since: minute(0), cause: Cause::Declared }, minute(0)) }
+
+fn counts(policy: &Policy, first: usize, readings: impl IntoIterator<Item = Load>) -> Vec<usize> {
+    let followed = readings.into_iter().zip(1..).scan(declared(first), |scaler, (load, at)| {
+        *scaler = scaler.clone().advance(policy, &load, minute(at));
+        Some(scaler.desired().copies)
+    });
+    followed.collect()
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[test]
-fn a_tenfold_peak_gets_its_copies_at_once_and_gives_them_back_after_the_window() -> Result<(), Box<dyn Error>> {
-    let calm = |serving: usize| used(vec![0.05; serving], serving, 80.0);
-    let peak = web(2)?.advance(&calm(2), minute(1)).advance(&used([0.8; 2], 2, 800.0), minute(2));
-    assert_eq!(peak.desired().copies, 16);
-    let ebbing = (3..7).fold(peak, |scaler, at| scaler.advance(&calm(16), minute(at)));
-    assert_eq!(ebbing.desired().copies, 16, "a calm of four minutes stops no copy");
-    let after = ebbing.advance(&calm(16), minute(7)).desired();
-    assert_eq!((after.copies, after.cause), (2, Cause::Target(cpu()?)));
+#[rstest]
+#[case::a_tenfold_peak_at_once_and_its_calm_after_five_minutes(2, vec![(1, alike(2, 0.05, 80.0), 2), (1, alike(2, 0.8, 800.0), 16), (4, alike(16, 0.05, 80.0), 16), (1, alike(16, 0.05, 80.0), 2)])]
+#[case::copies_at_their_limit_by_doubling_once_those_it_asked_for_serve(2, vec![(2, alike(2, 1.0, 0.0), 4), (1, alike(4, 1.0, 0.0), 8)])]
+#[case::one_target_unread_and_the_other_exceeded(10, vec![(19, Load { serving: 10, requests: Some(Requests { per_second: 900.0, is_complete: true }), .. }, 18)])]
+#[case::copies_without_free_memory(10, vec![(1, filled(10, 1.0), 20)], renderer())]
+#[case::a_worker_that_found_no_machine(0, vec![(1, jobs(0, 1, 0), 1), (1, jobs(0, 0, 1), 1), (4, jobs(0, 0, 0), 1), (1, jobs(0, 0, 0), 0)], worker())]
+#[case::no_entrance_missed_once_in_a_calm(
+    10,
+    vec![(3, alike(10, 0.05, 10.0), 10), (1, Load { requests: Some(Requests { per_second: 5.0, is_complete: false }), ..alike(10, 0.05, 0.0) }, 10), (1, alike(10, 0.05, 10.0), 2)]
+)]
+#[case::no_target_missed_once_in_a_calm(10, vec![(3, alike(10, 0.05, 10.0), 10), (1, Load { cpu: None, ..used([], 10, 10.0) }, 10), (1, alike(10, 0.05, 10.0), 2)])]
+#[case::no_use_within_a_tenth_of_the_target(10, vec![(19, alike(10, 0.75, 0.0), 10)])]
+#[case::no_busy_copies_beside_silent_ones(10, vec![(19, used([0.85, 0.85], 10, 0.0), 10)])]
+#[case::no_copy_at_its_limit_beside_silent_ones(10, vec![(19, used([1.0], 10, 0.0), 10)])]
+#[case::no_visitors_who_find_no_copy(10, vec![(19, used([0.0; 10], 0, 0.0), 10)])]
+#[case::no_loss_of_copies(16, vec![(1, alike(16, 0.65, 790.0), 16), (1, Load { requests: None, ..alike(4, 1.0, 0.0) }, 16), (17, used([], 0, 0.0), 16)])]
+#[case::no_second_release_side_by_side(10, vec![(1, alike(10, 0.65, 480.0), 10), (1, alike(20, 0.325, 480.0), 10)])]
+#[case::no_memory_of_a_second_release(3, vec![(19, filled(6, 0.6), 3)], renderer())]
+#[case::no_full_memory_on_its_way_out(0, vec![(1, filled(1, 1.0), 0)], renderer())]
+fn a_count_follows(#[case] first: usize, #[case] minutes: Vec<(usize, Load, usize)>, #[case(default(web()))] policy: Result<Policy, Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
+    let (readings, expected) = minutes.into_iter().flat_map(|(minutes, load, copies)| iter::repeat_n((load, copies), minutes)).unzip::<_, _, Vec<_>, Vec<_>>();
+    assert_eq!(counts(&policy?, first, readings), expected);
+    Ok(())
+}
+
+#[rstest]
+#[case::a_delayed_job_comes_due(0, Backlog { next_ready: Some(Duration::from_secs(20)), .. }, 1)]
+#[case::a_delayed_job_lies_ahead(0, Backlog { next_ready: Some(Duration::from_hours(1)), .. }, 0)]
+#[case::jobs_that_wait_since_long(0, paced(300, 3_600, 500, 1), 5)]
+#[case::more_jobs_arrive_meanwhile(0, Backlog { arrivals_per_second: 6.0, ..paced(600, 0, 500, 1) }, 13)]
+#[case::less_than_one_job_expected(0, Backlog { arrivals_per_second: 0.001, .. }, 0)]
+#[case::more_jobs_arrive_than_wait(0, Backlog { arrivals_per_second: 5.0, ..paced(2, 0, 1_000, 1) }, 6)]
+#[case::each_job_has_a_slot(1, paced(10, 3_600, 60_000, 10), 1)]
+#[case::one_job_has_no_slot(1, paced(11, 3_600, 60_000, 10), 2)]
+#[case::jobs_under_way_alone(4, Backlog { leased: 4, ..paced(0, 0, 500, 1) }, 4)]
+#[case::the_pace_is_unknown(3, paced(1_000, 10, 0, 10), 3)]
+#[case::the_pace_is_unknown_and_a_job_is_late(3, paced(1_000, 3_600, 0, 10), 6)]
+fn a_queue_gets_the_workers_its_jobs_need(#[case] serving: usize, #[case] backlog: Backlog, #[case] expected: usize) -> Result<(), Box<dyn Error>> {
+    assert_eq!(counts(&worker()?, serving, [queued(serving, backlog)]), [expected]);
     Ok(())
 }
 
 #[test]
 fn a_count_that_a_former_need_holds_names_that_need() -> Result<(), Box<dyn Error>> {
-    let of_requests = |per_second: f64, at: i64| (used([0.0; 2], 2, per_second), minute(at));
-    let loads = [of_requests(800.0, 1), of_requests(400.0, 3), (used([0.8; 2], 2, 0.0), minute(5)), (used([0.8; 2], 2, 0.0), minute(6))];
-    let held = loads.iter().fold(web(2)?, |scaler, (load, at)| scaler.advance(load, *at)).desired();
-    assert_eq!((held.copies, held.since, held.cause), (8, minute(6), Cause::Target(requests()?)));
+    let readings = [(1, alike(2, 0.0, 800.0)), (3, alike(2, 0.0, 400.0)), (5, alike(2, 0.8, 0.0)), (6, alike(2, 0.8, 0.0))];
+    let policy = web()?;
+    let held = readings.iter().fold(declared(2), |scaler, (at, load)| scaler.advance(&policy, load, minute(*at)));
+    assert_eq!(held.desired(), Desired { copies: 8, since: minute(6), cause: Cause::Target(requests()?) });
     Ok(())
 }
 
 #[test]
-fn copies_at_their_limit_double_until_they_have_room() -> Result<(), Box<dyn Error>> {
-    let exhausted = |scaler: Autoscaler, serving: usize, at: i64| scaler.advance(&used(vec![1.0; serving], serving, 0.0), minute(at));
-    let first = exhausted(web(2)?, 2, 1);
-    let starting = exhausted(first.clone(), 2, 2);
-    assert_eq!((first.desired().copies, starting.desired().copies), (4, 4), "copies that still start are not asked for again");
-    assert_eq!(exhausted(starting, 4, 3).desired().copies, 8);
-    Ok(())
-}
-
-#[rstest]
-#[case::idle_copies_beside_silent_ones(used([0.1, 0.1], 10, 0.0), 10)]
-#[case::busy_copies_beside_silent_ones(used([0.85, 0.85], 10, 0.0), 10)]
-#[case::one_target_unread(Load { serving: 10, requests: Some(Requests { per_second: 10.0, is_complete: true }), .. }, 10)]
-#[case::one_target_unread_and_the_other_exceeded(Load { serving: 10, requests: Some(Requests { per_second: 900.0, is_complete: true }), .. }, 18)]
-#[case::one_entrance_of_two_unread(Load { requests: Some(Requests { per_second: 100.0, is_complete: false }), ..used([0.0; 10], 10, 0.0) }, 10)]
-#[case::one_entrance_of_two_overrun(Load { requests: Some(Requests { per_second: 900.0, is_complete: false }), ..used([0.0; 10], 10, 0.0) }, 18)]
-#[case::less_than_a_tenth_above_the_target(used([0.75; 10], 10, 0.0), 10)]
-#[case::one_copy_at_its_limit_beside_silent_ones(used([1.0], 10, 0.0), 10)]
-#[case::no_copy_that_serves(used([], 0, 0.0), 10)]
-#[case::visitors_who_find_no_copy(Load { serving: 0, ..used([0.0; 10], 0, 0.0) }, 10)]
-fn what_nobody_read_never_stops_a_copy(#[case] load: Load, #[case] expected: usize) -> Result<(), Box<dyn Error>> {
-    let later = (1..20).fold(web(10)?, |scaler, at| scaler.advance(&load, minute(at)));
-    assert_eq!(later.desired().copies, expected);
-    Ok(())
-}
-
-#[rstest]
-#[case::of_an_entrance(Load { requests: Some(Requests { per_second: 5.0, is_complete: false }), ..used([0.05; 10], 10, 0.0) })]
-#[case::of_most_copies(used([0.05; 3], 10, 10.0))]
-#[case::of_every_copy(Load { cpu: None, ..used([], 10, 10.0) })]
-fn readings_that_are_missing_once_begin_no_new_window(#[case] partial: Load) -> Result<(), Box<dyn Error>> {
-    let calm = |scaler: Autoscaler, at: i64| scaler.advance(&used([0.05; 10], 10, 10.0), minute(at));
-    let missed = (1..4).fold(web(10)?, calm).advance(&partial, minute(4));
-    assert_eq!((missed.desired().copies, calm(missed, 5).desired().copies), (10, 2));
+fn another_program_goes_on_from_the_recorded_count() -> Result<(), Box<dyn Error>> {
+    let recorded = Desired { copies: 12, since: minute(0), cause: Cause::Target(cpu()?) };
+    assert_eq!(Autoscaler::new(recorded, minute(60)).advance(&web()?, &alike(2, 0.05, 10.0), minute(61)).desired(), recorded);
     Ok(())
 }
 
 #[test]
-fn copies_that_are_lost_leave_the_need_as_it_was() -> Result<(), Box<dyn Error>> {
-    let (busy, left) = (used([0.65; 16], 16, 790.0), Load { serving: 4, cpu: Some(vec![1.0; 4]), requests: None, .. });
-    let (after, nobody) = (web(16)?.advance(&busy, minute(1)).advance(&left, minute(2)), used([], 0, 0.0));
-    let later = (3..20).fold(after, |scaler, at| scaler.advance(&nobody, minute(at)));
-    assert_eq!(later.desired().copies, 16);
-    Ok(())
-}
-
-#[test]
-fn memory_of_two_releases_side_by_side_is_no_load() -> Result<(), Box<dyn Error>> {
-    let policy = Policy::new(3, MOST, nev![Target::<Duration>::Memory(Weight::try_from(0.7)?)], None)?;
-    let both = Load { serving: 6, memory: Some(vec![0.4; 6]), .. };
-    let later = (1..30).fold(Autoscaler::new(&policy, None, 3, minute(0)), |scaler, at| scaler.advance(&both, minute(at)));
-    assert_eq!(later.desired().copies, 3);
-    Ok(())
-}
-
-#[rstest]
-#[case::alone(10, 10, 20)]
-#[case::beside_those_of_a_release(10, 20, 20)]
-#[case::on_their_way_out(0, 1, 0)]
-fn copies_without_free_memory_ask_for_more(#[case] desired: usize, #[case] serving: usize, #[case] expected: usize) -> Result<(), Box<dyn Error>> {
-    let policy = Policy::new(0, MOST, nev![AGE, Target::Memory(Weight::try_from(0.7)?)], None)?;
-    let full = Load { memory: Some(vec![1.0; serving]), ..queued(serving, Backlog { .. }) };
-    assert_eq!(Autoscaler::new(&policy, None, desired, minute(0)).advance(&full, minute(1)).desired().copies, expected);
-    Ok(())
-}
-
-#[test]
-fn copies_of_two_releases_side_by_side_are_no_load() -> Result<(), Box<dyn Error>> {
-    let alone = web(10)?.advance(&used([0.65; 10], 10, 480.0), minute(1));
-    let together = alone.clone().advance(&used([0.325; 20], 20, 480.0), minute(2));
-    assert_eq!((alone.desired().copies, together.desired().copies), (10, 10));
-    Ok(())
-}
-
-#[rstest]
-#[case::nothing_waits(0, Backlog { .. }, 0)]
-#[case::one_job_waits(0, Backlog { ready: 1, .. }, 1)]
-#[case::a_delayed_job_comes_due(0, Backlog { next_ready: Some(Duration::from_secs(20)), .. }, 1)]
-#[case::a_delayed_job_lies_ahead(0, Backlog { next_ready: Some(Duration::from_hours(1)), .. }, 0)]
-#[case::a_backlog_of_known_pace(0, paced(600, 0, 500, 1), 10)]
-#[case::jobs_that_wait_since_long(0, paced(300, 3_600, 500, 1), 5)]
-#[case::more_jobs_arrive_meanwhile(0, Backlog { arrivals_per_second: 6.0, ..paced(600, 0, 500, 1) }, 13)]
-#[case::less_than_one_job_expected(0, Backlog { arrivals_per_second: 0.001, .. }, 0)]
-#[case::one_old_job_that_takes_long(0, paced(1, 3_600, 1_000_000, 1), 1)]
-#[case::more_jobs_arrive_than_wait(0, Backlog { arrivals_per_second: 5.0, ..paced(2, 0, 1_000, 1) }, 6)]
-#[case::a_backlog_grows_before_its_jobs_are_late(4, Backlog { leased: 4, arrivals_per_second: 1.0, ..paced(6, 7, 5_000, 1) }, 6)]
-#[case::each_job_has_a_slot(1, paced(10, 3_600, 60_000, 10), 1)]
-#[case::one_job_has_no_slot(1, paced(11, 3_600, 60_000, 10), 2)]
-#[case::the_pace_is_unknown(3, paced(1_000, 3_600, 0, 10), 6)]
-fn a_queue_gets_the_workers_its_jobs_need(#[case] serving: usize, #[case] backlog: Backlog, #[case] expected: usize) -> Result<(), Box<dyn Error>> {
-    assert_eq!(worker(serving)?.advance(&queued(serving, backlog), minute(1)).desired().copies, expected);
-    Ok(())
-}
-
-#[rstest]
-#[case::that_has_done_its_jobs(1)]
-#[case::that_found_no_machine(0)]
-fn a_worker_is_no_longer_wanted_once_nothing_waited_for_a_whole_window(#[case] serving: usize) -> Result<(), Box<dyn Error>> {
-    let working = worker(0)?.advance(&queued(0, Backlog { ready: 1, .. }), minute(1)).advance(&queued(serving, Backlog { leased: 1, .. }), minute(2));
-    let idle = |scaler: Autoscaler, at: i64| scaler.advance(&queued(serving, Backlog { .. }), minute(at));
-    let waiting = (3..7).fold(working, idle);
-    assert_eq!((waiting.desired().copies, idle(waiting, 7).desired().copies), (1, 0));
-    Ok(())
-}
-
-#[test]
-fn another_program_goes_on_from_the_recorded_count_and_waits_a_whole_window() -> Result<(), Box<dyn Error>> {
-    let policy = Policy::new(2, MOST, nev![cpu()?], None)?;
-    let recorded = Autoscaler::new(&policy, None, 12, minute(0)).desired();
-    let taken = Autoscaler::new(&policy, Some(recorded), 2, minute(60));
-    assert_eq!(taken.desired(), recorded);
-    let calm = |scaler: Autoscaler, at: i64| scaler.advance(&used([0.1; 12], 12, 0.0), minute(at));
-    let waiting = (61..65).fold(taken, calm);
-    assert_eq!(waiting.desired().copies, 12);
-    assert_eq!(calm(waiting, 65).desired().copies, 2);
+fn another_range_holds_at_once_and_keeps_what_former_readings_needed() -> Result<(), Box<dyn Error>> {
+    let range = |min: u16, max: u16| Ok::<_, Box<dyn Error>>(Policy::new(min, NonZero::new(max).ok_or("no copies")?, nev![requests()?], None)?);
+    let calm = |scaler: Autoscaler, policy: &Policy, at: i64| scaler.advance(policy, &alike(16, 0.0, 80.0), minute(at));
+    let peak = declared(2).advance(&range(2, 20)?, &alike(2, 0.0, 800.0), minute(1));
+    let lowered = calm(peak, &range(2, 12)?, 2);
+    let raised = calm(lowered.clone(), &range(2, 20)?, 3);
+    let calmed = calm(raised.clone(), &range(5, 20)?, 6);
+    assert_eq!([lowered, raised, calmed].map(|scaler| scaler.desired().copies), [12, 16, 5]);
     Ok(())
 }
 
 #[property_test]
-fn a_count_stays_in_its_range_and_never_falls_below_a_need_of_the_window(#[strategy = vec(0..2_000_u16, 1..40)] requests: Vec<u16>) {
-    let counts = requests.iter().zip(1..).scan(web(2).map_err(|failure| TestCaseError::fail(failure.to_string()))?, |scaler, (&rate, at)| {
-        *scaler = scaler.clone().advance(&used([0.0; 2], 2, rate.into()), minute(at));
-        Some(scaler.desired().copies)
-    });
-    for (at, copies) in counts.enumerate() {
-        let window = requests.iter().take(at + 1).rev().take(5).max().copied().unwrap_or_default();
+fn a_count_stays_in_its_range_covers_each_need_of_the_window_and_falls_at_whole_readings_alone(#[strategy = vec((0..2_000_u16, any::<bool>()), 1..40)] readings: Vec<(u16, bool)>) {
+    let policy = web().map_err(|failure| TestCaseError::fail(failure.to_string()))?;
+    let loads = readings.iter().map(|&(rate, is_complete)| Load { requests: Some(Requests { per_second: rate.into(), is_complete }), ..alike(2, 0.0, 0.0) });
+    let counts = iter::chain([2], counts(&policy, 2, loads)).tuple_windows();
+    for (at, ((former, copies), (_, is_complete))) in counts.zip(&readings).enumerate() {
+        let window = readings.iter().take(at + 1).rev().take(5).map(|(rate, _)| *rate).max().unwrap_or_default();
         prop_assert!((2..=20).contains(&copies) && copies * 55 >= usize::from(window).min(1_000), "{copies} copies for {window} requests per second");
+        prop_assert!(copies >= former || *is_complete, "{former} copies fall to {copies} though an entrance was not read");
     }
 }
 

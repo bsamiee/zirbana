@@ -36,7 +36,9 @@ register() {
     engine_request --output /dev/null "http://engine/containers/$HOSTNAME/json" && list $collection "$1" >/dev/null && registered="$registered$IFS$collection $1"
 }
 
-while read -r ${RECONNECTION_TIMEOUT:+-t$RECONNECTION_TIMEOUT} filter; do
+patience=${RECONNECTION_TIMEOUT:+60}
+while read -r ${patience:+-t$patience} filter; do
+    patience=$RECONNECTION_TIMEOUT
     [ -z "$filter" ] || register "$filter"
     echo $?
 done

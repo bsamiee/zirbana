@@ -10,4 +10,4 @@ WITH target AS (
     )
     LIMIT 1
 )
-SELECT sequence, identity, coalesce(origin, received), iif(is_copy, received, NULL), is_history, payload FROM target CROSS JOIN next CROSS JOIN telemetry_batch USING (sequence)
+SELECT sequence, identity, recorded, iif(is_copy, received, NULL), is_history, payload FROM target CROSS JOIN next CROSS JOIN telemetry_batch USING (sequence)

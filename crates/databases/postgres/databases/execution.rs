@@ -1,29 +1,57 @@
 use core::mem;
 use std::collections::BTreeMap;
 
+use futures::future::{OptionFuture, join_all};
 use futures::stream::{self, StreamExt};
 use itertools::{Either, Itertools, chain};
 use serde_json::json;
 use sqlx::{Connection, PgConnection};
 
 use super::observation::{attributed, by_subject};
-use super::{Acquisition, Claim, DatabaseChange, DatabasePlan, LoginPlan, Refusal, ServerPlan, ServerSpec, Subject, Tenancy};
+use super::{Claim, DatabaseChange, DatabasePlan, RolePlan, ServerPlan, ServerSpec, Stage, Subject, Tenancy};
 use crate::errors::PostgresError;
 use crate::maintenance::refresh_collations;
 use crate::ownership::{database_owner, lock_names, unowned};
-use crate::pgbouncer::{Pooler, PoolerLimits};
+use crate::pgbouncer::PooledLogin;
 use crate::replication;
-use crate::roles::{self, OpenTransactions, PoolerChanges, RoleChange, privileges::PrivilegeScope};
-use crate::schema::execution::Progress;
+use crate::roles::{self, RoleChange};
+use crate::schema::catalog::Work;
+use crate::schema::changes::{Mode, Step};
+use crate::schema::execution::{Progress, change};
 use crate::server::{LOCAL_COMMIT, Server, execute, execute_formatted, identifier, poll};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[must_use = "Poolers keep former sessions and logins until `poolers` reaches them, and `failures` names what the plan left undone"]
-#[derive(Debug)]
-pub struct Applied<E = PostgresError> {
-    pub poolers: PoolerChanges,
-    pub failures: BTreeMap<Subject, E>,
+#[must_use = "The schema, its preparation and its grants wait for `change_schema`"]
+#[derive(Debug, Clone, Copy)]
+pub struct Prepared<'run> {
+    server: &'run Server<'run>,
+    database: &'run str,
+    plan: &'run DatabasePlan<'run>,
+}
+
+impl Prepared<'_> {
+    pub async fn change_schema(&self, report: &(dyn Fn(Progress<'_>) + Sync)) -> Result<(), PostgresError> {
+        let &Self { server, database, plan: DatabasePlan { preparation, schema, grants, .. } } = self;
+        match schema {
+            Some(schema) => {
+                let preparation = (!preparation.is_empty()).then(|| Step { mode: Mode::Transaction(Work::Definition), statements: preparation.clone(), .. });
+                Box::pin(server.settle_schema(schema, preparation.as_ref(), report)).await?;
+            }
+            None if preparation.is_empty() => (),
+            None => server.with_cluster(database, async |connection| change(connection, database, &preparation.join(";\n")).await).await?,
+        }
+        if grants.is_empty() {
+            return Ok(());
+        }
+        let granting = server.with_cluster(database, async |connection| {
+            for grantees in grants {
+                server.reconcile_privileges(connection, grantees).await?;
+            }
+            Ok(())
+        });
+        granting.await
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -32,110 +60,89 @@ impl Server<'_> {
     // --- [RECONCILIATION]
 
     pub async fn reconcile(&self, spec: &ServerSpec<'_>) -> Result<(), PostgresError> {
-        let mut plan = self.plan(spec, self.observe(spec).await?).await;
+        let mut plan = self.plan(spec).await?;
         let refused = mem::take(&mut plan.refused);
-        let Applied { poolers, failures } = self.apply(&plan).await;
-        PostgresError::all(refused.into_values().chain(failures.into_values()))?;
-        self.follow(poolers).await
+        PostgresError::all(refused.into_values().chain(self.apply(&plan).await.into_values()))
     }
 
-    pub async fn apply(&self, plan: &ServerPlan<'_>) -> Applied { self.apply_with(plan, async |_| Ok(()), |_, _| (), async |_, applied| applied).await }
+    pub async fn apply(&self, plan: &ServerPlan<'_>) -> BTreeMap<Subject, PostgresError> { self.apply_with(plan, async |_, prepared| prepared?.change_schema(&|_| ()).await).await }
 
-    pub async fn apply_with<E: From<PostgresError>>(
-        &self,
-        plan: &ServerPlan<'_>,
-        before_schema: impl AsyncFn(&str) -> Result<(), E>,
-        report: impl Fn(&str, Progress<'_>) + Sync,
-        conclude: impl AsyncFn(&str, Result<(), E>) -> Result<(), E>,
-    ) -> Applied<E> {
-        let desired = plan.limits.pooler(|_| true);
-        let pooler = self.pooler();
-        let limit = async |change: &(dyn Fn(PoolerLimits) -> PoolerLimits + Sync)| match &pooler {
-            Some(pooler) => Box::pin(pooler.change_limits(&BTreeMap::new(), change)).await.map(drop),
-            None => Ok(()),
-        };
-        let narrowed = limit(&|live| live.narrowed(&desired)).await;
-        let lowers_limits = narrowed.is_ok();
-        let roles = |adopter: Option<&str>| {
-            let roles = plan.roles.iter().filter(|(role, _)| plan.adopter(role) == adopter);
-            roles.map(|(&role, changes)| (role, plan.permitted(role, changes, lowers_limits))).collect::<Vec<_>>()
-        };
-        let (changed_roles, failed_roles) = self.change_roles(&roles(None)).await;
+    pub async fn apply_with<E: From<PostgresError>>(&self, plan: &ServerPlan<'_>, settle: impl AsyncFn(&str, Result<Prepared<'_>, PostgresError>) -> Result<(), E>) -> BTreeMap<Subject, E> {
+        let narrowing = Box::pin(join_all(self.poolers.iter().map(|pooler| pooler.narrow(&plan.limits, self.drain)))).await;
+        let narrowed = PostgresError::all(narrowing.into_iter().filter_map(Result::err));
+        let is_lower = |role: &str, connections: i32| plan.observed.role(role).is_some_and(|role| role.connection_limit.is_none_or(|current| current > connections));
+        let is_withheld = |role: &str, change: &RoleChange<'_>| narrowed.is_err() && matches!(change, RoleChange::LimitConnections(connections) if is_lower(role, *connections));
+        let is_needed = |role: &str| plan.limits.roles.contains_key(role) || plan.roles.get(role).is_some_and(|role| role.login.is_some());
+
+        let (first, failed_roles) = self.change_roles(plan, Stage::First, &is_withheld).await;
         let blocked = failed_roles.into_iter().flat_map(|(role, failure)| {
-            let users = plan.tenancy.users(role).into_iter().filter(|database| !plan.retires(role) && plan.databases.contains_key(database)).collect();
+            let users = plan.tenancy.users(role).into_iter().filter(|database| is_needed(role) && plan.databases.contains_key(database)).collect();
             attributed(role, failure, &users)
         });
         let mut blocked = by_subject(blocked);
 
         let targets = plan.databases.iter().map(|(&name, database)| (name, database, blocked.remove(&Subject::Database(name.to_owned())))).collect::<Vec<_>>();
         let settling = stream::iter(targets).map(async |(name, database, refusal)| {
-            let (mut changes, mut unended) = (Vec::new(), Vec::new());
-            let applying = async {
+            let preparing = async {
                 refusal.map_or(Ok(()), Err)?;
-                self.prepare_database(name, database).await?;
-                changes.extend(database.renews_sessions().then(|| PoolerChanges::database(name)));
-                let (changed, failed) = self.change_roles(&roles(Some(name))).await;
-                changes.extend(changed);
-                let (retired, needed): (Vec<_>, Vec<_>) = failed.into_iter().partition(|(role, _)| plan.retires(role));
-                unended.extend(retired.into_iter().map(|(role, failure)| (Subject::Role(role.to_owned()), failure.into())));
-                PostgresError::all(needed.into_iter().map(|(_, failure)| failure))?;
-                for login in plan.logins.values().filter(|plan| plan.login.database == name && plan.is_own()) {
-                    changes.push(self.change_login(plan, login, lowers_limits).await?);
-                }
-                before_schema(name).await?;
-                Ok::<_, E>(self.apply_declaration(name, plan, database, &|progress| report(name, progress)).await?)
+                self.prepare_database(name, &database.changes).await?;
+                Ok::<_, PostgresError>(self.change_roles(plan, Stage::During(name), &is_withheld).await)
             };
-            let applied = Box::pin(applying).await;
-            let failure = conclude(name, applied).await.err().map(|failure| (Subject::Database(name.to_owned()), failure));
-            (changes.into_iter().collect::<PoolerChanges>(), unended.into_iter().chain(failure))
+            let (prepared, (logins, failed)) = match Box::pin(preparing).await {
+                Ok(changed) => (Ok(Prepared { server: self, database: name, plan: database }), changed),
+                Err(failure) => (Err(failure), (Vec::new(), Vec::new())),
+            };
+            let (needed, retired): (Vec<_>, Vec<_>) = failed.into_iter().partition(|(role, _)| is_needed(role));
+            let prepared = prepared.and_then(|prepared| PostgresError::all(needed.into_iter().map(|(_, failure)| failure)).map(|()| prepared));
+            let failure = Box::pin(settle(name, prepared)).await.err().map(|failure| (Subject::Database(name.to_owned()), failure));
+            (logins, retired.into_iter().map(|(role, failure)| (Subject::Role(role.to_owned()), failure.into())).chain(failure).collect::<Vec<_>>())
         });
-        let (changed_databases, failed_databases): (Vec<_>, Vec<_>) = settling.buffer_unordered(self.concurrency.get()).collect::<Vec<_>>().await.into_iter().unzip();
+        let (during, failed_databases): (Vec<_>, Vec<_>) = settling.buffer_unordered(self.concurrency.get()).collect::<Vec<_>>().await.into_iter().unzip();
 
-        let others = stream::iter(plan.logins.values().filter(|plan| !plan.is_own()));
-        let changing = others.then(async |login| self.change_login(plan, login, lowers_limits).await.map_err(|failure| (Subject::Role(login.login.user.to_owned()), failure)));
-        let (changed_logins, failed_logins): (Vec<_>, Vec<_>) = changing.collect::<Vec<_>>().await.into_iter().partition_result();
-        let limited = limit(&|live| PoolerLimits { clients: desired.clients, users: live.users.into_iter().chain(desired.users.clone()).collect() }).await;
-        let unlimited = limited.and(narrowed).err().map(|failure| (Subject::Pooler, failure));
-        let failures = chain!(blocked, failed_logins, unlimited).map(|(subject, failure)| (subject, failure.into()));
-        Applied { poolers: chain!(changed_roles, changed_databases, changed_logins).collect(), failures: failures.chain(failed_databases.into_iter().flatten()).collect() }
+        let (last, failed_logins) = self.change_roles(plan, Stage::Last, &is_withheld).await;
+        let failed_logins = failed_logins.into_iter().map(|(user, failure)| (Subject::Role(user.to_owned()), failure));
+        let logins = chain!(first, during.into_iter().flatten(), last).flatten().collect();
+        let renewed = plan.databases.iter().filter(|(_, database)| database.changes.contains(&DatabaseChange::RenewSessions)).map(|(&name, _)| name).collect::<Vec<_>>();
+        let followed = Box::pin(self.follow(&logins, &renewed, narrowed.is_ok().then_some(&plan.limits))).await;
+        let renewed = cfg_select! {
+            feature = "docker" => OptionFuture::from(self.container.map(async |container| container.server(*self).renew_sessions().await)).await.unwrap_or(Ok(())),
+            _ => Ok(()),
+        };
+        let unfollowed = PostgresError::all([followed, renewed, narrowed].into_iter().filter_map(Result::err)).err().map(|failure| (Subject::Pooler, failure));
+        let failures = chain!(blocked, failed_logins, unfollowed).map(|(subject, failure)| (subject, failure.into()));
+        failures.chain(failed_databases.into_iter().flatten()).collect()
     }
 
     // --- [ROLES]
 
-    async fn change_roles<'plan>(&self, roles: &[(&'plan str, Vec<&RoleChange<'_>>)]) -> (Vec<PoolerChanges>, Vec<(&'plan str, PostgresError)>) {
-        let Some((first, _)) = roles.first() else { return (Vec::new(), Vec::new()) };
+    async fn change_roles<'plan>(
+        &self,
+        plan: &'plan ServerPlan<'_>,
+        stage: Stage<'_>,
+        is_withheld: &(dyn Fn(&str, &RoleChange<'_>) -> bool + Sync),
+    ) -> (Vec<Option<(String, PooledLogin)>>, Vec<(&'plan str, PostgresError)>) {
+        let roles = plan.roles.iter().filter(|(_, role)| role.stage == stage).map(|(&name, role)| (name, role)).collect::<Vec<_>>();
+        let Some(&(first, _)) = roles.first() else { return (Vec::new(), Vec::new()) };
         let changing = self.with_cluster(self.administrator.database, async |connection| {
             let mut outcomes = Vec::new();
-            for (role, changes) in roles {
-                let changed = self.change_role(&mut *connection, role, changes, None).await;
-                outcomes.push(changed.map_err(|failure| (*role, failure.with_session_context(self.administrator.user, self.administrator.database))));
+            for (role, RolePlan { changes, login, .. }) in roles {
+                let changes = changes.iter().filter(|change| !is_withheld(role, change)).collect::<Vec<_>>();
+                let changed = Box::pin(self.change_role(&mut *connection, role, &changes, login.as_ref())).await;
+                outcomes.push(changed.map(|login| Some((role.to_owned(), login?))).map_err(|failure| (role, failure.with_session_context(self.administrator.user, self.administrator.database))));
             }
             Ok(outcomes)
         });
-        changing.await.unwrap_or_else(|failure| vec![Err((*first, failure))]).into_iter().partition_result()
-    }
-
-    async fn change_login(&self, plan: &ServerPlan<'_>, planned: &LoginPlan<'_>, lowers_limits: bool) -> Result<PoolerChanges, PostgresError> {
-        let LoginPlan { login, changes } = planned;
-        if planned.is_removed() {
-            return self.remove_login(login.user, OpenTransactions::Await).await;
-        }
-        if let Some(RoleChange::GrantGroup(roles)) = changes.first() {
-            self.prepare_group(login.database, roles, login.principal.role()).await?;
-        }
-        let permitted = plan.permitted(login.user, changes, lowers_limits);
-        self.with_cluster(self.administrator.database, async |connection| self.change_role(connection, login.user, &permitted, Some(login)).await).await
+        changing.await.unwrap_or_else(|failure| vec![Err((first, failure))]).into_iter().partition_result()
     }
 
     // --- [DATABASES]
 
-    async fn prepare_database(&self, name: &str, plan: &DatabasePlan<'_>) -> Result<(), PostgresError> {
-        let (creation, changes) = plan.changes.split_at(plan.changes.partition_point(DatabaseChange::creates));
+    async fn prepare_database(&self, name: &str, changes: &[DatabaseChange<'_>]) -> Result<(), PostgresError> {
+        let (creation, changes) = changes.split_at(changes.partition_point(DatabaseChange::creates));
         for change in creation {
             self.with_cluster(self.administrator.database, async |connection| self.change_database(connection, name, change).await).await?;
         }
-        let renews_sessions = plan.renews_sessions();
-        if changes.is_empty() && !renews_sessions {
+        if changes.is_empty() {
             return Ok(());
         }
         let (objects, settings) = changes.split_at(changes.partition_point(|change| !change.alters_sessions()));
@@ -146,9 +153,6 @@ impl Server<'_> {
             let mut transaction = connection.begin().await?;
             for change in settings {
                 self.change_database(&mut transaction, name, change).await?;
-            }
-            if renews_sessions {
-                self.mark(&mut transaction, &[name], &[], &json!({ "owner": self.owner, "settings_pending": true })).await?;
             }
             Ok(transaction.commit().await?)
         });
@@ -164,7 +168,7 @@ impl Server<'_> {
                 execute(connection, format!("CREATE DATABASE {} OWNER {}", identifier(name), identifier(owner))).await?;
                 if self.hosting.is_superuser() { self.with_cluster(name, async |session| replication::install(session).await).await } else { Ok(()) }
             }
-            DatabaseChange::Copy { template, roles, declares_schema } => self.copy_database(connection, (template, name), roles, *declares_schema).await,
+            DatabaseChange::Copy { template, owner, roles } => self.copy_database(connection, name, template, owner, roles).await,
             DatabaseChange::Transfer { owner, adopted_from } => {
                 let former = database_owner(&mut *connection).await?;
                 roles::assume(&mut *connection, &[owner, &former]).await?;
@@ -178,43 +182,16 @@ impl Server<'_> {
             DatabaseChange::RefreshCollations => refresh_collations(connection, name).await,
             DatabaseChange::InstallWalPositions => replication::install(connection).await,
             DatabaseChange::UpdateExtensions { extensions, library_paths } => self.update_extensions(connection, name, extensions, library_paths).await,
-            DatabaseChange::Grant { roles, groups, former_owners } => {
-                let scope = former_owners.as_ref().map_or(PrivilegeScope::Managed, |_| PrivilegeScope::Adopted);
-                self.grant_privileges(connection, name, roles, groups, scope).await
-            }
+            DatabaseChange::Grant { grantees, .. } => self.grant_privileges(connection, name, grantees).await,
             DatabaseChange::Configure(settings) => settings.apply(connection, name).await,
             DatabaseChange::LimitTempFiles { roles, kibibytes } => {
                 let limit = kibibytes.map_or_else(|| "RESET temp_file_limit".to_owned(), |limit| format!("SET temp_file_limit = {limit}"));
                 execute(&mut *connection, LOCAL_COMMIT.to_owned()).await?;
                 Ok(execute_formatted(connection, sqlx::query_scalar(LIMITING).bind(roles.as_slice()).bind(name).bind(limit)).await?)
             }
+            DatabaseChange::RenewSessions => Ok(self.mark(connection, &[name], &[], &json!({ "owner": self.owner, "settings_pending": true })).await?),
         }
     }
-
-    async fn apply_declaration(&self, name: &str, server: &ServerPlan<'_>, plan: &DatabasePlan<'_>, report: &(dyn Fn(Progress<'_>) + Sync)) -> Result<(), PostgresError> {
-        let declared = plan.schema.as_ref().zip(server.tenancy.databases.get(name).and_then(|tenants| tenants.manager));
-        if let Some((schema, manager)) = declared {
-            let owner = manager.roles.owner.as_str();
-            let password = server.credentials.get(owner).ok_or_else(|| Refusal::MissingPassword { role: owner.to_owned() }.of(Subject::Database(name.to_owned())))?;
-            Box::pin(self.settle_schema(schema, None, password, report)).await?;
-        }
-        let managed = declared.map(|(_, manager)| (manager.roles, PrivilegeScope::Managed));
-        let grants = managed.into_iter().chain(plan.readers.iter().map(|&roles| (roles, PrivilegeScope::Access))).collect::<Vec<_>>();
-        if grants.is_empty() {
-            return Ok(());
-        }
-        let granting = self.with_cluster(name, async |connection| {
-            for (roles, scope) in grants {
-                self.reconcile_privileges(connection, roles, &server.observed.groups(roles), scope).await?;
-            }
-            Ok(())
-        });
-        granting.await
-    }
-
-    // --- [POOLERS]
-
-    pub async fn follow(&self, changes: PoolerChanges) -> Result<(), PostgresError> { Box::pin(Pooler::follow_all(self.pooler().as_slice(), self, changes, self.drain)).await.map(drop) }
 
     // --- [REMOVAL]
 
@@ -244,7 +221,7 @@ impl Server<'_> {
             });
             let is_used = |role: &str| spec.known().any(|(name, names)| cluster.databases.get(name).is_some_and(|entry| entry.owner == role || names.runtime().contains(&role)));
             let withheld = unmarked.into_iter().filter(|role| is_used(role)).map(|role| unowned("role", role));
-            let foreign = spec.known().filter(|(name, names)| cluster.is_foreign(name, names, Acquisition::Create)).map(|(name, _)| unowned("database", name));
+            let foreign = spec.known().filter(|(name, names)| cluster.claim(name, names).is_some_and(|claim| claim != Claim::Own)).map(|(name, _)| unowned("database", name));
             PostgresError::all(withheld.chain(foreign))?;
             let elsewhere = async |session: &mut PgConnection| sqlx::query_as::<_, (String, Vec<String>, Option<String>)>(HELD_ELSEWHERE).bind(&owned).bind(&databases).fetch_all(session).await;
             let unless = |obstacles: String| obstacles.is_empty().ok_or_else(|| PostgresError::refused(&subject, format_args!("cannot be dropped with its roles, as {obstacles}")));

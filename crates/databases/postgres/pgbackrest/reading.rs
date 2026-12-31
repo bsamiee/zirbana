@@ -1,4 +1,4 @@
-use core::{iter, num::NonZero, ops::RangeInclusive};
+use core::{fmt, iter, num::NonZero, ops::RangeInclusive};
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::join_all;
@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::Deserializer;
 
 use super::archive::{Archive, BackupKind, BaseBackup, Cluster, Segment, Timeline, Writer};
-use super::{ArchiveError, Stanza};
+use super::{ArchiveError, Recovery, Stanza};
 use crate::errors::PostgresError;
 use crate::replication::{Lsn, Position};
 
@@ -70,6 +70,12 @@ struct DatabaseId {
 }
 
 #[derive(Deserialize)]
+struct NamedObject {
+    name: String,
+    oid: u32,
+}
+
+#[derive(Deserialize)]
 struct StoredRepository {
     status: Status,
 }
@@ -98,6 +104,9 @@ struct StoredBackup {
     error: bool,
     #[serde(default)]
     annotation: Annotation,
+    #[serde(default, rename = "database-ref")]
+    databases: Vec<NamedObject>,
+    tablespace: Option<Vec<NamedObject>>,
 }
 
 impl StoredBackup {
@@ -145,6 +154,15 @@ struct StoredSize {
     delta: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum StoredEntry {
+    File,
+    Link,
+    Path,
+    Special,
+}
+
 #[derive(Clone, Copy, Deserialize)]
 struct Seconds(#[serde(with = "jiff::fmt::serde::timestamp::second::required")] Timestamp);
 
@@ -162,18 +180,36 @@ impl<Run: AsyncFn(&'static str, &[&str]) -> Result<Vec<u8>, PostgresError>> Read
     }
 
     pub async fn clusters(&self) -> Result<Vec<Cluster>, PostgresError> {
-        let described = self.pgbackrest("info", &["--output=json"]).await?;
-        let described = PostgresError::decode::<Vec<Description>>("pgbackrest info", Deserializer::from_slice(&described))?;
-        let Some(Description { db, backup, repo }) = described.into_iter().next() else { return Ok(Vec::new()) };
-        if let Some(Status { message, .. }) = repo.into_iter().map(|repository| repository.status).find(|status| status.code == Status::FAILED) {
-            return Err(ArchiveError::new(self.stanza, "info", None, message).into());
-        }
+        let Some(Description { db, backup, .. }) = self.described(&[]).await? else { return Ok(Vec::new()) };
         let mut backups = backup.into_iter().map(|backup| (backup.database.id, backup)).into_group_map();
         let clusters = db.into_iter().map(|Database { id, system_id, version }| {
             let backups = backups.remove(&id).unwrap_or_default().into_iter().map(|backup| backup.of(system_id)).collect();
             Cluster { id: format!("{version}-{id}"), system: system_id, version, timelines: BTreeMap::new(), backups }
         });
         Ok(clusters.collect())
+    }
+
+    pub async fn available(&self, recovery: &Recovery) -> Result<Recovery, PostgresError> {
+        let (target, BaseBackup { label, position, .. }) = (recovery.target(), recovery.backup());
+        if self.clusters().await?.iter().flat_map(|cluster| &cluster.backups).any(|backup| backup.label == *label) {
+            return Ok(recovery.clone());
+        }
+        let refused = |reason: fmt::Arguments<'_>| PostgresError::refused(self.stanza, format_args!("no longer has base backup {label}, and {reason}"));
+        let other = target.resolve(&self.archive(&Archive::default(), None).await?).map_err(|unreached| refused(format_args!("{unreached}")))?;
+        let is_same_line = (other.timeline(), other.backup().position.system) == (recovery.timeline(), position.system);
+        let is_followed = is_same_line.ok_or_else(|| refused(format_args!("another one leads to {target} along timeline {} alone. Resolve the target again", other.timeline())));
+        is_followed.map(|()| other)
+    }
+
+    pub async fn databases_beside(&self, recovery: &Recovery, databases: &[&str]) -> Result<Vec<u32>, PostgresError> {
+        const FIRST_USER_OID: u32 = 16384;
+        let label = &recovery.backup().label;
+        let backups = self.described(&[&format!("--set={label}")]).await?.map_or_default(|described| described.backup);
+        let tablespaces = backups.iter().flat_map(|backup| backup.tablespace.iter().flatten());
+        PostgresError::unless(format_args!("base backup {label}"), tablespaces.map(|tablespace| format!("holds tablespace `{}`, whose folder the running server uses", tablespace.name)))?;
+        let is_left_out = |name: &str| !databases.is_empty() && !databases.contains(&name);
+        let others = backups.iter().flat_map(|backup| &backup.databases).filter(|other| other.oid >= FIRST_USER_OID && is_left_out(&other.name));
+        Ok(others.map(|other| other.oid).collect())
     }
 
     pub async fn stanzas(&self) -> Result<Vec<Stanza>, PostgresError> { Ok(self.names(&["backup"]).await?.into_iter().filter_map(|name| Stanza::try_from(name).ok()).collect()) }
@@ -193,7 +229,7 @@ impl<Run: AsyncFn(&'static str, &[&str]) -> Result<Vec<u8>, PostgresError>> Read
             None => (Vec::new(), self.names(&["--recurse", &folder]).await?),
             Some(known) => {
                 let names = self.names(&[&folder]).await?;
-                let (complete, open) = known.split(directories(&names));
+                let (complete, open) = known.split(names.iter().filter_map(|name| Segment::first_in(name)));
                 let nested = self.nested(&folder, open).await?;
                 (complete, names.into_iter().chain(nested).collect())
             }
@@ -219,8 +255,9 @@ impl<Run: AsyncFn(&'static str, &[&str]) -> Result<Vec<u8>, PostgresError>> Read
     }
 
     async fn names(&self, arguments: &[&str]) -> Result<Vec<String>, PostgresError> {
-        let listed = self.pgbackrest("repo-ls", arguments).await?;
-        Ok(String::from_utf8_lossy(&listed).lines().filter_map(|path| path.rsplit('/').next()).map(str::to_owned).collect())
+        let listed = self.pgbackrest("repo-ls", &[&["--output=json"], arguments].concat()).await?;
+        let listed = PostgresError::decode::<BTreeMap<String, StoredEntry>>("pgbackrest repo-ls", Deserializer::from_slice(&listed))?;
+        Ok(listed.into_keys().filter_map(|path| Some(path.rsplit('/').next()?.to_owned())).collect())
     }
 
     // --- [TIMES]
@@ -248,7 +285,15 @@ impl<Run: AsyncFn(&'static str, &[&str]) -> Result<Vec<u8>, PostgresError>> Read
 
     // --- [COMMANDS]
 
-    async fn pgbackrest(&self, command: &'static str, arguments: &[&str]) -> Result<Vec<u8>, PostgresError> {
+    async fn described(&self, arguments: &[&str]) -> Result<Option<Description>, PostgresError> {
+        let described = self.pgbackrest("info", &[&["--output=json"], arguments].concat()).await?;
+        let described = PostgresError::decode::<Vec<Description>>("pgbackrest info", Deserializer::from_slice(&described))?.into_iter().next();
+        let failed = described.iter().flat_map(|described| &described.repo).find(|repository| repository.status.code == Status::FAILED);
+        let failed = failed.map(|repository| ArchiveError::new(self.stanza, "info", None, repository.status.message.clone()));
+        failed.map_or(Ok(described), |failed| Err(failed.into()))
+    }
+
+    pub(crate) async fn pgbackrest(&self, command: &'static str, arguments: &[&str]) -> Result<Vec<u8>, PostgresError> {
         (self.run)(command, &[&["pgbackrest", command, &self.stanza_option()], arguments].concat()).await
     }
 
@@ -260,8 +305,6 @@ impl<Run: AsyncFn(&'static str, &[&str]) -> Result<Vec<u8>, PostgresError>> Read
 // --- [NAMES]
 
 fn history(name: &str) -> Option<u32> { u32::from_str_radix(name.strip_suffix(".history")?, 16).ok() }
-
-fn directories(names: &[String]) -> Vec<Segment> { names.iter().filter_map(|name| Segment::first_in(name)).collect() }
 
 fn stored(names: &[String]) -> impl Iterator<Item = (Segment, &str)> {
     names.iter().filter_map(|name| {
@@ -288,9 +331,9 @@ fn forks(history: &str) -> Option<BTreeMap<u32, Lsn>> {
 // --- [KNOWN_CONTENTS]
 
 impl Cluster {
-    fn split(&self, directories: Vec<Segment>) -> (Vec<Segment>, Vec<Segment>) {
-        let oldest = directories.iter().map(|directory| (directory.timeline, directory.number)).into_grouping_map().min();
-        directories.into_iter().partition(|&Segment { timeline, number }| {
+    fn split(&self, directories: impl Iterator<Item = Segment> + Clone) -> (Vec<Segment>, Vec<Segment>) {
+        let oldest = directories.clone().map(|directory| (directory.timeline, directory.number)).into_grouping_map().min();
+        directories.partition(|&Segment { timeline, number }| {
             let is_expiring = oldest.get(&timeline) == Some(&number);
             !is_expiring && self.segments(timeline, number).is_some_and(|wal| wal.contains(&(number + Segment::PER_DIRECTORY - 1)))
         })

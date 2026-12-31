@@ -9,7 +9,7 @@ use tokio::time::{sleep, timeout};
 use zirbana_docker_tests::docker;
 use zirbana_faults::Fault;
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Tls};
-use zirbana_reverse_proxy::traefik::{Backend, Check, Endpoint, Expected, Failure, Http, LoadedConfiguration, Probe, Proxies, Revision, Route, RouteError, RouteState, Routes, SwitchError};
+use zirbana_reverse_proxy::traefik::{Backend, Check, Endpoint, Expected, Failure, Http, LoadedConfiguration, Probe, Proxies, Proxy, Revision, Route, RouteError, RouteState, Routes, SwitchError};
 
 use super::fixtures::{
     DIRECTORY, HTTP, Interruptible, WITHIN, connect, create_network, get_backend, grouped, interrupted, read_backend, route_to, start_backends, start_proxy_with_backends, start_published_proxy,
@@ -122,7 +122,30 @@ async fn routes_traefik_refuses_leave_the_former_backend_at_the_entry_points_it_
     proxy.host.exec(&format!("rm {DIRECTORY}/neighbor.toml"))?;
 
     switch(&proxies, FILE, Vec::new(), &stored).await?;
-    assert_eq!((proxy.installed(FILE).await?, get_backend(&address, HOST, "/")?), (None, None), "no routes leave no file");
+    assert_eq!((proxy.is_installed(FILE, &Routes::default()).await?, get_backend(&address, HOST, "/")?), (true, None), "no routes leave no file");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_switch_tells_a_proxy_that_does_not_run_from_one_whose_next_backend_gives_no_answer() -> Result<(), Box<dyn Error>> {
+    let (engine, network) = (connect()?, create_network()?);
+    let (_, [backend, ..]) = start_backends(&network)?;
+    let ((east, _), (west, _)) = (start_published_proxy(&engine, &network).await?, start_published_proxy(&engine, &network).await?);
+    let members = [("east", east), ("west", west)].map(|(name, proxy)| (name.to_owned(), Proxy { host: proxy.host.container, directory: proxy.directory, .. }));
+    let proxies = Proxies { members: BTreeMap::from(members.clone()), loads_within: Duration::from_secs(2), .. };
+    let outages = async |port: u16| -> Result<BTreeMap<String, bool>, Box<dyn Error>> {
+        let check = Check::Http { path: "/".to_owned(), expected: Expected::Success };
+        let next = Backend { endpoint: SocketAddr::new(backend.ip(), port).into(), probe: Some(Probe { check, interval: WITHIN, timeout: Duration::from_secs(1) }), .. };
+        let revisions = BTreeMap::from([("v1".to_owned(), Revision { backends: [next].into(), .. })]);
+        let routes = Routes::new([Route { revisions, ..route_to(HOST, "/", backend) }])?;
+        let switched = proxies.switch(|_| BTreeMap::from([(FILE.to_owned(), routes.clone())]), &BTreeMap::new(), async |_| Ok(())).await;
+        let refused = switched.err().ok_or("every proxy took the routes")?;
+        Ok(proxies.outages(refused.failure()).await.into_iter().map(|(name, outage)| (name, outage.is_ok())).collect())
+    };
+    assert_eq!(outages(1).await?, BTreeMap::new(), "both proxies run, and nobody listens at the backend");
+    let [_, (stopped, proxy)] = &members;
+    docker(&["stop", &proxy.host.id], "")?;
+    assert_eq!(outages(backend.port()).await?, BTreeMap::from([(stopped.clone(), true)]), "Docker says that it does not run");
     Ok(())
 }
 

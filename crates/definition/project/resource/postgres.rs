@@ -79,12 +79,12 @@ pub struct Limits {
 
 text! {
     ExtensionName(named "the name of an extension such as `vector` or `uuid-ossp`: at most 63 characters, with no `/` and single hyphens between other characters", EXTENSION, MAX_IDENTIFIER_LENGTH);
-    TablePattern(named "a table such as `public.sessions` or tables such as `audit.*`: schema and name, where `*` stands for any characters", TABLE) like "audit.*";
-    TableName(named "a table with its schema, such as `public.events`", TABLE) like "public.events";
+    TablePattern(named "a table such as `public.sessions` or tables such as `audit.*`: schema and name, where `*` stands for any characters", TABLE);
+    TableName(named "a table with its schema, such as `public.events`", TABLE);
     ExtensionVersion(named "the version of an extension such as `0.8.1`: any text with no `/` and single hyphens between other characters", EXTENSION);
 }
 
-crate::Rewrite! { ExtensionName, ExtensionVersion, Fraction, Partitioning, Renames, TableName, TablePattern }
+crate::Rewrite! { Fraction, Partitioning, Renames }
 
 #[record(PartialOrd, Ord, derive_more::Display, derive_more::From)]
 #[schemars(description = "An extension name from the server catalog, optionally pinned to one of its versions.")]

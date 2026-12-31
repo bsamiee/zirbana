@@ -1,5 +1,5 @@
 use core::{iter, ptr};
-use std::{borrow::Cow, collections::BTreeSet};
+use std::{borrow::Cow, collections::BTreeMap};
 
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -15,9 +15,8 @@ use super::database::UnixNanos;
 use super::queries::errors::{ErrorRow, exception_text};
 use super::queries::requests::RequestRow;
 use crate::Batch;
-use crate::metrics::{metric_data_points, points};
-use crate::signals::attributes::{json, labels, text};
-use crate::signals::{Grouped, timestamp};
+use crate::metrics::points;
+use crate::signals::{text, timestamp};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -95,23 +94,22 @@ impl Batch {
         });
         sourced.collect()
     }
+}
 
-    pub(super) fn with_records(mut self, positions: &BTreeSet<usize>) -> Self {
-        let mut position = 0..;
-        let mut keep = || position.next().is_some_and(|position| positions.contains(&position));
-        match &mut self {
-            Self::Metrics(request) => request.retain(&mut |metric| {
-                metric.data.as_mut().is_some_and(|data| {
-                    metric_data_points!(series = data => {
-                        series.data_points.retain(|_| keep());
-                        !series.data_points.is_empty()
-                    })
-                })
-            }),
-            Self::Logs(request) => request.retain(&mut |_| keep()),
-            Self::Traces(request) => request.retain(&mut |_| keep()),
-        }
-        self
+pub(super) fn labels(attributes: &[KeyValue]) -> BTreeMap<String, serde_json::Value> {
+    attributes.iter().map(|attribute| (attribute.key.clone(), attribute.value.as_ref().map_or_default(json))).collect()
+}
+
+pub(super) fn json(value: &AnyValue) -> serde_json::Value {
+    match &value.value {
+        None | Some(Value::StringValueStrindex(_)) => serde_json::Value::Null,
+        Some(Value::StringValue(text)) => text.as_str().into(),
+        Some(Value::BoolValue(flag)) => (*flag).into(),
+        Some(Value::IntValue(number)) => (*number).into(),
+        Some(Value::DoubleValue(number)) => (*number).into(),
+        Some(Value::ArrayValue(array)) => array.values.iter().map(json).collect(),
+        Some(Value::KvlistValue(list)) => list.values.iter().map(|entry| (entry.key.clone(), entry.value.as_ref().map_or_default(json))).collect(),
+        Some(Value::BytesValue(bytes)) => hex::encode(bytes).into(),
     }
 }
 

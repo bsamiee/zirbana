@@ -2,12 +2,12 @@
     select oid as database, datdba as owner, datacl as acl, (select oid from pg_roles where rolname::text = $2) as writer from pg_database where datname = current_database()
 ), schemas(oid, name, is_reserved) as (
     select 0::oid, null, false
-    union all select oid, nspname::text, nspname::text = any($7) from pg_namespace where nspname <> 'information_schema' and not starts_with(nspname, 'pg_')
+    union all select oid, nspname::text, nspname::text = any($5) from pg_namespace where nspname <> 'information_schema' and not starts_with(nspname, 'pg_')
 ), extension_members(classid, oid) as (
     select classid, objid from pg_depend where refclassid = 'pg_extension'::regclass and deptype = 'e'
     union all select 'pg_namespace'::regclass, n.oid from pg_extension join pg_namespace n on n.oid = extnamespace cross join target where not extrelocatable and nspname <> 'public' and nspowner <> owner
 ), former_owners(oid, role, name, is_superuser) as (
-    select oid, rolname::text, quote_ident(rolname), rolsuper from pg_roles where rolname::text = any($6) and oid <> (select owner from target)
+    select oid, rolname::text, quote_ident(rolname), rolsuper from pg_roles where rolname::text = any($4) and oid <> (select owner from target)
 ), owned_objects(classid, oid, schema, owner) as (
     select 'pg_type'::regclass, y.oid, typnamespace, typowner from pg_type y left join pg_class c on c.oid = typrelid
         where typtype in ('d', 'e', 'r') or typtype = 'b' and typcategory <> 'A' or relkind = 'c'
@@ -27,22 +27,22 @@
 ), access_lists(classid, oid, holder, command, columns, category, routine, is_open, owner, successor, acl) as (
     select o.classid, o.oid, coalesce((select refobjid from pg_depend d where f.oid is not null and o.category = 'sequence' and d.classid = o.classid and objid = o.oid
                                                                           and refclassid = o.classid and refobjsubid > 0 and deptype in ('a', 'i')), o.oid),
-           '', columns, case when not is_reserved then category end, null, columns = '' and s.name is distinct from $8, o.owner,
+           '', columns, case when not is_reserved then category end, null, columns = '' and s.name is distinct from $6, o.owner,
            case when f.oid is null then o.owner when o.classid = 'pg_largeobject'::regclass then t.writer else t.owner end, o.acl
     from (
         select * from objects
         union all select 'pg_database'::regclass, database, 0, owner, 'database', '', null, coalesce(acl, acldefault('d', owner)) from target
         union all select classid, oid, schema, owner, null, '', null, null from owned_objects where exists (select from former_owners)
-    ) o join schemas s on s.oid = schema cross join target t left join former_owners f on f.oid = o.owner and not (is_reserved and (is_superuser or role = any($5)))
+    ) o join schemas s on s.oid = schema cross join target t left join former_owners f on f.oid = o.owner and not (is_reserved and (is_superuser or role = any($3)))
     where (o.classid, o.oid) not in (table extension_members)
     union all
     select 0, 0, 0, format('ALTER DEFAULT PRIVILEGES FOR ROLE %I%s ', pg_get_userbyid(owner), ' IN SCHEMA ' || quote_ident(name)), '', category, null, name is null, owner, owner,
            coalesce(defaclacl, acldefault(lower(type::text)::"char", owner))
     from target cross join categories cross join schemas s left join pg_default_acl d on defaclrole = owner and defaclobjtype = type and defaclnamespace = s.oid
-    where $9 and category not in ('database', 'query') and (name is null or d.oid is not null and not is_reserved)
+    where $7 and category not in ('database', 'query') and (name is null or d.oid is not null and not is_reserved)
 ), grantees as (
-    select *, $9 as is_exact from granted_roles
-    union all select 0, null, 'PUBLIC', null, null, null, true where $9
+    select *, $7 as is_exact from granted_roles
+    union all select 0, null, 'PUBLIC', null, null, null, true where $7
 ), other_changes(rank, classid, holder, step, statement) as (
     select case classid when 'pg_namespace'::regclass then 2 else 3 end, classid, holder, null::int,
            format('ALTER %s %s OWNER TO %I', case classid when 'pg_proc'::regclass then 'ROUTINE' when 'pg_statistic_ext'::regclass then 'STATISTICS' else upper(type) end, identity, pg_get_userbyid(successor))
@@ -62,11 +62,11 @@
       and not exists (select from pg_shdepend where refclassid = 'pg_authid'::regclass and refobjid = f.oid and deptype = 'o' and dbid = 0)
     union all
     select 5, 0, g.oid, 2, format('ALTER ROLE %s IN DATABASE %I SET default_transaction_read_only = on', name, current_database()) from grantees g cross join target
-    where role = any($3) and not exists (select from pg_db_role_setting where setdatabase = database and setrole = g.oid and 'default_transaction_read_only=on' = any(setconfig))
+    where not 'INSERT' = any(tables) and not exists (select from pg_db_role_setting where setdatabase = database and setrole = g.oid and 'default_transaction_read_only=on' = any(setconfig))
     union all
     select 5, 0, g.oid, 2, format('ALTER ROLE %s IN DATABASE %I %s', name, current_database(), coalesce('SET temp_file_limit = ' || quote_literal(writer_limit), 'RESET temp_file_limit'))
     from grantees g cross join target cross join lateral (
         select max(option_value) filter (where setrole = writer), max(option_value) filter (where setrole = g.oid)
         from pg_db_role_setting cross join pg_options_to_table(setconfig) where setdatabase = database and option_name = 'temp_file_limit'
-    ) limits(writer_limit, group_limit) where role = any($4) and writer_limit is distinct from group_limit
+    ) limits(writer_limit, own_limit) where role <> $2 and writer_limit is distinct from own_limit
 )

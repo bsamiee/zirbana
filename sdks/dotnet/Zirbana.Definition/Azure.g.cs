@@ -3,6 +3,7 @@
 #nullable enable
 
 using System.Runtime.CompilerServices;
+using System.Text.Json.Serialization;
 
 namespace Zirbana.Definition;
 
@@ -39,19 +40,21 @@ public sealed record AzureLaunch : IFields
 }
 
 /// <summary>Copies of an Azure share within its region.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<AzureRedundancy>))]
 public enum AzureRedundancy
 {
     /// <summary>Keep copies in several availability zones.</summary>
-    Zone,
+    [JsonStringEnumMemberName("zone")] Zone,
     /// <summary>Keep copies in one datacenter.</summary>
-    Local,
+    [JsonStringEnumMemberName("local")] Local,
 }
 
 /// <summary><c>trusted-launch</c> starts with Secure Boot and a virtual TPM. <c>standard</c> has neither, for unsigned drivers and for machine images.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<AzureSecurity>))]
 public enum AzureSecurity
 {
-    Standard,
-    TrustedLaunch,
+    [JsonStringEnumMemberName("standard")] Standard,
+    [JsonStringEnumMemberName("trusted-launch")] TrustedLaunch,
 }
 
 /// <summary>An Azure virtual machine in a subscription and location. Without <c>launch</c>, the plan prices the offering and creates nothing.</summary>

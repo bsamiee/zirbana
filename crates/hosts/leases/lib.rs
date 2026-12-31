@@ -1,4 +1,4 @@
-#![feature(error_reporter, impl_restriction, nonpoison_mutex, sync_nonpoison)]
+#![feature(associated_type_defaults, error_reporter, impl_restriction, nonpoison_mutex, sync_nonpoison)]
 
 // --- [MODULES] -------------------------------------------------------------------------
 

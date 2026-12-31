@@ -24,8 +24,9 @@ aws-sdk-s3.workspace = true
 aws-smithy-types-convert.workspace = true
 azure_core = { workspace = true, features = ["reqwest_rustls"], optional = true }
 azure_storage_blob = { workspace = true, optional = true }
+backon.workspace = true
 base64 = { workspace = true, features = ["std"] }
-derive_more = { workspace = true, features = ["deref"] }
+derive_more = { workspace = true, features = ["from"] }
 flate2.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
 futures.workspace = true
@@ -33,17 +34,16 @@ google-cloud-gax = { workspace = true, optional = true }
 google-cloud-storage = { workspace = true, optional = true }
 google-cloud-wkt = { workspace = true, optional = true }
 hex.workspace = true
-http.workspace = true
 itertools.workspace = true
 jiff = { workspace = true, features = ["serde"] }
 object_store.workspace = true
+parse-display.workspace = true
 percent-encoding.workspace = true
 schemars = { workspace = true, features = ["uuid1"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 serde_with = { workspace = true, features = ["hex"] }
-strum.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync", "time"] }

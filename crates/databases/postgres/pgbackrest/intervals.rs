@@ -25,14 +25,14 @@ struct Line<'archive> {
     contents: &'archive Timeline,
     wal: &'archive RangeInclusive<u64>,
     backups: Vec<&'archive BaseBackup>,
-    successor: Option<Successor<'archive>>,
+    end: End<'archive>,
     is_current: bool,
 }
 
 #[derive(Clone, Copy)]
-struct Successor<'archive> {
+struct End<'archive> {
     timeline: u32,
-    fork: Lsn,
+    position: Lsn,
     contents: &'archive Timeline,
 }
 
@@ -43,11 +43,8 @@ impl<'archive> Line<'archive> {
 
     fn undated(&self) -> impl Iterator<Item = (u32, Lsn)> + use<> {
         let fork = self.contents.fork().filter(|(_, fork)| self.inherited().is_some() && self.contents.began.is_none() && !self.contents.through.contains_key(fork));
-        let end = match self.successor {
-            Some(Successor { timeline, fork, contents }) => (!contents.through.contains_key(&fork)).then_some((timeline, fork)),
-            None => (!self.contents.through.contains_key(&self.last().end())).then_some((self.timeline, self.last().end())),
-        };
-        iter::chain(fork.map(|(_, fork)| (self.timeline, fork)), end)
+        let End { timeline, position, contents } = self.end;
+        iter::chain(fork.map(|(_, fork)| (self.timeline, fork)), (!contents.through.contains_key(&position)).then_some((timeline, position)))
     }
 
     fn interval(self, system: u64) -> Option<Interval<'archive>> {
@@ -55,9 +52,9 @@ impl<'archive> Line<'archive> {
         let from = self.inherited().map_or(earliest.completed, |inherited| self.contents.began.unwrap_or(inherited.completed).max(earliest.completed));
         let start = self.contents.fork().map_or(earliest.position.lsn, |(_, fork)| earliest.position.lsn.max(fork));
         let own = self.contents.through.range(Segment { number: *self.wal.start(), ..last }.start()..=last.end()).next_back().map(|(_, through)| through);
-        let forked = self.successor.and_then(|successor| successor.contents.through.get(&successor.fork));
-        let until = own.max(forked).copied().unwrap_or(newest.completed);
-        let (followed, end) = self.successor.map_or_else(|| (self.timeline, last.start()), |successor| (successor.timeline, successor.fork));
+        let End { timeline: followed, position, contents } = self.end;
+        let until = own.max(contents.through.get(&position)).copied().unwrap_or(newest.completed);
+        let end = if followed == self.timeline { last.start() } else { position };
         Some(Interval { system, timeline: self.timeline, followed, instants: from..=until.max(from), positions: start..=end.max(start), is_current: self.is_current, backups: self.backups })
     }
 }
@@ -74,8 +71,9 @@ impl Cluster {
         stretches.filter_map(move |(timeline, contents, wal)| {
             let backups = self.backups.iter().filter(|backup| self.leads(backup, timeline, wal)).collect_vec();
             let is_current = contents.wal.last() == Some(wal) && writer.is_some_and(|writer| writer.timeline == timeline && writer.reaches(self).is_some());
-            let successor = if is_current { None } else { self.successor(timeline, wal) };
-            (!backups.is_empty()).then_some(Line { timeline, contents, wal, backups, successor, is_current })
+            let own = End { timeline, position: Segment { timeline, number: *wal.end() }.end(), contents };
+            let end = self.successor(timeline, wal).filter(|_| !is_current).unwrap_or(own);
+            (!backups.is_empty()).then_some(Line { timeline, contents, wal, backups, end, is_current })
         })
     }
 
@@ -94,13 +92,13 @@ impl Cluster {
         is_connected && !backup.is_damaged
     }
 
-    fn successor(&self, timeline: u32, wal: &RangeInclusive<u64>) -> Option<Successor<'_>> {
+    fn successor(&self, timeline: u32, wal: &RangeInclusive<u64>) -> Option<End<'_>> {
         let successors = self.timelines.iter().filter_map(|(&child, contents)| {
             let (parent, fork) = contents.fork()?;
             let entry = Segment::number_of(fork);
-            (parent == timeline && wal.end() + 1 == entry && self.segments(child, entry).is_some()).then_some(Successor { timeline: child, fork, contents })
+            (parent == timeline && wal.end() + 1 == entry && self.segments(child, entry).is_some()).then_some(End { timeline: child, position: fork, contents })
         });
-        successors.max_by_key(|successor| successor.fork)
+        successors.max_by_key(|successor| successor.position)
     }
 
     // --- [TIMES]

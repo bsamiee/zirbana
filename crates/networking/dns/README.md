@@ -23,19 +23,19 @@ use std::fs;
 use std::sync::Arc;
 
 use uuid::Uuid;
-use zirbana_accounts::digitalocean::{Client, Team};
+use zirbana_accounts::digitalocean::Team;
 use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_dns::{Publication, ZoneClient};
 
 const FILE: &str = "www.example.com.json";
 
 pub async fn point(token: &str, owner: Uuid, address: &str) -> Result<Publication, Box<dyn Error>> {
-    let team = Arc::new(Team::new(Client::connect(token)?, None));
+    let team = Arc::new(Team::connect(token, None)?);
     let zone = ZoneClient::open(team, "example.com", None).await?;
     let desired = RecordSet::parse("www.example.com", "A", Ttl::Seconds(300), [address])?;
 
     let stored = fs::read(FILE).ok().map(|text| serde_json::from_slice::<Publication>(&text)).transpose()?;
-    let publication = stored.unwrap_or_else(|| Publication::new(zone.zone().clone(), owner, []));
+    let publication = stored.unwrap_or_else(|| Publication::new(&zone, owner, []));
     zone.publish(publication.revised([desired]), Duration::from_mins(5), async |stage: &Publication| Ok(fs::write(FILE, serde_json::to_vec(stage)?)?)).await
 }
 ```
@@ -55,7 +55,7 @@ Programs need the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchai
 |  [03]   | `Accepted` | Provider took them. `operation` can be pending | Asks the provider about it, then the name servers |
 |  [04]   | `Served`   | Every name server answers with them            | None                                              |
 
-Programs with a scheduler of their own call `ZoneClient::advance`, which performs the step of one stage. It returns the publication to store before the next call, and a `Progress`: `Stage` to go on at once, `Wait` with the `reason` and, when the provider knows it, how long to wait, or `Done`. While a zone moves, it returns what one copy got done although the other one failed, and the next call meets that failure again. `collect` joins the `Progress` of many publications into the next one to act on.
+Programs with a scheduler of their own call `ZoneClient::advance`, which performs the step of one stage. It returns the publication to store before the next call, and a `Progress`: `Stage` to go on at once, `Wait` with the `reason` and, when the provider knows it, how long to wait, or `Done`. `collect` joins the `Progress` of many publications into the next one to act on.
 
 ### [01.2]-[PROOFS_FOR_CERTIFICATES]
 
@@ -136,7 +136,7 @@ Zones on Cloudflare Enterprise accept 30 seconds, and no request says which zone
 
 `ZoneClient::send` writes such changes without a publication, for programs that decide themselves what is theirs. It checks no owner and waits for no name server.
 
-`ZoneClient::contents` returns the records of a zone without the `NS` and `SOA` records of its apex and without those that sign it. `Publication::holds` tells which of them belong to a publication.
+`ZoneClient::contents` returns the records of a zone without the `NS` and `SOA` records of its apex and without those that sign it. `ZoneClient::holds` tells which of them belong to a publication.
 
 ## [03]-[OTHER_RECORDS]
 
@@ -178,7 +178,7 @@ If you lower the TTL before a move, wait until the old, longer one has passed. A
 
 If `is_rejected()` is true, the step that failed wrote nothing. A change the provider rejects goes back to `Unsent`. After any other error, some records can be written:
 - `Unconfirmed` lists the records still awaiting proof with the answer of each name server, or holds the failure that kept them from being asked
-- `Partial` lists the records already written in `completed`
+- `Partial` lists the records already written in `completed`, or says that one copy of a moving zone was written and the other one failed
 
 `kind()` tells whether to repeat the call (`TimedOut`, `ResourceBusy`), to get a right (`PermissionDenied`) or to change the records (`InvalidInput`).
 
@@ -231,7 +231,7 @@ pub async fn shorten_delegation(zone: &ZoneClient) -> Result<ApexTtls, DnsError>
 
 `MoveClient` moves a zone to another provider while both copies serve. It copies the records, compares the answers of the new name servers, follows the delegation at the parent zone, and keeps both copies equal until no resolver can hold the old delegation.
 
-Create the zone at the new provider as in [zones](#06-zones), and call `advance` until the source is free:
+Create the zone at the new provider as in [zones](#06-zones), and let `lead` go on until the source is free:
 
 ```rust
 use core::error::Error;
@@ -239,41 +239,28 @@ use core::time::Duration;
 use std::fs;
 use std::sync::Arc;
 
-use tokio::time::sleep;
 use zirbana_dns::moves::{Copies, Move, MoveClient};
-use zirbana_dns::{DnsError, Progress, ZoneClient, ZoneProvider};
+use zirbana_dns::{Progress, ZoneProvider};
 
 const FILE: &str = "example.com.move.json";
 
-pub async fn lead(accounts: Copies<Arc<dyn ZoneProvider>>, ids: Copies<&str>, tell: impl Fn(&DnsError, bool)) -> Result<(), Box<dyn Error>> {
-    let mut current = match fs::read(FILE).ok() {
-        Some(text) => serde_json::from_slice::<Move>(&text)?,
-        None => {
-            let source = ZoneClient::open(Arc::clone(&accounts.source), "example.com", Some(ids.source)).await?;
-            let destination = ZoneClient::open(Arc::clone(&accounts.destination), "example.com", Some(ids.destination)).await?;
-            Move::new(&source, &destination)?
-        }
-    };
+pub async fn lead(accounts: Copies<Arc<dyn ZoneProvider>>, ids: Copies<Option<&str>>, tell: impl Fn(&Progress)) -> Result<Move, Box<dyn Error>> {
     let client = MoveClient::new(accounts, None)?;
-    loop {
-        let (next, progress) = client.advance(current).await?;
-        fs::write(FILE, serde_json::to_vec(&next)?)?;
-        match progress {
-            Progress::Stage => (),
-            Progress::Wait { after, reason, is_blocked } => {
-                tell(&reason, is_blocked);
-                sleep(after.unwrap_or(Duration::MAX).min(Duration::from_mins(1))).await;
-            }
-            Progress::Done => return Ok(()),
-        }
-        current = next;
-    }
+    let current = match fs::read(FILE).ok() {
+        Some(text) => serde_json::from_slice(&text)?,
+        None => client.begin("example.com", ids).await?,
+    };
+    let store = async |stage: &Move, progress: &Progress| {
+        tell(progress);
+        Ok(fs::write(FILE, serde_json::to_vec(stage)?)?)
+    };
+    client.lead(current, Duration::from_mins(1), store).await
 }
 ```
 
-`is_blocked` says that a person has to act on `reason`. The usual one is `DnsError::Undelegated`, with the name servers to enter at the registrar. Go on calling `advance` meanwhile, as it carries over what others edit. `after` is the time that is left until nobody asks the source any more, once it is known. Look more often than that, as this function does every minute.
+`lead` calls its last argument after each step with the `Move` to store and its `Progress`. In a `Wait`, `is_blocked` says that a person has to act on `reason`. The usual one is `DnsError::Undelegated`, with the name servers to enter at the registrar. The move goes on meanwhile, as it carries over what others edit, and looks again after the pause you pass. When it has just written records, it looks again as soon as `after` says. Once it is known until when resolvers can still ask the source, `reason` is `DnsError::Held` with that time.
 
-Call the function again after any failure. `advance` looks at both copies and at the parent zone before it writes, so an interrupted move goes on where it stopped. It finds the zones by the IDs in the stored `Move`, also when the former provider no longer lists the source under its domain.
+Call the function again after any failure. The move looks at both copies and at the parent zone before it writes, so an interrupted one goes on where it stopped. It finds the zones by the IDs in the stored `Move`, also when the former provider no longer lists the source under its domain. Programs with a scheduler of their own call `advance`, which takes one step.
 
 Pass the client of the parent zone as the second argument of `new` if that zone is yours. The move then changes its `NS` records by itself. Name servers inside the moving zone need their addresses in the parent zone first, and the move waits until they stand there.
 
@@ -346,19 +333,19 @@ use zirbana_dns::records::RecordSet;
 use zirbana_dns::{DnsError, Publication};
 
 pub async fn point(client: &MoveClient, current: &Move, publication: Publication, desired: RecordSet) -> Result<Publication, DnsError> {
-    let zone = client.publisher(current, &publication.zone)?;
+    let zone = client.publisher(current);
     zone.publish(publication.revised([desired]), Duration::from_mins(5), async |_: &Publication| Ok(())).await
 }
 ```
 
-- Publications hold the other copy in `mirror`, with a stage of its own, and `copies` lists both. One from before the move gets it with the first call
+- Publications are the same as without a move, and both copies go through one stage together. Those from before the move go on as they are
 - When one copy fails, the other keeps its change. The next call with the stored value writes the missing one alone
-- What one copy confirmed as yours counts as yours in the other, as the move writes it there without your mark. Until then, an equal record is refused
+- Nothing is sent before both copies were compared
+- What was sent to one copy counts as yours in the other, as the move can bring it there without your mark
 - `challenge` gives a proof the longest TTL either copy asks for. Ask the authority once `publish` succeeded, as it can reach either
 - `is_current` is true once both copies hold the records
-- `MoveClient::arrived` gives the publication to go on with at the destination once the move has ended
-- `ZoneClient::carried` gives it without the `Move`, for a publication that neither copy of the opened zone knows
+- `Publication::carried` gives the one to go on with in another copy, such as `zones.destination` of a `Move` that has ended
 
 ### [07.6]-[TURNING_BACK]
 
-`withdraw` answers what happens when you want to stay with the source. It returns the move in the other direction, which has already `Left` while nobody was sent to the destination. Lead any other one with `MoveClient::reversed`.
+`withdraw` answers what happens when you want to stay with the source. It returns the move in the other direction, which has already `Left` while nobody was sent to the destination. Lead any other one with the same client, as `is_returning` in the `Move` says where it goes. `Move::home` is the copy that the records began in.

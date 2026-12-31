@@ -1,7 +1,6 @@
 use core::assert_matches;
 use core::error::Error;
 use core::future::pending;
-use core::iter;
 use core::net::{Ipv4Addr, Ipv6Addr};
 use core::num::NonZero;
 use core::time::Duration;
@@ -20,6 +19,8 @@ use tokio::net::{TcpListener, TcpSocket};
 use tokio::process::Command;
 use tokio::time::{Instant, timeout};
 use tonic::Code;
+#[cfg(target_os = "linux")]
+use zirbana_faults::child_process;
 use zirbana_machine::{Machine, MachineError};
 use zirbana_service_manager::readiness::wait;
 use zirbana_service_manager::supervision::{Check, Scope};
@@ -47,10 +48,14 @@ async fn checked(check: Check, within: Duration) -> Result<(), CheckError<Machin
 }
 
 pub(super) fn loopback() -> io::Result<(TcpSocket, TcpSocket)> {
-    let (first, second) = (TcpSocket::new_v6()?, TcpSocket::new_v4()?);
-    first.bind((Ipv6Addr::LOCALHOST, 0).into())?;
-    second.bind((Ipv4Addr::LOCALHOST, first.local_addr()?.port()).into())?;
-    Ok((first, second))
+    loop {
+        let (first, second) = (TcpSocket::new_v6()?, TcpSocket::new_v4()?);
+        first.bind((Ipv6Addr::LOCALHOST, 0).into())?;
+        match second.bind((Ipv4Addr::LOCALHOST, first.local_addr()?.port()).into()) {
+            Err(taken) if taken.kind() == ErrorKind::AddrInUse => (),
+            bound => break bound.map(|()| (first, second)),
+        }
+    }
 }
 
 async fn served(socket: TcpSocket, replies: Option<&[&str]>) -> io::Result<()> {
@@ -83,8 +88,7 @@ async fn a_port_is_ready_at_its_first_good_answer_and_reported_by_its_last(
     #[case] page: Option<&str>,
     #[case] refused: Option<(u16, &str)>,
 ) -> Result<(), Box<dyn Error>> {
-    let drawn = iter::repeat_with(loopback).find(|drawn| !matches!(drawn, Err(taken) if taken.kind() == ErrorKind::AddrInUse));
-    let (first, second) = drawn.ok_or("a port is free")??;
+    let (first, second) = loopback()?;
     let port = NonZero::try_from(first.local_addr()?.port())?;
     let check = page.map_or(Check::Tcp(port), |path| Check::Http { port, path: path.to_owned() });
     let started = Instant::now();
@@ -123,19 +127,20 @@ async fn a_command_may_use_the_whole_deadline() -> Result<(), CheckError<Machine
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_check_ends_with_the_process_its_unit_started() -> Result<(), Box<dyn Error>> {
-    const UNIT: &str = r#"sleep 60 & export MAINPID=$!; exec "$0" --exact readiness::a_check_ends_with_the_process_its_unit_started"#;
-    let Ok(main) = std::env::var("MAINPID") else {
-        let runner = Command::new("sh").args(["-c", UNIT]).arg(std::env::current_exe()?).output().await?;
-        assert!(runner.status.success(), "{runner:?}");
-        return Ok(());
+    let checking = async {
+        let (main, listener) = (std::env::var("MAINPID")?, TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?);
+        let check = Check::Http { port: listener.local_addr()?.port().try_into()?, path: "/".to_owned() };
+        let ending = async {
+            let asked = listener.accept().await;
+            Command::new("kill").arg(main).status().await.and(asked)
+        };
+        let (ended, asked) = tokio::join!(checked(check, DEADLINE), ending);
+        assert_matches!((ended, asked), (Err(CheckError::ProcessEnded), Ok(_)));
+        Ok::<_, Box<dyn Error>>(())
     };
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let check = Check::Http { port: listener.local_addr()?.port().try_into()?, path: "/".to_owned() };
-    let ending = async {
-        let asked = listener.accept().await;
-        Command::new("kill").arg(main).status().await.and(asked)
-    };
-    let (ended, asked) = tokio::join!(checked(check, DEADLINE), ending);
-    assert_matches!((ended, asked), (Err(CheckError::ProcessEnded), Ok(_)));
+    let mut runner = child_process(checking).await?;
+    let main = Command::new("sleep").arg("60").kill_on_drop(true).spawn()?;
+    let ended = runner.env("MAINPID", main.id().ok_or("the main process has ended")?.to_string()).output().await?;
+    assert!(ended.status.success(), "{ended:?}");
     Ok(())
 }

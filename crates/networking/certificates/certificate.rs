@@ -15,7 +15,6 @@ use sha2::{Digest, Sha256};
 use x509_cert::der::pem::{LineEnding, encode_string};
 use x509_cert::der::{self, Decode};
 use x509_cert::ext::pkix::{SubjectAltName, name::GeneralName};
-use x509_cert::time::Time;
 
 use crate::names::SubjectName;
 
@@ -108,7 +107,7 @@ impl FromStr for Certificate {
         is_own_key.ok_or(CertificateError::ForeignKey)?;
 
         let alternatives = contents.get_extension::<SubjectAltName>()?.map_or_default(|(_, SubjectAltName(names))| names);
-        let [issued, expires] = [contents.validity().not_before, contents.validity().not_after].map(timestamp);
+        let [issued, expires] = [contents.validity().not_before, contents.validity().not_after].map(|time| Timestamp::try_from(time.to_system_time()).unwrap_or(Timestamp::MAX));
         Ok(Self {
             chain: certificates.iter().map(|certificate| encode_string("CERTIFICATE", LineEnding::LF, certificate)).collect::<Result<_, _>>().map_err(der::Error::from)?,
             key,
@@ -157,8 +156,6 @@ impl CertificateError {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn timestamp(time: Time) -> Timestamp { Timestamp::from_second(time.to_unix_duration().as_secs().cast_signed()).unwrap_or(Timestamp::MAX) }
 
 fn subject_name(name: &GeneralName) -> Option<SubjectName> {
     match name {

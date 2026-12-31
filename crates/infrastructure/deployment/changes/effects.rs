@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use zirbana::container;
 use zirbana::reference::{Origin, Segment};
 use zirbana_placement::resources::Run;
-use zirbana_placement::services::{BucketPolicy, Delivery, ShareKind};
+use zirbana_placement::services::{self, BucketPolicy, DatabaseShare, Delivery, ShareKind};
 use zirbana_provisioning::graph::{Action, Change, DataEffect, Interruption, Reason};
 use zirbana_virtual_networks::topology::PartSpec;
 
@@ -15,7 +15,7 @@ use crate::state::work::filesystems::HostedFilesystem;
 use crate::state::work::machines::{Daemon, Engine, HostKey};
 use crate::state::work::networks::NetworkPart;
 use crate::state::work::observed::{Observed, permitted_loss};
-use crate::state::work::servers::Server;
+use crate::state::work::storage::Detachment;
 use crate::state::work::workloads::{Container, Process};
 use crate::state::work::{Infrastructure, Work};
 
@@ -28,7 +28,6 @@ impl Work {
         match (self, reviewed) {
             (Self::Daemon(current), Self::Daemon(prior)) if prior.platform.is_none() => *current == Daemon { platform: current.platform.clone(), ..prior.clone() },
             (Self::Duty(current), Self::Duty(prior)) if prior.platform.is_none() => *current == Duty { platform: current.platform.clone(), ..prior.clone() },
-            (Self::Server(current), Self::Server(prior)) if prior.major.is_none() => *current == Server { major: current.major, ..prior.clone() },
             (Self::Endpoint(current), Self::Endpoint(prior)) if prior.connection.is_none() => *current == Endpoint { connection: current.connection.clone(), ..prior.clone() },
             (Self::Login(_), Self::Login(HostKey { key: None })) => true,
             (Self::Runtime(current), Self::Runtime(prior)) if prior.engine.id().is_none_or(|id| current.engine.id() == Some(id)) => current.upkeep == prior.upkeep,
@@ -40,27 +39,11 @@ impl Work {
         match (self, former) {
             (Self::Share(next), Some(Self::Share(prior))) =>
                 (&next.native_name, &next.origin) != (&prior.native_name, &prior.origin)
-                    || match (&next.kind, &prior.kind) {
-                        (ShareKind::Database { messages, structure, .. }, ShareKind::Database { messages: known, structure: former, .. }) => (messages, structure) != (known, former),
-                        (ShareKind::Database { .. } | ShareKind::Bucket(_) | ShareKind::Prefix | ShareKind::Identity(_), _) => false,
-                    },
+                    || next.kind.try_as_database_ref().zip(prior.kind.try_as_database_ref()).is_some_and(|(next, prior)| (&next.messages, &next.structure) != (&prior.messages, &prior.structure)),
             (Self::Message(next), Some(Self::Message(prior))) => next.name != prior.name,
             _ => false,
         }
     }
-
-    pub(crate) fn adopted_login(&self) -> Option<(&str, &'static str)> {
-        match self {
-            Self::Share(share) if matches!(share.origin, Origin::Adopt { .. }) => match share.kind {
-                ShareKind::Database { .. } => Some((&share.native_name, "a new password, so clients that hold the present one can no longer connect")),
-                ShareKind::Bucket(_) => Some((&share.native_name, "a new access key and ends all others, so clients that hold one can no longer connect")),
-                ShareKind::Prefix | ShareKind::Identity(_) => None,
-            },
-            _ => None,
-        }
-    }
-
-    pub(crate) const fn is_empty_table(&self) -> bool { matches!(self, Self::Network(part) if part.is_empty_table()) }
 
     pub(crate) const fn has_object(&self) -> bool { if let Self::Network(part) = self { part.has_object() } else { self.is_supplied() } }
 
@@ -73,10 +56,13 @@ impl Work {
         let subject = former.filter(|_| *action == Action::Remove).unwrap_or(work);
         let (interrupts, alters) = match (subject, action) {
             (Self::Attachment(_), _) if matches!(address.root(), Segment::Address(_)) => (Interruption::Connections, DataEffect::None),
-            (Self::Release(_) | Self::MountTarget(_), Action::Remove) => (Interruption::Service, DataEffect::Retained),
+            (Self::Release(_) | Self::MountTarget(_), Action::Remove) | (Self::Detachment(Detachment { mount: Some(_), .. }), _) => (Interruption::Service, DataEffect::Retained),
             (Self::None, Action::Remove) if matches!(address.segments(), [Segment::Daemon(_)]) => (Interruption::Service, DataEffect::Retained),
             (Self::HostedFilesystem(HostedFilesystem { source, .. }), Action::Remove) if *source.origin() == Origin::Create => (Interruption::Service, DataEffect::Deleted),
-            _ => subject.impact(),
+            (Self::Daemon(daemon), _) if daemon.declared.schedule.is_some() => (Interruption::None, DataEffect::Retained),
+            (Self::Network(NetworkPart { spec: PartSpec::NatGateway { .. }, .. }), _) => (Interruption::None, DataEffect::None),
+            (Self::Share(Share { declared: services::Share { kind: ShareKind::Database(DatabaseShare { structure, .. }), .. }, .. }), _) => (Interruption::Unknown, permitted_loss(structure.as_ref())),
+            _ => subject.usual_effects(),
         };
         let observed = observation.and_then(|observation| observation.effects);
         match (action, reason) {
@@ -97,7 +83,7 @@ impl Work {
 
     fn applies_in_place(&self, former: &Self) -> bool {
         match (self, former) {
-            (Self::Routes(next), Self::Routes(prior)) => next.hostnames == prior.hostnames,
+            (Self::Routes(next), Self::Routes(prior)) => next.is_same_without_edges(prior),
             (Self::Process(next), Self::Process(prior)) => next.run.on == prior.run.on && !next.replaces(prior),
             (Self::Container(next), Self::Container(prior)) => {
                 let container::Container { memory, cpus, keep_running, .. } = next.declared;
@@ -115,10 +101,10 @@ impl Work {
     fn deletes(&self, former: Option<&Self>) -> bool {
         match (self, former) {
             (Self::Share(next), former) => {
-                let prior = if let Some(Self::Share(prior)) = former { prior.policy() } else { None };
+                let former = former.and_then(Self::of::<Share>);
                 let unlimited = BucketPolicy::default();
-                let prior = prior.or_else(|| matches!(next.origin, Origin::Adopt { .. }).then_some(&unlimited));
-                let held = former.and_then(Self::of::<Share>).into_iter().flat_map(|share| share.kind.messages()).map(|held| (&held.name, &held.delivery)).collect::<BTreeMap<_, _>>();
+                let prior = former.and_then(|share| share.policy()).or_else(|| matches!(next.origin, Origin::Adopt { .. }).then_some(&unlimited));
+                let held = former.into_iter().flat_map(|share| share.kind.messages()).map(|held| (&held.name, &held.delivery)).collect::<BTreeMap<_, _>>();
                 next.policy().zip(prior).is_some_and(|(next, prior)| is_tighter(next.expire, prior.expire) || prior.lock && !next.lock)
                     || next.kind.messages().any(|binding| held.get(&binding.name).is_some_and(|prior| shortens(&binding.delivery, prior)))
             }
@@ -131,18 +117,6 @@ impl Work {
                 _ => false,
             },
             _ => false,
-        }
-    }
-
-    fn impact(&self) -> (Interruption, DataEffect) {
-        match self {
-            Self::Detachment(detachment) if detachment.mount.is_some() => (Interruption::Service, DataEffect::Retained),
-            Self::Network(NetworkPart { spec: PartSpec::NatGateway { .. }, .. }) => (Interruption::None, DataEffect::None),
-            Self::Share(share) => match &share.kind {
-                ShareKind::Database { structure, .. } => (Interruption::Unknown, permitted_loss(structure.as_ref())),
-                ShareKind::Bucket(_) | ShareKind::Prefix | ShareKind::Identity(_) => self.usual_effects(),
-            },
-            _ => self.usual_effects(),
         }
     }
 }
@@ -162,15 +136,6 @@ impl Engine {
         match self {
             Self::Running { id, .. } => id.as_deref(),
             Self::Unread | Self::Missing { .. } => None,
-        }
-    }
-}
-
-impl Share {
-    const fn policy(&self) -> Option<&BucketPolicy> {
-        match (&self.declared.kind, &self.declared.origin) {
-            (ShareKind::Bucket(policy), Origin::Create | Origin::Adopt { .. }) => Some(policy),
-            (ShareKind::Bucket(_), Origin::Existing(_)) | (ShareKind::Database { .. } | ShareKind::Prefix | ShareKind::Identity(_), _) => None,
         }
     }
 }

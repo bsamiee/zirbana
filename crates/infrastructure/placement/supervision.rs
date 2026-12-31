@@ -1,22 +1,16 @@
-use core::num::NonZero;
-
 use nonempty_collections::NEVec;
 use validated::Validated;
-use zirbana::app::process::{Lifecycle, Liveness};
-use zirbana::container::Container;
-use zirbana::daemon::{Daemon, Readiness, Supervision};
+use zirbana::daemon::{Daemon, Liveness, Readiness};
 use zirbana::errors::{Refusal, Site};
 use zirbana::reference::Kind;
-use zirbana_service_manager::supervision::{Attempts, Field, Limits, Manager, Restart, Scope, ServiceReload, Signal, Start};
+use zirbana_service_manager::supervision::{Attempts, Field, Limits, Manager, Scope, ServiceReload, Signal};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn resolve_container(declared: &Container) -> Container<Lifecycle<NonZero<u16>>> { Container { keep: declared.keep.clone().at(declared.port), ..declared.clone() } }
-
-pub(crate) fn resolve_daemon(declared: &Daemon, manager: Manager, default: Scope) -> Validated<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>, Refusal> {
+pub(crate) fn resolve_daemon(declared: &Daemon, manager: Manager, default: Scope) -> Validated<Daemon<Scope>, Refusal> {
     let Daemon { after, logs, limits: Limits { memory, cpus, files }, .. } = declared;
     let (at, scope) = (Site::from(&declared.id), declared.scope.unwrap_or(default));
-    let keep = declared.supervision(scope);
+    let keep = declared.supervision();
     let fields: [(_, _, &[&str]); _] = [
         (Field::Attempts, matches!(keep.attempts, Attempts::Count(_)), &["keep", "attempts"]),
         (Field::Notify, keep.ready == Some(Readiness::Notify), &["keep", "ready"]),

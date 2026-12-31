@@ -4,8 +4,7 @@ use http::StatusCode;
 use itertools::Itertools;
 use serde_json::{Map, Value, json};
 
-use super::{Call, Objects, array, at, json_reply, merged, page, text};
-use crate::proxy::Reply;
+use super::{Answered, Call, Objects, array, at, found, merged, page, text};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -22,33 +21,30 @@ impl Objects {
         let pricing = json!([{ "pricingExpression": { "usageUnit": unit, "tieredRates": rates.collect::<Value>() } }]);
         let sku = json!({ "skuId": name, "description": name, "category": { "usageType": "OnDemand" }, "serviceRegions": [region], "pricingInfo": pricing });
         let number = self.next_id();
-        self.insert(format!("v1/services/{service}/skus/{number}"), sku);
+        self.insert(&format!("v1/services/{service}/skus/{number}"), sku);
     }
 
     pub fn publish_quota(&mut self, project: &str, service: &str, name: &str, limits: &[(&str, &str)]) {
         let elsewhere = json!({ "dimensions": {}, "details": { "value": "1" }, "applicableLocations": [] });
         let limits = limits.iter().map(|(region, limit)| json!({ "dimensions": { "region": region }, "details": { "value": limit }, "applicableLocations": [region] }));
         let quota = json!({ "quotaId": name, "service": service, "dimensions": ["region"], "dimensionsInfos": iter::once(elsewhere).chain(limits).collect::<Value>() });
-        self.insert(format!("v1/projects/{project}/locations/global/services/{service}/quotaInfos/{name}"), quota);
+        self.insert(&format!("v1/projects/{project}/locations/global/services/{service}/quotaInfos/{name}"), quota);
     }
 }
 
-pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
+pub(super) fn answer(objects: &mut Objects, call: &Call) -> Answered {
     let (method, stated) = call.route();
     let path = resolve_zones(objects, &stated);
     let path = path.iter().map(String::as_str).collect_vec();
     let place = path.join("/");
-    let done = if method == "GET" { read(objects, call, &path, &place).ok_or(StatusCode::NOT_FOUND) } else { mutate(objects, call, &path, &place) };
-    match done {
-        Err(status) => json_reply(status, &json!({ "error": { "code": status.as_u16(), "message": format!("The resource '{place}'") } })),
-        Ok(Value::Null) => {
-            let name = format!("operation-{}", objects.next_id());
-            let scope = path.iter().take_while(|part| objects.template(part).is_none()).join("/");
-            objects.insert(format!("{scope}/operations/{name}"), json!({ "name": name, "status": "DONE" }));
-            json_reply(StatusCode::OK, &json!({ "name": name, "status": "RUNNING" }))
-        }
-        Ok(answer) => json_reply(StatusCode::OK, &answer),
+    let done = if method == "GET" { read(objects, call, &path, &place).ok_or(StatusCode::NOT_FOUND) } else { mutate(objects, call, &path, &place) }?;
+    if !done.is_null() {
+        return Ok(found(&done));
     }
+    let name = format!("operation-{}", objects.next_id());
+    let scope = path.iter().take_while(|part| objects.template(part).is_none()).join("/");
+    objects.insert(&format!("{scope}/operations/{name}"), json!({ "name": name, "status": "DONE" }));
+    Ok(found(&json!({ "name": name, "status": "RUNNING" })))
 }
 
 fn resolve_zones(objects: &Objects, path: &[&str]) -> Vec<String> {
@@ -73,8 +69,7 @@ fn read(objects: &Objects, call: &Call, path: &[&str], place: &str) -> Option<Va
         [zone @ .., "machineTypes", _] if objects.values(&format!("{}/machineTypes", zone.join("/"))).next().is_none() => objects.template("machineTypes").cloned(),
         [.., "rrsets"] => {
             let (shown, next) = page(call.parameter("pageToken"), RECORD_SETS, objects.values(place).filter(|set| call.parameter("name").is_none_or(|name| set["name"] == name)));
-            let next = next.map_or_else(|| json!({}), |first| json!({ "nextPageToken": first.to_string() }));
-            Some(merged(next, &json!({ "rrsets": shown })))
+            Some(json!({ "rrsets": shown, "nextPageToken": next }))
         }
         [.., "managedZones"] => {
             let zones = objects.values(place).filter(|zone| call.parameter("dnsName").is_none_or(|name| zone["dnsName"] == name));
@@ -87,7 +82,7 @@ fn read(objects: &Objects, call: &Call, path: &[&str], place: &str) -> Option<Va
             };
             let listed = objects.resources.iter().filter(|(held, _)| is_listed(held)).map(|(_, object)| object);
             let (shown, next) = page(call.parameter("pageToken"), objects.page_size(5_000), listed);
-            Some(json!({ (*path.last()?): shown, "nextPageToken": next.map_or_else(String::new, |next| next.to_string()) }))
+            Some(json!({ (*path.last()?): shown, "nextPageToken": next.unwrap_or_default() }))
         }
         ["v1", "projects", _, "locations", ..] => objects.get(place).cloned(),
         ["v1", .., "backups"] => {
@@ -96,7 +91,7 @@ fn read(objects: &Objects, call: &Call, path: &[&str], place: &str) -> Option<Va
             Some(json!({ "backups": copies.collect_vec() }))
         }
         [server @ .., "getLatestRecoveryTime"] => {
-            let is_held = objects.resources.contains_key(&server.join("/"));
+            let is_held = objects.get(&server.join("/")).is_some();
             is_held.then(|| json!({ "earliestRecoveryTime": "2026-12-20T00:00:00Z", "latestRecoveryTime": "2026-12-24T12:00:00Z" }))
         }
         [.., collection] if objects.template(collection).is_some() => Some(json!({ "items": objects.rows(place).map(|(held, _)| resource(objects, held)).collect_vec() })),
@@ -105,7 +100,7 @@ fn read(objects: &Objects, call: &Call, path: &[&str], place: &str) -> Option<Va
 }
 
 fn effective_firewalls(objects: &Objects, network: &str) -> Option<Value> {
-    objects.resources.contains_key(&format!("compute/v1/{network}")).then_some(())?;
+    objects.get(&format!("compute/v1/{network}")).is_some().then_some(())?;
     let (scope, name) = network.split_once("/networks/")?;
     let firewalls = format!("compute/v1/{scope}/firewalls");
     let rules = objects.rows(&firewalls).filter_map(|(held, _)| resource(objects, held));
@@ -113,7 +108,7 @@ fn effective_firewalls(objects: &Objects, network: &str) -> Option<Value> {
     Some(merged(objects.template("getEffectiveFirewalls").cloned().unwrap_or_default(), &json!({ "firewalls": rules })))
 }
 
-fn mutate(objects: &mut Objects, call: &Call, path: &[&str], place: &str) -> Result<Value, StatusCode> {
+fn mutate(objects: &mut Objects, call: &Call, path: &[&str], place: &str) -> Answered<Value> {
     match (call.method.as_str(), path) {
         (method, ["v1", "projects", project, "locations", location, _, ..]) => {
             match method {
@@ -126,7 +121,7 @@ fn mutate(objects: &mut Objects, call: &Call, path: &[&str], place: &str) -> Res
                     if let Some(network) = object.pointer_mut("/networks/0") {
                         *network = merged(network.take(), &json!({ "ipAddresses": ["10.0.0.2"] }));
                     }
-                    objects.insert(held, object);
+                    objects.insert(&held, object);
                 }
                 "PATCH" => {
                     let fields = call.parameter("updateMask").unwrap_or_default().split(',').collect_vec();
@@ -141,95 +136,129 @@ fn mutate(objects: &mut Objects, call: &Call, path: &[&str], place: &str) -> Res
             }
             let name = format!("projects/{project}/locations/{location}/operations/operation-{}", objects.next_id());
             let ended = json!({ "name": name, "done": true, "response": { "@type": "type.googleapis.com/google.protobuf.Empty" } });
-            objects.insert(format!("v1/{name}"), ended);
+            objects.insert(&format!("v1/{name}"), ended);
             Ok(json!({ "name": name }))
         }
         ("POST", [zone @ .., "changes"]) => {
             let row = |set: &Value| format!("{}/rrsets/{} {}", zone.join("/"), text(set, "/name").replace('/', "%2F"), text(set, "/type"));
             let [deletions, additions] = ["/deletions", "/additions"].map(|field| array(&call.body, field));
-            let is_held = |set: &Value| objects.resources.get(&row(set)).is_some_and(|held| held["ttl"] == set["ttl"] && held["rrdatas"] == set["rrdatas"]);
+            let is_held = |set: &Value| objects.get(&row(set)).is_some_and(|held| held["ttl"] == set["ttl"] && held["rrdatas"] == set["rrdatas"]);
             deletions.iter().all(is_held).ok_or(StatusCode::PRECONDITION_FAILED)?;
             let left = deletions.iter().map(row).collect_vec();
-            additions.iter().map(row).all(|set| !objects.resources.contains_key(&set) || left.contains(&set)).ok_or(StatusCode::CONFLICT)?;
+            additions.iter().map(row).all(|set| objects.get(&set).is_none() || left.contains(&set)).ok_or(StatusCode::CONFLICT)?;
             left.iter().for_each(|set| drop(objects.remove(set)));
-            additions.iter().for_each(|set| objects.insert(row(set), set.clone()));
+            additions.iter().for_each(|set| objects.insert(&row(set), set.clone()));
             let id = objects.next_id().to_string();
-            objects.insert(format!("{place}/{id}"), json!({ "id": id, "status": "done" }));
+            objects.insert(&format!("{place}/{id}"), json!({ "id": id, "status": "done" }));
             Ok(json!({ "id": id, "status": "pending" }))
         }
-        ("POST", [owner @ .., "setLabels"]) => edited(objects, &owner.join("/"), &json!({ "labels": at(&call.body, "/labels") })),
-        ("POST", [server @ .., "setDiskAutoDelete"]) => {
-            let server = server.join("/");
-            let mut disks = at(objects.resources.get(&server).ok_or(StatusCode::NOT_FOUND)?, "/disks").clone();
-            let disk = disks.as_array_mut().into_iter().flatten().find(|disk| call.parameter("deviceName") == disk["deviceName"].as_str()).ok_or(StatusCode::BAD_REQUEST)?;
-            *disk = merged(disk.take(), &json!({ "autoDelete": call.parameter("autoDelete") == Some("true") }));
-            edited(objects, &server, &json!({ "disks": disks }))
+        ("POST", [owner @ .., "setLabels"]) => {
+            objects.edit(&owner.join("/"), &json!({ "labels": null }));
+            edited(objects, &owner.join("/"), &json!({ "labels": at(&call.body, "/labels") }))
         }
+        ("POST", [server @ .., "setMachineType"]) => {
+            let (server, size) = (server.join("/"), at(&call.body, "/machineType"));
+            let is_off = objects.get(&server).ok_or(StatusCode::NOT_FOUND)?["status"] == "TERMINATED";
+            (is_off && size.is_string()).ok_or(StatusCode::BAD_REQUEST)?;
+            edited(objects, &server, &json!({ "machineType": size }))
+        }
+        ("POST", [server @ .., "attachDisk"]) => {
+            let (server, disk) = (server.join("/"), format!("compute/v1/{}", relative(text(&call.body, "/source"))));
+            let is_free = array(&resource(objects, &disk).ok_or(StatusCode::NOT_FOUND)?, "/users").is_empty();
+            (is_free || call.parameter("forceAttach") == Some("true")).ok_or(StatusCode::BAD_REQUEST)?;
+            let held = array(objects.get(&server).ok_or(StatusCode::NOT_FOUND)?, "/disks").iter().chain([&call.body]).cloned().collect_vec();
+            edited(objects, &server, &json!({ "disks": held }))
+        }
+        ("POST", [server @ .., "detachDisk"]) => change_item(objects, &server.join("/"), "disks", "deviceName", call.parameter("deviceName"), |_| Ok(Value::Null)),
+        ("POST", [server @ .., "setDiskAutoDelete"]) => {
+            let kept = json!({ "autoDelete": call.parameter("autoDelete") == Some("true") });
+            change_item(objects, &server.join("/"), "disks", "deviceName", call.parameter("deviceName"), |disk| Ok(merged(disk, &kept)))
+        }
+        ("POST", [server @ .., action @ ("addAccessConfig" | "deleteAccessConfig")]) =>
+            change_item(objects, &server.join("/"), "networkInterfaces", "name", call.parameter("networkInterface"), |interface| {
+                let held = array(&interface, "/accessConfigs").first();
+                let next = match (*action, held) {
+                    ("addAccessConfig", None) => vec![merged(json!({ "name": "External NAT" }), &call.body)],
+                    ("deleteAccessConfig", Some(held)) if held["name"].as_str() == call.parameter("accessConfig") => Vec::new(),
+                    _ => return Err(StatusCode::BAD_REQUEST),
+                };
+                Ok(merged(interface, &json!({ "accessConfigs": next })))
+            }),
         ("POST", [server @ .., action @ ("resume" | "start" | "stop")]) => {
             let server = server.join("/");
-            let is_suspended = objects.resources.get(&server).ok_or(StatusCode::NOT_FOUND)?["status"] == "SUSPENDED";
+            let is_suspended = objects.get(&server).ok_or(StatusCode::NOT_FOUND)?["status"] == "SUSPENDED";
             (is_suspended == (*action == "resume")).ok_or(StatusCode::BAD_REQUEST)?;
             edited(objects, &server, &json!({ "status": if *action == "stop" { "TERMINATED" } else { "RUNNING" } }))
         }
         ("POST", [server @ .., "setMetadata"]) => edited(objects, &server.join("/"), &json!({ "metadata": call.body })),
+        ("POST", [server @ .., "setTags"]) => edited(objects, &server.join("/"), &json!({ "tags": call.body })),
         ("POST", [disk @ .., "resize"]) => edited(objects, &disk.join("/"), &json!({ "sizeGb": at(&call.body, "/sizeGb") })),
         ("POST", [owner @ .., "addPeering" | "removePeering"]) => {
             let (owner, added, name) = (owner.join("/"), at(&call.body, "/networkPeering"), at(&call.body, "/name"));
-            let held = objects.resources.get(&owner).and_then(|network| network["peerings"].as_array()).cloned().unwrap_or_default();
+            let held = objects.get(&owner).and_then(|network| network["peerings"].as_array()).cloned().unwrap_or_default();
             held.iter().all(|peering| peering["name"] != added["name"]).ok_or(StatusCode::CONFLICT)?;
             let kept = held.into_iter().filter(|peering| peering["name"] != *name).chain((!added.is_null()).then(|| added.clone()));
             edited(objects, &owner, &json!({ "peerings": kept.collect_vec() }))
         }
         ("POST", [server @ .., "restoreBackup"]) => {
-            objects.insert(server.join("/"), objects.instantiate("instances", at(&call.body, "/restoreInstanceSettings")));
+            objects.get(&format!("v1/{}", text(&call.body, "/backup"))).ok_or(StatusCode::NOT_FOUND)?;
+            objects.stock(&server.join("/"), at(&call.body, "/restoreInstanceSettings"));
             Ok(Value::Null)
         }
         ("POST", [servers @ .., source, "clone"]) => {
             let (servers, name) = (servers.join("/"), text(&call.body, "/cloneContext/destinationInstanceName"));
-            let (held, source) = (format!("{servers}/{name}"), objects.resources.get(&format!("{servers}/{source}")).cloned().ok_or(StatusCode::NOT_FOUND)?);
-            (!objects.resources.contains_key(&held)).ok_or(StatusCode::CONFLICT)?;
-            objects.insert(held, merged(source, &json!({ "name": name })));
+            let (held, source) = (format!("{servers}/{name}"), objects.get(&format!("{servers}/{source}")).cloned().ok_or(StatusCode::NOT_FOUND)?);
+            objects.get(&held).is_none().ok_or(StatusCode::CONFLICT)?;
+            objects.insert(&held, merged(source, &json!({ "name": name })));
             Ok(Value::Null)
         }
-        ("POST", [.., collection]) => {
+        ("POST", [.., collection]) if objects.template(collection).is_some() => {
             let held = format!("{place}/{}", text(&call.body, "/name"));
-            (!objects.resources.contains_key(&held)).ok_or(StatusCode::CONFLICT)?;
-            let booted = if let [.., "projects", project, "zones", zone, "instances"] = path {
-                json!([{ "boot": true, "autoDelete": false, "deviceName": "boot", "source": format!("projects/{project}/zones/{zone}/disks/boot") }])
+            objects.get(&held).is_none().ok_or(StatusCode::CONFLICT)?;
+            let started = if let [.., "projects", project, "zones", zone, "instances"] = path {
+                let boot = json!({ "boot": true, "autoDelete": false, "deviceName": "boot", "source": format!("projects/{project}/zones/{zone}/disks/boot") });
+                let cards = array(&call.body, "/networkInterfaces").iter().enumerate().map(|(index, card)| {
+                    let public = array(card, "/accessConfigs").iter().map(|config| merged(json!({ "name": "External NAT", "natIP": "198.51.100.7" }), config)).collect_vec();
+                    merged(card.clone(), &json!({ "name": format!("nic{index}"), "fingerprint": "00000000", "accessConfigs": public }))
+                });
+                json!({ "disks": [boot], "networkInterfaces": cards.collect_vec() })
             } else {
-                Value::Null
+                json!({})
             };
             let range = if text(&call.body, "/ipVersion") == "IPV6" { json!({ "address": "2600:1900:4000:7:0:1:0:0", "prefixLength": 96 }) } else { json!({}) };
-            let object = merged(merged(objects.instantiate(collection, &call.body), &range), &json!({ "id": objects.next_id().to_string(), "disks": booted }));
-            objects.insert(&held, object.clone());
+            let own = merged(json!({ "id": objects.next_id().to_string() }), &started);
+            let object = objects.create(&held, &merged(merged(call.body.clone(), &range), &own));
             if *collection != "managedZones" {
                 return Ok(Value::Null);
             }
             let authority = json!(["ns-cloud-a1.googledomains.com. cloud-dns-hostmaster.google.com. 1 21600 3600 259200 300"]);
             for (kind, data) in [("NS", at(&object, "/nameServers")), ("SOA", &authority)] {
                 let set = json!({ "name": at(&object, "/dnsName"), "type": kind, "ttl": 21_600, "rrdatas": data });
-                objects.insert(format!("{held}/rrsets/{} {kind}", text(&object, "/dnsName")), set);
+                objects.insert(&format!("{held}/rrsets/{} {kind}", text(&object, "/dnsName")), set);
             }
             Ok(object)
         }
-        ("PUT", _) => {
+        ("PUT", ["v1", ..]) => {
             objects.edit(place, &json!({ "settings": null })).ok_or(StatusCode::NOT_FOUND)?;
             edited(objects, place, &call.body)
         }
-        ("PATCH", [owner @ .., "updateNetworkInterface"]) => {
-            let owner = owner.join("/");
-            let mut interfaces = at(objects.resources.get(&owner).ok_or(StatusCode::NOT_FOUND)?, "/networkInterfaces").clone();
-            let interface = interfaces.as_array_mut().into_iter().flatten().find(|held| call.parameter("networkInterface") == held["name"].as_str()).ok_or(StatusCode::NOT_FOUND)?;
-            (interface["fingerprint"] == *at(&call.body, "/fingerprint")).ok_or(StatusCode::PRECONDITION_FAILED)?;
+        ("PUT", _) => {
+            let id = json!({ "id": objects.get(place).ok_or(StatusCode::NOT_FOUND)?["id"] });
+            objects.create(place, &merged(call.body.clone(), &id));
+            Ok(Value::Null)
+        }
+        ("PATCH", [server @ .., "updateNetworkInterface"]) => {
             let left = if text(&call.body, "/stackType") == "IPV4_ONLY" { json!({ "ipv6AccessConfigs": [] }) } else { json!({}) };
-            let next = json!({ "fingerprint": format!("{:08}", objects.next_id()) });
-            *interface = merged(merged(merged(interface.take(), &call.body), &left), &next);
-            edited(objects, &owner, &json!({ "networkInterfaces": interfaces }))
+            let next = merged(left, &json!({ "fingerprint": format!("{:08}", objects.next_id()) }));
+            change_item(objects, &server.join("/"), "networkInterfaces", "name", call.parameter("networkInterface"), |interface| {
+                (interface["fingerprint"] == *at(&call.body, "/fingerprint")).ok_or(StatusCode::PRECONDITION_FAILED)?;
+                Ok(merged(merged(interface, &call.body), &next))
+            })
         }
         ("PATCH", [.., "managedZones", _]) => {
             objects.edit(place, &call.body).ok_or(StatusCode::NOT_FOUND)?;
             let id = objects.next_id().to_string();
-            objects.insert(format!("{place}/operations/{id}"), json!({ "id": id, "status": "done" }));
+            objects.insert(&format!("{place}/operations/{id}"), json!({ "id": id, "status": "done" }));
             Ok(json!({ "id": id, "status": "pending" }))
         }
         ("PATCH", _) => edited(objects, place, &call.body),
@@ -237,16 +266,13 @@ fn mutate(objects: &mut Objects, call: &Call, path: &[&str], place: &str) -> Res
             let removed = objects.remove(place).ok_or(StatusCode::NOT_FOUND)?;
             let copies = format!("projects/{project}/backups");
             let copy = format!("{copies}/{}", objects.values(&format!("v1/{copies}")).count() + 1);
-            objects.insert(format!("v1/{copy}"), json!({ "name": copy, "instance": name, "databaseVersion": at(&removed, "/databaseVersion"), "state": "SUCCESSFUL" }));
+            objects.insert(&format!("v1/{copy}"), json!({ "name": copy, "instance": name, "databaseVersion": at(&removed, "/databaseVersion"), "state": "SUCCESSFUL" }));
             Ok(Value::Null)
         }
         ("DELETE", ["compute", "v1", .., "instances", _]) => {
             let removed = objects.remove(place).ok_or(StatusCode::NOT_FOUND)?;
             let deleted = array(&removed, "/disks").iter().filter(|disk| disk["autoDelete"] == true).filter_map(|disk| disk["source"].as_str());
-            deleted.for_each(|source| {
-                let disk = source.split_once("/compute/v1/").map_or(source, |(_, relative)| relative);
-                drop(objects.remove(&format!("compute/v1/{disk}")));
-            });
+            deleted.for_each(|source| drop(objects.remove(&format!("compute/v1/{}", relative(source)))));
             Ok(Value::Null)
         }
         ("DELETE", _) => objects.remove(place).map(|_| Value::Null).ok_or(StatusCode::NOT_FOUND),
@@ -254,26 +280,50 @@ fn mutate(objects: &mut Objects, call: &Call, path: &[&str], place: &str) -> Res
     }
 }
 
-fn edited(objects: &mut Objects, place: &str, stated: &Value) -> Result<Value, StatusCode> { objects.edit(place, stated).map(|_| Value::Null).ok_or(StatusCode::NOT_FOUND) }
+fn edited(objects: &mut Objects, place: &str, stated: &Value) -> Answered<Value> { objects.edit(place, stated).map(|_| Value::Null).ok_or(StatusCode::NOT_FOUND) }
+
+fn change_item(objects: &mut Objects, place: &str, list: &str, field: &str, name: Option<&str>, change: impl FnOnce(Value) -> Answered<Value>) -> Answered<Value> {
+    let mut items = array(objects.get(place).ok_or(StatusCode::NOT_FOUND)?, &format!("/{list}")).to_vec();
+    let item = items.iter_mut().find(|item| name.is_some() && item[field].as_str() == name).ok_or(StatusCode::BAD_REQUEST)?;
+    *item = change(item.take())?;
+    items.retain(|item| !item.is_null());
+    edited(objects, place, &json!({ (list): items }))
+}
+
+fn relative(link: &str) -> &str { link.find("projects/").and_then(|start| link.get(start..)).unwrap_or(link) }
 
 fn resource(objects: &Objects, place: &str) -> Option<Value> {
-    let held = objects.resources.get(place)?;
-    let scope = match place.split('/').collect_vec()[..] {
+    let held = objects.get(place)?;
+    let project = place.split("/zones/").next().and_then(|project| objects.get(project)).unwrap_or(&Value::Null);
+    let is_on = |setting: &str| {
+        let mut items = ["/metadata/items", "/commonInstanceMetadata/items"].into_iter().zip([held, project]).flat_map(|(items, owner)| array(owner, items));
+        items.find(|item| item["key"] == setting).map(|item| text(item, "/value").eq_ignore_ascii_case("true"))
+    };
+    let assigned = match place.split('/').collect_vec()[..] {
+        [.., "zones", zone, "instances", _] => {
+            let effective = json!({ "enableOsloginMetadataValue": is_on("enable-oslogin"), "blockProjectSshKeysMetadataValue": is_on("block-project-ssh-keys") });
+            json!({ "zone": format!("zones/{zone}"), "resourceStatus": { "effectiveInstanceMetadata": effective } })
+        }
         [.., "zones", zone, _, _] => json!({ "zone": format!("zones/{zone}") }),
         [.., "regions", region, _, _] => json!({ "region": format!("regions/{region}") }),
+        [.., "networks", _] if held["enableUlaInternalIpv6"] == true => json!({ "internalIpv6Range": "fd20:1:2::/48" }),
         _ => json!({}),
     };
     let peerings = held["peerings"].as_array().into_iter().flatten().map(|peering| {
-        let remote = objects.resources.get(&format!("compute/v1/{}", text(peering, "/network"))).and_then(|remote| remote["peerings"].as_array());
+        let remote = objects.get(&format!("compute/v1/{}", text(peering, "/network"))).and_then(|remote| remote["peerings"].as_array());
         let is_returned = remote.into_iter().flatten().any(|back| place.ends_with(text(back, "/network")));
         merged(peering.clone(), &json!({ "state": if is_returned { "ACTIVE" } else { "INACTIVE" } }))
     });
-    let holds = |instance: &Value| array(instance, "/networkInterfaces").iter().any(|interface| at(interface, "/ipv6AccessConfigs/0/externalIpv6") == at(held, "/address"));
-    let users = objects.resources.iter().filter(|(path, instance)| text(held, "/ipVersion") == "IPV6" && path.contains("/instances/") && holds(instance));
+    let holds = |instance: &Value| {
+        let mut disks = array(instance, "/disks").iter().filter_map(|disk| disk["source"].as_str());
+        let mut addresses = array(instance, "/networkInterfaces").iter().flat_map(|interface| [at(interface, "/accessConfigs/0/natIP"), at(interface, "/ipv6AccessConfigs/0/externalIpv6")]);
+        disks.any(|source| relative(source) == relative(place)) || addresses.any(|address| address.is_string() && *address == held["address"])
+    };
+    let users = objects.resources.iter().filter(|(path, instance)| path.contains("/instances/") && holds(instance));
     let links = json!({
         "selfLink": format!("https://www.googleapis.com/{place}"),
         "users": held.get("users").cloned().unwrap_or_else(|| json!(users.map(|(path, _)| format!("https://www.googleapis.com/{path}")).collect_vec())),
         "peerings": peerings.collect_vec()
     });
-    Some(merged(merged(held.clone(), &scope), &links))
+    Some(merged(merged(held.clone(), &assigned), &links))
 }

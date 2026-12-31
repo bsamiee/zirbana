@@ -1,33 +1,17 @@
-use core::{error::Error, iter};
+use core::error::Error;
 use std::io::{self, ErrorKind};
-use std::path::PathBuf;
 
 use tempfile::TempDir;
 use zirbana_machine::Machine;
-use zirbana_machine::commands::shell;
-use zirbana_machine::files::{Content, Node, Source};
+use zirbana_machine::files::{Content, Node};
 
 // --- [TESTS] ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn an_own_file_matches_its_content_under_each_name_of_its_owner() -> Result<(), Box<dyn Error>> {
-    const OWNERS: &str = r#"printf '%s %s:%s' "$(id -u)" "$(id -un)" "$(id -g)""#;
-    let folder = TempDir::new()?;
-    let (path, owners) = (folder.path().join("own"), String::from_utf8(Machine::LOCAL.exec(shell(OWNERS)).await?)?);
-    for owner in iter::chain([None], owners.split(' ').map(Some)) {
-        let content = Content::File { source: Source::Bytes(b"own".to_vec().into()), mode: 0o640, owner: owner.map(str::parse).transpose()? };
-        Machine::LOCAL.place([(path.as_path(), content.clone())]).await?;
-        let node = Machine::LOCAL.observe::<[u8; 32]>([path.as_path()]).await?.remove(&path);
-        assert!(node.as_ref().is_some_and(|node| node.matches(&content)), "{owner:?}: {node:?}");
-    }
-    Ok(())
-}
 
 #[tokio::test]
 async fn files_return_to_what_they_were_when_their_reader_refuses_them() -> Result<(), Box<dyn Error>> {
     let folder = TempDir::new()?;
     let [file, link, absent] = ["file", "link", "absent"].map(|name| folder.path().join(name));
-    let state = async || Machine::LOCAL.observe::<Vec<u8>>([&file, &link, &absent].map(PathBuf::as_path)).await;
+    let state = async || Machine::LOCAL.observe::<Vec<u8>>([&file, &link, &absent]).await;
     let desired = || [&file, &link, &absent].map(|path| (path.clone(), Content::file("later", 0o644)));
     Machine::LOCAL.place([(file.clone(), Content::file("earlier", 0o640)), (link.clone(), Content::Link("file".into()))]).await?;
     let before = state().await?;

@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, stream};
-use itertools::{Either, Itertools};
+use itertools::Itertools;
 use nonempty_collections::NEVec;
 use oci_spec::image::Platform;
 use secrecy::ExposeSecret;
@@ -34,41 +34,46 @@ use crate::operator::{Context, Operator};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug)]
-struct MachineEngine<'run> {
-    docker: Option<&'run Docker>,
-    platform: Cow<'run, Platform>,
+// --- [ENGINES]
+
+#[derive(Clone, Copy)]
+pub(crate) struct Engine<'run> {
+    pub machine: &'run Name,
+    pub docker: &'run Docker,
+    pub platform: &'run Platform,
 }
 
-pub(crate) struct Engines<'run>(BTreeMap<&'run Name, MachineEngine<'run>>);
+pub(crate) struct Engines<'run>(BTreeMap<&'run Name, (Option<&'run Docker>, Cow<'run, Platform>)>);
 
 impl<'run> Engines<'run> {
     pub(crate) fn new(machines: &'run [Machine], engine: impl Fn(&Name) -> Option<(&'run Docker, &'run Platform)>, platform: impl Fn(&Name) -> Option<Platform>) -> Self {
         let engines = machines.iter().map(|machine| machine.id.name()).filter_map(|machine| {
-            let engine = match engine(machine) {
-                Some((docker, platform)) => MachineEngine { docker: Some(docker), platform: Cow::Borrowed(platform) },
-                None => MachineEngine { docker: None, platform: Cow::Owned(platform(machine)?) },
-            };
-            Some((machine, engine))
+            let (docker, observed) = engine(machine).unzip();
+            Some((machine, (docker, observed.map(Cow::Borrowed).or_else(|| platform(machine).map(Cow::Owned))?)))
         });
         Self(engines.collect())
     }
 
-    pub(super) fn docker(&self, machine: &Name) -> Option<&'run Docker> { self.0.get(machine)?.docker }
+    pub(super) fn docker(&self, machine: &Name) -> Option<&'run Docker> { self.0.get(machine)?.0 }
 
-    pub(super) fn platform(&self, machine: &Name) -> Option<&Platform> { Some(&self.0.get(machine)?.platform) }
+    pub(super) fn platform(&self, machine: &Name) -> Option<&Platform> { Some(&self.0.get(machine)?.1) }
 
-    pub(super) fn answering(&self, machine: &Name) -> Option<(&Docker, &Platform)> { self.docker(machine).zip(self.platform(machine)) }
+    pub(super) fn answering(&self, machine: &Name) -> Option<Engine<'_>> {
+        let (machine, (docker, platform)) = self.0.get_key_value(machine)?;
+        Some(Engine { machine, docker: (*docker)?, platform })
+    }
 }
+
+// --- [BUILDERS]
 
 struct Candidate<'project> {
     name: String,
     reference: Option<&'project MachineReference>,
-    builder: Result<Builder, Vec<Offer>>,
+    builder: Result<Builder, Option<Offer>>,
 }
 
 impl Candidate<'_> {
-    fn offers(&self) -> &[Offer] { self.builder.as_ref().map_or_else(Vec::as_slice, Builder::offers) }
+    fn offers(&self) -> &[Offer] { self.builder.as_ref().map_or_else(Option::as_slice, Builder::offers) }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -102,12 +107,16 @@ impl<'project> Builders<'project> {
 
     // --- [SELECTION]
 
-    pub(super) async fn open(&self, engines: &Engines<'_>) -> Result<Vec<Builder>, DeploymentError> {
-        Ok(self.candidates(engines).await?.into_iter().filter_map(|candidate| candidate.builder.ok()).collect())
+    pub(super) async fn open(&self, engines: &Engines<'_>, own: impl IntoIterator<Item = Engine<'_>>) -> Result<Vec<Builder>, DeploymentError> {
+        Ok(self.candidates(engines, own).await?.into_iter().filter_map(|candidate| candidate.builder.ok()).collect())
     }
 
-    pub(super) async fn select(&self, capture: &Capture, platforms: &NEVec<Platform>, engines: &Engines<'_>) -> Result<Vec<Builder>, DeploymentError> {
-        let candidates = self.candidates(engines).await?;
+    pub(super) async fn select(&self, capture: &Capture, platforms: &NEVec<Platform>, engines: &Engines<'_>, own: impl IntoIterator<Item = Engine<'_>>) -> Result<Vec<Builder>, DeploymentError> {
+        if !self.document.registries.is_empty() && self.builders().iter().any(|declared| matches!(declared, zirbana::builds::Builder::Local)) {
+            let context: &Context<'_> = self;
+            LocalEngine::find(EngineHome::User(&self.host.home))?.start(self.run, Some(context)).await?;
+        }
+        let candidates = self.candidates(engines, own).await?;
         let awaited = choose(&candidates, capture, platforms)?.into_iter().find_map(|candidate| candidate.reference.filter(|_| candidate.builder.is_err()));
         awaited.map_or(Ok(()), |reference| Err(self.awaiting(reference)))?;
         Ok(candidates.into_iter().filter_map(|candidate| candidate.builder.ok()).collect())
@@ -117,7 +126,7 @@ impl<'project> Builders<'project> {
         if !self.are_declared() {
             return Ok(BuilderChoice::default());
         }
-        let candidates = self.candidates(engines).await?;
+        let candidates = self.candidates(engines, None).await?;
         let chosen = choose(&candidates, capture, platforms)?;
         let builders = iter::zip(platforms.iter(), &chosen).map(|(platform, candidate)| (platforms::display(platform).to_string(), candidate.name.clone())).collect();
         let pools = chosen.into_iter().filter_map(|candidate| if let MachineReference::Pool(pool) = candidate.reference? { Some(pool.clone()) } else { None });
@@ -138,44 +147,32 @@ impl<'project> Builders<'project> {
         }
     }
 
-    async fn candidates(&self, engines: &Engines<'_>) -> Result<Vec<Candidate<'project>>, DeploymentError> {
-        let opening = stream::iter(self.builders()).then(async |declared| match declared {
-            zirbana::builds::Builder::Local => Ok::<_, DeploymentError>(vec![self.candidate(Place::Local, None).await?]),
-            zirbana::builds::Builder::Buildkit(server) => Ok(vec![self.candidate(Place::Buildkit(server), None).await?]),
-            zirbana::builds::Builder::Machine(reference) => self.machines(reference, engines).await,
+    async fn candidates(&self, engines: &Engines<'_>, own: impl IntoIterator<Item = Engine<'_>>) -> Result<Vec<Candidate<'project>>, DeploymentError> {
+        let declared = self.builders().iter().flat_map(|declared| match declared {
+            zirbana::builds::Builder::Local => vec![(None, Ok(Place::Local))],
+            zirbana::builds::Builder::Buildkit(server) => vec![(None, Ok(Place::Buildkit(server)))],
+            zirbana::builds::Builder::Machine(reference) => self.servers(reference, engines).into_iter().map(|server| (Some(reference), server)).collect(),
         });
-        Ok(opening.try_collect::<Vec<_>>().await?.into_iter().flatten().collect())
+        let own = own.into_iter().filter(|_| !self.are_declared()).map(|Engine { machine, docker, .. }| (None, Ok(Place::Machine(machine, docker))));
+        let opening = stream::iter(declared.chain(own)).then(async |(reference, place)| {
+            Ok(match place {
+                Ok(place) => Candidate { name: place.to_string(), reference, builder: Ok(self.opened(place).await?) },
+                Err(offer) => Candidate { name: reference.map_or_default(ToString::to_string), reference, builder: Err(offer) },
+            })
+        });
+        opening.try_collect().await
     }
 
-    async fn candidate(&self, place: Place<'_>, reference: Option<&'project MachineReference>) -> Result<Candidate<'project>, DeploymentError> {
-        Ok(Candidate { name: place.to_string(), reference, builder: Ok(self.opened(place).await?) })
-    }
-
-    async fn machines(&self, reference: &'project MachineReference, engines: &Engines<'_>) -> Result<Vec<Candidate<'project>>, DeploymentError> {
+    fn servers<'held>(&'held self, reference: &MachineReference, engines: &'held Engines<'_>) -> Vec<Result<Place<'held>, Option<Offer>>> {
         let members = self.environment.machines.iter().filter(|machine| reference.includes(machine)).map(|machine| machine.id.name());
-        let ordered = |machine: &Name| self.members.get().and_then(|members| members.get(machine)).map(|member| member.docker.clone());
-        let (answering, awaited): (Vec<_>, Vec<_>) = members.partition_map(|machine| match ordered(machine).or_else(|| engines.docker(machine).cloned()) {
-            Some(docker) => Either::Left((machine, docker)),
-            None => Either::Right(engines.platform(machine).cloned()),
-        });
-        let opening = stream::iter(answering).then(async |(machine, docker)| self.candidate(Place::Machine(machine, &docker), Some(reference)).await);
-        let offers = awaited.into_iter().flatten().take(1).map(|native| Offer { native, .. }).collect();
-        Ok(Some(opening.try_collect::<Vec<_>>().await?)
-            .filter(|open| !open.is_empty())
-            .unwrap_or_else(|| vec![Candidate { name: reference.to_string(), reference: Some(reference), builder: Err(offers) }]))
+        let ordered = |machine: &Name| self.members.get().and_then(|members| members.get(machine)).map(|member| &member.docker);
+        let places = members.map(|machine| ordered(machine).or_else(|| engines.docker(machine)).map(|docker| Place::Machine(machine, docker)).ok_or_else(|| engines.platform(machine)));
+        let (answering, awaited): (Vec<_>, Vec<_>) = places.partition_result();
+        let unready = answering.is_empty().then(|| awaited.into_iter().flatten().next().map(|native| Offer { native: native.clone(), .. })).map(Err);
+        answering.into_iter().map(Ok).chain(unready).collect()
     }
 
     // --- [CONNECTIONS]
-
-    pub(super) async fn reach_registries(&self) -> Result<(), DeploymentError> {
-        if self.document.registries.is_empty() || !self.builders().iter().any(|declared| matches!(declared, zirbana::builds::Builder::Local)) {
-            return Ok(());
-        }
-        let context: &Context<'_> = self;
-        LocalEngine::find(EngineHome::User(&self.host.home))?.start(self.run, Some(context)).await.map(drop)
-    }
-
-    pub(super) async fn on(&self, machine: &Name, docker: &Docker) -> Result<Builder, DeploymentError> { self.opened(Place::Machine(machine, docker)).await }
 
     async fn opened(&self, place: Place<'_>) -> Result<Builder, DeploymentError> {
         let (mut opened, name) = (self.opened.lock().await, place.to_string());
@@ -215,7 +212,7 @@ impl<'project> Builders<'project> {
 
     pub(super) fn cache(&self, app: &App) -> Cache {
         let named = |built: &App, environment: &Environment| {
-            let repository = View { document: self.document, environment: Some(environment) }.build_cache()?;
+            let repository = View::new(self.document, environment).build_cache()?;
             Some(tagged(repository.as_ref(), &cache_tag(&self.document.backend, built.id.name(), environment.id.name())))
         };
         let others = self.document.environments.iter().filter(|environment| !environment.preview && environment.id != self.environment.id);
@@ -227,7 +224,7 @@ impl<'project> Builders<'project> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn choose<'offered, 'project>(candidates: &'offered [Candidate<'project>], capture: &Capture, platforms: &NEVec<Platform>) -> Result<Vec<&'offered Candidate<'project>>, BuildError> {
-    let unread = candidates.iter().find(|candidate| candidate.builder.as_ref().is_err_and(Vec::is_empty));
+    let unread = candidates.iter().find(|candidate| candidate.builder.as_ref().is_err_and(Option::is_none));
     let chosen = platforms.iter().map(|platform| {
         let selected = capture.select(platform, candidates.iter().map(|candidate| (candidate, candidate.offers())));
         selected.or(unread).ok_or_else(|| BuildError::Unoffered { platform: Box::new(platform.clone()) })

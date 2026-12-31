@@ -42,5 +42,5 @@ impl Store for Replaceable {
 
     async fn watch(&self, prefix: &Path) -> Result<BoxStream<'static, ()>> { self.current().watch(prefix).await }
 
-    async fn time(&self, trial: &Path) -> Result<Timestamp> { self.current().time(trial).await }
+    async fn time(&self) -> Result<Option<Timestamp>> { self.current().time().await }
 }

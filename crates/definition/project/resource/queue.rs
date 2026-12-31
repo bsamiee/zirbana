@@ -53,11 +53,3 @@ impl TryFrom<Queue> for Received {
         Ok(Self { name, keep, message, options })
     }
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-#[display(rename_all = "lowercase")]
-pub enum Role {
-    Private,
-    Sender,
-    Receiver,
-}

@@ -1,9 +1,8 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
-use std::sync::Arc;
 
 use futures::future::join_all;
+use futures::{StreamExt, stream};
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use uuid::Uuid;
@@ -17,13 +16,14 @@ use zirbana_rollouts::copies::Version;
 use zirbana_state::records::Revision;
 
 use super::process::{Process, ProcessCopy};
-use super::{Convergence, Reconciler, Setback};
+use super::{Convergence, Finding, Reconciler, Subject};
 use crate::DeploymentError;
 use crate::application::Platform;
 use crate::network::connectivity::names::Names;
 use crate::network::ingress::{Entrances, LedRoute};
 use crate::operator::{Claimed, Operator};
 use crate::state::Snapshot;
+use crate::state::replicas::{Member, Service};
 use crate::state::work::routes;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -64,8 +64,8 @@ impl Process<'_> {
     }
 
     fn visited(&self, operator: &Operator<'_>, is_called: bool) -> BTreeMap<Revision, routes::Version> {
-        let weights = self.workload(&BTreeMap::new()).weights(self.split);
-        let serving = self.copies.values().filter(|copy| self.is_visited(copy)).map(|copy| ((copy.version, copy.release()), [copy]));
+        let weights = self.workload(None).weights(self.split);
+        let serving = self.copies.values().filter(|copy| copy.is_visited()).map(|copy| ((copy.version, copy.release()), [copy]));
         let serving = grouped::<_, _, Vec<_>>(serving);
         let releases = serving.keys().map(|(_, release)| *release).chain(self.releases.both().into_iter().flatten().map(|release| release.release)).collect::<BTreeSet<_>>();
         let revision = |release: Uuid| self.state.releases.find(release).map_or(Revision { at: Timestamp::UNIX_EPOCH, id: release }, |identity| identity.revision);
@@ -76,7 +76,7 @@ impl Process<'_> {
             (known.id == release || !releases.contains(&known.id)).then_some(*known)
         };
         let named = |version: Version, release: Uuid| serving.get(&(version, release)).and_then(|copies| answered(release, copies)).unwrap_or_else(|| revision(release));
-        let count = |copies: &[&ProcessCopy<'_>]| copies.iter().map(|copy| copy.member.copies.ready() as u64).sum::<u64>();
+        let count = |copies: &[&ProcessCopy<'_>]| copies.iter().map(|copy| copy.member.copies.serving() as u64).sum::<u64>();
         let all = |version: Version| serving.iter().filter(|((other, _), _)| *other == version).map(|(_, copies)| count(copies)).sum::<u64>();
         let shares = serving.iter().filter_map(|((version, release), copies)| {
             let whole = NonZero::<u64>::from(NonZero::<u32>::from(weights[*version]?)).get();
@@ -98,7 +98,7 @@ impl Process<'_> {
 }
 
 impl<P: Platform> Reconciler<'_, P> {
-    pub(super) async fn publish(&self, state: &Snapshot, processes: &[Process<'_>]) -> (Vec<(ProcessReference, Setback)>, BTreeMap<Address, Vec<String>>) {
+    pub(super) async fn publish(&self, state: &Snapshot, processes: &[Process<'_>]) -> (Vec<(ProcessReference, Finding)>, BTreeMap<Address, Vec<(String, Member)>>) {
         let (connectivity, entrances) = (self.request.platform.connectivity(state), Entrances::new(&self.claimed));
         let seen = processes.iter().filter(|process| !process.is_unseen());
         let unpublished = seen.filter_map(|process| Some((process, process.unpublished(&self.claimed, Some(&connectivity.names(&process.address)))?)));
@@ -108,7 +108,7 @@ impl<P: Platform> Reconciler<'_, P> {
             let answers = |copy: &&ProcessCopy<'_>| visited.values().any(|version| version.backends.contains_key(copy.container()));
             let locating = process.copies.values().filter(answers).map(async |copy| {
                 let locating = async {
-                    let listener = process.listener(copy).ok_or_else(|| DeploymentError::Unplanned { name: process.reference.process.clone() })?;
+                    let listener = process.listener(copy).ok_or_else(|| DeploymentError::unplanned(&process.reference.process))?;
                     self.runtime(&copy.member.on).await?.backend(copy.container(), listener, &places, &connectivity).await
                 };
                 locating.await.map(|backend| (copy.container().to_owned(), backend)).map_err(|error| (copy, error))
@@ -119,30 +119,34 @@ impl<P: Platform> Reconciler<'_, P> {
             };
             let (absent, unlocated): (Vec<_>, Vec<_>) = unlocated.into_iter().partition(|(copy, error)| is_absent(copy, error));
             let is_answered = unlocated.is_empty() || !located.is_empty();
-            let setbacks = unlocated.into_iter().map(|(copy, error)| match process.setback(copy.version, copy, error) {
-                Setback::Place(_, waiting) if !is_answered => Setback::Process(waiting),
-                setback => setback,
+            let findings = unlocated.into_iter().map(|(copy, error)| match process.finding(copy.version, copy, error) {
+                Finding::Wait(Subject::Place(_), waiting) if !is_answered => Finding::Wait(Subject::Process, waiting),
+                finding => finding,
             });
             let split = visited.into_iter().map(|(revision, version)| {
                 let backends = version.backends.keys().filter_map(|container| located.get(container)).map(|backend| (backend.identity.clone(), backend.on.clone())).collect();
                 (revision, routes::Version { backends, ..version })
             });
             let split = is_answered.then(|| (process.address.clone(), split.collect::<BTreeMap<_, _>>()));
-            (split, located, setbacks.map(|setback| (process.reference.clone(), setback)).collect_vec(), (process.address.clone(), absent.into_iter().map(|(copy, _)| copy.name.clone()).collect_vec()))
+            let stopped = absent.into_iter().map(|(copy, _)| (copy.name.clone(), Member { service: Service::Stopped, ..copy.member.clone() })).collect_vec();
+            (split, located, findings.map(|finding| (process.reference.clone(), finding)).collect_vec(), (process.address.clone(), stopped))
         });
-        let (splits, backends, setbacks, absent): (Vec<_>, Vec<_>, Vec<_>, BTreeMap<_, _>) = join_all(locating).await.into_iter().multiunzip();
+        let (splits, backends, findings, absent): (Vec<_>, Vec<_>, Vec<_>, BTreeMap<_, _>) = join_all(locating).await.into_iter().multiunzip();
         let backends = backends.into_iter().flat_map(BTreeMap::into_values).map(|backend| (backend.identity.clone(), backend)).collect();
-        let (splits, left) = (splits.into_iter().flatten().collect::<BTreeMap<_, _>>(), gone.iter().map(|(process, _)| process.address.clone()).collect::<BTreeSet<_>>());
-        let published = if splits.is_empty() { Ok(()) } else { Box::pin(entrances.publish(&splits, &backends, &connectivity)).await };
-        let withdrawn = if left.is_empty() { Ok(()) } else { Box::pin(entrances.withdraw(&left)).await };
-        let refused = [(published, splits.into_keys().collect()), (withdrawn, left)].into_iter().filter_map(|(outcome, workloads)| Some((Arc::new(DeploymentError::from(outcome.err()?)), workloads)));
-        let refused = refused.flat_map(|(error, workloads)| processes.iter().filter(move |process| workloads.contains(&process.address)).map(move |process| (process, Arc::clone(&error))));
+        let splits = splits.into_iter().flatten().collect::<BTreeMap<_, _>>();
+        let left = gone.into_iter().map(|(process, visited)| (process.address.clone(), visited)).collect();
+        let publishing = stream::iter([splits, left]).filter_map(async |splits| {
+            let published = if splits.is_empty() { Ok(()) } else { Box::pin(entrances.publish(&splits, &backends, &connectivity)).await };
+            Some((DeploymentError::from(published.err()?), splits))
+        });
+        let refused = publishing.collect::<Vec<_>>().await.into_iter();
+        let refused = refused.flat_map(|(error, splits)| processes.iter().filter(move |process| splits.contains_key(&process.address)).map(move |process| (process, error.clone())));
         let (down, refused): (Vec<_>, Vec<_>) = refused.partition(|(process, _)| process.status.is_down);
         for (process, error) in down {
-            tracing::warn!(process = %process.reference, error = %Report::new(error), "could not take the copies out of the routes, and ends them all the same");
+            tracing::warn!(process = %process.reference, %error, "could not take the copies out of the routes, and ends them all the same");
         }
-        let refused = refused.into_iter().map(|(process, error)| (process.reference.clone(), Setback::new(None, error.into())));
-        (setbacks.into_iter().flatten().chain(refused).collect(), absent.into_iter().filter(|(_, copies)| !copies.is_empty()).collect())
+        let refused = refused.into_iter().map(|(process, error)| (process.reference.clone(), Finding::new(None, error)));
+        (findings.into_iter().flatten().chain(refused).collect(), absent.into_iter().filter(|(_, copies)| !copies.is_empty()).collect())
     }
 }
 
@@ -153,19 +157,16 @@ impl Claimed<'_> {
             let former = before.published().filter(|(workload, _)| workload.root() == owner.root()).map(|(_, publication)| publication).collect_vec();
             let is_given = |led: LedRoute<'_>| former.iter().any(|publication| publication.carries(led));
             let taking = self.selected_copies(&state, |process| process.lacks(self, |led| process.address.root() == owner.root() || is_given(led)))?;
-            if taking.is_empty() {
-                return Ok(());
-            }
-            let convergence = Convergence { operator: self, platform, processes: &taking, .. };
+            let convergence = Convergence { platform, processes: &taking, .. };
             let publishing = convergence.reconcile(async |copies| {
                 let state = copies.claimed.state();
                 let (unpublished, _) = copies.publish(&state, &copies.read(&state)).await;
                 copies.progress.note(unpublished)?;
                 Ok(BTreeMap::new())
             });
-            DeploymentError::all(publishing.await?.failures)
+            publishing.await?.waiting().map(drop)
         };
         let handed = Box::pin(handing).await;
-        handed.unwrap_or_else(|error| tracing::warn!(%owner, error = %Report::new(error), "an address that it gave up has no program until the next `apply` or a controller publishes it"));
+        handed.unwrap_or_else(|error| tracing::warn!(%owner, %error, "an address that it gave up has no program until the next `apply` or a controller publishes it"));
     }
 }

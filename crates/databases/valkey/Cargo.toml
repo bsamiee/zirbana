@@ -35,7 +35,7 @@ client = [
     "dep:tokio-io-timeout",
     "dep:tokio-rustls",
 ]
-docker = ["client", "dep:bollard", "dep:uuid", "dep:zirbana-docker", "dep:zirbana-registry", "dep:zirbana-terminal", "tokio/fs"]
+docker = ["client", "dep:bollard", "dep:uuid", "dep:zirbana-docker", "dep:zirbana-registry", "dep:zirbana-terminal", "schemars/uuid1", "tokio/fs"]
 opentelemetry = ["client", "dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
 
 [dependencies]
@@ -61,7 +61,7 @@ tokio = { workspace = true, features = ["io-util", "net", "rt", "time"], optiona
 tokio-io-timeout = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
 url.workspace = true
-uuid = { workspace = true, optional = true }
+uuid = { workspace = true, features = ["serde", "std", "v7"], optional = true }
 zirbana-docker = { workspace = true, optional = true }
 zirbana-registry = { workspace = true, optional = true }
 zirbana-telemetry = { workspace = true, features = ["signals"], optional = true }

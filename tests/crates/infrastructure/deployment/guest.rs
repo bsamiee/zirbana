@@ -9,10 +9,10 @@ use tokio::net::UnixListener;
 use tokio::time::timeout;
 use zirbana::local::Docker;
 use zirbana::quantities::Size;
-use zirbana_deployment::DeploymentError;
 use zirbana_deployment::development::docker::guest::largest;
 use zirbana_deployment::host::docker::LocalEngine;
 use zirbana_deployment::host::paths::EngineHome;
+use zirbana_docker::DockerError;
 use zirbana_lima::Allocation;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -43,6 +43,6 @@ async fn a_docker_that_accepts_and_never_answers_is_given_up() -> io::Result<()>
     let socket = home.path().join("docker.sock");
     let _silent = UnixListener::bind(&socket)?;
     let answered = timeout(Duration::from_mins(1), LocalEngine::at(EngineHome::User(home.path()), socket).connect()).await;
-    assert_matches!(answered, Ok(Err(DeploymentError::Foreign(_))));
+    assert_matches!(answered, Ok(Err(silence)) if silence.only::<DockerError>().is_some());
     Ok(())
 }

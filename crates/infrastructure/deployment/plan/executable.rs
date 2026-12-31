@@ -5,7 +5,6 @@ use std::sync::Arc;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_with::{base64::Base64, serde_as};
-use uuid::Uuid;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::{errors::grouped, names::Name};
@@ -16,10 +15,9 @@ use zirbana_provisioning::outputs::Exposed;
 use zirbana_state::Scope;
 use zirbana_state::records::{Fingerprint, Revision};
 
-use super::Deployment;
+use super::{Deployment, ReleaseRequest};
 use crate::DeploymentError;
 use crate::application::artifacts::ImagePlan;
-use crate::definition::target::Apps;
 use crate::operator::Operator;
 use crate::services::postgres::schemas::SchemaInputs;
 use crate::state::plans::{PlannedImage, SavedPlan};
@@ -34,12 +32,12 @@ use crate::state::{Basis, Progress, ReviewedRelease, Snapshot, differing, sealed
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[serde_as]
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Executable {
     backend: Name,
     pub(crate) environment: Name,
-    pub(crate) apps: Apps,
+    pub(crate) request: ReleaseRequest,
     engine: String,
     definition: Fingerprint,
     pub(crate) revision: Revision,
@@ -56,11 +54,8 @@ pub struct Executable {
 
 impl Executable {
     pub(super) async fn capture(Deployment { assignment, graph, artifacts, basis, key, .. }: &Deployment<'_>, state: &Snapshot) -> Result<Self, DeploymentError> {
-        graph
-            .changes()
-            .find(|change| is_unresolved(change))
-            .map_or(Ok(()), |change| Err(DeploymentError::Stale { environment: assignment.name().clone(), reason: format!("{} has no reviewed schema changes", change.address) }))?;
-        let placed = assignment.placement.allocations().map(|held| (held.workload.clone(), [(held.machine.clone(), held.copies)]));
+        graph.changes().find(|change| is_unresolved(change)).map_or(Ok(()), |change| Err(DeploymentError::stale(assignment.name(), format!("{} has no reviewed schema changes", change.address))))?;
+        let placed = assignment.placement.allocations.iter().map(|held| (held.workload.clone(), [(held.machine.clone(), held.copies)]));
         let repository = assignment.repository();
         let images = artifacts.builds.artifacts.iter().filter_map(|(app, artifact)| {
             let image = match &artifact.image {
@@ -73,7 +68,7 @@ impl Executable {
         Ok(Self {
             backend: assignment.document.backend.clone(),
             environment: assignment.name().clone(),
-            apps: assignment.apps.clone(),
+            request: ReleaseRequest { apps: assignment.apps.clone(), basis: None, ..assignment.intended.request.clone() },
             engine: assignment.host.engine.release_identity().await?,
             definition: definition(key, assignment.document)?,
             revision: Revision::new(assignment.host.started),
@@ -98,16 +93,11 @@ impl Executable {
 
     pub(crate) fn review_basis(&self) -> Result<ReviewedRelease, DeploymentError> { Ok(ReviewedRelease { fingerprint: Fingerprint::of(self)?, scope: self.basis.scope.clone() }) }
 
-    pub(crate) fn approval(&self, source: &impl Serialize) -> Result<Fingerprint, DeploymentError> {
-        let Self { backend, environment, apps, engine, definition, revision: _, basis, placed, key: _, graph, sql: _, images: _ } = self;
-        Ok(Fingerprint::of(&(source, backend, environment, apps, engine, definition, basis, placed, by_address(graph)))?)
-    }
-
-    fn stale(&self, reason: impl core::fmt::Display) -> DeploymentError { DeploymentError::Stale { environment: self.environment.clone(), reason: reason.to_string() } }
+    fn stale(&self, reason: impl core::fmt::Display) -> DeploymentError { DeploymentError::stale(&self.environment, reason) }
 
     pub(super) async fn admit(&self, operator: &Operator<'_>, state: &Snapshot) -> Result<(), DeploymentError> {
         let definition = state.key().or_else(|| self.key.clone()).map(|key| definition(&key, operator.document)).transpose()?;
-        (self.backend == operator.document.backend && definition == Some(self.definition)).ok_or_else(|| self.stale("the backend definition changed"))?;
+        ((&self.backend, &self.environment) == (&operator.document.backend, operator.name()) && definition == Some(self.definition)).ok_or_else(|| self.stale("the backend definition changed"))?;
         (self.engine == operator.host.engine.release_identity().await?).ok_or_else(|| self.stale("the engine release changed"))
     }
 
@@ -164,7 +154,7 @@ impl Executable {
                         rebinds(now)
                             || now.action.is_change()
                                 && reviewed.get(&now.address).is_none_or(|saved| {
-                                    let completed = state.record(&now.address).and_then(|held| held.current.as_ref()).filter(|held| held.release == Some(self.revision.id));
+                                    let completed = state.current(&now.address).filter(|held| held.release == Some(self.revision.id));
                                     let repeated = completed.is_some() && matches!(now.reason, Reason::Drifted(_) | Reason::Missing | Reason::Unrecorded);
                                     let opened = is_opening(&now.address) && ours(&now.address) && completed.is_some_and(|held| held.dependencies.is_empty()) && now.dependencies == saved.dependencies;
                                     let remains = |address: &&Address| active.contains(address);
@@ -217,13 +207,14 @@ impl Executable {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Executable {
-    pub(crate) async fn record(&self, operator: &Operator<'_>, releases: BTreeSet<Uuid>) -> Result<(), DeploymentError> {
+    pub(crate) async fn record(&self, operator: &Operator<'_>) -> Result<(), DeploymentError> {
         let saved = operator.host.claimant(format_args!("save a plan for {}", operator.name()));
         let copied = self.graph.iter().filter_map(|change| match &change.work {
             Work::Artifacts(Artifacts::Copy { from, inputs }) => Some((change.address.root().try_as_app_ref()?.clone(), PlannedImage::copied(from, inputs)?)),
             _ => None,
         });
         let images = self.images.clone().into_iter().chain(copied).collect();
+        let releases = self.request.provenance.apps.values().filter_map(|change| change.to).collect();
         let plan = SavedPlan { saved, revision: self.revision, fingerprint: self.review_basis()?.fingerprint, basis: self.basis.clone(), images, releases };
         operator.run.bounded(async || Box::pin(plan.save(&operator.partition().await?, &operator.state().await?, operator.run.interrupted())).await).await
     }
@@ -251,14 +242,8 @@ fn is_left(now: &Change<Infrastructure>, saved: &Change<Infrastructure>, opened:
         _ => continuing || now.reason == saved.reason,
     };
     let data = now.data == saved.data || matches!(now.data, DataEffect::None | DataEffect::Retained);
-    let price = match (&now.cost, &saved.cost) {
-        (Some(now), Some(held)) => {
-            let mut reviewed = held.iter();
-            now.iter().all(|charge| reviewed.any(|known| known == charge))
-        }
-        (Some(now), None) => now.is_empty(),
-        (None, _) => saved.cost.is_none(),
-    };
+    let mut reviewed = saved.cost.iter().flatten();
+    let price = now.cost.as_ref().map_or(saved.cost.is_none(), |now| now.iter().all(|price| reviewed.any(|known| known.charge == price.charge)));
     saved.action.is_change()
         && (saved.action == now.action || continuing)
         && now.recorded == saved.recorded
@@ -280,10 +265,10 @@ fn is_left(now: &Change<Infrastructure>, saved: &Change<Infrastructure>, opened:
 
 fn is_opening(address: &Address) -> bool { matches!(StepKind::of(address), Some(StepKind::Firewall(_))) }
 
-fn is_unresolved(change: &Change<Infrastructure>) -> bool {
+const fn is_unresolved(change: &Change<Infrastructure>) -> bool {
     match (&change.work, &change.observed) {
         (Work::Share(Share { schema: Some(_), .. }) | Work::Endpoint(Endpoint { declared: Some(_), .. }), Some(Observed::Unread { .. })) => true,
-        (_, Some(observed)) => observed.schema().is_some_and(Schema::is_unresolved),
+        (_, Some(observed)) => matches!(observed.schema(), Some(Schema::Unresolved { .. })),
         (_, None) => false,
     }
 }

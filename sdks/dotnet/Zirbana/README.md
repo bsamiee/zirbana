@@ -192,10 +192,9 @@ export default backend('studio', api, shop);
 
 ```csharp
 using Zirbana;
-using Zirbana.ShopApp;
 using Zirbana.ShopApp.OrdersApi;
 
-using OrdersClient orders = new(Resources.Orders.Read());
+using OrdersClient orders = new();
 try
 {
     Order order = await orders.GetOrderAsync(7, tag: ["gift"]);

@@ -16,33 +16,37 @@ name = "backup"
 path = "main.rs"
 
 [dependencies]
+derive_more = { workspace = true, features = ["is_variant"] }
 fs-err.workspace = true
 futures.workspace = true
+http.workspace = true
 jiff = { workspace = true, features = ["serde"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync"] }
+tokio-util = { workspace = true, features = ["rt"] }
 uuid = { workspace = true, features = ["v4"] }
+zirbana-accounts = { workspace = true, features = ["aws-sdk"] }
 zirbana-backup = { workspace = true, features = ["azure", "google"] }
+zirbana-docker-tests.workspace = true
 zirbana-faults.workspace = true
+zirbana-object-storage = { workspace = true, features = ["servers"] }
 
 [dev-dependencies]
 async-trait.workspace = true
 aws-sdk-s3.workspace = true
-aws-smithy-http-client.workspace = true
 google-cloud-gax.workspace = true
 google-cloud-storage.workspace = true
 google-cloud-wkt.workspace = true
-http.workspace = true
 object_store.workspace = true
 percent-encoding.workspace = true
 proptest = { workspace = true, features = ["attr-macro"] }
 rstest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tokio = { workspace = true, features = ["test-util", "time"] }
 url.workspace = true
 zirbana-accounts = { workspace = true, features = ["azure", "google"] }
 zirbana-accounts-tests.workspace = true
-zirbana-docker-tests.workspace = true
 
 [lints]
 workspace = true

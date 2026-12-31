@@ -1,8 +1,4 @@
-"""Builders of a definition, and the types they accept.
-
-`zirbana-bindings` writes this file from the schema of the definition. Change a type or a description
-where the schema declares it, and the form of this file in the generator's `python.rs`.
-"""
+"""Builders of a definition and the types they take, written by `cargo xtask generate` from the schema of the definition."""
 
 from zirbana import _values
 lazy import zirbana
@@ -18,6 +14,7 @@ class Tunnel(_values.Declaration):
     """Publish the route through a Cloudflare tunnel."""
 
     __slots__ = ()
+
 
 
 def tunnel(
@@ -62,6 +59,7 @@ class ObjectStorage(_values.Declaration):
     __slots__ = ()
 
 
+
 def object_storage() -> ObjectStorage:
     """Cloudflare R2 for app object storage. Provisioning is unavailable."""
     return _values.build(ObjectStorage, {}, tag="cloudflare.objectStorage")
@@ -71,6 +69,7 @@ class R2(_values.Declaration):
     """Existing Cloudflare R2 bucket. Authenticate with R2 S3 credentials."""
 
     __slots__ = ()
+
 
 
 def r2(bucket: str, /, *, credential: str | None = None) -> R2:
@@ -87,6 +86,7 @@ class Zone(_values.Declaration):
     """Cloudflare zone located by exact domain and optional account."""
 
     __slots__ = ()
+
 
 
 def zone(

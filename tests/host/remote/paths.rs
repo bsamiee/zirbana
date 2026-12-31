@@ -1,199 +1,74 @@
 use core::assert_matches;
-use core::error::Error;
 use core::net::{IpAddr, Ipv4Addr, SocketAddrV4};
-use core::str::FromStr;
+use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use futures::future::join_all;
 use itertools::Itertools;
-use rstest::rstest;
-use serde::Deserialize;
-use serde_json::{Map, Value, json};
 use url::Url;
-use zirbana::decoding::read;
 use zirbana::network::Wireguard;
-use zirbana::reference::Address;
-use zirbana::route::Ingress;
+use zirbana::reference::{Address, Segment};
 use zirbana_accounts_tests::Outcome;
+use zirbana_declarations::{Environment, Process, ProcessRun, Ready, Replicas, ResourceKind, Upkeep, app, environment, grant, granted, image, instance, override_, place, postgres, volume, wireguard};
 use zirbana_deployment::CallerPath;
-use zirbana_deployment::state::work::Outputs;
-use zirbana_docker_tests::{Endpoint, Network, Outage, docker};
+use zirbana_deployment::plan::drift;
+use zirbana_deployment::plan::notes::{Note, Remedy};
+use zirbana_docker_tests::{Network, docker};
 use zirbana_placement::catalog::ServiceEngine;
+use zirbana_postgres::installation::PORT;
 use zirbana_provisioning::graph::Reason;
-use zirbana_reachability::networks::{Reach, Route};
 use zirbana_reachability::paths::Encryption;
 
-use super::grants::{Consumer, DATABASE, ROWS, parameter};
-use crate::support::checkout::with;
-use crate::support::deployment::{Deployment, Plan, answering, app, eventually};
-use crate::support::machines::{Machine, private_url};
-use crate::support::{BUSYBOX, succeeded};
+use crate::support::deployment::{Deployment, private_network};
+use crate::support::fixtures::{eventually, settles};
+use crate::support::machines::Machine;
+use crate::support::programs::{client, idle, kill_on_stop, site};
+use crate::support::{BUSYBOX, Invocation};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const CALL: &str = "app:web/process:call";
 
-const GRIND: &str = "app:mill/process:grind";
+const GRIND: &str = "app:mill/process:web";
 
-const ENOUGH: usize = 10;
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [SUPPLIERS]
-
-struct Supplier {
-    name: &'static str,
-    network: Network,
-    endpoints: BTreeMap<String, Endpoint>,
-}
-
-impl Supplier {
-    fn of(name: &'static str, machines: &[&Machine]) -> io::Result<Self> {
-        let network = Network::create()?;
-        let endpoints = machines.iter().map(|machine| Ok((machine.name().to_owned(), network.join(&machine.system.container)?))).collect::<io::Result<_>>()?;
-        Ok(Self { name, network, endpoints })
-    }
-
-    fn address(&self, machine: &Machine) -> Result<Ipv4Addr, String> {
-        self.endpoints.get(machine.name()).map(|endpoint| endpoint.address).ok_or_else(|| format!("{} does not stand at {}", machine.name(), self.name))
-    }
-
-    fn declaration(&self, machines: &[&Machine]) -> Value {
-        let subnet = self.network.subnet().to_string();
-        json!({ "id": format!("network:{}", self.name), "blocks": [subnet], "subnets": [{ "cidr": subnet, "machines": identities(machines) }] })
-    }
-}
-
-// --- [PACKETS]
-
-#[derive(Deserialize)]
-struct Ruleset {
-    nftables: Vec<Object>,
-}
-
-#[derive(Deserialize)]
-struct Object {
-    counter: Option<Counter>,
-}
-
-#[derive(Deserialize)]
-struct Counter {
-    name: String,
-    packets: u64,
-}
-
-// --- [CALLS]
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Answer {
-    caller: Ipv4Addr,
-    word: String,
-    failures: u64,
-}
-
-impl FromStr for Answer {
-    type Err = Box<dyn Error>;
-
-    fn from_str(row: &str) -> Result<Self, Self::Err> {
-        let [caller, word, failures] = row.split('|').collect_array().ok_or_else(|| format!("no answer of a worker: {row:?}"))?;
-        Ok(Self { caller: caller.parse()?, word: word.to_owned(), failures: failures.parse()? })
-    }
-}
+const HTTP: NonZero<u16> = NonZero::new(8080).unwrap();
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn identities(machines: &[&Machine]) -> Vec<String> { machines.iter().map(|machine| format!("machine:{}", machine.name())).collect() }
-
-fn paths(plan: &Value) -> Outcome<BTreeSet<(String, Option<IpAddr>, Encryption)>> {
-    let imported = plan.get("imports").and_then(Value::as_object).into_iter().flat_map(Map::values).filter_map(|import| import.get("paths"));
-    let listed = plan.get("paths").into_iter().chain(imported).map(serde_path_to_error::deserialize::<_, Vec<CallerPath<String>>>).collect::<Result<Vec<_>, _>>()?;
-    let address = |route: Route<String>| route.to.filter(|_| route.reach() != Reach::Machine)?.address;
-    Ok(listed.into_iter().flatten().map(|CallerPath { from, route, encryption, .. }| (from.to_string(), address(route), encryption)).collect())
+fn ways<'plan, H: 'plan>(paths: impl IntoIterator<Item = &'plan CallerPath<H>>) -> BTreeSet<(String, IpAddr, Encryption)> {
+    paths.into_iter().filter_map(|path| Some((path.from.to_string(), path.route.to?.address?, path.encryption))).collect()
 }
 
-fn path(from: &str, to: Ipv4Addr, encryption: Encryption) -> BTreeSet<(String, Option<IpAddr>, Encryption)> { [(format!("machine:{from}"), Some(to.into()), encryption)].into() }
+fn way(from: &Machine, to: Ipv4Addr, encryption: Encryption) -> BTreeSet<(String, IpAddr, Encryption)> { [(format!("machine:{}", from.name()), to.into(), encryption)].into() }
 
-// --- [PROGRAMS]
-
-async fn copy(machine: &Machine, process: &str) -> Outcome<String> {
-    let process = process.parse::<Address>()?;
-    let running = machine.components().await?.into_iter().find(|(address, _)| process.contains(address));
-    Ok(running.ok_or_else(|| format!("{process} does not run on {}", machine.name()))?.1)
+pub(super) async fn published(machine: &Machine, program: &str, port: NonZero<u16>, address: Ipv4Addr) -> Outcome<SocketAddrV4> {
+    let bindings = machine.exec(&["docker", "port", &machine.copy(program).await?, &format!("{port}/tcp")])?;
+    let socket = bindings.lines().filter_map(|binding| binding.parse::<SocketAddrV4>().ok()).find(|socket| *socket.ip() == address);
+    Ok(socket.ok_or_else(|| format!("{program} answers at {bindings}, and not at {address}"))?)
 }
-
-async fn variable(machine: &Machine, process: &str, name: &str) -> Outcome<Url> { Ok(machine.exec(&["docker", "exec", &copy(machine, process).await?, "printenv", name])?.parse()?) }
-
-async fn published(machine: &Machine, process: &str, address: Ipv4Addr) -> Outcome<SocketAddrV4> {
-    let container = machine.docker.api().inspect_container(&copy(machine, process).await?, None).await?;
-    let bindings = container.network_settings.and_then(|settings| settings.ports).unwrap_or_default().into_values().flatten().flatten().collect::<Vec<_>>();
-    let binding = bindings.iter().find(|binding| binding.host_ip.as_deref().and_then(|ip| ip.parse().ok()) == Some(address));
-    let port = binding.and_then(|binding| binding.host_port.as_deref()?.parse().ok());
-    Ok(SocketAddrV4::new(address, port.ok_or_else(|| format!("{process} answers at {bindings:?}, and not at {address}"))?))
-}
-
-async fn word(machine: &Machine) -> Outcome<String> { Ok(machine.read(&copy(machine, GRIND).await?, "/www/index.html").await?.trim().to_owned()) }
 
 // --- [MESH]
 
-pub(super) fn mesh_address(machine: &Machine) -> Outcome<Ipv4Addr> {
+fn mesh_addresses(machine: &Machine) -> Outcome<BTreeSet<Ipv4Addr>> {
     const SHOW: &str = r#"ip -oneline -4 address show dev "$(wg show interfaces)" | awk '{ sub("/.*", "", $4); print $4 }'"#;
-    Ok(machine.exec(&["sh", "-ec", SHOW])?.parse()?)
+    Ok(machine.exec(&["sh", "-ec", SHOW])?.lines().map(str::parse).collect::<Result<_, _>>()?)
 }
 
-fn count_packets(machine: &Machine, network: &Network) -> io::Result<()> {
-    let (Wireguard { port, .. }, subnet, operator) = (Wireguard { .. }, network.subnet(), network.gateway());
-    let rules = format!(
-        r#"table inet crossing {{
-            counter tunnelled {{ }}
-            counter open {{ }}
-            chain counted {{ udp sport {port} udp dport {port} counter name "tunnelled" return; counter name "open"; }}
-            chain incoming {{ type filter hook prerouting priority -350; iifname != "lo" ip saddr {subnet} ip saddr != {operator} jump counted; }}
-            chain outgoing {{ type filter hook postrouting priority 350; oifname != "lo" ip daddr {subnet} ip daddr != {operator} jump counted; }}
-        }}"#
-    );
-    machine.system.exec(&["nft", "--file", "-"], &rules).map(drop)
-}
-
-fn counted_packets(machine: &Machine) -> Outcome<[u64; 2]> {
-    let listed: Ruleset = read(machine.exec(&["nft", "--json", "list", "counters", "table", "inet", "crossing"])?.as_bytes())?;
-    let packets = listed.nftables.into_iter().filter_map(|object| object.counter).map(|counter| (counter.name, counter.packets)).collect::<BTreeMap<_, _>>();
-    Ok(["tunnelled", "open"].try_map(|name| packets.get(name).copied().ok_or_else(|| format!("no counter {name} in {packets:?}")))?)
-}
-
-// --- [ANSWERS]
-
-async fn answers(database: &Machine) -> Outcome<Vec<Answer>> { database.query("web_db", "select host(caller), word, failures from answer order by number").await?.lines().map(str::parse).collect() }
-
-async fn further_answers(database: &Machine, since: usize, callers: &[Ipv4Addr]) -> Outcome<Vec<Answer>> {
-    let has_called = |answers: &[Answer], caller: &Ipv4Addr| answers.iter().filter(|answer| answer.caller == *caller).count() >= ENOUGH;
-    let calling = eventually(async || {
-        let answers = answers(database).await?.split_off(since);
-        callers.iter().all(|caller| has_called(&answers, caller)).ok_or_else(|| format!("{callers:?} got too few answers: {answers:?}"))?;
-        Ok(answers)
-    });
-    calling.await
-}
-
-fn heard(answers: &[Answer]) -> BTreeMap<Ipv4Addr, BTreeSet<(&str, u64)>> {
-    answers.iter().map(|Answer { caller, word, failures }| (*caller, (word.as_str(), *failures))).into_grouping_map().collect::<BTreeSet<_>>().into_iter().collect()
+pub(super) fn mesh_address(machine: &Machine) -> Outcome<Ipv4Addr> {
+    mesh_addresses(machine)?.into_iter().exactly_one().map_err(|addresses| format!("{} has {:?} in its mesh", machine.name(), addresses.collect_vec()).into())
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn mill() -> Value {
-    const SERVE: &str = "mkdir -p /www && cat /proc/sys/kernel/random/uuid >/www/index.html && exec httpd -f -p 8080 -h /www";
-    app("mill", &json!({}), &json!({ "grind": with(answering("ground"), &json!({ "entry": ["sh", "-c", SERVE] })) }))
-}
-
-pub(super) fn mesh() -> Value { json!({ "wireguard.network": { "range": "10.77.0.0/24" } }) }
+pub(super) fn mesh() -> wireguard::Network { wireguard::network().range("10.77.0.0/24") }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn an_app_reaches_a_worker_and_a_database_at_another_supplier_through_wireguard_alone_and_a_removed_machine_reaches_neither() -> Outcome {
     const TABLE: &str = r#"psql "$ZIRBANA_DB_URL" -X --set=ON_ERROR_STOP=1 -c "create table if not exists answer (
-        number bigint generated always as identity, word text not null, failures integer not null, caller inet not null default inet_client_addr())""#;
+        word text not null, failures integer not null, caller inet not null default inet_client_addr(), at timestamptz not null default clock_timestamp())""#;
     const CALLS: &str = r#"export PGCONNECT_TIMEOUT=2 failures=0 address=${ZIRBANA_MILL_URL#*://}
         address=${address%/}
         while :; do
@@ -201,20 +76,9 @@ async fn an_app_reaches_a_worker_and_a_database_at_another_supplier_through_wire
                 psql "$ZIRBANA_DB_URL" -Xqc "insert into answer (word, failures) values ('$word', $failures)" && failures=0 || failures=$((failures + 1))
             sleep 0.1
         done"#;
-    const ASK: &str = r#"image=$1 worker=$2 public=$3 proxy=$4 database=$5
-        ask() {
-            place=$1 && shift
-            answer=$(timeout 8 "$@" 2>/dev/null) && echo "$place|$answer"
-        }
-        page() { ask "$1" curl --fail --silent "http://$2/"; }
-        rows() { ask "$1" docker run --rm --network=host --env=PGCONNECT_TIMEOUT=6 --entrypoint=psql "$image" "$2" -XAtqc 'select word from answer limit 1'; }
-        page 'worker over the mesh' "$worker" &
-        page 'worker over the open network' "$public:${worker#*:}" &
-        page 'worker through its own proxy' "127.0.0.1:$proxy" &
-        rows 'database over the mesh' "$database" &
-        rows 'database over the open network' "${database/"${worker%:*}"/"$public"}" &
-        ask 'SSH over the open network' bash -c 'read -r banner <"/dev/tcp/$0/22" && echo "${banner%%-*}"' "$public" &
-        wait"#;
+    const HEARD: &str = "select host(caller), string_agg(distinct word || ' ' || failures, ', '), count(*) >= 10 and max(at) > clock_timestamp() - interval '5 s'
+        from answer group by caller order by caller";
+    const OPEN: &str = "nft list counter inet crossing open | awk '/packets/ { print $2 }'";
     const KEEP: &str = r#"interface=$(wg show interfaces)
         wg showconf "$interface" >/root/mesh.conf
         ip -oneline -4 address show dev "$interface" | awk '{ print $2, $4 }' >/root/mesh.address"#;
@@ -228,319 +92,267 @@ async fn an_app_reaches_a_worker_and_a_database_at_another_supplier_through_wire
         ip link delete dev "$interface"
         ip route add "$1" via "$2""#;
     let shop = Deployment::over(Network::public()?, "paths", ["front", "leaving", "data"]).await?;
-    let [front, leaving, data] = &shop.machines;
-    let [north, south] = [Supplier::of("north", &[front, leaving])?, Supplier::of("south", &[data])?];
-    let postgres = ServiceEngine::Postgres.image().to_string();
-    let processes = json!({
-        "migrate": { "entry": ["sh", "-c", TABLE], "run": "release" },
-        "call": { "entry": ["sh", "-c", CALLS], "keep": { "stop": { "signal": "KILL" } } }
-    });
-    let web = json!({ "id": "app:web", "source": { "image": { "reference": postgres } }, "resources": { "db": { "postgres": {} }, "mill": { "process": GRIND } }, "processes": processes });
-    let define = |callers: &[&Machine]| {
-        let environment = json!({
-            "machines": callers.iter().chain([&data]).map(|machine| machine.declaration()).collect::<Vec<_>>(),
-            "networks": [north.declaration(callers), south.declaration(&[data])],
-            "mesh": mesh(),
-            "instances": [{ "id": "instance:rows", "service": "postgres", "serves": ["app:web"] }],
-            "place": [
-                { "workload": CALL, "on": identities(callers), "replicas": "each" },
-                { "workload": "app:web/process:migrate", "on": "machine:front" },
-                { "workload": GRIND, "on": "machine:data" },
-                { "workload": "instance:rows", "on": "machine:data" }
-            ]
-        });
-        shop.define(&json!([web, mill()]), &environment)
+    let ([front, leaving, data], [north, south]) = (&shop.machines, [Network::create()?, Network::create()?]);
+    let _joined = [north.join(&front.system.container)?, north.join(&leaving.system.container)?, south.join(&data.system.container)?];
+    let (mill, sh) = (site("mill", "ground"), |script| Process::new().entry(["sh", "-c", script]));
+    let web = client("web", ServiceEngine::Postgres)
+        .resources("db", postgres())
+        .resources("mill", &mill)
+        .processes("migrate", sh(TABLE).run(ProcessRun::release()))
+        .processes("call", sh(CALLS).keep(kill_on_stop()));
+    let rows = instance(ResourceKind::Postgres, "rows").serves(&web);
+    let calling = |callers: &[&Machine]| {
+        let placed = [place(web.select("call")).on(callers.iter().copied()).replicas(Replicas::each()), place(web.select("migrate")).on(front), place(&mill).on(data), place(&rows).on(data)];
+        let networks = [private_network("north", &north, callers.iter().copied()), private_network("south", &south, [data])];
+        let production = environment("production").machines(callers.iter().copied()).machines(data).networks(networks).mesh(mesh());
+        shop.backend().apps([&web, &mill]).environments(production.instances(&rows).place(placed))
     };
-    define(&[front, leaving])?;
-    shop.converge().await?;
+    shop.deploy(&calling(&[front, leaving])).await?;
 
     let [at_front, at_leaving, at_data] = [front, leaving, data].try_map(mesh_address)?;
-    let ground = word(data).await?;
-    let every_call = |callers: &[Ipv4Addr]| callers.iter().map(|caller| (*caller, BTreeSet::from([(ground.as_str(), 0)]))).collect::<BTreeMap<_, _>>();
-    further_answers(data, 0, &[at_front, at_leaving]).await?;
-    count_packets(data, &shop.network)?;
-    let begun = answers(data).await?.len();
-    let calls = further_answers(data, begun, &[at_front, at_leaving]).await?;
-    assert_eq!(heard(&calls), every_call(&[at_front, at_leaving]), "each copy calls from its address in the mesh, and none of its calls fails");
-    let [tunnelled, open] = counted_packets(data)?;
-    assert!(tunnelled >= u64::try_from(calls.len())? && open == 0, "{tunnelled} packets of WireGuard and {open} others crossed between the suppliers for {} calls", calls.len());
-    assert_eq!(paths(&shop.plan().await?)?, &path("front", at_data, Encryption::Mesh) | &path("leaving", at_data, Encryption::Mesh), "what the plan says of the way to the worker and the database");
+    let ask = async |question: &str| data.query("web_db", question).await;
+    let heard = async |callers: &[Ipv4Addr], subject: &str| settles(async || ask(HEARD).await, callers.iter().sorted().map(|caller| format!("{caller}|ground 0|t")).join("\n"), subject).await;
+    settles(async || ask("select count(distinct caller) from answer").await, "2", "the machines that ever got an answer").await?;
+    let (Wireguard { port, .. }, subnet, operator) = (Wireguard { .. }, shop.network.subnet(), shop.network.gateway());
+    let counting = format!(
+        r#"table inet crossing {{
+            counter open {{ }}
+            chain incoming {{ type filter hook prerouting priority -350; udp dport {port} accept; iifname != "lo" ip saddr {subnet} ip saddr != {operator} counter name "open"; }}
+        }}"#
+    );
+    data.system.exec(&["nft", "--file", "-"], &counting)?;
+    ask("delete from answer").await?;
+    heard(&[at_front, at_leaving], "each copy calls from its address in the mesh, and none of its calls fails").await?;
+    let open = || data.exec(&["sh", "-c", OPEN]);
+    assert_eq!(open()?, "0", "packets that crossed between the suppliers outside WireGuard");
 
-    let (worker, database) = (published(data, GRIND, at_data).await?, variable(leaving, CALL, "ZIRBANA_DB_URL").await?);
-    assert_eq!(database.host_str(), Some(at_data.to_string().as_str()), "the address of the database that the app was given");
-    let proxy = variable(leaving, CALL, "ZIRBANA_MILL_URL").await?.port_or_known_default().ok_or("the address of the worker has no port")?;
-    let image = leaving.exec(&["docker", "inspect", "--format", "{{.Image}}", &copy(leaving, CALL).await?])?;
-    let questions = [image, worker.to_string(), data.address().to_string(), proxy.to_string(), database.to_string()];
-    let reached = || -> Outcome<BTreeMap<String, String>> {
-        let answered = leaving.exec(&[&["bash", "-c", ASK, "bash"], questions.each_ref().map(String::as_str).as_slice()].concat())?;
-        answered.lines().map(|line| Ok(line.split_once('|').map(|(place, answer)| (place.to_owned(), answer.to_owned())).ok_or_else(|| format!("no answer: {line:?}"))?)).collect()
-    };
-    let expected = |places: &[(&str, &str)]| places.iter().map(|(place, answer)| ((*place).to_owned(), (*answer).to_owned())).collect::<BTreeMap<_, _>>();
-    let outside = ("SSH over the open network", "SSH");
-    let member = expected(&[("worker over the mesh", ground.as_str()), ("worker through its own proxy", &ground), ("database over the mesh", &ground), outside]);
-    assert_eq!(reached()?, member, "what the machine reaches as a member, where nothing but SSH answers at a public address");
-    assert!(counted_packets(data)?[1] > 0, "the counters see what crosses in the clear");
+    let ports = [published(data, GRIND, HTTP, at_data).await?.port(), published(data, "instance:rows", PORT, at_data).await?.port()];
+    let [meshed, public] = [at_data, data.address()].map(|address| ports.map(|port| SocketAddrV4::new(address, port)));
+    let ssh = [SocketAddrV4::new(data.address(), 22)];
+    let reached = || [meshed.as_slice(), &public, &ssh].concat().into_iter().filter(|address| leaving.reaches(address)).collect_vec();
+    let member = [meshed.as_slice(), &ssh].concat();
+    assert_eq!(reached(), member, "what the machine reaches as a member, where nothing but SSH answers at a public address");
+    assert_ne!(open()?, "0", "the counter sees what crosses in the clear");
     leaving.exec(&["sh", "-ec", KEEP])?;
     leaving.exec(&["sh", "-ec", REJOIN])?;
-    assert_eq!(reached()?, member, "an interface somebody builds from the keys of the machine works while it is a member");
+    assert_eq!(reached(), member, "an interface somebody builds from the keys of the machine works while it is a member");
 
-    define(&[front])?;
-    shop.converge().await?;
-    let removed = answers(data).await?.len();
-    assert_eq!(reached()?, expected(&[outside]), "as the removal left the machine");
-    leaving.exec(&["sh", "-ec", REJOIN])?;
-    assert_eq!(reached()?, expected(&[outside]), "with the keys, addresses and logins it had");
-    leaving.exec(&["sh", "-ec", WALK_AROUND, "sh", &at_data.to_string(), &data.address().to_string()])?;
-    assert_eq!(reached()?, expected(&[outside]), "with a route to the mesh over the open network");
-    let later = further_answers(data, removed, &[at_front]).await?;
-    assert_eq!(heard(&later), every_call(&[at_front]), "the machine that stays goes on, and the removed one gets no further row in");
-    let throughout = answers(data).await?.split_off(begun).into_iter().filter(|answer| answer.caller == at_front).collect::<Vec<_>>();
-    assert_eq!(heard(&throughout), every_call(&[at_front]), "no call of the machine that stays failed during the removal");
-    Ok(())
+    shop.deploy(&calling(&[front])).await?;
+    ask(&format!("delete from answer where caller = '{at_leaving}'")).await?;
+    let attempts = [("as the removal left the machine", None), ("with the keys and addresses it had", Some(REJOIN)), ("with a route to the mesh over the open network", Some(WALK_AROUND))];
+    for (situation, attempt) in attempts {
+        attempt.iter().try_for_each(|script| leaving.exec(&["sh", "-ec", script, "sh", &at_data.to_string(), &data.address().to_string()]).map(drop))?;
+        assert_eq!(reached(), ssh, "{situation}");
+    }
+    heard(&[at_front], "the machine that stays goes on without a failed call since the beginning, and the removed one gets no further row in").await
 }
 
 #[tokio::test]
-async fn a_machine_that_is_off_hears_of_a_removal_once_it_is_back() -> Outcome {
+async fn a_machine_that_is_off_hears_of_a_removal_and_of_another_range_once_it_is_back() -> Outcome {
     const KEY: &str = r#"wg show "$(wg show interfaces)" public-key"#;
     const PEERS: &str = r#"wg show "$(wg show interfaces)" peers"#;
     const CALLERS: &str = r#"nft list table inet host-firewall | sed -n "s/.*ip saddr \([0-9.]*\) udp dport $0 accept.*/\1/p""#;
     let shop = Deployment::over(Network::public()?, "away", ["front", "leaving", "data"]).await?;
     let [front, leaving, data] = &shop.machines;
-    let define = |members: &[&Machine]| {
-        let guarded = |machine: &&Machine| with(machine.declaration(), &json!({ "upkeep": { "firewall": machine.name() == front.name() } }));
-        let subnet = shop.network.subnet().to_string();
-        let environment = json!({
-            "machines": members.iter().map(guarded).collect::<Vec<_>>(),
-            "operators": [format!("{}/32", shop.network.gateway())],
-            "networks": [{ "id": "network:office", "blocks": [subnet], "subnets": [{ "cidr": subnet, "machines": identities(members) }] }],
-            "mesh": mesh()
-        });
-        shop.define(&json!([]), &environment)
+    let meshed = |members: &[&Machine], mesh: wireguard::Network| {
+        let guarded = members.iter().map(|machine| machine.handle().upkeep(Upkeep::new().firewall(machine.name() == front.name())));
+        let production = environment("production").machines(guarded).operators(format!("{}/32", shop.network.gateway())).networks(shop.office_of(members.iter().copied()));
+        shop.backend().environments(production.mesh(mesh))
     };
-    let listed = |machine: &Machine, script: &str| -> Outcome<BTreeSet<String>> {
+    let listed = |machine: &Machine, script: &str| -> io::Result<BTreeSet<String>> {
         let Wireguard { port, .. } = Wireguard { .. };
         Ok(machine.exec(&["sh", "-ec", script, &port.to_string()])?.lines().map(str::to_owned).collect())
     };
-    let change = async |words: &[&str]| succeeded(shop.engine(&[["machine"].as_slice(), words].concat()).output().await?);
-    define(&[front, leaving, data])?;
-    shop.converge().await?;
+    let ranges = |machine: &Machine| -> Outcome<BTreeSet<u8>> { Ok(mesh_addresses(machine)?.into_iter().map(|address| address.octets()[1]).collect()) };
+    shop.deploy(&meshed(&[front, leaving, data], mesh())).await?;
     let [at_front, at_leaving, at_data] = [front, leaving, data].try_map(|machine| listed(machine, KEY))?;
     let both = &at_front | &at_leaving;
     assert_eq!((listed(data, PEERS)?, listed(front, PEERS)?), (both.clone(), &at_leaving | &at_data));
     assert_eq!(listed(front, CALLERS)?, [leaving, data].map(|machine| machine.address().to_string()).into(), "the managed firewall opens the port to the other members");
 
     docker(&["update", "--restart=no", &data.system.container], "")?;
-    change(&["drain", "production", "machine:data", "--off"]).await?;
-    eventually(async || Ok((!data.system.is_running()?).ok_or("the engine did not shut down a machine without a supplier")?)).await?;
-    define(&[front, data])?;
-    shop.converge().await?;
+    shop.engine(&["machine", "drain", "production", "machine:data", "--off"]).text().await?;
+    settles(async || Ok(data.system.is_running()?), false, "a machine without a supplier that the engine shuts down").await?;
+    shop.deploy(&meshed(&[front, data], mesh())).await?;
     assert_eq!((listed(front, PEERS)?, listed(front, CALLERS)?), (at_data, [data.address().to_string()].into()), "the member that runs was told at once");
+    shop.declare(&meshed(&[front, data], mesh().range("10.78.0.0/24")))?;
+    let widened = shop.apply().await?;
+    assert_eq!(ranges(front)?, [77, 78].into(), "the member that was told stays in the range of the one that is off: {widened:?}");
     data.reboot().await?;
     eventually(async || Ok((listed(data, PEERS)? == both).ok_or("the machine that was off does not hold the peers it had")?)).await?;
-    change(&["return", "production", "machine:data"]).await?;
+    shop.engine(&["machine", "return", "production", "machine:data"]).text().await?;
     assert_eq!(listed(data, PEERS)?, at_front, "it hears of the removal before it serves again");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_member_that_does_not_answer_keeps_its_former_range_on_record_until_it_is_told() -> Outcome {
-    let shop = Deployment::over(Network::public()?, "ranges", ["front", "data"]).await?;
-    let [front, data] = &shop.machines;
-    let define = |range: &str| shop.define(&json!([]), &json!({ "networks": shop.networks(), "mesh": { "wireguard.network": { "range": range } } }));
-    let recorded = async || -> Outcome<BTreeMap<String, BTreeSet<String>>> {
-        let state = shop.state().await?;
-        let joined = state.records.iter().filter_map(|(address, record)| match &record.current.as_ref()?.outcome.as_ref()?.result.as_ref().ok()?.values {
-            Outputs::Membership(joined) => Some((address.root().to_string(), joined.membership.ranges.iter().map(ToString::to_string).collect())),
-            _ => None,
-        });
-        Ok(joined.collect())
-    };
-    let ranges = |at_front: &[&str], at_data: &[&str]| {
-        let members = [("machine:front", at_front), ("machine:data", at_data)];
-        members.map(|(machine, ranges)| (machine.to_owned(), ranges.iter().map(ToString::to_string).collect::<BTreeSet<_>>())).into_iter().collect::<BTreeMap<_, _>>()
-    };
-    let [former, next] = ["10.77.0.0/24", "10.78.0.0/24"];
-    define(former)?;
     shop.converge().await?;
-    assert_eq!(recorded().await?, ranges(&[former], &[former]));
-
-    let outage = data.interrupt(Outage::Freeze).await?;
-    define(next)?;
-    let partial = shop.apply().await?.whole();
-    assert_eq!((partial.is_err(), recorded().await?), (true, ranges(&[former, next], &[former])), "the member that was told stays in the range of the silent one: {partial:?}");
-    outage.end().await?;
-    shop.converge().await?;
-    assert_eq!(recorded().await?, ranges(&[next], &[next]));
-    let [at_front, at_data] = [front, data].try_map(mesh_address)?;
-    let within = |address: Ipv4Addr| address.octets().starts_with(&[10, 78, 0]);
-    assert_eq!([at_front, at_data].map(within), [true, true], "one address for each machine: {at_front} and {at_data}");
+    assert_eq!([ranges(front)?, ranges(data)?], [[78].into(), [78].into()], "both leave the former range once each of them knows the next one");
     Ok(())
 }
 
 #[tokio::test]
 async fn one_database_server_answers_its_mesh_and_with_tls_a_backend_that_reaches_it_over_an_open_network() -> Outcome {
-    const HOLD: &str = "app:studio/process:hold";
+    const URL: &str = "$ZIRBANA_DB_URL";
     const SESSION: &str = "select ssl, host(client_addr) from pg_stat_ssl join pg_stat_activity using (pid) where pid = pg_backend_pid()";
     let studio = Deployment::over(Network::public()?, "one-server", ["front", "data", "desk"]).await?;
-    let [front, data, desk] = &studio.machines;
-    let [north, south] = [Supplier::of("north", &[front])?, Supplier::of("south", &[data, desk])?];
-    let consumer = Consumer::new(&studio, desk, json!({ "machines": [desk.declaration()], "networks": [south.declaration(&[desk])] }), ROWS, "desk")?;
-    let hold = json!({ "hold": { "entry": ["sleep", "infinity"], "keep": { "stop": { "signal": "KILL" } } } });
-    let postgres = json!({ "source": { "image": { "reference": ServiceEngine::Postgres.image().to_string() } } });
-    let environment = json!({
-        "machines": [front.declaration(), data.declaration()],
-        "networks": [north.declaration(&[front]), south.declaration(&[data])],
-        "mesh": mesh(),
-        "instances": [{ "id": "instance:rows", "service": "postgres", "serves": ["app:studio"] }],
-        "place": [{ "workload": HOLD, "on": "machine:front" }, { "workload": "instance:rows", "on": "machine:data" }],
-        "grants": [{ "from": DATABASE, "to": [consumer.environment()] }]
-    });
-    studio.define(&json!([with(app("studio", &json!({ "db": { "postgres": {} } }), &hold), &postgres)]), &environment)?;
-    studio.converge().await?;
-    consumer.review().await?;
-    consumer.apply().await?;
-    studio.converge().await?;
-    consumer.converge().await?;
+    let ([front, data, desk], [north, south]) = (&studio.machines, [Network::create()?, Network::create()?]);
+    let [_front, server, peer] = [north.join(&front.system.container)?, south.join(&data.system.container)?, south.join(&desk.system.container)?];
+    let (borrower, db) = (studio.beside(desk, "desk")?, postgres());
+    let [owner, caller] = ["studio", "shop"].map(|name| client(name, ServiceEngine::Postgres).resources("db", &db).processes("call", idle()));
+    let rows = instance(ResourceKind::Postgres, "rows").serves(&owner);
+    let networks = [private_network("north", &north, [front]), private_network("south", &south, [data])];
+    let production = environment("production").machines([front, data]).networks(networks).mesh(mesh()).instances(&rows);
+    let production = production.place([place(&owner).on(front), place(&rows).on(data)]).grants(grant(owner.select(&db), borrower.environment()));
+    studio.deploy(&studio.backend().apps(&owner).environments(production)).await?;
+    let borrowing = |[contract]: &[String; 1]| {
+        let production = borrower.production().networks(private_network("south", &south, [desk])).overrides(override_(&caller).resources("db", granted::database(contract)));
+        borrower.backend().apps(&caller).environments(production)
+    };
+    borrower.obtains(&studio, [studio.lends(owner.select(&db).address()?)], borrowing).await?;
     studio.converge().await?;
 
-    let (meshed, lent) = (variable(front, HOLD, "ZIRBANA_DB_URL").await?, consumer.url().await?);
-    let session = front.exec(&["docker", "exec", &copy(front, HOLD).await?, "psql", meshed.as_str(), "-XAtc", SESSION])?;
+    let [holding, calling] = [&owner, &caller].map(|app| app.select("call").address());
+    let [meshed, lent] = [front.inside(&holding, "printenv ZIRBANA_DB_URL").await?, borrower.docker.inside(&calling, "printenv ZIRBANA_DB_URL").await?].try_map(|url| Url::parse(&url))?;
     let [at_front, at_data] = [front, data].try_map(mesh_address)?;
-    assert_eq!((meshed.host_str(), session), (Some(at_data.to_string().as_str()), format!("f|{at_front}")), "the app in the mesh, which encrypts by itself");
-    let (server, caller) = (south.address(data)?, south.address(desk)?);
-    let given = (lent.host_str(), parameter(&lent, "sslmode"), consumer.ask(&lent, SESSION).await?);
-    assert_eq!(given, (Some(server.to_string().as_str()), Some("verify-full".to_owned()), vec![format!("t|{caller}")]), "the app outside the mesh, which trusts the authority of the environment");
+    assert_eq!(
+        (meshed.host_str(), front.psql(&holding, URL, SESSION).await?),
+        (Some("rows-pgbouncer"), format!("f|{at_front}")),
+        "the PgBouncer beside the app, whose way to the server the mesh encrypts"
+    );
+    let is_verified = lent.query_pairs().any(|parameter| parameter == ("sslmode".into(), "verify-full".into()));
+    let given = (lent.host_str(), is_verified, borrower.docker.psql(&calling, URL, SESSION).await?);
+    assert_eq!(given, (Some(server.address.to_string().as_str()), true, format!("t|{}", peer.address)), "the app outside the mesh, which trusts the authority of the environment");
+    let unencrypted = borrower.docker.psql(&calling, &lent.as_str().replace("verify-full", "disable"), "select 1").await;
+    assert_matches!(unencrypted, Err(refused) if refused.to_string().contains("no encryption"), "the server answers the app outside the mesh without TLS");
 
-    assert_eq!(paths(&studio.plan().await?)?, path("front", at_data, Encryption::Mesh));
-    let plan = succeeded(consumer.engine(&["plan", "--json", "production"]).output().await?)?;
-    assert_eq!(paths(&read(plan.as_bytes())?)?, path("desk", server, Encryption::Tls), "the way that no network encrypts, and the server does");
+    assert_eq!(ways(&studio.review().await?.paths), way(front, at_data, Encryption::Mesh));
+    let plan = borrower.review().await?;
+    let imported = plan.imports.values().flat_map(|import| &import.paths);
+    assert_eq!(&ways(&plan.paths) | &ways(imported), way(desk, server.address, Encryption::Tls), "the way that no network encrypts, and the server does");
     Ok(())
 }
 
 #[tokio::test]
-async fn a_worker_moves_to_a_second_supplier_behind_a_firewall_while_its_app_goes_on_calling_it() -> Outcome {
+async fn a_program_calls_a_worker_at_one_address_while_it_is_released_grows_and_moves_also_to_a_second_supplier_behind_a_firewall() -> Outcome {
     const CALLS: &str = r#"while :; do
-            word=$(wget -q -T 2 -O - "$ZIRBANA_MILL_URL" 2>/dev/null) || word=nobody
-            echo "$word" >>/journal/answers
-            sleep 0.05
-        done"#;
-    const VISIT: &str = r#"page=$(curl --silent --max-time 5 "http://$0/") && echo "0 $page" || echo "$?""#;
-    const DIAL: &str = r#"nc -z -w 2 "$0" "$1" && echo open || echo closed"#;
+        word=$(wget -qO- -T 2 "$ZIRBANA_MILL_URL" 2>&1) || word="failed: $word"
+        echo "$word" >>/journal/answers
+        sleep 0.05
+    done"#;
     let shop = Deployment::over(Network::public()?, "second", ["front", "near", "far"]).await?;
-    let [front, near, far] = &shop.machines;
-    let [north, south] = [Supplier::of("north", &[front, near])?, Supplier::of("south", &[far])?];
-    let call = json!({ "call": { "entry": ["sh", "-c", CALLS], "mounts": { "/journal": "volume:journal" }, "keep": { "stop": { "signal": "KILL" } } } });
-    let apps = json!([app("web", &json!({ "mill": { "process": GRIND } }), &call), mill()]);
-    let define = |worker: &Machine, joined: &Value| {
-        let environment = json!({
-            "machines": [front.declaration(), near.declaration(), with(far.declaration(), &json!({ "upkeep": { "firewall": true } }))],
-            "operators": [format!("{}/32", shop.network.gateway())],
-            "networks": [north.declaration(&[front, near]), south.declaration(&[far])],
-            "volumes": [{ "id": "volume:journal" }],
-            "place": [{ "workload": CALL, "on": "machine:front" }, { "workload": GRIND, "on": format!("machine:{}", worker.name()) }]
-        });
-        shop.define(&apps, &with(environment, joined))
+    let ([front, near, far], [north, south]) = (&shop.machines, [Network::create()?, Network::create()?]);
+    let [_front, at_near, _far] = [north.join(&front.system.container)?, north.join(&near.system.container)?, south.join(&far.system.container)?];
+    let journal = volume("journal");
+    let calling = Process::new().entry(["sh", "-c", CALLS]).mounts("/journal", &journal).keep(kill_on_stop());
+    let hosts = [front.handle(), near.handle(), far.handle().upkeep(Upkeep::new().firewall(true))];
+    let networks = [private_network("north", &north, [front, near]), private_network("south", &south, [far])];
+    let network = environment("production").machines(hosts).operators(format!("{}/32", shop.network.gateway())).networks(networks).volumes(&journal);
+    let served = |word: &str, workers: &[&Machine], network: &Environment| {
+        let mill = site("mill", word);
+        let web = app("web", image(BUSYBOX)).resources("mill", &mill).processes("call", calling.clone());
+        let placed = [place(&web).on(front), place(&mill).on(workers.iter().copied()).replicas(Replicas::each())];
+        shop.backend().apps([&web, &mill]).environments(network.clone().place(placed))
     };
-    let journal = async || -> Outcome<Vec<String>> { Ok(front.read(&copy(front, CALL).await?, "/journal/answers").await?.lines().map(str::to_owned).collect()) };
-    let hears = async |word: &str| eventually(async || Ok((journal().await?.last().map(String::as_str) == Some(word)).ok_or_else(|| format!("the app does not hear {word}"))?)).await;
-    let visited = |socket: SocketAddrV4| front.exec(&["bash", "-c", VISIT, &socket.to_string()]);
-    define(near, &json!({}))?;
-    shop.converge().await?;
+    let answers = async || -> Outcome<Vec<String>> { Ok(front.inside(CALL, "cat /journal/answers").await?.lines().map(str::to_owned).collect()) };
+    let hears = async |word: &str| {
+        let last = async || {
+            let last = answers().await?.pop();
+            Ok((last.as_deref() == Some(word)).ok_or_else(|| format!("the program got {last:?} last, in place of {word:?}"))?)
+        };
+        eventually(last).await
+    };
+    shop.deploy(&served("first", &[near], &network)).await?;
+    hears("first").await?;
+    let (program, address, begun) = (front.copy(CALL).await?, front.inside(CALL, "printenv ZIRBANA_MILL_URL").await?, answers().await?.len());
 
-    let (former, at_near) = (word(near).await?, north.address(near)?);
-    let (socket, address) = (published(near, GRIND, at_near).await?, variable(front, CALL, "ZIRBANA_MILL_URL").await?);
-    hears(&former).await?;
-    assert_eq!(visited(socket)?, format!("0 {former}"), "the copy answers at its own address too");
-    let stranger = || -> Outcome<String> {
-        let (_, [network, address]) = north.network.place();
-        Ok(docker(&["run", "--rm", &network, &address, BUSYBOX, "sh", "-c", DIAL, &socket.ip().to_string(), &socket.port().to_string()], "")?.trim().to_owned())
+    for (step, word, workers) in
+        [("a release with a copy on each machine", "second", [front, near].as_slice()), ("a move to the machine of the program", "third", &[front]), ("a move away from it", "fourth", &[near])]
+    {
+        shop.deploy(&served(word, workers, &network)).await?;
+        hears(word).await.map_err(|error| format!("after {step}: {error}"))?;
+        assert_eq!(front.copy(CALL).await?, program, "the program starts again after {step}, so its address changed");
+    }
+    let heard = answers().await?.into_iter().skip(begun).collect::<BTreeSet<_>>();
+    assert_eq!(heard, ["first", "second", "third", "fourth"].map(str::to_owned).into(), "what the calls got from the first release until somebody deletes their route");
+
+    // --- [CHANGES_OF_SOMEBODY]
+
+    let (_, proxy) = front.components().await?.into_iter().find(|(address, _)| matches!(address.root(), Segment::Instance(_))).ok_or("no proxy runs beside the program")?;
+    front.run(&proxy, &["sh", "-c", "rm /etc/traefik/dynamic/app_mill.*"]).await?;
+    let changed = GRIND.parse::<Address>()?.child(Segment::Ingress);
+    let is_named = |report: &drift::Report| {
+        let mut routes = report.differences.get(&changed).into_iter().flatten().filter(|field| field.is_drifted());
+        routes.any(|field| field.subject.as_deref().is_some_and(|subject| subject.starts_with("machine:front/services/")))
     };
-    let before = stranger()?;
+    let drifting = eventually(async || {
+        let report = shop.drift().await?;
+        is_named(&report).ok_or_else(|| format!("nobody names the route that is gone: {report}").into())
+    });
+    drifting.await?;
+    shop.converge().await?;
+    hears("fourth").await.map_err(|error| format!("after an apply put the route back: {error}"))?;
+    let restored = answers().await?.len();
+
+    let socket = published(near, GRIND, HTTP, at_near.address).await?;
+    assert!(front.reaches(socket), "the copy does not answer at its own address");
+    let (_, [stranger, at]) = north.place();
+    let admits = || docker(&["run", "--rm", &stranger, &at, BUSYBOX, "nc", "-z", "-w", "2", &socket.ip().to_string(), &socket.port().to_string()], "").is_ok();
+    let before = admits();
     near.exec(&["nft", "delete", "table", "inet", "host-firewall"])?;
-    let (plan, runtime, reason) = (Plan::deserialize(shop.plan().await?)?, "machine:near/runtime".parse::<Address>()?, Reason::Drifted(["upkeep.firewall.missingRules".to_owned()].into()));
-    assert_eq!((before.as_str(), stranger()?.as_str(), plan.reasons()), ("closed", "open", BTreeMap::from([(&runtime, &reason)])), "somebody removed the rules of the copy");
+    let (plan, runtime, reason) = (shop.review().await?, "machine:near/runtime".parse::<Address>()?, Reason::Drifted(["upkeep.firewall.missingRules".to_owned()].into()));
+    assert_eq!((before, admits(), plan.reasons()), (false, true, BTreeMap::from([(&runtime, &reason)])), "somebody removed the rules of the copy");
     shop.converge().await?;
-    assert_eq!(stranger()?, "closed", "`apply` puts them back");
-    let (unencrypted, begun) = (shop.plan().await?, journal().await?.len());
+    assert!(!admits(), "`apply` does not put the rules back");
 
-    define(far, &json!({ "mesh": mesh() }))?;
-    shop.converge().await?;
-    let next = word(far).await?;
-    hears(&next).await?;
-    let turns = journal().await?.split_off(begun).into_iter().dedup().collect::<Vec<_>>();
-    assert_eq!(turns, [former, next], "each call was answered, first by the former copy and then by the next one");
-    assert_matches!(visited(socket)?.as_str(), "7" | "28", "nothing answers at the former address, or its machine drops the packet");
-    assert_eq!(variable(front, CALL, "ZIRBANA_MILL_URL").await?, address, "a move changes no address of the app");
+    // --- [SECOND_SUPPLIER]
 
-    let encrypted = shop.plan().await?;
-    let open_ways = |plan: &Value| {
-        let notes = plan.get("notes").and_then(Value::as_array).into_iter().flatten();
-        notes.filter(|note| note.get("kind").and_then(Value::as_str) == Some("unencryptedPath")).cloned().collect::<Vec<_>>()
-    };
-    let open = json!({ "kind": "unencryptedPath", "from": "machine:front", "to": "machine:near", "servers": [GRIND], "remedy": "declaration" });
-    assert_eq!([paths(&unencrypted)?, paths(&encrypted)?], [path("front", at_near, Encryption::None), path("front", mesh_address(far)?, Encryption::Mesh)]);
-    assert_eq!([&unencrypted, &encrypted].map(open_ways), [vec![open], Vec::new()], "a mesh would close the open way");
+    let unencrypted = shop.review().await?;
+    shop.deploy(&served("fifth", &[far], &network.clone().mesh(mesh()))).await?;
+    hears("fifth").await?;
+    let answers = answers().await?;
+    let turns = answers.iter().skip(restored).dedup().collect_vec();
+    assert_eq!(turns, ["fourth", "fifth"], "each call was answered, first by the former copy and then by the next one");
+    assert!(!front.reaches(socket), "something answers at the former address");
+    assert_eq!(front.inside(CALL, "printenv ZIRBANA_MILL_URL").await?, address, "a move changes no address of the app");
+
+    let encrypted = shop.review().await?;
+    assert_eq!([&unencrypted, &encrypted].map(|plan| ways(&plan.paths)), [way(front, at_near.address, Encryption::None), way(front, mesh_address(far)?, Encryption::Mesh)]);
+    let open = Note::UnencryptedPath { from: "machine:front".parse()?, to: "machine:near".parse()?, servers: [GRIND.parse()?].into(), remedy: Remedy::Declaration };
+    let is_open = |note: &&Note| matches!(note, Note::UnencryptedPath { .. });
+    assert_eq!([&unencrypted, &encrypted].map(|plan| plan.notes.iter().filter(is_open).collect_vec()), [vec![&open], Vec::new()], "a mesh would close the open way");
     Ok(())
 }
 
 #[tokio::test]
 async fn a_renamed_worker_leaves_no_port_open_and_its_namesake_has_rules_of_its_own() -> Outcome {
+    const NEXT: NonZero<u16> = NonZero::new(8081).unwrap();
     const RULED: &str = r"nft list tables | grep -q host-firewall || exit 0
         nft list table inet host-firewall | sed -n 's/.* tcp dport \([0-9]*\) .*/\1/p'";
     let shop = Deployment::over(Network::public()?, "renamed", ["front", "near"]).await?;
-    let [front, near] = &shop.machines;
-    let north = Supplier::of("north", &[front, near])?;
-    let at_near = north.address(near)?;
-    let grind = |app: &str| format!("app:{app}/process:grind");
-    let define = |workers: &[(&str, Option<&str>)]| {
-        let called = workers.iter().map(|(name, _)| ((*name).to_owned(), json!({ "process": grind(name) }))).collect::<Value>();
-        let web = app("web", &called, &json!({ "call": { "entry": ["sleep", "infinity"], "keep": { "stop": { "signal": "KILL" } } } }));
-        let workers = workers.iter().map(|(name, former)| {
-            let place = json!({ "workload": grind(name), "on": "machine:near" });
-            (with(app(name, &json!({}), &json!({ "grind": answering("ground") })), &json!({ "aliases": former.as_slice() })), place)
-        });
-        let (apps, places) = workers.chain([(web, json!({ "workload": CALL, "on": "machine:front" }))]).unzip::<_, _, Vec<_>, Vec<_>>();
-        shop.define(&json!(apps), &json!({ "networks": [north.declaration(&[front, near])], "place": places }))
+    let ([front, near], north) = (&shop.machines, Network::create()?);
+    let [_front, at_near] = [north.join(&front.system.container)?, north.join(&near.system.container)?];
+    let calling = |names: &[(&str, NonZero<u16>, Option<&str>)]| {
+        let grinding = |port: &NonZero<u16>| {
+            let page = ["httpd", "-f", "-p", &port.to_string(), "-h", "/etc"].map(str::to_owned);
+            Process::new().entry(page).port(port.get()).keep(kill_on_stop().ready(Ready::tcp(port.get())))
+        };
+        let workers = names.iter().map(|(name, port, former)| (*name, app(*name, image(BUSYBOX)).processes("web", grinding(port)).aliases(*former))).collect_vec();
+        let caller = workers.iter().fold(app("web", image(BUSYBOX)).processes("call", idle()), |caller, (name, worker)| caller.resources(*name, worker));
+        let placed = workers.iter().map(|(_, worker)| place(worker).on(near)).chain([place(&caller).on(front)]);
+        let production = shop.production().networks(private_network("north", &north, [front, near])).place(placed);
+        shop.backend().apps(workers.iter().map(|(_, worker)| worker).chain([&caller])).environments(production)
     };
+    let ruled = || -> Outcome<BTreeSet<u16>> { Ok(near.exec(&["sh", "-ec", RULED])?.lines().map(str::parse).collect::<Result<_, _>>()?) };
     for (workers, situation) in [
-        ([("mill", None)].as_slice(), "before the rename"),
-        (&[("press", Some("app:mill"))], "after the rename"),
-        (&[("press", None), ("mill", None)], "beside a new worker under the former name"),
-        (&[("mill", None)], "once the renamed worker has left"),
+        ([("mill", HTTP, None)].as_slice(), "before the rename"),
+        (&[("press", HTTP, Some("app:mill"))], "after the rename"),
+        (&[("press", HTTP, None), ("mill", NEXT, None)], "beside a new worker under the former name"),
+        (&[("mill", NEXT, None)], "once the renamed worker has left"),
+        (&[], "once nobody calls this machine any more"),
+        (&[("mill", NEXT, None)], "before everything is removed"),
     ] {
-        define(workers)?;
-        shop.converge().await?;
-        let ruled = near.exec(&["sh", "-ec", RULED])?.lines().map(str::parse).collect::<Result<BTreeSet<u16>, _>>()?;
-        let running = join_all(workers.iter().map(async |(name, _)| published(near, &grind(name), at_near).await.map(|address| address.port()))).await;
-        assert_eq!(ruled, running.into_iter().collect::<Outcome<BTreeSet<_>>>()?, "{situation}");
+        shop.deploy(&calling(workers)).await?;
+        let running = join_all(workers.iter().map(async |(name, port, _)| published(near, &format!("app:{name}/process:web"), *port, at_near.address).await.map(|address| address.port()))).await;
+        assert_eq!(ruled()?, running.into_iter().collect::<Outcome<BTreeSet<_>>>()?, "{situation}");
     }
-    define(&[])?;
-    shop.converge().await?;
-    assert_eq!(near.exec(&["sh", "-ec", RULED])?, "", "nobody calls this machine any more");
-    Ok(())
-}
-
-#[rstest]
-#[case::beside_an_open_host(false)]
-#[case::behind_a_managed_firewall(true)]
-#[tokio::test]
-async fn a_machine_that_is_alone_serves_its_private_route_to_its_network(#[case] is_guarded: bool) -> Outcome {
-    let shop = Deployment::over(Network::public()?, "alone", ["web", "desk"]).await?;
-    let [web, desk] = &shop.machines;
-    let north = Supplier::of("north", &[web, desk])?;
-    let environment = json!({
-        "machines": [with(web.declaration(), &json!({ "upkeep": { "firewall": is_guarded } }))],
-        "operators": [format!("{}/32", shop.network.gateway())],
-        "networks": [north.declaration(&[web])],
-        "zone": { "externalZone": { "id": "zone:example.org" } },
-        "ingress": { "entrances": "machine:web" },
-        "routes": [{ "target": GRIND, "visibility": "private" }],
-        "place": [{ "workload": GRIND, "on": "machine:web" }]
-    });
-    shop.define(&json!([mill()]), &environment)?;
-    shop.converge().await?;
-    let place = format!("example.org:{}:{}", Ingress::PRIVATE_HTTPS_PORT, north.address(web)?);
-    let page = desk.exec(&["curl", "--fail", "--silent", "--insecure", "--max-time", "5", "--resolve", &place, &private_url("example.org", "/")])?;
-    assert_eq!(page.trim(), word(web).await?, "a neighbor in the network of the machine gets the page");
+    shop.engine(&["destroy", "production", "--workloads", "--apply"]).text().await?;
+    assert_eq!(ruled()?, BTreeSet::new(), "after everything was removed from a machine that stays declared");
     Ok(())
 }

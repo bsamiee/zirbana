@@ -2,8 +2,11 @@ use core::fmt;
 use std::collections::BTreeMap;
 
 use jsonrpsee_types::TwoPointZero;
+use serde::ser::{Error, Serializer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::FailureClass;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -39,21 +42,27 @@ pub(crate) enum Request {
 #[expect(unnameable_types, reason = "closes `Selection`, as restricting a trait needs nightly Rust")]
 pub enum Subject {
     App(&'static str),
-    Resources(Vec<Entry>),
+    Resources(#[serde(serialize_with = "documents")] Vec<zirbana_resources::Request>),
 }
 
-#[derive(Debug, Serialize)]
-#[expect(unnameable_types, reason = "part of `Subject`")]
-pub struct Entry {
-    pub(crate) key: &'static str,
-    pub(crate) request: Value,
-    pub(crate) local: Option<Value>,
+fn documents<S: Serializer>(requests: &[zirbana_resources::Request], serializer: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Resource {
+        key: &'static str,
+        request: Value,
+        local: Option<Value>,
+    }
+
+    let resources = requests.iter().map(|&zirbana_resources::Request { key, declaration, local }| {
+        let read = |text: &str| text.parse::<Value>().map_err(|error| S::Error::custom(format_args!("the request of `{key}` is no JSON: {error}")));
+        Ok(Resource { key, request: read(declaration)?, local: local.map(read).transpose()? })
+    });
+    resources.collect::<Result<Vec<_>, S::Error>>()?.serialize(serializer)
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "lowercase")]
-#[expect(unnameable_types, reason = "closes `Instance`, as restricting a trait needs nightly Rust")]
-pub enum Isolation {
+pub(crate) enum Isolation {
     Shared,
     Own,
 }
@@ -65,9 +74,9 @@ pub(crate) struct Action {
     pub(crate) operation: Operation,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Part {
+pub(crate) enum Part {
     Resource(&'static str),
     Process(&'static str),
 }
@@ -98,17 +107,6 @@ pub(crate) enum Detail {
     Failure { class: FailureClass },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-#[non_exhaustive]
-pub enum FailureClass {
-    Unavailable,
-    Retry,
-    Refused,
-    Forbidden,
-    Defect,
-}
-
 #[derive(Deserialize)]
 pub(crate) struct Answer {
     pub(crate) handle: u64,
@@ -117,19 +115,7 @@ pub(crate) struct Answer {
 
 #[derive(Deserialize)]
 pub(crate) struct Values {
-    pub(crate) resources: BTreeMap<String, Properties>,
-    pub(crate) processes: BTreeMap<String, Properties>,
+    pub(crate) resources: BTreeMap<String, BTreeMap<String, String>>,
+    pub(crate) processes: BTreeMap<String, BTreeMap<String, String>>,
     pub(crate) variables: BTreeMap<String, String>,
-}
-
-#[derive(Deserialize)]
-#[serde(transparent)]
-pub(crate) struct Properties(BTreeMap<String, String>);
-
-impl Properties {
-    pub(crate) fn get(&self, name: &str) -> Option<&String> { self.0.get(name) }
-}
-
-impl fmt::Debug for Properties {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.debug_set().entries(self.0.keys()).finish() }
 }

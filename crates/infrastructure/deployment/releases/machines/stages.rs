@@ -2,7 +2,6 @@ use core::fmt::Display;
 use core::ops::Deref;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
 
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
@@ -14,6 +13,7 @@ use zirbana::names::Name;
 use zirbana::reference::{Address, Segment};
 use zirbana_accounts::{ObjectReference, SyncStatus};
 use zirbana_compute::fencing::Ending;
+use zirbana_compute::fencing::Evidence::{Gone, Off, Suspended};
 use zirbana_compute::machines::{self, Change, Power};
 use zirbana_maintenance::Boot;
 use zirbana_provisioning::execution::Step;
@@ -23,22 +23,19 @@ use zirbana_provisioning::record::{Record, Request};
 use zirbana_service_manager::ServiceId;
 use zirbana_service_manager::supervision::Scope;
 use zirbana_service_manager::units::{Shutdown, Units};
-use zirbana_state::StateFailure;
 
 use super::replacements::{UNORDERED, require_replaceable};
 use super::{PAUSE, PROGRESS, is_overdue, limit, resizes};
 use crate::DeploymentError;
-use crate::continuity::refused;
+use crate::accounts::providers::Account;
 use crate::host::boxed;
-use crate::machines::fencing::FenceError;
 use crate::machines::servers::{self, is_ordered};
 use crate::operator::Claimed;
 use crate::releases::{Outcome, Unfinished};
 use crate::state::Snapshot;
-use crate::state::availability::{Condition, Evidence, Fenced, Vacancy, guards_itself};
-use crate::state::volumes::VolumeEntry;
+use crate::state::availability::{Condition, Evidence, Fenced, guards_itself};
 use crate::state::work::Infrastructure;
-use crate::state::work::lifecycle::{Compensation, MachineAddition, MachineChange, MachineLoss, MachineOperation, MachineStage, Successor};
+use crate::state::work::lifecycle::{MachineAddition, MachineChange, MachineLoss, MachineOperation, MachineStage, Successor};
 use crate::state::work::machines::MachineOrder;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -50,7 +47,6 @@ pub(super) const RECHECK: Duration = Duration::from_mins(5);
 pub(super) struct Lifecycle<'run> {
     pub(super) claimed: Claimed<'run>,
     pub(super) machine: &'run Machine,
-    pub(super) is_requested: bool,
 }
 
 impl<'run> Deref for Lifecycle<'run> {
@@ -65,12 +61,12 @@ impl Lifecycle<'_> {
     // --- [STAGES]
 
     pub(super) async fn advance(&self, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
-        let operation = step.change.work_of::<MachineOperation>().ok_or_else(|| refused(self.name(), "has a record of another kind where its changes stand"))?;
+        let operation = step.work::<MachineOperation>()?;
         let performing = async |step: &mut Step<'_, Infrastructure, DeploymentError>, stage: MachineStage| {
             let performed = boxed(|| self.perform(step, operation, stage.clone())).await;
-            performed.or_else(|obstacle| obstacle.at(stage))
+            performed.or_else(|obstacle| settled(obstacle).at(stage))
         };
-        step.proceed(operation.first(self.was_drained()), performing, |stage, cause| operation.undo(stage, cause)).await
+        step.proceed(operation.first().clone(), performing, |stage, cause| stage.undo(operation, cause)).await
     }
 
     async fn perform(
@@ -80,63 +76,60 @@ impl Lifecycle<'_> {
         stage: MachineStage,
     ) -> Result<Next<MachineStage, Outputs<Infrastructure>>, Obstacle<DeploymentError>> {
         let state = self.claim.current().await.map_err(DeploymentError::from)?;
-        if stage.properties().claims_workloads && !self.claim.writes(&Address::from(&self.machine.id)) {
+        if stage.claims_workloads() && !self.claim.writes(&Address::from(&self.machine.id)) {
             return Err(Obstacle::wait(Until::NextRun, "it claims what the machine holds next"));
-        }
-        if matches!(stage, MachineStage::Fencing | MachineStage::Starting { .. } | MachineStage::Reserving { .. }) && self.answers(&state).await {
-            self.withdraw_archives(step.request.id).await?;
-            return Ok(Next::Stage(MachineStage::returning(BTreeSet::new())));
         }
         let next = match stage {
             // --- [ADDITION]
             MachineStage::Installing => {
-                self.install().await?.iter().for_each(|(owner, reason)| tracing::warn!(machine = %self.machine.id, %owner, reason, "does not run on a new server yet"));
-                self.admit_to_hosted_servers(self.machine).await?.ready()?;
+                let down = self.install().await?;
+                down.iter().for_each(|(owner, reason)| tracing::warn!(machine = %self.machine.id, %owner, reason, "does not run on a new server yet"));
+                self.admit_to_hosted_servers(self.machine).await?;
                 if *operation == MachineOperation::Addition(MachineAddition::Build) {
                     return Ok(Next::Complete(Outputs::default()));
                 }
-                MachineStage::Serving { checked: Timestamp::now(), down: BTreeMap::new(), running: BTreeSet::new() }
+                let installed = Timestamp::now();
+                MachineStage::Serving { since: installed, checked: installed, down, running: BTreeSet::new() }
             }
             // --- [LOSS]
-            MachineStage::Fencing => return self.moving_copies(async |_| self.prove_lost(operation).await).await,
+            MachineStage::Fencing | MachineStage::Starting { .. } | MachineStage::Reserving if self.answers(&state).await => {
+                self.withdraw_archives(step.request.id).await?;
+                MachineStage::returning(BTreeSet::new())
+            }
+            MachineStage::Fencing => self.moving_copies(async |_| self.prove_lost(operation).await).await?,
             MachineStage::Starting { since } => {
                 let starting = async |relieved: &CancellationToken| {
                     relieved.cancelled().await;
                     let started = self.start(step, since).await;
-                    let withdrawn = self.withdraw_restores(self.machine).await;
+                    let withdrawn = DeploymentError::waited(self.withdraw_restores(self.machine).await);
                     if let Err(Obstacle::Failure(_)) = started { started } else { withdrawn.map_err(Obstacle::from).and(started) }
                 };
-                return self.moving_copies(starting).await;
+                self.moving_copies(starting).await?
             }
-            MachineStage::Reserving { abandoned } => return self.moving_copies(async |_| self.reserve(step, &abandoned).await).await,
+            MachineStage::Reserving => self.moving_copies(async |_| self.reserve(step, operation).await).await?,
             // --- [REPLACEMENT]
-            MachineStage::Ordering { drained } => {
+            MachineStage::Ordering => {
                 if !step.has_created::<machines::Machine>() {
-                    require_replaceable(&state, self.machine, true)?;
-                    state.server(&self.machine.id).ok_or_else(|| refused(self.name(), "has no recorded server"))?;
-                    self.require_ending(&state).await?;
+                    require_replaceable(&state, self.machine, operation)?;
+                    state.server(&self.machine.id).ok_or_else(|| DeploymentError::refused(self.name(), "has no recorded server"))?;
+                    self.require_ending(self.unsettled(&state), Ending::Deletion).await?;
                 }
-                MachineStage::Connecting { successor: self.order_server(self.machine, &state, step).await?, drained }
+                MachineStage::Connecting(self.order_server(self.machine, &state, step).await?)
             }
-            MachineStage::Connecting { successor, .. } => {
+            MachineStage::Connecting(successor) => {
                 let mut succeeded = Snapshot::clone(&state);
                 successor.take_place(&self.machine.id, &mut succeeded);
                 step.bounded(Box::pin(self.first_login(self.machine, (&succeeded).into()))).await.map_err(DeploymentError::from)??;
-                MachineStage::Moving { successor }
+                MachineStage::Moving(successor)
             }
-            MachineStage::Moving { successor } => {
-                let former = state.server(&self.machine.id).cloned().ok_or_else(|| refused(self.name(), "has no recorded server"))?;
-                self.vacate().await?.ready()?;
+            MachineStage::Moving(successor) => {
+                let former = state.server(&self.machine.id).cloned().ok_or_else(|| DeploymentError::refused(self.name(), "has no recorded server"))?;
+                self.vacate().await?;
                 self.leave().await?;
                 MachineStage::Replacing { former, successor: Some(successor) }
             }
+            MachineStage::Replacing { former, successor: Some(successor) } if state.server(&self.machine.id) == Some(&former) && self.occupied(&state).is_some() => MachineStage::Moving(successor),
             MachineStage::Replacing { former, successor } => {
-                if let Some(successor) = &successor
-                    && state.server(&self.machine.id) == Some(&former)
-                    && let Err(kept) = self.require_empty(&state)
-                {
-                    return Ok(kept.at(MachineStage::Moving { successor: successor.clone() })?);
-                }
                 self.retire(step, &former, successor.as_deref()).await?;
                 self.install().await?;
                 MachineStage::returning(BTreeSet::new())
@@ -173,45 +166,32 @@ impl Lifecycle<'_> {
                 Err(failure) if !resizes::is_refused(&self.state(), &self.machine.id) => return Err(failure.into()),
                 Ok(_) | Err(_) => MachineStage::returning(BTreeSet::new()),
             },
+            MachineStage::Removing { reason: None } if self.occupied(&state).is_some() => MachineStage::Draining,
             MachineStage::Removing { reason } => {
-                if reason.is_none()
-                    && let Err(kept) = self.require_empty(&state)
-                {
-                    return Ok(kept.at(MachineStage::Draining)?);
-                }
                 if let Some(former) = state.server(&self.machine.id) {
                     self.retire(step, former, None).await?;
                 }
-                self.dismiss_from_hosted_servers(self.machine).await?.ready()?;
+                self.dismiss_from_hosted_servers(self.machine).await?;
                 return Ok(reason.map_or_else(|| Next::Complete(Outputs::default()), |reason| Next::Undone { reason }));
             }
             // --- [RETURN]
-            MachineStage::Returning { running, .. } => {
+            MachineStage::Returning { since, mut down, running } => {
                 if !matches!(operation, MachineOperation::Loss(_)) && !self.answers(&state).await {
-                    let is_own = state.server(&self.machine.id).is_some_and(|server| server.owner.is_some());
-                    is_own.ok_or_else(|| action("it does not answer, and only its owner can start it"))?;
                     self.switch(step, Power::On).await?;
                     return Err(soon("it starts"));
                 }
-                let down = self.restore(&running).await?;
-                if !self.state().takes_work_again(&self.machine.id) {
+                if let Err(obstacle) = self.restore(&running, &mut down).await {
+                    return Ok(settled(obstacle).at(MachineStage::Returning { since, down, running })?);
+                }
+                if !self.state().target(self.machine).takes_work_again() {
+                    self.readmit_entrance(self.machine).await?;
                     return Ok(Next::Complete(Outputs::default()));
                 }
-                MachineStage::Serving { checked: Timestamp::now(), down, running }
+                MachineStage::Serving { since, checked: Timestamp::now(), down, running }
             }
-            MachineStage::Serving { checked, down, running } => return self.serve(checked, down, running).await,
+            MachineStage::Serving { since, checked, down, running } => return self.serve(&state, (since, checked), down, running).await,
         };
         Ok(Next::Stage(next))
-    }
-
-    fn was_drained(&self) -> bool {
-        let state = self.state();
-        let former = state.record(&Address::from(&self.machine.id).operation()).and_then(|record| record.latest.as_ref());
-        let was_leaving = |former: &Request<Infrastructure>| {
-            matches!(former.work_of::<MachineOperation>(), Some(MachineOperation::Change(MachineChange::Drain { .. })))
-                && former.receipt_of::<MachineOperation>().is_some_and(|stage| stage.properties().compensation == Compensation::Return)
-        };
-        former.is_some_and(was_leaving) || state.resumed(&self.machine.id).is_some()
     }
 }
 
@@ -220,13 +200,10 @@ impl Lifecycle<'_> {
 // --- [LOSS]
 
 impl Lifecycle<'_> {
-    async fn moving_copies(
-        &self,
-        work: impl AsyncFnOnce(&CancellationToken) -> Result<Next<MachineStage, Outputs<Infrastructure>>, Obstacle<DeploymentError>>,
-    ) -> Result<Next<MachineStage, Outputs<Infrastructure>>, Obstacle<DeploymentError>> {
+    async fn moving_copies(&self, work: impl AsyncFnOnce(&CancellationToken) -> Result<MachineStage, Obstacle<DeploymentError>>) -> Result<MachineStage, Obstacle<DeploymentError>> {
         let (relieved, ended) = (CancellationToken::new(), CancellationToken::new());
         let working = async {
-            let worked = Box::pin(work(&relieved)).await;
+            let worked = Box::pin(work(&relieved)).await.map_err(settled);
             ended.cancel();
             worked
         };
@@ -239,71 +216,63 @@ impl Lifecycle<'_> {
             blocked
         };
         let (worked, blocked) = tokio::join!(working, Box::pin(moving));
-        let explained = |reason: String, blocked: String| format!("{reason}. Its copies do not all run elsewhere: {blocked}");
-        match (worked, blocked) {
-            (Ok(Next::Wait { stage, until, reason }), Some(blocked)) => Ok(Next::Wait { stage, until, reason: explained(reason, blocked) }),
-            (Err(Obstacle::Wait { until, reason }), Some(blocked)) => Err(Obstacle::Wait { until, reason: explained(reason, blocked) }),
-            (worked, _) => worked,
-        }
+        worked.map_err(|obstacle| match (obstacle, blocked) {
+            (Obstacle::Wait { until, reason }, Some(blocked)) => Obstacle::Wait { until, reason: format!("{reason}. Its copies do not all run elsewhere: {blocked}") },
+            (obstacle, _) => obstacle,
+        })
     }
 
     async fn blocked(&self) -> Option<String> {
         let leaving = tokio::join!(self.give_up_node(self.machine), self.relieve());
-        let blocked = match DeploymentError::collected(<[_; 2]>::from(leaving)).map(|leaving| leaving.into_iter().collect()) {
-            Ok(Vacancy::Ready) => None,
-            Ok(Vacancy::Waiting { reason }) => Some(reason),
-            Err(failure) => Some(Report::new(failure).to_string()),
-        };
+        let blocked = DeploymentError::collected::<(), ()>(<[_; 2]>::from(leaving)).err().map(|failure| reasons(&failure));
         blocked.inspect(|reason| tracing::warn!(machine = %self.machine.id, reason, "copies of a lost machine do not all run elsewhere yet"))
     }
 
-    async fn prove_lost(&self, operation: &MachineOperation) -> Result<Next<MachineStage, Outputs<Infrastructure>>, Obstacle<DeploymentError>> {
-        let fenced = self.fence(self.claim, self.name(), &BTreeSet::new(), limit(self.machine)).await;
+    async fn prove_lost(&self, operation: &MachineOperation) -> Result<MachineStage, Obstacle<DeploymentError>> {
+        let fenced = self.fence(self.claim, self.name(), &BTreeSet::new(), limit(self.machine)).await?;
         let state = self.claim.current().await.map_err(DeploymentError::from)?;
         match fenced {
             Ok(_) if self.awaits_takeover(&state, &self.machine.id) => Err(soon("another member takes over the databases that wrote there")),
-            Ok(_) => Ok(Next::Stage(match operation {
-                MachineOperation::Loss(MachineLoss { abandons: Some(abandoned), .. }) => MachineStage::Reserving { abandoned: abandoned.clone() },
-                MachineOperation::Loss(_) | MachineOperation::Addition(_) | MachineOperation::Change(_) => MachineStage::Starting { since: Timestamp::now() },
-            })),
-            Err(unproven @ FenceError::Unproven { .. }) => {
+            Ok(_) => Ok(match operation {
+                MachineOperation::Loss(MachineLoss { abandons: Some(_), .. }) => MachineStage::Reserving,
+                MachineOperation::Loss(_) | MachineOperation::Addition(_) | MachineOperation::Change(_) => MachineStage::Starting { since: None },
+            }),
+            Err(unproven) => {
                 let admitted = match self.shut_out(self.machine).await {
                     Ok(true) => String::new(),
                     Ok(false) => ". Its mesh still admits it, as nothing else could bring it back".to_owned(),
-                    Err(failure) => format!(". It did not leave its mesh: {}", Report::new(failure)),
+                    Err(failure) => format!(". It did not leave its mesh: {failure}"),
                 };
                 Err(action(format_args!("{unproven}{admitted}")))
             }
-            Err(FenceError::Failed(failure)) => Err(failure.into()),
         }
     }
 
-    async fn start(&self, step: &mut Step<'_, Infrastructure, DeploymentError>, since: Timestamp) -> Result<Next<MachineStage, Outputs<Infrastructure>>, Obstacle<DeploymentError>> {
+    async fn start(&self, step: &mut Step<'_, Infrastructure, DeploymentError>, since: Option<Timestamp>) -> Result<MachineStage, Obstacle<DeploymentError>> {
         let state = self.claim.current().await.map_err(DeploymentError::from)?;
-        let server = state.server(&self.machine.id).filter(|server| server.owner.is_some()).ok_or_else(|| action("its server belongs to somebody else, who alone can start it"))?;
-        let condition = state.condition(self.name());
+        let (server, account) = self.own_server(&state).await?;
+        let (machines, condition) = (account.machines(), state.condition(self.name()));
         if let Some((writer, _)) = barred(condition).find(|(_, evidence)| !matches!(evidence, Evidence::Excluded { .. })) {
             return self.remedy(&state, format_args!("{writer} went on elsewhere and would write here again after a start"));
         }
-        let mut leaving = condition.into_iter().flat_map(|condition| condition.fences.keys()).filter_map(|writer| state.volumes.named_at(writer)).map(VolumeEntry::from);
+        let mut leaving = condition.fences.keys().filter_map(|writer| state.volumes.at(writer));
         if let Some(volume) = leaving.find(|volume| volume.machine() == Some(self.name())) {
-            return Ok(soon(format_args!("{} leaves it first", volume.owner())).at(MachineStage::Starting { since: Timestamp::now() })?);
+            return Err(soon(format_args!("{} leaves it first", volume.owner())));
         }
-        let account = self.accounts.compute(&self.machine.capacity, Some(&server.identity.id)).await.map_err(DeploymentError::from)?;
-        let machines = account.machines();
         match servers::current(machines, server).await?.map(|current| machines.compare(&current, &Change::Power(Power::On)).status()) {
             None => return self.remedy(&state, "its supplier no longer has it"),
-            Some(_) if is_overdue(self.machine, since, Timestamp::now()) => return self.remedy(&state, format_args!("it does not answer since its start at {since}")),
+            Some(_) if let Some(since) = since.filter(|since| is_overdue(self.machine, *since, Timestamp::now())) =>
+                return self.remedy(&state, format_args!("it does not answer since its start at {since}")),
             Some(SyncStatus::Synced | SyncStatus::Progressing) => (),
             Some(SyncStatus::OutOfSync | SyncStatus::Refused(_)) => {
                 self.lift_fences(self.name(), &BTreeSet::from([Address::from(&self.machine.id)])).await?;
                 servers::switch(machines, server, Power::On, step).await?;
             }
         }
-        Err(soon("it starts"))
+        since.map_or_else(|| Ok(MachineStage::Starting { since: Some(Timestamp::now()) }), |_| Err(soon("it starts")))
     }
 
-    fn remedy(&self, state: &Snapshot, finding: impl Display) -> Result<Next<MachineStage, Outputs<Infrastructure>>, Obstacle<DeploymentError>> {
+    fn remedy(&self, state: &Snapshot, finding: impl Display) -> Result<MachineStage, Obstacle<DeploymentError>> {
         let local = state.volumes.owners_on(self.name());
         let review = || format!("Review `zirbana machine replace {} {}`", self.environment.id.name(), self.machine.id);
         let refusal = match (self.environment.recovery.automatic(), &self.machine.capacity) {
@@ -311,19 +280,20 @@ impl Lifecycle<'_> {
             (None | Some(AutomaticRecovery { replace: false, .. }), _) => format!("`recovery` leaves its replacement to you. {}", review()),
             (_, Capacity::Hostinger(_)) => format!("a new server is paid for a whole term. {}", review()),
             _ if !local.is_empty() => format!("it holds {}, which only an archive can bring back. {}", local.iter().format(", "), review()),
-            _ => return Ok(Next::Stage(MachineStage::Reserving { abandoned: BTreeSet::new() })),
+            _ => return Ok(MachineStage::Reserving),
         };
         Err(action(format_args!("{finding}, and {refusal}")))
     }
 
-    async fn reserve(&self, step: &Step<'_, Infrastructure, DeploymentError>, abandoned: &BTreeSet<Address>) -> Result<Next<MachineStage, Outputs<Infrastructure>>, Obstacle<DeploymentError>> {
+    async fn reserve(&self, step: &Step<'_, Infrastructure, DeploymentError>, operation: &MachineOperation) -> Result<MachineStage, Obstacle<DeploymentError>> {
         let state = self.claim.current().await.map_err(DeploymentError::from)?;
         is_ordered(self.machine).ok_or_else(|| action(UNORDERED))?;
-        self.require_ending(&state).await?;
+        self.require_ending(self.unsettled(&state), Ending::Deletion).await?;
         let former = state.server(&self.machine.id).cloned().ok_or_else(|| action("no server of it is recorded"))?;
-        self.withdraw_restores(self.machine).await?.ready()?;
+        self.withdraw_restores(self.machine).await?;
+        let abandoned = operation.try_as_loss_ref().and_then(|loss| loss.abandons.as_ref()).unwrap_or(const { &BTreeSet::new() });
         self.reserve_archives(&self.machine.id, abandoned, step.request.id).await?;
-        Ok(Next::Stage(MachineStage::Replacing { former, successor: None }))
+        Ok(MachineStage::Replacing { former, successor: None })
     }
 }
 
@@ -331,19 +301,17 @@ impl Lifecycle<'_> {
 
 impl Lifecycle<'_> {
     async fn drain(&self, operation: &MachineOperation, state: &Snapshot) -> Result<MachineStage, Obstacle<DeploymentError>> {
-        let MachineOperation::Change(change) = operation else { return Err(refused(self.name(), "is not on its way out of service").into()) };
-        if matches!(change, MachineChange::Drain { off: true } | MachineChange::Retirement) {
-            (!state.is_only_entrance(&self.machine.id)).ok_or_else(|| action("it is the only entrance, so all hostnames would go offline. Add another entrance first"))?;
-            state.mounted_elsewhere(self.name(), |_| false).map_or(Ok(()), |served| Err(action(served)))?;
+        let MachineOperation::Change(change) = operation else { return Err(DeploymentError::refused(self.name(), "is not on its way out of service").into()) };
+        match change {
+            MachineChange::Drain { off: true } => self.require_ending(self.serving(state), Ending::Cut).await?,
+            MachineChange::Retirement => self.require_ending(self.serving(state), Ending::Deletion).await?,
+            MachineChange::Drain { off: false } | MachineChange::Replacement { .. } | MachineChange::Resize | MachineChange::Update => (),
         }
-        if *change == (MachineChange::Drain { off: true }) {
-            self.objection(self.machine, Ending::Cut).await?.map_or(Ok(()), |objection| Err(action(objection)))?;
-        }
-        self.vacate().await?.ready()?;
+        self.vacate().await?;
         Ok(match change {
             MachineChange::Drain { off: true } => MachineStage::Stopping { since: None },
             MachineChange::Drain { off: false } => MachineStage::Drained,
-            MachineChange::Replacement => MachineStage::Ordering { drained: true },
+            MachineChange::Replacement { .. } => MachineStage::Ordering,
             MachineChange::Resize => MachineStage::Resizing,
             MachineChange::Update => self.prepare().await?,
             MachineChange::Retirement => {
@@ -353,44 +321,44 @@ impl Lifecycle<'_> {
         })
     }
 
-    async fn relieve(&self) -> Result<Vacancy, DeploymentError> {
-        let leaving = [self.vacate_entrance(self.machine).await, self.converge_copies_on(self.machine).await];
-        Ok(DeploymentError::collected(leaving)?.into_iter().collect())
-    }
+    async fn relieve(&self) -> Result<(), DeploymentError> { DeploymentError::collected([self.vacate_entrance(self.machine).await, self.relieve_copies(self.machine).await]) }
 
-    async fn vacate(&self) -> Result<Vacancy, DeploymentError> {
-        let leaving = [self.relieve().await, self.vacate_node(self.machine).await, self.vacate_databases(self.machine).await];
-        Ok(DeploymentError::collected(leaving)?.into_iter().collect())
-    }
+    async fn vacate(&self) -> Result<(), DeploymentError> { DeploymentError::collected([self.relieve().await, self.vacate_node(self.machine).await, self.vacate_databases(self.machine).await]) }
 
     async fn leave(&self) -> Result<(), Obstacle<DeploymentError>> {
         let state = self.claim.current().await.map_err(DeploymentError::from)?;
-        self.require_empty(&state)?;
-        self.require_ending(&state).await?;
-        self.withdraw_restores(self.machine).await?.ready()
+        self.require_ending(self.occupied(&state), Ending::Deletion).await?;
+        Ok(self.withdraw_restores(self.machine).await?)
     }
 
-    fn require_empty(&self, state: &Snapshot) -> Result<(), Obstacle<DeploymentError>> {
+    async fn require_ending(&self, held: Option<String>, ending: Ending) -> Result<(), Obstacle<DeploymentError>> {
+        let held = match held {
+            None => self.objection(self.machine, ending).await?,
+            held => held,
+        };
+        held.map_or(Ok(()), |held| Err(action(held)))
+    }
+
+    fn serving(&self, state: &Snapshot) -> Option<String> {
+        let is_only_entrance = state.is_only_entrance(&self.machine.id).then(|| "it is the only entrance, so all hostnames would go offline. Add another entrance first".to_owned());
+        is_only_entrance.or_else(|| state.mounted_elsewhere(self.name(), |_| false))
+    }
+
+    fn occupied(&self, state: &Snapshot) -> Option<String> {
         let local = state.volumes.owners_on(self.name());
-        local.is_empty().ok_or_else(|| action(format_args!("it holds {}. Move that to another machine first", local.iter().format(", "))))?;
-        self.require_settled(state)
+        if local.is_empty() { self.unsettled(state) } else { Some(format!("it holds {}. Move that to another machine first", local.iter().format(", "))) }
     }
 
-    fn require_settled(&self, state: &Snapshot) -> Result<(), Obstacle<DeploymentError>> {
+    fn unsettled(&self, state: &Snapshot) -> Option<String> {
         let address = Address::from(&self.machine.id);
-        let is_unsettled = |(recorded, record): &(&Address, &Record<Infrastructure>)| address.contains(recorded) && (!record.abandoned.is_empty() || record.open().is_some_and(Request::is_sent));
-        let unsettled = state.records.iter().find(is_unsettled);
-        unsettled.map_or(Ok(()), |(order, _)| Err(action(format_args!("{order} has an order that nobody settled. Settle it first"))))
-    }
-
-    async fn require_ending(&self, state: &Snapshot) -> Result<(), Obstacle<DeploymentError>> {
-        self.require_settled(state)?;
-        self.objection(self.machine, Ending::Deletion).await?.map_or(Ok(()), |objection| Err(action(objection)))
+        let is_unsettled = |record: &Record<Infrastructure>| !record.abandoned.is_empty() || record.open().is_some_and(Request::is_sent);
+        let (order, _) = state.records.iter().find(|(recorded, record)| address.contains(recorded) && is_unsettled(record))?;
+        Some(format!("{order} has an order that nobody settled. Settle it first"))
     }
 
     fn stay(&self, operation: &MachineOperation, state: &Snapshot) -> Obstacle<DeploymentError> {
-        let copies = state.replicas.iter().filter(|(_, replicas)| replicas.members.values().any(|member| member.on.try_as_machine_ref() == Some(&self.machine.id)));
-        let staying = state.programs_on(&self.machine.id).chain(copies.map(|(process, _)| process.clone())).collect::<BTreeSet<_>>();
+        let copies = state.copies().filter(|(.., member)| member.on.try_as_machine_ref() == Some(&self.machine.id)).map(|(process, ..)| process.clone());
+        let staying = state.programs_on(&self.machine.id).chain(copies).collect::<BTreeSet<_>>();
         let subject = if *operation == MachineOperation::Change(MachineChange::Drain { off: true }) { "Down with it" } else { "Still there" };
         let staying = if staying.is_empty() { String::new() } else { format!(". {subject}: {}", staying.iter().format(", ")) };
         Obstacle::wait(Until::NextRun, format_args!("it stays out of service until `zirbana machine return {} {}`{staying}", self.environment.id.name(), self.machine.id))
@@ -400,56 +368,57 @@ impl Lifecycle<'_> {
 // --- [RETURN]
 
 impl Lifecycle<'_> {
-    async fn restore(&self, running: &BTreeSet<ServiceId>) -> Result<BTreeMap<Address, String>, Obstacle<DeploymentError>> {
+    async fn restore(&self, running: &BTreeSet<ServiceId>, down: &mut BTreeMap<Address, String>) -> Result<(), Obstacle<DeploymentError>> {
         let machine = self.machine;
         self.quell().await?;
         let admitted = self.admit_to_hosted_servers(machine).await;
-        self.settle_restores(machine).await?.ready()?;
-        let down = self.down(running).await?;
-        let down = down.into_iter().chain(self.rejoin_databases(machine).await?).collect();
-        let arriving = [admitted, self.converge_copies_on(machine).await, self.readmit_node(machine).await];
-        let entered = match self.readmit_entrance(machine).await {
-            Err(failure) if self.state().entrance(&machine.id).is_some_and(|entrance| entrance.withdrawal.is_none()) => {
-                tracing::warn!(machine = %machine.id, error = %Report::new(failure), "visitors are not led to the entrance of a machine that returns yet");
-                Ok(Vacancy::Ready)
-            }
-            entered => entered,
-        };
-        DeploymentError::collected(arriving.into_iter().chain([entered]))?.into_iter().collect::<Vacancy>().ready()?;
+        self.settle_restores(machine).await?;
+        let programs = self.down(running).await?;
+        let programs = programs.into_iter().chain(self.rejoin_databases(machine).await?).collect_vec();
+        let arriving = [admitted, self.return_copies(machine, down).await, self.readmit_node(machine).await, self.entrance_readiness(machine).await];
+        DeploymentError::collected::<(), ()>(arriving)?;
         self.lift_fences(self.name(), &BTreeSet::from([Address::from(&machine.id)])).await?;
-        Ok(down)
+        down.extend(programs);
+        Ok(())
     }
 
     async fn quell(&self) -> Result<(), Obstacle<DeploymentError>> {
         let ended = self.end_unrecorded(self.machine, limit(self.machine)).await;
-        ended.map_err(|failure| soon(format_args!("copies that went on elsewhere have not ended there: {}", Report::new(failure))))?;
+        ended.map_err(|failure| soon(format_args!("copies that went on elsewhere have not ended there: {failure}")))?;
         let moved = barred(self.state().condition(self.name())).map(|(writer, _)| writer.clone()).collect::<BTreeSet<_>>();
         if moved.is_empty() {
             return Ok(());
         }
-        let holding = match self.claim.beside(moved.iter().map(Address::operation).collect()).await {
-            Err(held @ StateFailure::Held { .. }) => return Err(soon(held)),
-            claimed => claimed.map_err(DeploymentError::from)?,
-        };
-        let fenced = match self.fence(&holding, self.name(), &moved, limit(self.machine)).await {
-            Ok(_) => Ok(None),
-            Err(unproven @ FenceError::Unproven { .. }) => Ok(Some(unproven.to_string())),
-            Err(FenceError::Failed(failure)) => Err(failure),
-        };
-        holding.finish(fenced).await?.map_or(Ok(()), |reason| Err(soon(reason)))
+        let quelled = self.claim.beside(moved.iter().map(Address::operation), async |holding| {
+            let fenced = self.fence(holding, self.name(), &moved, limit(self.machine)).await?;
+            fenced.map(drop).map_err(DeploymentError::waiting)
+        });
+        Ok(quelled.await?)
     }
 
-    async fn serve(&self, checked: Timestamp, down: BTreeMap<Address, String>, running: BTreeSet<ServiceId>) -> Result<Next<MachineStage, Outputs<Infrastructure>>, Obstacle<DeploymentError>> {
+    async fn serve(
+        &self,
+        state: &Snapshot,
+        (since, checked): (Timestamp, Timestamp),
+        down: BTreeMap<Address, String>,
+        running: BTreeSet<ServiceId>,
+    ) -> Result<Next<MachineStage, Outputs<Infrastructure>>, Obstacle<DeploymentError>> {
+        if let Some(reason) = DeploymentError::waited(self.entrance_readiness(self.machine).await)? {
+            tracing::info!(machine = %self.machine.id, %reason, "its return goes on, as nothing else brings its entrance back");
+            return Ok(Next::Stage(MachineStage::returning(running)));
+        }
         let now = Timestamp::now();
-        let is_due = !down.is_empty() && (self.is_requested || now > checked + RECHECK);
-        let (checked, down) = if is_due { (now, self.down(&running).await?) } else { (checked, down) };
-        let serving = [self.converge_copies_on(self.machine).await, self.readmit_entrance(self.machine).await];
-        let serving = DeploymentError::collected(serving)?.into_iter().collect::<Vacancy>().ready();
+        let is_starting = state.copies().any(|(.., member)| member.on.try_as_machine_ref() == Some(&self.machine.id) && member.awaited_until().is_some());
+        let pause = checked.duration_since(since).unsigned_abs().min(RECHECK);
+        let is_due = !down.is_empty() && (self.run.waits && !is_starting || now > checked + pause);
+        let (checked, mut down) = if is_due { (now, self.down(&running).await?) } else { (checked, down) };
+        let serving = [self.return_copies(self.machine, &mut down).await, self.readmit_entrance(self.machine).await];
+        let serving = DeploymentError::collected::<(), ()>(serving).map_err(|failure| settled(failure.into()));
         let broken = down.iter().format_with("; ", |(owner, reason), out| out(&format_args!("{owner} does not run there: {reason}"))).to_string();
         let served = serving.and_then(|()| broken.is_empty().ok_or_else(|| action(broken)));
         Ok(match served {
             Ok(()) => Next::Complete(Outputs::default()),
-            Err(obstacle) => obstacle.at(MachineStage::Serving { checked, down, running })?,
+            Err(obstacle) => obstacle.at(MachineStage::Serving { since, checked, down, running })?,
         })
     }
 
@@ -462,7 +431,7 @@ impl Lifecycle<'_> {
     async fn install(&self) -> Result<BTreeMap<Address, String>, DeploymentError> {
         let state = self.state();
         let workloads = state.programs_on(&self.machine.id).collect::<BTreeSet<_>>();
-        let Outcome { unfinished, failures, .. } = self.converge_machine(self.machine).await?;
+        let Outcome { unfinished, failures, .. } = self.converge_machine(self.machine, true).await?;
         let owner = |address: &Address| match address.segments() {
             [root @ Segment::App(_), ..] => Some(root.clone().into()),
             [Segment::SharedFilesystem(_), Segment::Machine(_)] => Some(address.clone()),
@@ -474,7 +443,7 @@ impl Lifecycle<'_> {
         });
         DeploymentError::all(Outcome { unfinished: unready, failures, ..Outcome::default() }.into_errors())?;
         let reasons = down.into_iter().rev().map(|(owner, unfinished)| match unfinished {
-            Unfinished::Pending(error) | Unfinished::Failed(error) => (owner, Report::new(error).to_string()),
+            Unfinished::Failed(error) => (owner, error.to_string()),
             Unfinished::Withheld(needs) => (owner, format!("it needs {}", needs.keys().format(", "))),
             Unfinished::Rolling(rollout) => (owner, rollout.to_string()),
         });
@@ -501,11 +470,15 @@ impl Lifecycle<'_> {
         }
     }
 
-    async fn switch(&self, step: &mut Step<'_, Infrastructure, DeploymentError>, power: Power) -> Result<(), DeploymentError> {
+    async fn own_server<'state>(&self, state: &'state Snapshot) -> Result<(&'state ObjectReference, Account), Obstacle<DeploymentError>> {
+        let server = state.server(&self.machine.id).filter(|server| server.owner.is_some()).ok_or_else(|| action("only its owner can switch its server on or off"))?;
+        Ok((server, self.accounts.compute(state.capacity(self.machine), Some(&server.identity.id)).await.map_err(DeploymentError::from)?))
+    }
+
+    async fn switch(&self, step: &mut Step<'_, Infrastructure, DeploymentError>, power: Power) -> Result<(), Obstacle<DeploymentError>> {
         let state = self.state();
-        let server = state.server(&self.machine.id).filter(|server| server.owner.is_some()).ok_or_else(|| refused(self.name(), "has a server of somebody else, who alone can switch it"))?;
-        let account = self.accounts.compute(&self.machine.capacity, Some(&server.identity.id)).await?;
-        servers::switch(account.machines(), server, power, step).await
+        let (server, account) = self.own_server(&state).await?;
+        Ok(servers::switch(account.machines(), server, power, step).await?)
     }
 
     async fn retire(&self, step: &mut Step<'_, Infrastructure, DeploymentError>, former: &ObjectReference, successor: Option<&Successor>) -> Result<(), DeploymentError> {
@@ -521,24 +494,24 @@ impl Lifecycle<'_> {
 
 // --- [OBSTACLES]
 
-impl Vacancy {
-    fn ready(self) -> Result<(), Obstacle<DeploymentError>> {
-        match self {
-            Self::Ready => Ok(()),
-            Self::Waiting { reason } => Err(soon(reason)),
-        }
+fn settled(obstacle: Obstacle<DeploymentError>) -> Obstacle<DeploymentError> {
+    match obstacle {
+        Obstacle::Failure(failure) if failure.is_waiting() => soon(reasons(&failure)),
+        obstacle => obstacle,
     }
 }
+
+fn reasons(failure: &DeploymentError) -> String { failure.causes().map(ToString::to_string).unique().join(", ") }
 
 pub(super) fn action(reason: impl Display) -> Obstacle<DeploymentError> { Obstacle::wait(Until::Action, reason) }
 
 fn soon(reason: impl Display) -> Obstacle<DeploymentError> { Obstacle::wait(Until::After(PAUSE), reason) }
 
-fn barred(condition: Option<&Condition>) -> impl Iterator<Item = (&Address, &Evidence)> {
+fn barred(condition: &Condition) -> impl Iterator<Item = (&Address, &Evidence)> {
     let went_on = |(writer, Fenced { evidence, .. }): &(&Address, &Fenced)| match (writer.root(), evidence) {
-        (Segment::Machine(_), _) | (Segment::Volume(_), Evidence::Off { .. }) | (_, Evidence::Halted | Evidence::Gone { .. }) => false,
-        (_, Evidence::Suspended { .. } | Evidence::Excluded { .. }) => true,
-        (_, Evidence::Off { .. } | Evidence::Attested { .. }) => !guards_itself(writer),
+        (Segment::Machine(_), _) | (Segment::Volume(_), Evidence::Supplier { reports: Off, .. }) | (_, Evidence::Halted | Evidence::Supplier { reports: Gone, .. }) => false,
+        (_, Evidence::Supplier { reports: Suspended, .. } | Evidence::Excluded { .. }) => true,
+        (_, Evidence::Supplier { reports: Off, .. } | Evidence::Attested { .. }) => !guards_itself(writer),
     };
-    condition.into_iter().flat_map(|condition| &condition.fences).filter(went_on).map(|(writer, fenced)| (writer, &fenced.evidence))
+    condition.fences.iter().filter(went_on).map(|(writer, fenced)| (writer, &fenced.evidence))
 }

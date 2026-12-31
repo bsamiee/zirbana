@@ -1,6 +1,4 @@
 use core::error::Error;
-#[cfg(any(feature = "export", feature = "receive", feature = "storage"))]
-use std::io;
 
 use ciborium::Value;
 use prost::Message;
@@ -57,13 +55,6 @@ fn converted(message: Value, name: &str) -> Value {
 }
 
 // --- [CONTENT]
-
-#[cfg(any(feature = "export", feature = "receive", feature = "storage"))]
-pub(crate) fn read(mut source: impl io::Read) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    source.read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
 
 #[cfg(any(feature = "export", feature = "prometheus", feature = "receive"))]
 pub(crate) fn excerpt(text: &str) -> Option<String> {

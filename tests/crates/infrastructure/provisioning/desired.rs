@@ -10,8 +10,8 @@ use crate::{TestResources, Work};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const DECLARED: Work = Work { seconds: 1, is_failing: false, is_idle: false };
-const FORMER: Work = Work { seconds: 2, ..DECLARED };
+const DECLARED: Work = Work { .. };
+const FORMER: Work = Work { seconds: 2, .. };
 
 fn fields<const COUNT: usize>(names: [&str; COUNT]) -> BTreeSet<String> { names.map(str::to_owned).into() }
 
@@ -51,11 +51,10 @@ fn an_object_with_a_record(#[case] management: Management, #[case] former: Work,
 }
 
 #[rstest]
-#[case::with_the_declared_work(false, DECLARED)]
-#[case::with_its_own_work_where_each_check_is_recorded(true, FORMER)]
-fn an_open_request_goes_on(#[case] recorded: bool, #[case] work: Work) {
-    let desired = Desired { recorded, ..disk(Management::Placed(Action::Create)) };
-    let change = desired.change(Some(&open(FORMER)), Some(&ObservedState::Current));
+#[case::with_the_declared_work(Desired::placed, DECLARED)]
+#[case::with_its_own_work_where_each_check_is_recorded(Desired::recorded, FORMER)]
+fn an_open_request_goes_on(#[case] declared: fn(String, Work) -> Desired<TestResources<String, Work>>, #[case] work: Work) {
+    let change = declared("disk/data".to_owned(), DECLARED).change(Some(&open(FORMER)), Some(&ObservedState::Current));
     assert_eq!((change.action, change.reason, change.work), (Action::Create, Reason::Unfinished, work));
 }
 

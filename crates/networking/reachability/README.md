@@ -16,7 +16,7 @@ use nonempty_collections::NEVec;
 use zirbana_reachability::networks::Topology;
 use zirbana_reachability::paths::{Caller, Namespace, Path, Server, Unreachable};
 
-fn database_paths(topology: &Topology<String>, web: &String, project: &String, database: &Server<String, String>) -> Result<NEVec<Path<String>>, Unreachable> {
+fn database_paths(topology: &Topology<String>, web: String, project: String, database: &Server<String, String>) -> Result<NEVec<Path<String>>, Unreachable> {
     topology.paths(&Caller { host: web, namespace: Namespace::Container, project }, database)
 }
 ```
@@ -44,9 +44,9 @@ Every way there is in the answer. Encrypted ones come first, then follows this o
 |  [03]   | `Address`  | Other hosts over a private network or mesh, and pods and programs of the same host |
 |  [04]   | `Internet` | Everybody, or the listed ranges                                                    |
 
-`Path::openings` lists what the firewall of a server has to let in for one caller: a source, the address it dials and the port. On a mesh, `device` names the interface the traffic arrives on. A neighbor on another interface can dial the address too, without encryption.
+`Path::openings` lists what the firewall of a server has to let in for one caller: the socket it dials and a `Source`. On a mesh, `Source::interface` names the interface the traffic arrives on. A neighbor on another interface can dial the address too, without encryption. `Policy::publishing([], path.openings())` of [`zirbana-firewall`](../../hosts/firewall/README.md) makes a policy of them.
 
-- `Interface::visitors` lists the openings to an address for everybody in its network, the peers of that network or its mesh
+- `Interface::visitors` lists the same for a port and everybody in its network, the peers of that network or its mesh
 - `admits` holds the ranges a firewall or an allowlist lets in now. `None` stands for a server without either
 - `Listener::ports` names each port, and the endpoints of a path keep the names
 - `Port::number` is `None` before somebody assigned it. Paths then say how the server will be reached
@@ -70,7 +70,7 @@ Every way there is in the answer. Encrypted ones come first, then follows this o
 - `Interface::routes` holds static routes of that subnet. As in the network itself, the longest prefix wins
 - `Interface::forwards` says whether the kernel passes on what arrives there. A route whose next hop does not forward leads nowhere
 - `Network::prefixes` are the ranges the network routes without a static route
-- `Host::new`, `Interface::new` and `Network::new` take what each needs. Everything else starts empty, and struct update adds it
+- `Host { id, .. }`, `Network { name, declared_by, .. }` and `Interface::new` take what each needs. Everything else starts empty
 - `is_private` tells the addresses of private networks and meshes from public ones
 
 | [INDEX] | [DECLARED_BY] | [IDENTITY]          | [JOINED_BY]                                      |
@@ -80,3 +80,27 @@ Every way there is in the answer. Encrypted ones come first, then follows this o
 |  [03]   | Each side     | Unknown on one side | Ranges that contain the address of the other end |
 
 `Topology::between` lists the ways from one machine to another, and `Topology::joined` holds every pair with a way between them, for a scheduler that asks often. A way counts when both directions are open.
+
+## [04]-[RULES]
+
+`rules::IngressRule` says who may arrive over which protocol and ports. Filters of [suppliers](../virtual-networks/README.md), the [firewall](../../hosts/firewall/README.md) of a host and connections of a [mesh](../mesh-networks/README.md) are stated with it.
+
+```rust
+use ipnet::IpNet;
+use zirbana_reachability::rules::{IngressRule, Protocol};
+
+fn is_closed_by(rule: IngressRule, denials: &[IngressRule]) -> bool { rule.without(denials).next().is_none() }
+
+fn https(source: IpNet) -> IngressRule { IngressRule { protocol: Protocol::Tcp(443.into()), source } }
+```
+
+| [INDEX] | [PROTOCOL]   | [MEANS]                                     |
+| :-----: | :----------- | :------------------------------------------ |
+|  [01]   | `Tcp`, `Udp` | `Ports` of that protocol, a port or a range |
+|  [02]   | `Icmp`       | ICMP of the address family of the source    |
+|  [03]   | `Any`        | Every protocol and port                     |
+
+- `covers` says whether one rule or protocol admits all that another one does, and `without` what others leave of it together
+- `Protocol::read` and `IngressRule::read` take the names, numbers and lists that suppliers write. `None` is one they cannot express
+- `Ports` reads `22`, `8000-8100` and `*`, and `range` an address as the range of that address alone
+- `INTERNET` holds the range of everybody for each address family

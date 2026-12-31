@@ -1,15 +1,14 @@
 use core::fmt::Display;
+use core::iter;
 use core::str::FromStr;
-use core::{iter, slice};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 
-use clap::builder::{Str, ValueParser};
-use clap::error::{ContextKind, ContextValue, ErrorKind};
-use clap::{ArgAction, Id};
+use clap::error::ErrorKind;
+use clap::{ArgAction, ArgGroup};
 use itertools::Itertools;
 use jiff::Timestamp;
 use schemars::generate::SchemaSettings;
-use schemars::transform::{RecursiveTransform, Transform};
 use schemars::{JsonSchema, Schema};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -18,99 +17,13 @@ use serde_with::DeserializeFromStr;
 use zirbana::decoding;
 use zirbana::quantities::Duration;
 
-use super::Open;
+use super::{Open, Operation, Project};
 use crate::host::{DefinitionSource, Host, Run};
 use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [PLACES]
-
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` does not say where it works",
-    note = "declare the request with `#[request(environment)]`, `#[request(target)]`, `#[request(review)]`, `#[request(Target::Local)]` or `#[request(Project::Required)]`"
-)]
-pub trait Arguments: clap::Args + DeserializeOwned + JsonSchema + 'static {
-    type On: Open;
-
-    fn on(&self) -> Self::On;
-}
-
-macro_rules! request {
-    attr() { $($item:tt)+ } => {
-        #[derive(Debug, serde::Deserialize, schemars::JsonSchema, clap::Args)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        $($item)+
-    };
-    attr($place:ident::$chosen:ident) { $(#[$($attr:tt)+])* $seen:vis struct $name:ident $fields:tt } => {
-        #[$crate::requests::request]
-        $(#[$($attr)+])* $seen struct $name $fields
-
-        impl $crate::requests::Arguments for $name {
-            type On = $crate::requests::$place;
-
-            fn on(&self) -> Self::On { $crate::requests::$place::$chosen }
-        }
-    };
-    attr(subject, $place:ident) {
-        $(#[$($attr:tt)+])*
-        $seen:vis struct $name:ident $(<const $variant:ident: $kind:ty>)? { $(#[$($rule:tt)+])* $subject_seen:vis $subject:ident: $type:ty, $($fields:tt)* }
-    } => {
-        $crate::requests::request! { @$place, "The environment, such as production"; { $(#[$($rule)+])* $subject_seen $subject: $type, }
-            $(#[$($attr)+])* $seen struct $name $(<const $variant: $kind>)? { $($fields)* }
-        }
-    };
-    attr($place:ident) { $($item:tt)+ } => { $crate::requests::request! { @$place, "The environment, such as production"; {} $($item)+ } };
-    attr($place:ident, $help:literal) { $($item:tt)+ } => { $crate::requests::request! { @$place, $help; {} $($item)+ } };
-    (@environment, $help:literal; $($item:tt)+) => {
-        $crate::requests::request! { @on ::zirbana::names::Name, { #[arg(help = $help)] environment: ::zirbana::names::Name } $($item)+ }
-    };
-    (@target, $help:literal; $($item:tt)+) => {
-        $crate::requests::request! { @on $crate::requests::Target, {
-            #[arg(default_value = ::zirbana::reference::LOCAL, help = $help)] #[serde(default)] environment: $crate::requests::Target
-        } $($item)+ }
-    };
-    (@review, $help:literal; $($item:tt)+) => {
-        $crate::requests::request! { @on (::zirbana::names::Name, $crate::requests::releases::Review), {
-            #[arg(help = $help)] environment: ::zirbana::names::Name,
-            #[command(flatten)] #[serde(flatten)] review: $crate::requests::releases::Review
-        } $($item)+ }
-    };
-    (@on $place:ty, { $($(#[$($rule:tt)+])* $field:ident: $type:ty),+ } { $($subject:tt)* }
-        $(#[$($attr:tt)+])* $seen:vis struct $name:ident $(<const $variant:ident: $kind:ty>)? { $($fields:tt)* }
-    ) => {
-        #[$crate::requests::request]
-        $(#[$($attr)+])*
-        $seen struct $name $(<const $variant: $kind>)? { $($subject)* $($(#[$($rule)+])* pub $field: $type,)+ $($fields)* }
-
-        impl $(<const $variant: $kind>)? $crate::requests::Arguments for $name $(<$variant>)? {
-            type On = $place;
-
-            fn on(&self) -> Self::On { ($(self.$field.clone()),+) }
-        }
-    };
-}
-
-macro_rules! decoded {
-    ($arguments:ident => $value:ident) => {
-        impl clap::Args for $value {
-            fn augment_args(command: clap::Command) -> clap::Command { <$arguments as clap::Args>::augment_args(command) }
-
-            fn augment_args_for_update(command: clap::Command) -> clap::Command { <$arguments as clap::Args>::augment_args_for_update(command) }
-        }
-
-        impl clap::FromArgMatches for $value {
-            fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
-                let arguments = <$arguments as clap::FromArgMatches>::from_arg_matches(matches)?;
-                Self::try_from(arguments).map_err(|refused| clap::Error::raw(clap::error::ErrorKind::ValueValidation, format!("{refused}\n")))
-            }
-
-            fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> { Self::from_arg_matches(matches).map(|value| *self = value) }
-        }
-    };
-}
-
-pub(crate) use {decoded, request};
+// --- [VALUES]
 
 #[derive(Debug, Clone, Copy, Serialize, DeserializeFromStr, JsonSchema)]
 #[schemars(with = "String", description = "An RFC 3339 timestamp or Unix seconds")]
@@ -126,6 +39,10 @@ impl FromStr for Moment {
 #[schemars(with = "String", bound = "", description = "A name and its value as name=value")]
 pub struct Assignment<Name, Value>(pub Name, pub Value);
 
+impl<Name, Value> Assignment<Name, Value> {
+    pub(super) fn into_pair(self) -> (Name, Value) { (self.0, self.1) }
+}
+
 impl<Name: FromStr<Err: Display>, Value: FromStr<Err: Display>> FromStr for Assignment<Name, Value> {
     type Err = String;
 
@@ -133,6 +50,58 @@ impl<Name: FromStr<Err: Display>, Value: FromStr<Err: Display>> FromStr for Assi
         let (name, value) = text.split_once('=').ok_or("expected a name, `=` and its value")?;
         Ok(Self(name.parse().map_err(|error: Name::Err| error.to_string())?, value.parse().map_err(|error: Value::Err| error.to_string())?))
     }
+}
+
+// --- [CHOICES]
+
+macro_rules! choice {
+    ($choice:ident { $($case:ident { $($(#[$($rule:tt)+])* $argument:ident: $type:ty),* $(,)? } => $value:expr),+ $(,)? }) => {
+        const _: () = {
+            $(
+                #[derive(clap::Args)]
+                #[group(skip)]
+                struct $case { $($(#[$($rule)+])* $argument: $type,)* }
+            )+
+
+            const CASES: &[&str] = &[$(concat!(stringify!($choice), ".", stringify!($case))),+];
+
+            impl clap::Args for $choice {
+                fn augment_args(command: clap::Command) -> clap::Command {
+                    $crate::requests::exclusive(command, CASES, &[$(<$case as clap::Args>::augment_args_for_update),+])
+                }
+
+                fn augment_args_for_update(command: clap::Command) -> clap::Command { Self::augment_args(command) }
+            }
+
+            impl clap::FromArgMatches for $choice {
+                fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+                    let cases: [fn(&clap::ArgMatches) -> Result<Self, clap::Error>; _] = [$(|matches| {
+                        let $case { $($argument),* } = clap::FromArgMatches::from_arg_matches(matches)?;
+                        $(_ = &$argument;)*
+                        Ok($value)
+                    }),+];
+                    let [.., last] = cases;
+                    core::iter::zip(CASES, cases).find(|(case, _)| matches.contains_id(case)).map_or(last, |(_, stated)| stated)(matches)
+                }
+
+                fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> { Self::from_arg_matches(matches).map(|chosen| *self = chosen) }
+            }
+        };
+    };
+}
+
+pub(crate) use choice;
+
+pub(crate) fn exclusive(command: clap::Command, cases: &'static [&'static str], words: &[fn(clap::Command) -> clap::Command]) -> clap::Command {
+    iter::zip(cases, words).fold(command, |command, (case, words)| {
+        let own = words(clap::Command::default());
+        let group = ArgGroup::new(case).args(own.get_arguments().map(clap::Arg::get_id)).multiple(true);
+        words(command).group(group.conflicts_with_all(cases.iter().filter(|other| *other != case)))
+    })
+}
+
+impl From<DeploymentError> for clap::Error {
+    fn from(refused: DeploymentError) -> Self { Self::raw(ErrorKind::ValueValidation, format_args!("{refused}\n")) }
 }
 
 // --- [CALLS]
@@ -148,6 +117,19 @@ pub struct Place {
     pub definition: Option<Map<String, Value>>,
 }
 
+impl Place {
+    pub async fn open(self, run: Run, host: &Host, project: Project) -> Result<(Run, Host), DeploymentError> {
+        let Self { directory, timeout, definition } = self;
+        let stated = directory.map(|directory| host.root.join(directory));
+        let folder = stated.clone().unwrap_or_else(|| host.root.clone());
+        let directory = stated.or_else(|| run.directory.clone());
+        let run = run.within(timeout).with_directory(directory);
+        let definition = definition.map_or_else(|| host.definition.clone(), |document| DefinitionSource::Document(Value::Object(document).to_string().into_bytes().into()));
+        let root = run.bounded(async || project.resolve(&folder, &definition).await).await?;
+        Ok((run, Host { root, definition, ..host.clone() }))
+    }
+}
+
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct Request<Input> {
@@ -161,32 +143,22 @@ impl<Input: clap::Args + DeserializeOwned + JsonSchema> Request<Input> {
     pub fn read(mut stated: Map<String, Value>) -> Result<Self, DeploymentError> {
         let place = stated.remove("in").map(|place| decode(&place)).transpose()?.unwrap_or_default();
         let schema = SchemaSettings::draft2020_12().into_generator().into_root_schema_for::<Input>();
-        let known = schema.get("properties").and_then(Value::as_object).into_iter().flat_map(Map::keys).collect_vec();
+        let properties = || schema.get("properties").and_then(Value::as_object).into_iter().flatten();
+        let known = properties().map(|(name, _)| name).collect_vec();
         stated.keys().find(|name| !known.contains(name)).map_or(Ok(()), |unknown| {
             let known = iter::chain(known.iter().map(|name| name.as_str()), ["in"]).format_with(", ", |name, out| out(&format_args!("`{name}`")));
-            Err(DeploymentError::Destination { name: unknown.clone(), reason: format!("no argument has this name. The operation takes {known}") })
+            Err(DeploymentError::refused(unknown, format!("no argument has this name. The operation takes {known}")))
         })?;
-        let input = decode(&stated)?;
-        ruled(&Input::augment_args(clap::Command::default()), &known, &stated)?;
-        Ok(Self { place, input })
-    }
-
-    pub fn describe(schema: &mut Schema) {
-        let command = Input::augment_args(clap::Command::default());
-        RecursiveTransform(|level: &mut Schema| describe(&command, level)).transform(schema);
+        properties().filter_map(|(name, property)| Some((name, property.get("default")?))).for_each(|(name, default)| _ = stated.entry(name.as_str()).or_insert_with(|| default.clone()));
+        Ok(Self { place, input: decode(&stated)? })
     }
 }
 
-impl<Input: Arguments> Request<Input> {
-    pub async fn open(self, run: Run, host: &Host) -> Result<Call<Input>, DeploymentError> {
-        let Self { place: Place { directory, timeout, definition }, input } = self;
-        let stated = directory.map(|directory| host.root.join(directory));
-        let folder = stated.clone().unwrap_or_else(|| host.root.clone());
-        let directory = stated.or_else(|| run.directory().map(Path::to_owned));
-        let run = run.within(timeout).with_directory(directory);
-        let definition = definition.map_or_else(|| host.definition.clone(), |document| DefinitionSource::Document(Value::Object(document).to_string().into_bytes().into()));
-        let root = run.bounded(async || input.on().project().resolve(&folder, &definition).await).await?;
-        Ok(Call { run, host: Host { root, definition, ..host.clone() }, input })
+impl<O: Operation> Request<O> {
+    pub async fn open(self, run: Run, host: &Host) -> Result<Call<O>, DeploymentError> {
+        let Self { place, input } = self;
+        let (run, host) = place.open(run, host, input.on().project()).await?;
+        Ok(Call { run, host, input })
     }
 }
 
@@ -204,77 +176,40 @@ pub struct Call<Input> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn decode<T: DeserializeOwned>(value: &impl Serialize) -> Result<T, DeploymentError> {
-    decoding::read(&serde_json::to_vec(value)?).map_err(|source| DeploymentError::foreign(FailureClass::Refused, source).during("decode the operation arguments"))
-}
-
-fn argument<'command>(command: &'command clap::Command, name: &str) -> Option<&'command clap::Arg> { command.get_arguments().find(|argument| is_same(name, argument.get_id().as_str())) }
-
-fn is_same(property: &str, id: &str) -> bool {
-    let plain = |name: &str| name.replace('_', "").to_ascii_lowercase();
-    plain(property) == plain(id)
-}
-
-// --- [RULES]
-
-fn ruled(command: &clap::Command, known: &[&String], stated: &Map<String, Value>) -> Result<(), DeploymentError> {
-    let given = arguments(command, stated);
-    let flags = command.clone().no_binary_name(true).subcommand_required(false).arg_required_else_help(false).mut_args(|argument| {
-        let name = Str::from(argument.get_id().clone());
-        argument.long(name).action(ArgAction::Set).num_args(1).value_parser(ValueParser::string()).last(false).required(false)
-    });
-    let judged = |ids: &[&str]| flags.clone().try_get_matches_from(ids.iter().map(|id| format!("--{id}=1"))).err();
-    let Some(broken) = judged(&given.iter().map(|(id, _)| id.as_str()).collect_vec()) else { return Ok(()) };
-    let written = |id: &str| {
-        let stated = given.iter().find(|(argument, _)| argument.as_str() == id).map(|(_, name)| name.as_str());
-        stated.or_else(|| known.iter().find(|name| is_same(name, id)).map(|name| name.as_str()))
-    };
-    let named = |ids: &[&str]| ids.iter().map(|&id| written(id).unwrap_or(id)).join("`, `");
-    let blamed = blamed_by(&broken, ContextKind::InvalidArg);
-    let is_lacking = |ids: &[&str]| judged(ids).is_some_and(|broken| blamed.iter().all(|id| blamed_by(&broken, ContextKind::InvalidArg).contains(id)));
-    let reason = match broken.kind() {
-        ErrorKind::ArgumentConflict => format!("excludes `{}`. State one of them", named(&blamed_by(&broken, ContextKind::PriorArg))),
-        _ => {
-            let others = flags.get_arguments().map(|argument| argument.get_id().as_str()).filter(|id| !blamed.contains(id) && written(id).is_some());
-            match others.filter(|&id| is_lacking(&[]) && !is_lacking(&[id])).collect_vec().as_slice() {
-                [] => "another argument needs this stated too".to_owned(),
-                instead => format!("state this, or `{}` in its place", named(instead)),
-            }
-        }
-    };
-    Err(DeploymentError::Destination { name: named(&blamed), reason })
-}
-
-fn blamed_by(broken: &clap::Error, kind: ContextKind) -> Vec<&str> {
-    let texts = match broken.get(kind) {
-        Some(ContextValue::String(text)) => slice::from_ref(text),
-        Some(ContextValue::Strings(texts)) => texts.as_slice(),
-        _ => &[],
-    };
-    texts.iter().filter_map(|text| text.trim_start_matches('-').split(' ').next()).collect()
-}
-
-fn arguments<'command>(command: &'command clap::Command, stated: &Map<String, Value>) -> Vec<(&'command Id, String)> {
-    let held = stated.iter().filter(|(_, value)| !matches!(value, Value::Null | Value::Bool(false)) && value.as_array().is_none_or(|items| !items.is_empty()));
-    held.flat_map(|(name, value)| match (argument(command, name), value.as_object()) {
-        (Some(argument), _) => vec![(argument.get_id(), name.clone())],
-        (None, Some(group)) if !group.keys().any(|inner| command.find_subcommand(inner).is_some()) =>
-            arguments(command, group).into_iter().map(|(id, inner)| (id, format!("{name}.{inner}"))).collect(),
-        (None, _) => Vec::new(),
-    })
-    .collect()
+    decoding::read(&serde_json::to_vec(value)?).map_err(|source| DeploymentError::reported(FailureClass::Refused, source).during("decode the operation arguments"))
 }
 
 // --- [DESCRIPTIONS]
 
-fn describe(command: &clap::Command, schema: &mut Schema) {
-    let properties = schema.get_mut("properties").and_then(Value::as_object_mut);
-    properties.into_iter().flatten().filter_map(|(name, property)| Some((name, <&mut Schema>::try_from(property).ok()?))).for_each(|(name, property)| {
-        match command.find_subcommand(name).filter(|_| property.get("properties").is_some()) {
-            Some(subcommand) => describe(subcommand, property),
-            None => {
-                let help = argument(command, name).and_then(clap::Arg::get_help);
-                help.into_iter().for_each(|help| _ = property.ensure_object().entry("description").or_insert_with(|| help.to_string().into()));
-            }
-        }
+pub(crate) fn describe<Input: clap::Args>(schema: &mut Schema) {
+    let command = Input::augment_args(clap::Command::default());
+    let properties = schema.get_mut("properties").and_then(Value::as_object_mut).into_iter().flatten();
+    let optional = properties.filter_map(|(name, property)| {
+        let property = property.as_object_mut()?;
+        let argument = command.get_arguments().find(|argument| argument.get_id().as_str().replace('_', "").eq_ignore_ascii_case(name));
+        let help = argument.map_or_else(|| alternatives(&command, property), |argument| argument.get_help().map(ToString::to_string));
+        help.into_iter().for_each(|help| _ = property.entry("description").or_insert_with(|| help.into()));
+        argument.and_then(default_value).into_iter().for_each(|value| _ = property.entry("default").or_insert(value));
+        property.contains_key("default").then(|| name.clone())
     });
+    let optional = optional.collect::<BTreeSet<_>>();
+    let required = schema.get_mut("required").and_then(Value::as_array_mut);
+    required.into_iter().for_each(|required| required.retain(|name| name.as_str().is_none_or(|name| !optional.contains(name))));
+}
+
+fn alternatives(command: &clap::Command, property: &Map<String, Value>) -> Option<String> {
+    let choice = property.get("$ref")?.as_str()?.rsplit('/').next()?;
+    let cases = command.get_groups().filter(|group| group.get_id().as_str().split('.').next() == Some(choice));
+    let words = cases.flat_map(|case| case.get_args().filter_map(move |id| command.get_arguments().find(|argument| argument.get_id() == id)));
+    Some(words.filter_map(|word| Some(format!("`{}`: {}", word.get_id(), word.get_help()?))).join(". ")).filter(|help| !help.is_empty())
+}
+
+fn default_value(argument: &clap::Arg) -> Option<Value> {
+    match (argument.get_action(), argument.get_default_values()) {
+        _ if argument.is_required_set() => None,
+        (ArgAction::SetTrue, _) => Some(Value::Bool(false)),
+        (ArgAction::Append, _) => Some(Value::Array(Vec::new())),
+        (_, [value]) => value.to_str().map(|text| decoding::read(text.as_bytes()).unwrap_or_else(|_| text.into())),
+        _ => None,
+    }
 }

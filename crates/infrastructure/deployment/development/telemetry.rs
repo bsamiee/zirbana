@@ -1,7 +1,7 @@
 use core::future::{pending, ready};
-use core::iter;
 use core::net::SocketAddr;
 use core::num::NonZero;
+use core::{iter, mem};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Report;
 use std::io;
@@ -11,12 +11,12 @@ use std::sync::nonpoison::Mutex;
 
 use futures::future::join_all;
 use futures::stream::{self, BoxStream};
-use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use jiff::Timestamp;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
-use opentelemetry_proto::tonic::logs::v1::SeverityNumber;
 use opentelemetry_semantic_conventions::attribute::LOG_IOSTREAM;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync;
 use tokio::time::{sleep, timeout};
@@ -25,16 +25,17 @@ use tokio_util::task::AbortOnDropHandle;
 use url::Url;
 use uuid::Uuid;
 use zirbana::app::process::Ready;
+use zirbana::decoding::read;
+use zirbana::literal;
 use zirbana::names::Name;
-use zirbana::reference::{Address, Id, Kind, ProcessReference};
-use zirbana_docker::containers::events::Action;
-use zirbana_docker::containers::logs::{Line, Selection};
-use zirbana_docker::output::{self, Stream};
+use zirbana::reference::{Address, Id, Kind, LOCAL, ProcessReference};
+use zirbana_docker::containers::events::{Action, ContainerEvent, Followed};
+use zirbana_docker::containers::logs::Selection;
 use zirbana_docker::{DockerError, Label, Project, ProjectClient, ports};
-use zirbana_telemetry::serve::Forwarding;
-use zirbana_telemetry::signals::{OutputStream, log_record, output_record, text};
-use zirbana_telemetry::storage::{BatchFilter, ErrorFilter, ErrorGroup, JournalEntry, Page, Query, StoreError, StoredBatch};
+use zirbana_telemetry::signals::{OutputStream, output_record, text};
+use zirbana_telemetry::storage::{BatchFilter, ErrorFilter, ErrorGroup, Forwarding, JournalEntry, Page, Query, StoreError, StoredBatch};
 use zirbana_telemetry::{ServiceIdentity, Signal, TelemetryServer, TelemetryStore};
+use zirbana_terminal::console;
 
 use crate::DeploymentError;
 use crate::errors::class::FailureClass;
@@ -68,7 +69,8 @@ impl Receiver {
         Ok((Self { address: listener.local_addr()?, history: home.history() }, listener))
     }
 
-    pub fn url(&self) -> Url { endpoint(self.address) }
+    #[expect(clippy::expect_used, reason = "a host and a port form a URL")]
+    pub fn url(&self) -> Url { format!("http://{}", self.address).parse().expect("the URL of a receiver") }
 
     pub(crate) fn dashboard(&self, project: &Project) -> Url { self.page("checkout", checkout_name(project)) }
 
@@ -107,27 +109,6 @@ pub(super) struct Recording {
     running: AbortOnDropHandle<()>,
 }
 
-struct Started {
-    id: String,
-    labels: HashMap<String, String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
-#[display("{at} {line}")]
-struct Position {
-    at: Timestamp,
-    line: usize,
-}
-
-impl Position {
-    fn read(text: &str) -> Option<Self> {
-        let (at, line) = text.split_once(' ')?;
-        Some(Self { at: at.parse().ok()?, line: line.parse().ok()? })
-    }
-
-    fn next(former: Option<Self>, at: Timestamp) -> Self { Self { at, line: former.filter(|former| former.at == at).map_or(1, |former| former.line + 1) } }
-}
-
 struct Collector {
     docker: ProjectClient,
     origin: ServiceIdentity,
@@ -139,7 +120,7 @@ struct Collector {
 impl Recording {
     pub(super) fn start(docker: ProjectClient, session: Uuid, store: TelemetryStore) -> Self {
         let stop = CancellationToken::new();
-        let origin = ServiceIdentity { session: Some(session.to_string()), ..origin(&docker.project, None) };
+        let origin = ServiceIdentity { session: Some(session.to_string()), ..origin(&docker.project, &literal!(Name, LOCAL)) };
         let collector = Collector { docker, origin, store, turns: Mutex::default(), stop: stop.clone() };
         Self { stop, running: AbortOnDropHandle::new(tokio::spawn(Arc::new(collector).run())) }
     }
@@ -153,46 +134,28 @@ impl Recording {
 
 impl Collector {
     async fn run(self: Arc<Self>) {
-        let observing = Arc::clone(&self);
-        let started = stream::repeat_with(move || Arc::clone(&observing).started()).flatten();
-        let containers = started.filter_map(|observed| {
-            let collector = Arc::clone(&self);
-            async move {
-                match observed {
-                    Ok(container) => Some(container),
-                    Err(DockerError::EventsLost { .. }) => None,
-                    Err(error) => {
-                        tracing::warn!(project = collector.docker.project.name, error = %Report::new(error), "cannot see which containers start, so their output waits");
-                        collector.pause().await;
-                        None
-                    }
+        let project = self.docker.project.name.clone();
+        let followed = self.docker.follow(vec![self.docker.project.clone()], Forwarding::INTERVAL);
+        let containers = followed.flat_map(move |followed| {
+            stream::iter(match followed {
+                Ok(Followed::Listed(listed)) => listed.into_iter().filter_map(|held| Some((held.id?, held.labels.unwrap_or_default()))).collect(),
+                Ok(Followed::Changed(ContainerEvent { id, labels, action: Action::Started, .. })) => vec![(id, labels)],
+                Ok(Followed::Changed(_)) => Vec::new(),
+                Err(error) => {
+                    tracing::warn!(project, error = %Report::new(error), "cannot see which containers start, so their output waits");
+                    Vec::new()
                 }
-            }
+            })
         });
-        let reading = containers.take_until(self.stop.clone().cancelled_owned()).for_each_concurrent(None, |container| {
+        let reading = containers.take_until(self.stop.clone().cancelled_owned()).for_each_concurrent(None, |(id, labels)| {
             let collector = Arc::clone(&self);
-            async move { collector.read(container).await }
+            async move { collector.read(id, labels).await }
         });
         reading.await;
-        self.forget()
-            .await
-            .unwrap_or_else(|error| tracing::warn!(project = self.docker.project.name, error = %Report::new(error), "could not forget how far the output of removed containers was read"));
+        self.forget().await.unwrap_or_else(|error| tracing::warn!(project = self.docker.project.name, %error, "could not forget how far the output of removed containers was read"));
     }
 
-    fn started(self: Arc<Self>) -> impl futures::Stream<Item = Result<Started, DockerError>> + Send {
-        let observing = async move {
-            let since = Timestamp::now();
-            let containers = self.docker.summaries().await?;
-            let existing = containers.into_iter().filter_map(|held| Some(Started { id: held.id?, labels: held.labels.unwrap_or_default() }));
-            let started = self.docker.events(since).try_filter_map(|event| ready(Ok((event.action == Action::Started).then_some(Started { id: event.id, labels: event.labels }))));
-            Ok::<_, DockerError>(stream::iter(existing.map(Ok)).chain(started))
-        };
-        observing.try_flatten_stream()
-    }
-
-    async fn pause(&self) -> Option<()> { self.stop.run_until_cancelled(sleep(Forwarding::INTERVAL)).await }
-
-    async fn read(&self, Started { id, labels }: Started) {
+    async fn read(&self, id: String, labels: HashMap<String, String>) {
         let labels = Some(&labels);
         let Some(component) = Component::read(labels) else { return };
         let identity = workload(&self.origin, Some(&component), labelled(labels, Label::Name), labelled(labels, WorkloadLabel::Release));
@@ -201,11 +164,11 @@ impl Collector {
         while let Err(error) = self.record(&id, &identity).await {
             match error.class() {
                 FailureClass::Unavailable | FailureClass::Retry => {
-                    tracing::warn!(container = id, error = %Report::new(error), "could not store the output of a container, which waits");
-                    let Some(()) = self.pause().await else { break };
+                    tracing::warn!(container = id, %error, "could not store the output of a container, which waits");
+                    let Some(()) = self.stop.run_until_cancelled(sleep(Forwarding::INTERVAL)).await else { break };
                 }
                 FailureClass::Paused | FailureClass::Refused | FailureClass::Forbidden | FailureClass::Defect => {
-                    tracing::warn!(container = id, error = %Report::new(error), "the output of a container is not stored");
+                    tracing::warn!(container = id, %error, "the output of a container is not stored");
                     break;
                 }
             }
@@ -214,22 +177,24 @@ impl Collector {
 
     async fn record(&self, id: &str, identity: &ServiceIdentity) -> Result<(), DeploymentError> {
         let journal = journal(id);
-        let saved = self.store.position(&journal).await?.and_then(|saved| Position::read(&saved));
-        let lines = self.docker.logs(id, Selection { since: saved.map(|saved| saved.at), follow: true, .. }).take_until(self.outlasted(id));
-        let numbered = lines.scan(None::<Position>, |former, line| {
-            let numbered = line.map(|line| (*former.insert(Position::next(*former, line.at)), line));
+        let saved = self.store.position(&journal).await?.and_then(|saved| read::<(Timestamp, usize)>(saved.as_bytes()).ok());
+        let lines = self.docker.logs(id, Selection { since: saved.map(|(at, _)| at), follow: true, .. }).take_until(self.outlasted(id));
+        let numbered = lines.scan((Timestamp::MIN, 0), |(former, repeated), line| {
+            let numbered = line.map(|line| {
+                *repeated = if mem::replace(former, line.at) == line.at { *repeated + 1 } else { 0 };
+                ((line.at, *repeated), line)
+            });
             ready(Some(numbered))
         });
         let unread = numbered.try_filter(|(position, _)| ready(saved.is_none_or(|saved| *position > saved)));
-        let entries = unread.err_into::<DeploymentError>().map_ok(|(position, Line { at, stream, bytes })| {
-            let stream = match stream {
-                Stream::Stdout => OutputStream::Stdout,
-                Stream::Stderr => OutputStream::Stderr,
+        let entries = unread.err_into::<DeploymentError>().map_ok(|(position, line)| {
+            let stream = match line.stream {
+                console::OutputStream::Stdout => OutputStream::Stdout,
+                console::OutputStream::Stderr => OutputStream::Stderr,
             };
-            JournalEntry { position: Some(position.to_string()), records: vec![(identity.clone(), output_record(at, stream, &output::text(&bytes)))] }
+            JournalEntry { position: Some(json!(position).to_string()), record: Some((identity.clone(), output_record(line.at, stream, &line.text()))) }
         });
-        let oversized = |at: Timestamp, error: &StoreError| (identity.clone(), log_record(at, SeverityNumber::Error, "collection.failed", error.to_string(), []));
-        self.store.follow_journal(&journal, entries, &[], oversized).await
+        self.store.follow_journal(&journal, entries, &[]).await
     }
 
     async fn outlasted(&self, id: &str) {
@@ -250,9 +215,6 @@ impl Collector {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-#[expect(clippy::expect_used, reason = "a host and a port form a URL")]
-fn endpoint(address: impl core::fmt::Display) -> Url { format!("http://{address}").parse().expect("the URL of a receiver") }
 
 fn journal(container: &str) -> String { format!("container:{container}") }
 
@@ -294,7 +256,7 @@ fn printed(StoredBatch { batch, .. }: StoredBatch) -> Vec<Progress> {
 fn program(ServiceIdentity { name, process, .. }: &ServiceIdentity) -> Option<Address> {
     let owner = name.as_ref()?.parse::<Name>().ok()?;
     match process {
-        Some(process) => Some(Address::from(&ProcessReference { app: owner.try_into().ok()?, process: process.parse().ok()? })),
-        None => Some(Address::from(&Id::<{ Kind::Container }>::try_from(owner).ok()?)),
+        Some(process) => Some(Address::from(&ProcessReference { app: owner.into(), process: process.parse().ok()? })),
+        None => Some(Address::from(&Id::<{ Kind::Container }>::from(owner))),
     }
 }

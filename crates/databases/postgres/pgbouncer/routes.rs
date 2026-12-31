@@ -11,6 +11,8 @@ use crate::connection::Access;
 use crate::errors::PostgresError;
 use crate::installation::POOLER;
 use crate::pgbouncer::{OPEN_FILES, count, listed};
+use crate::replication::Timeline;
+use crate::server::unbracketed;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -19,13 +21,6 @@ const LONGEST_DATABASE: usize = 58;
 const COMMENT: &str = "; ";
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
-#[display("timeline {id} of cluster {system}")]
-pub struct Timeline {
-    pub system: u64,
-    pub id: u32,
-}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Routes {
@@ -62,13 +57,25 @@ impl Traffic {
 }
 
 #[derive(Debug)]
-pub(crate) struct Entry {
-    pub(crate) route: Route,
-    pub(crate) connections: u64,
+pub(crate) struct Live {
+    pub(crate) routes: Routes,
+    pub(crate) connections: BTreeMap<String, u64>,
 }
 
-impl Entry {
-    pub(crate) const fn is_paused(&self) -> bool { self.route.traffic.waits() }
+impl Live {
+    pub(crate) async fn read(console: &mut PgConnection) -> Result<Self, sqlx::Error> {
+        let entries = listed(console, "SHOW DATABASES", |row| {
+            let Some(host) = row.try_get::<Option<String>, _>("host")? else { return Ok(None) };
+            let port = u16::try_from(count(row, "port")?).ok().and_then(NonZero::new).ok_or_else(|| sqlx::Error::Decode("PgBouncer names port 0".into()))?;
+            let traffic = if count(row, "paused")? > 0 { Traffic::Paused } else { Traffic::Open };
+            let name = row.try_get::<String, _>("name")?;
+            Ok(Some(((name.clone(), Route { host: self::host(host), port, traffic }), (name, count(row, "current_connections")?))))
+        });
+        let (names, connections) = entries.await?.into_iter().flatten().unzip();
+        Ok(Self { routes: Routes { timeline: None, names }, connections })
+    }
+
+    pub(crate) fn is_used(&self, name: &str) -> bool { self.connections.get(name).is_some_and(|&connections| connections > 0) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -96,16 +103,11 @@ impl Routes {
         (self.order(held) != Ordering::Less).ok_or_else(|| PostgresError::refused("pooler", format_args!("follows {}, and these routes are from before", held.timeline.iter().format(""))))
     }
 
-    pub(crate) fn are_loaded(&self, (timeline, held): (Option<Timeline>, &BTreeMap<String, Entry>)) -> bool {
-        timeline == self.timeline && self.names.len() == held.len() && self.names.iter().all(|(name, route)| held.get(name).is_some_and(|entry| entry.route.is_beside(route)))
-    }
+    pub(crate) fn due(&self, is_due: impl Fn(&str, &Route) -> bool) -> Vec<String> { self.names.iter().filter(|(name, route)| is_due(name, route)).map(|(name, _)| name.clone()).collect() }
 
-    pub(crate) fn due(&self, held: &BTreeMap<String, Entry>, is_due: impl Fn(&Route, Option<&Entry>) -> bool) -> Vec<String> {
-        self.names.iter().filter(|(name, route)| is_due(route, held.get(*name))).map(|(name, _)| name.clone()).collect()
-    }
-
-    pub(crate) fn is_drained(&self, held: &BTreeMap<String, Entry>) -> bool {
-        self.due(held, |route, entry| route.traffic == Traffic::Draining && entry.is_some_and(|entry| !entry.is_paused() || entry.connections > 0)).is_empty()
+    pub(crate) fn is_drained(&self, live: &Live) -> bool {
+        let is_open = |name: &str| live.routes.names.get(name).is_some_and(|held| !held.traffic.waits());
+        self.due(|name, route| route.traffic == Traffic::Draining && (is_open(name) || live.is_used(name))).is_empty()
     }
 
     // --- [FILE]
@@ -127,24 +129,6 @@ impl Routes {
 
     pub(crate) fn read(file: &str) -> Self {
         file.lines().find_map(|line| PostgresError::decode::<Self>("routes of the pooler", serde_json::Deserializer::from_str(line.strip_prefix(COMMENT)?)).ok()).unwrap_or_default()
-    }
-}
-
-pub(crate) async fn entries(console: &mut PgConnection) -> Result<BTreeMap<String, Entry>, sqlx::Error> {
-    let entries = listed(console, "SHOW DATABASES", |row| {
-        let Some(host) = row.try_get::<Option<String>, _>("host")? else { return Ok(None) };
-        let port = u16::try_from(count(row, "port")?).ok().and_then(NonZero::new).ok_or_else(|| sqlx::Error::Decode("PgBouncer names port 0".into()))?;
-        let traffic = if count(row, "paused")? > 0 { Traffic::Paused } else { Traffic::Open };
-        let route = Route { host: self::host(host), port, traffic };
-        Ok(Some((row.try_get("name")?, Entry { route, connections: count(row, "current_connections")? })))
-    });
-    Ok(entries.await?.into_iter().flatten().collect())
-}
-
-fn unbracketed(host: &Host<String>) -> String {
-    match host {
-        Host::Ipv6(address) => address.to_string(),
-        Host::Domain(_) | Host::Ipv4(_) => host.to_string(),
     }
 }
 

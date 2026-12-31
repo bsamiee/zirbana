@@ -1,0 +1,10 @@
+{
+    "peers": {"id": "chacbco6lnnbn6cg5s90", "name": "web", "ip": "100.87.74.78", "dns_label": "web.netbird.cloud", "connected": true, "ssh_enabled": true, "login_expiration_enabled": false, "login_expired": false, "inactivity_expiration_enabled": true, "approval_required": false, "disapproval_reason": ""},
+    "groups": {"id": "ch8i4ug6lnn4g9hqv7m0", "name": "servers", "issued": "api", "peers": [], "resources": []},
+    "setup-keys": {"id": "2531583362", "key": "nb-setup-secret", "name": "web", "type": "one-off", "valid": true, "revoked": false, "used_times": 0, "auto_groups": [], "usage_limit": 1, "ephemeral": false},
+    "policies": {"id": "ch8i4ug6lnn4g9hqv7mg", "name": "Default", "enabled": true, "rules": []},
+    "networks": {"id": "chacdk86lnnboviihd7g", "name": "office", "description": null, "policies": []},
+    "routers": {"id": "chacdk86lnnboviihd7r", "peer": "", "peer_groups": null, "metric": 9999, "masquerade": true, "enabled": true},
+    "resources": {"id": "chacdk86lnnboviihd7s", "name": "printers", "description": "", "type": "subnet", "address": "10.9.0.0/16", "enabled": true, "groups": []},
+    "routes": {"id": "chacdk86lnnboviihd70", "network_id": "exit", "network": "0.0.0.0/0", "network_type": "IPv4", "domains": [], "peer": "", "enabled": true, "description": "", "metric": 9999, "masquerade": true, "keep_route": false, "groups": ["all"]}
+}

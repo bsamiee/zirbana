@@ -1,4 +1,4 @@
-use core::{mem::DropGuard, time::Duration};
+use core::{iter, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 
@@ -13,12 +13,11 @@ use self::volume::DataVolume;
 use super::containers::server;
 use super::programs::{ISOLATION, OfflineServer, Postmaster, Session};
 use super::{Container, Instance, archiving::Program, capture::Dump, loading::JOBS, manifest::DIRECTORY};
-use super::{preparation::Preparation, restoration::Restoration, restoration::Staged};
+use super::{preparation::Preparation, restoration::Restoration, restoration::RestoredCopy};
 use crate::backup::Snapshot;
 use crate::errors::PostgresError;
 use crate::pgbackrest::{Archiving, BaseBackup, Recovery, Target};
 use crate::replication::Lsn;
-use crate::server::literal;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -66,14 +65,19 @@ pub enum Reached {
     EndOfWal,
 }
 
+struct Replay<'run> {
+    recovery: Recovery,
+    postmaster: Postmaster<'run>,
+    end: RecoveryEnd,
+}
+
 // --- [ISOLATED_SERVER]
 
 #[derive(Debug, Clone, Copy, derive_more::Deref)]
 pub struct IsolatedServer<'run> {
     #[deref]
     server: OfflineServer<'run>,
-    backup: &'run BaseBackup,
-    captured: Timestamp,
+    recovery: &'run Recovery,
     end: Option<RecoveryEnd>,
 }
 
@@ -89,10 +93,16 @@ impl IsolatedServer<'_> {
     pub async fn dump(&self, database: &str, archive: &mut (impl AsyncWrite + Unpin)) -> Result<Snapshot, PostgresError> { self.capture(database, &[]).await?.write(archive).await }
 
     async fn capture<'database>(&'database self, database: &'database str, sections: &'database [&'database str]) -> Result<Dump<'database>, PostgresError> {
-        let Self { server: OfflineServer { session }, backup: BaseBackup { image, settings, position, .. }, captured, .. } = *self;
+        const LAST_CHECKPOINT: &[u8] = b"SELECT to_json(checkpoint_time) FROM pg_control_checkpoint()";
+        let Self { server: OfflineServer { session }, recovery, end } = *self;
+        let BaseBackup { image, settings, position, .. } = recovery.backup();
+        let captured = match end {
+            Some(end) => recovery.holds_until(&end),
+            None => session.read(LAST_CHECKPOINT).await?,
+        };
         let image = match image {
             Some(image) => image.clone(),
-            None => session.docker.image_of(session.container).await?.portable(),
+            None => session.commands.client.image_of(session.commands.container).await?.portable(),
         };
         session.run("rm", &["-rf", "--", DIRECTORY], None).await?;
         let snapshot = Snapshot { database: database.to_owned(), captured, system: position.system, image, settings: settings.clone(), excluded: BTreeSet::new() };
@@ -109,39 +119,46 @@ impl Container<'_> {
         &self,
         archiving: &Archiving,
         recovery: &Recovery,
-        database: Option<&str>,
+        databases: &[&str],
         work: impl AsyncFnOnce(IsolatedServer<'_>, RecoveryEnd) -> Result<T, PostgresError>,
     ) -> Result<T, PostgresError> {
         let volume = DataVolume::of(self, self.recovery_image(recovery.backup()).await?).await?;
-        let directory = DataVolume::isolated_directory(self.data_directory);
-        let cancelled = volume.discard_when_cancelled(&directory);
-        volume.discard_isolated(&directory).await?;
-        let recovering = async |session: Session<'_>| {
-            let (mut postmaster, end) = recovery.replay(session, archiving, (&directory, self.data_directory), database).await?;
-            postmaster.during(async |session| work(recovery.isolated(session, end), end).await).await
+        let recovering = async |session: Session<'_>, directory: &str| {
+            let Replay { recovery, mut postmaster, end } = recovery.replay(session, archiving, directory, self.data_directory, databases).await?;
+            postmaster.during(async |session| work(IsolatedServer { server: OfflineServer { session }, recovery: &recovery, end: Some(end) }, end).await).await
         };
-        let outcome = volume.with_directory(&directory, recovering).await;
-        let discarded = volume.discard_isolated(&directory).await;
-        drop(DropGuard::dismiss(cancelled));
-        PostgresError::cleaned(outcome, discarded)
+        volume.isolated(self.data_directory, recovering).await
     }
 }
 
 // --- [TRANSFER]
 
-impl Restoration {
-    pub async fn stage_recovered(&self, server: &Instance<'_>, archiving: &Archiving, recovery: &Recovery, preparation: Option<&Preparation>) -> Result<Restoration<Staged>, PostgresError> {
-        self.admit(server).await?;
-        let database = self.database.as_str();
-        let transferring = async |isolated: IsolatedServer<'_>, _: RecoveryEnd| self.stage_from(server, &isolated, database, preparation).await;
-        match self.staged(server).await {
-            Err(PostgresError::Refused { .. }) => server.container().with_recovered(archiving, recovery, Some(database), transferring).await,
-            staged => staged,
+impl Instance<'_> {
+    pub async fn stage_recovered(&self, restorations: &[&Restoration], archiving: &Archiving, recovery: &Recovery, preparation: Option<&Preparation>) -> Result<Vec<RestoredCopy>, PostgresError> {
+        let mut held = Vec::with_capacity(restorations.len());
+        for restoration in restorations {
+            restoration.admit(self).await?;
+            held.push(restoration.copied(self).await?);
         }
+        let missing = iter::zip(restorations, &held).filter(|(_, copy)| copy.is_none()).map(|(restoration, _)| restoration.database.as_str()).collect_vec();
+        if missing.is_empty() {
+            return Ok(held.into_iter().flatten().collect());
+        }
+        let transferring = async |isolated: IsolatedServer<'_>, _: RecoveryEnd| {
+            let mut copies = Vec::with_capacity(restorations.len());
+            for restoration in restorations {
+                copies.push(restoration.stage_from(self, &isolated, preparation).await?);
+            }
+            Ok(copies)
+        };
+        self.container().with_recovered(archiving, recovery, &missing, transferring).await
     }
+}
 
-    pub async fn stage_from(&self, server: &Instance<'_>, source: &IsolatedServer<'_>, database: &str, preparation: Option<&Preparation>) -> Result<Restoration<Staged>, PostgresError> {
+impl Restoration {
+    async fn stage_from(&self, server: &Instance<'_>, source: &IsolatedServer<'_>, preparation: Option<&Preparation>) -> Result<RestoredCopy, PostgresError> {
         let contents = async || {
+            let database = self.database.as_str();
             let mut definitions = Vec::new();
             source.capture(database, &["--section=pre-data", "--section=post-data"]).await?.write(&mut definitions).await?;
             Ok((Cursor::new(definitions), Some(Session { database, ..source.session })))
@@ -153,36 +170,41 @@ impl Restoration {
 // --- [REPLAY]
 
 impl Recovery {
-    async fn replay<'run>(&self, session: Session<'run>, archiving: &Archiving, (directory, source): (&str, &str), database: Option<&str>) -> Result<(Postmaster<'run>, RecoveryEnd), PostgresError> {
-        let (Session { docker, container, .. }, BaseBackup { label, bytes, .. }) = (session, self.backup());
-        docker.upload(container, &archiving.uploads(directory)?).await?;
-        let description = Program { docker, container, stanza: &archiving.stanza }.run("info", &["--output=json", &format!("--set={label}")]).await?;
-        let others = self.databases_beside(&description, database)?;
+    async fn replay<'run>(&self, session: Session<'run>, archiving: &Archiving, directory: &str, source: &str, databases: &[&str]) -> Result<Replay<'run>, PostgresError> {
+        const RELEASE: &str = r#"kill -KILL -- -1; rm -rf -- "$PGDATA" || rm -rf -- "$PGDATA""#;
+        let reader = Program::configured(session, archiving, directory).await?.reader(archiving.processes.into());
+        let recovery = reader.available(self).await?;
+        let others = reader.databases_beside(&recovery, databases).await?;
         let present = session.clone_data(source, &others).await?;
-        session.require_space(directory, bytes.saturating_sub(present)).await?;
+        session.require_space(directory, recovery.backup().bytes.saturating_sub(present)).await?;
         let replaying = async {
-            let (mut postmaster, end) = self.restore(session, archiving, directory, &others).await?;
-            let Some(database) = database else { return Ok((postmaster, end)) };
-            let identified = format!("SELECT json_build_array((SELECT oid::bigint FROM pg_database WHERE datname = {}))", literal(database));
-            let [oid] = postmaster.during(async |session| session.read::<[Option<u32>; 1]>(identified.as_bytes()).await).await?;
-            let oid = oid.ok_or_else(|| PostgresError::refused(format_args!("database `{database}`"), format_args!("was not on the server at {}", self.target())))?;
-            let (own, others): (Vec<u32>, Vec<u32>) = others.iter().partition(|&&other| other == oid);
+            let (mut postmaster, end) = recovery.restore(session, archiving, directory, &others).await?;
+            let present = postmaster.during(async |session| session.read::<BTreeMap<String, u32>>(b"SELECT json_object_agg(datname, oid::bigint) FROM pg_database").await).await?;
+            let absent = databases.iter().filter(|name| !present.contains_key(**name));
+            PostgresError::all(absent.map(|name| PostgresError::refused(format_args!("database `{name}`"), format_args!("was not on the server at {}", recovery.target()))))?;
+            let (own, others): (Vec<u32>, Vec<u32>) = others.iter().partition(|other| databases.iter().any(|name| present.get(*name) == Some(*other)));
             match own.as_slice() {
                 [] => Ok((postmaster, end)),
                 _ => {
                     postmaster.stop().await?;
-                    self.restore(session, archiving, directory, &others).await
+                    recovery.restore(session, archiving, directory, &others).await
                 }
             }
         };
-        session.within_space(replaying).await
+        match session.within_space(directory, None, replaying).await? {
+            Some((postmaster, end)) => Ok(Replay { recovery, postmaster, end }),
+            None => {
+                session.run("sh", &["-c", RELEASE], None).await?;
+                Err(PostgresError::refused("server", "keeps the last tenth of the space its disk had left, and the recovery needs more. Enlarge the disk, or recover on another one"))
+            }
+        }
     }
 
     async fn restore<'run>(&self, session: Session<'run>, archiving: &Archiving, directory: &str, excluded: &[u32]) -> Result<(Postmaster<'run>, RecoveryEnd), PostgresError> {
         const ENDED_BEFORE_TARGET: &str = "F0000";
         const END: &[u8] = b"SELECT json_build_array((pg_split_walfile_name(pg_walfile_name(pg_current_wal_lsn()))).timeline_id, pg_last_wal_replay_lsn(), pg_last_xact_replay_timestamp())";
-        let (Session { docker, container, .. }, settings) = (session, &self.backup().settings);
-        Program { docker, container, stanza: &archiving.stanza }.run("restore", &self.restore_options(excluded).iter().map(String::as_str).collect_vec()).await?;
+        let settings = &self.backup().settings;
+        Program { commands: session.commands, stanza: &archiving.stanza }.run("restore", &self.restore_options(excluded).iter().map(String::as_str).collect_vec()).await?;
         let archive = [("restore_command", archiving.restore_command())];
         let replay_all = async |committed: Option<Timestamp>| Ok::<_, PostgresError>((session.serve(directory, settings, &archive).await?, Reached::EndOfWal, committed));
         let (mut postmaster, reached, former) = match self.stop() {
@@ -198,12 +220,18 @@ impl Recovery {
         Ok((postmaster, RecoveryEnd { timeline, position, committed: committed.max(former), reached }))
     }
 
-    const fn isolated<'run>(&'run self, session: Session<'run>, end: RecoveryEnd) -> IsolatedServer<'run> {
-        let captured = match (self.target(), end.committed) {
-            (Target::Instant { at, .. }, _) | (Target::Newest | Target::Position(_), Some(at)) => at,
-            (Target::Newest | Target::Position(_), None) => self.backup().completed,
-        };
-        IsolatedServer { server: OfflineServer { session }, backup: self.backup(), captured, end: Some(end) }
+    pub fn holds_until(&self, end: &RecoveryEnd) -> Timestamp {
+        match self.target() {
+            Target::Instant { at, .. } => at,
+            Target::Newest | Target::Position(_) => end.committed.unwrap_or(self.backup().completed),
+        }
+    }
+}
+
+impl<'run> Postmaster<'run> {
+    async fn finish<T>(mut self, work: impl AsyncFnOnce(Session<'run>) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
+        let done = self.during(work).await?;
+        self.stop().await.map(|()| done)
     }
 }
 
@@ -225,26 +253,10 @@ du --summarize --total --block-size=1 "$PGDATA" "$@" 2>/dev/null | tail --lines=
         Ok(String::from_utf8_lossy(&present).trim_ascii().parse().unwrap_or_default())
     }
 
-    async fn within_space<T>(self, work: impl Future<Output = Result<T, PostgresError>>) -> Result<T, PostgresError> {
-        const EXHAUSTED: &str = r#"
-available() { df --output=avail --block-size=1 "$PGDATA" | tail --lines=1; }
-reserve=$(($(available) / 10))
-until [ $(($(available))) -lt "$reserve" ]; do sleep 0.5; done
-"#;
-        const RELEASE: &str = r#"kill -KILL -- -1; rm -rf -- "$PGDATA" || rm -rf -- "$PGDATA""#;
-        tokio::select! {
-            biased;
-            outcome = work => return outcome,
-            exhausted = self.run("sh", &["-ec", EXHAUSTED], None) => drop(exhausted?),
-        }
-        self.run("sh", &["-c", RELEASE], None).await?;
-        Err(PostgresError::refused("server", "keeps the last tenth of the space its disk had left, and the recovery needs more. Enlarge the disk, or recover on another one"))
-    }
-
     async fn serve(self, directory: &str, settings: &BTreeMap<String, String>, recovery: &[(&str, String)]) -> Result<Postmaster<'run>, PostgresError> {
         const OUT_OF_MEMORY: &str = "53200";
         let (command, files) = server(directory, settings, None, &[ISOLATION.as_slice(), &RECOVERY].concat());
-        self.docker.upload(self.container, &files).await?;
+        self.commands.client.upload(self.commands.container, &files).await?;
         self.run("sh", &["-ec", r#"rm -f "$PGDATA/postmaster.pid""#], None).await?;
         let recovery = recovery.iter().map(|(name, value)| format!("{name}={value}")).collect_vec();
         let mut limits = self.recorded_limits().await?;
@@ -279,4 +291,4 @@ fn last_transaction(ended: &PostgresError) -> Option<Timestamp> { server_log(end
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use self::successor::{Ready, Recovered, RecoveredLogins, Serving, Successor, SuccessorStage, UnarchivedWal};
+pub use self::successor::{RecoveredLogins, RecoveredServer, Successor, SuccessorProgress, SuccessorRecord, UnarchivedWal};

@@ -1,47 +1,42 @@
-use core::sync::atomic::{AtomicUsize, Ordering};
-use core::{error::Error, fmt::Debug, future::ready, mem::DropGuard, net::Ipv4Addr, num::NonZero, slice, time::Duration};
-use std::{collections::HashMap, io, path::Path, sync::Arc};
+use core::{error::Error, fmt::Debug, mem::DropGuard, net::Ipv4Addr, num::NonZero, slice, time::Duration};
+use std::{io, path::Path, sync::Arc};
 
-use bollard::models::{ContainerCreateBody, ExecConfig};
-use bollard::query_parameters::EventsOptions;
-use futures::{Stream, StreamExt, TryStreamExt};
-use http::{Method, Uri};
+use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType, PortMap, RestartPolicy, RestartPolicyNameEnum};
 use jiff::Timestamp;
 use nonempty_collections::nev;
-use serde_json::{Value, json};
 use tar::{Builder, EntryType, Header};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::{net::TcpStream, runtime::Runtime, time::timeout};
 use tokio_util::context::RuntimeExt;
 use uuid::Uuid;
-use zirbana_docker::containers::attachment::Attached;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::health::Check;
 use zirbana_docker::containers::published_ports;
 use zirbana_docker::containers::temporary::IMAGES;
 use zirbana_docker::expiry::Sweep;
-use zirbana_docker::projects::plan::Change;
-use zirbana_docker::{ContainerSpec, Docker, DockerError, Host, Label, Namespace, Project, ProjectClient, Resource};
-use zirbana_docker_tests::{Object, Proxy, engine_socket, own};
+use zirbana_docker::ports::{PublishedPort, publish};
+use zirbana_docker::projects::plan::Step;
+use zirbana_docker::{ContainerSpec, Docker, DockerError, Host, Label, Namespace, Owner, Project, ProjectClient, Resource};
+use zirbana_docker_tests::{Call, Interception, Object, engine_socket, intercepted, own};
 use zirbana_faults::{Failpoint, Fault, sweep};
+use zirbana_terminal::process::Process;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+mod commands;
 mod comparison;
-mod conflicts;
 mod connections;
 mod expiry;
 mod files;
 mod health;
 mod helpers;
 mod images;
-mod interaction;
+mod installation;
 mod pause;
 mod replacement;
+mod reports;
 mod scopes;
-mod statistics;
 mod storage;
-mod streams;
 mod supervision;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -52,9 +47,120 @@ const ENDING: Duration = Duration::from_secs(30);
 const STORED: &str = "/data/orders";
 const ORDERS: &[u8] = b"order 37";
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 type Outcome<T> = Result<T, Box<dyn Error>>;
+
+#[derive(Debug, Clone, derive_more::Deref)]
+struct Shop(ProjectClient);
+
+impl Shop {
+    fn open(purpose: &str) -> Outcome<Self> {
+        let project = Project::new(Namespace::from(format!("zirbana-docker-{purpose}-{}", Uuid::new_v4().simple())), "shop");
+        let key = project.namespace.key(Label::Project);
+        own(None, &[project.name.as_str(), "helper"].map(|name| Object::Labelled(&key, name)))?;
+        Ok(Self(Docker::connect(Host::socket(engine_socket()?))?.project(&project, BOUND)))
+    }
+
+    async fn serving(purpose: &str) -> Outcome<(Self, String)> {
+        let shop = Self::open(purpose)?;
+        let id = shop.install(&shop.echoing("web")).await?;
+        Ok((shop, id))
+    }
+
+    fn of(&self, project: &Project) -> Self { Self(self.docker.project(project, BOUND)) }
+
+    fn in_session(&self, home: &str, session: &str) -> Self { self.of(&self.project.clone().owned_by(Owner { home: home.to_owned(), session: session.to_owned(), engine: "engine".to_owned() })) }
+
+    fn helpers(&self) -> Self { self.of(&Project::helper(self.project.namespace.clone())) }
+
+    // --- [DECLARATIONS]
+
+    fn echoing(&self, name: &str) -> ContainerSpec {
+        let body = ContainerCreateBody { entrypoint: Some(words(["nc", "-lk", "-p", &PORT.to_string(), "-e", "cat"])), stop_timeout: Some(0), ..ContainerCreateBody::default() };
+        let project = &self.project;
+        ContainerSpec { identity: name.to_owned(), name: project.container_name(name), owner: project.owner.clone(), image: IMAGES.curl.clone(), body: body.into(), drain: Duration::ZERO, .. }
+    }
+
+    fn program(&self, name: &str, script: &str, host: HostConfig) -> ContainerSpec {
+        let mut program = on(self.echoing(name), host);
+        program.body.entrypoint = Some(words(shell(script)));
+        program
+    }
+
+    fn service(&self, name: &str, env: Option<Vec<String>>, host: HostConfig) -> ContainerSpec {
+        let ContainerSpec { image, body, drain, .. } = on(self.echoing(name), host);
+        ContainerSpec { drain, ..ContainerSpec::service(&self.project, name, image, &[], ContainerCreateBody { env, ..body.0 }) }
+    }
+
+    fn storing(&self, name: &str) -> ContainerSpec {
+        let data = Mount { typ: Some(MountType::VOLUME), source: Some(self.project.container_name("data")), target: Some("/data".to_owned()), ..Mount::default() };
+        self.service(name, None, HostConfig { mounts: Some(vec![data]), ..HostConfig::default() })
+    }
+
+    // --- [OBSERVATIONS]
+
+    async fn settled(&self, spec: &ContainerSpec) -> Outcome<String> {
+        let id = self.install(spec).await?;
+        let again = self.plan(&spec.clone().into(), &self.observe().await?)?;
+        let step = again.step(&Resource::Container(spec.name.clone()));
+        step.is_some_and(Step::is_unchanged).then_some(id).ok_or_else(|| format!("a second plan would go on: {step:?}").into())
+    }
+
+    async fn port(&self, container: &str) -> Outcome<u16> {
+        published_ports(self.container(container).await?.as_slice()).into_iter().next().map(NonZero::get).ok_or_else(|| "Docker published no port".into())
+    }
+
+    async fn client(&self, container: &str) -> Outcome<TcpStream> {
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port(container).await?)).await?;
+        echoed(&mut client).await?;
+        Ok(client)
+    }
+
+    async fn printing(&self, container: &str, script: &str) -> Outcome<Process<DockerError>> {
+        let mut running = self.commands(container).open(shell(script)).await?;
+        timeout(ENDING, running.read_u8()).await??;
+        Ok(running)
+    }
+
+    async fn removed(&self, container: &str) -> Outcome<()> { Ok(timeout(4 * ENDING, self.wait_removed(container)).await??) }
+
+    async fn remove_expired(&self, deadlines: &Path, now: Timestamp) -> Result<(), DockerError> {
+        Sweep { engines: slice::from_ref(&self.docker), namespace: &self.project.namespace, home: "ours", deadlines, now, bound: BOUND }.remove_expired().await
+    }
+
+    // --- [INTERRUPTIONS]
+
+    fn cut(&self, point: &Arc<Failpoint>, is_effect: impl Fn(&Call) -> bool + Clone + Send + Sync + 'static) -> Result<Cut, DockerError> {
+        let (engine, wire) = intercepted(self, point, is_effect)?;
+        Ok(Cut { shop: Self(engine), point: Arc::clone(point), wire })
+    }
+}
+
+#[derive(derive_more::Deref)]
+struct Cut {
+    #[deref]
+    shop: Shop,
+    point: Arc<Failpoint>,
+    wire: Interception,
+}
+
+impl Cut {
+    async fn run<T>(&self, program: impl Future<Output = T>) -> Outcome<Option<T>> {
+        let program = Box::pin(self.point.run(program));
+        let process = self.point.is_crash().then(Runtime::new).transpose()?.map(|runtime| DropGuard::new(runtime, Runtime::shutdown_background));
+        Ok(match process {
+            Some(runtime) => runtime.wrap(program).await,
+            None => program.await,
+        })
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn at_each_write(fault: Fault, trial: impl AsyncFn(&Arc<Failpoint>) -> Outcome<()>) -> Outcome<()> {
+    sweep(fault, 4, async |point| Box::pin(trial(point)).await).await.map_err(|broken| broken.to_string().into())
+}
 
 fn refusal<T: Debug>(answer: Result<T, DockerError>) -> Outcome<DockerError> {
     match answer {
@@ -64,100 +170,31 @@ fn refusal<T: Debug>(answer: Result<T, DockerError>) -> Outcome<DockerError> {
     }
 }
 
-// --- [ENGINE]
-
-fn engine() -> Outcome<Docker> { Ok(Docker::connect(Host::socket(engine_socket()?))?) }
-
-fn project(purpose: &str) -> Outcome<ProjectClient> {
-    let project = Project::new(Namespace::from(format!("zirbana-docker-{purpose}-{}", Uuid::new_v4().simple())), "shop");
-    let key = project.namespace.key(Label::Project);
-    own(None, &[project.name.as_str(), "helper"].map(|name| Object::Labelled(&key, name)))?;
-    Ok(engine()?.project(&project, BOUND))
+async fn echoed(client: &mut TcpStream) -> io::Result<()> {
+    client.write_all(ORDERS).await?;
+    let mut answer = [0; ORDERS.len()];
+    client.read_exact(&mut answer).await?;
+    (answer == *ORDERS).ok_or_else(|| io::Error::other(format!("the server answered {}", answer.escape_ascii())))
 }
 
-fn behind(engine: &ProjectClient, point: &Arc<Failpoint>, is_effect: impl Fn(&Method, &Uri) -> bool + Clone + Send + Sync + 'static) -> Outcome<(ProjectClient, Proxy)> {
-    let proxy = Proxy::new(engine.host().local_socket().ok_or("the engine has no local socket")?, point, is_effect)?;
-    Ok((ProjectClient { docker: Docker::connect(Host::socket(&proxy.socket))?, ..engine.clone() }, proxy))
+// --- [SETTINGS]
+
+fn words<const COUNT: usize>(command: [&str; COUNT]) -> Vec<String> { command.map(str::to_owned).into() }
+
+fn on(mut spec: ContainerSpec, host: HostConfig) -> ContainerSpec {
+    spec.body.host_config = Some(host);
+    spec
 }
 
-fn on(request: &'static str) -> impl Fn(&Method, &Uri) -> bool + Clone + Send + Sync + 'static { move |_, uri| uri.path().ends_with(request) }
+fn published(port: Option<u16>) -> PortMap { publish([PublishedPort::tcp(PORT, Ipv4Addr::LOCALHOST.into(), port.and_then(NonZero::new))]) }
 
-fn cut(engine: &ProjectClient, point: &Arc<Failpoint>) -> Outcome<(ProjectClient, Proxy)> { behind(engine, point, |method, _| !matches!(*method, Method::GET | Method::HEAD)) }
-
-fn run_program<T>(point: &Failpoint, work: impl Future<Output = T>) -> impl Future<Output = Outcome<Option<T>>> {
-    let program = Box::pin(point.run(work));
-    async move {
-        let process = point.is_crash().then(Runtime::new).transpose()?.map(|runtime| DropGuard::new(runtime, Runtime::shutdown_background));
-        Ok(match process {
-            Some(runtime) => runtime.wrap(program).await,
-            None => program.await,
-        })
-    }
-}
-
-async fn at_each_write(fault: Fault, trial: impl AsyncFn(&Arc<Failpoint>) -> Outcome<()>) -> Outcome<()> {
-    sweep(fault, 4, async |point| Box::pin(trial(point)).await).await.map(drop).map_err(|broken| broken.to_string().into())
-}
-
-async fn at_each_closed_fence<T>(engine: &ProjectClient, work: impl AsyncFn(&ProjectClient, usize) -> Result<T, DockerError>, left: impl AsyncFn(usize) -> Outcome<()>) -> Outcome<usize> {
-    let mut admitted = 0;
-    loop {
-        let asked = AtomicUsize::new(0);
-        let fenced = engine.clone().fenced(move || Box::pin(ready((asked.fetch_add(1, Ordering::Relaxed) < admitted).ok_or_else(|| io::Error::other("the claim ended")))));
-        let done = work(&fenced, admitted).await;
-        fenced.finished().await;
-        match done {
-            Ok(_) => break Ok(admitted),
-            Err(DockerError::Fenced(_)) => left(admitted).await?,
-            Err(failure) => break Err(format!("the fence closed after {admitted} writes, and the work ended with {failure:?}").into()),
-        }
-        admitted += 1;
-    }
-}
-
-fn changes(engine: &ProjectClient, actions: &[&str]) -> impl Stream<Item = Result<(String, String), bollard::errors::Error>> + use<> {
-    let label = format!("{}={}", engine.project.namespace.key(Label::Project), engine.project);
-    let filters = HashMap::from([("event".to_owned(), actions.iter().map(|&action| action.to_owned()).collect()), ("label".to_owned(), vec![label])]);
-    let now = Timestamp::now();
-    let options = EventsOptions { since: Some(format!("{}.{:09}", now.as_second(), now.subsec_nanosecond())), filters: Some(filters), ..EventsOptions::default() };
-    engine.api().events(Some(options)).try_filter_map(async |event| Ok(event.action.zip(event.actor.and_then(|actor| actor.attributes?.remove("name")))))
-}
-
-async fn remove_expired(engine: &ProjectClient, deadlines: &Path, now: Timestamp) -> Result<(), DockerError> {
-    Sweep { engines: slice::from_ref(&engine.docker), namespace: &engine.project.namespace, home: "ours", deadlines, now, bound: BOUND }.remove_expired().await
-}
-
-// --- [CONTAINERS]
-
-fn echoing(project: &Project, name: &str) -> ContainerSpec {
-    let entrypoint = Some(["nc", "-lk", "-p", &PORT.to_string(), "-e", "cat"].map(str::to_owned).into());
-    let body = ContainerCreateBody { entrypoint, stop_timeout: Some(0), ..ContainerCreateBody::default() };
-    ContainerSpec { identity: name.to_owned(), name: project.container_name(name), owner: project.owner.clone(), image: IMAGES.curl.clone(), body: body.into(), drain: Duration::ZERO, .. }
-}
-
-fn with_settings(spec: ContainerSpec, fields: Value) -> Outcome<ContainerSpec> {
-    let object = |value| match value {
-        Value::Object(entries) => entries,
-        _ => serde_json::Map::new(),
-    };
-    let merged = [serde_json::to_value(spec.body)?, fields].into_iter().flat_map(object).collect::<Value>();
-    Ok(ContainerSpec { body: serde_path_to_error::deserialize(merged)?, ..spec })
-}
-
-fn service(project: &Project, name: &str, settings: Value) -> Outcome<ContainerSpec> {
-    let ContainerSpec { image, body, drain, .. } = with_settings(echoing(project, name), settings)?;
-    Ok(ContainerSpec { drain, ..ContainerSpec::service(project, name, image, &[], body.0) })
-}
-
-fn mounted_web(project: &Project) -> Outcome<ContainerSpec> {
-    service(project, "web", json!({ "HostConfig": { "Mounts": [{ "Type": "volume", "Source": project.container_name("data"), "Target": "/data" }] } }))
-}
-
-fn published() -> Value { json!({ "80/tcp": [{ "HostIp": "127.0.0.1" }] }) }
+fn restarting(name: RestartPolicyNameEnum) -> RestartPolicy { RestartPolicy { name: Some(name), ..RestartPolicy::default() } }
 
 fn check(script: &str) -> Check { Check::Command(nev!["sh".to_owned(), "-c".to_owned(), script.to_owned()]) }
 
-fn shell(script: &str) -> ExecConfig { ExecConfig { cmd: Some(["sh", "-c", script].map(str::to_owned).into()), ..ExecConfig::default() } }
+const fn shell(script: &str) -> [&str; 3] { ["sh", "-c", script] }
+
+// --- [FILES]
 
 fn orders() -> Upload { Upload { path: STORED.to_owned(), bytes: ORDERS.to_vec().into(), .. } }
 
@@ -172,43 +209,3 @@ fn archive(files: &[(&str, Option<&[u8]>)]) -> Outcome<Vec<u8>> {
     }
     Ok(packing.into_inner()?)
 }
-
-async fn started(purpose: &str) -> Outcome<(ProjectClient, String)> {
-    let engine = project(purpose)?;
-    let id = engine.install(&echoing(&engine.project, "web")).await?;
-    Ok((engine, id))
-}
-
-async fn settled(engine: &ProjectClient, spec: &ContainerSpec) -> Outcome<String> {
-    let id = engine.install(spec).await?;
-    let again = engine.plan(&spec.clone().into(), &engine.observe().await?)?;
-    match again.step(&Resource::Container(spec.name.clone())).map(|step| &step.change) {
-        Some(Change::Keep { adjustments, .. }) if adjustments.is_empty() => Ok(id),
-        change => Err(format!("a second plan would go on: {change:?}").into()),
-    }
-}
-
-async fn port(engine: &Docker, container: &str) -> Outcome<u16> {
-    published_ports(engine.container(container).await?.as_slice()).into_iter().next().map(NonZero::get).ok_or_else(|| "Docker published no port".into())
-}
-
-async fn client(engine: &Docker, container: &str) -> Outcome<TcpStream> {
-    let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port(engine, container).await?)).await?;
-    echoed(&mut client).await?;
-    Ok(client)
-}
-
-async fn echoed(client: &mut TcpStream) -> io::Result<()> {
-    client.write_all(ORDERS).await?;
-    let mut answer = [0; ORDERS.len()];
-    client.read_exact(&mut answer).await?;
-    (answer == *ORDERS).ok_or_else(|| io::Error::other(format!("the server answered {}", answer.escape_ascii())))
-}
-
-async fn printing(engine: &Docker, container: &str, script: &str) -> Outcome<Attached> {
-    let mut running = engine.attach_exec(container, shell(script)).await?;
-    timeout(ENDING, running.output.next()).await?.ok_or("the script ended before it printed")??;
-    Ok(running)
-}
-
-async fn removed(engine: &Docker, container: &str) -> Outcome<()> { Ok(timeout(4 * ENDING, engine.wait_removed(container)).await??) }

@@ -1,4 +1,4 @@
-use core::{iter, ops::RangeInclusive};
+use core::{iter, ops::RangeInclusive, slice};
 use std::collections::BTreeSet;
 
 use heck::AsSnakeCase;
@@ -9,7 +9,7 @@ use serde_json::Value;
 use zirbana::resource::message::{Integer, JsonType, Scalar};
 
 use crate::names::{pascal, unique_names};
-use crate::types::{Body, Case, Declaration, Field, Mark, Others, Shape, Tag, Type, Types, Union, Word, constant_type};
+use crate::types::{Body, Case, Declaration, Field, Mark, Others, Reading, Shape, Type, Types, Union, Word, constant_type};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -19,7 +19,7 @@ pub(crate) const JSON: &str = "serde_json::Value";
 
 const UNRECOGNIZED: &str = "Unrecognized";
 
-const UNTAGGED: &str = "#[serde(untagged)]\n";
+const UNTAGGED_VARIANT: &str = "    #[serde(untagged)]\n";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -43,35 +43,31 @@ impl<'types> Module<'types> {
         Self { types, messages, contents: DiGraphMap::from_edges(contents) }
     }
 
-    fn tag(&self, case: &str) -> Option<&'types Tag> { self.types.union_of(case)?.1.tag.as_ref() }
-
     fn fields(&self, record: &str, fields: &'types [Field]) -> Vec<&'types Field> {
-        let key = if let Some(Tag::Internal(key)) = self.tag(record) { Some(key) } else { None };
+        let key = self.types.union_of(record).and_then(|(_, union)| if let Reading::Tag(key) = &union.reading { Some(key) } else { None });
         fields.iter().filter(|field| Some(&field.key) != key).collect()
     }
 
     fn annotations(&self) -> impl Iterator<Item = &'types Type> {
         let written = self.types.declarations.iter().flat_map(move |(name, declaration)| match &declaration.body {
             Body::Record { fields, others } => self.fields(name, fields).into_iter().map(|field| &field.annotation).chain(others.typed()).collect_vec(),
-            Body::Union(Union { tag: Some(Tag::External), .. }) => Vec::new(),
-            body @ (Body::Words { .. } | Body::Union(_) | Body::Alias(_)) => body.annotations(),
+            Body::Union(Union { reading: Reading::Key, .. }) => Vec::new(),
+            body @ (Body::Words { .. } | Body::Union(_) | Body::Alias(_) | Body::Recursive(_)) => body.annotations(),
         });
-        written.chain(&self.types.inline)
+        written.chain(&self.types.roots)
     }
 
     // --- [DECLARATIONS]
 
     fn declaration(&self, name: &str, Declaration { description, body, .. }: &'types Declaration) -> Option<String> {
+        let is_variant = self.types.union_of(name).is_some_and(|(_, union)| union.reading == Reading::Key);
         let declared = match body {
-            Body::Record { .. } | Body::Words { .. } if matches!(self.tag(name), Some(Tag::External)) => return None,
+            Body::Record { .. } | Body::Words { .. } if is_variant => return None,
             Body::Record { fields, others } => self.record(name, &self.fields(name, fields), others),
             Body::Words { words, is_open } => enumeration(name, words, *is_open),
             Body::Union(union) => self.union(name, union),
-            Body::Alias(target) => {
-                let contained = self.contained(name, target);
-                let is_nominal = self.messages.contains(name) || self.types.is_recursive(name);
-                if is_nominal { format!("{DERIVE}#[serde(transparent)]\npub struct {name}(pub {contained});\n") } else { format!("pub type {name} = {contained};\n") }
-            }
+            Body::Alias(target) if !self.messages.contains(name) => format!("pub type {name} = {};\n", self.contained(name, target)),
+            Body::Alias(target) | Body::Recursive(target) => format!("{DERIVE}#[serde(transparent)]\npub struct {name}(pub {});\n", self.contained(name, target)),
         };
         Some(format!("{}{declared}", documentation("", description.as_deref())))
     }
@@ -87,49 +83,39 @@ impl<'types> Module<'types> {
             let attributes = iter::chain(rename, absence).join(", ");
             let attributes = if attributes.is_empty() { attributes } else { format!("    #[serde({attributes})]\n") };
             let deprecation = if *is_deprecated { "    #[deprecated]\n" } else { "" };
-            let annotation = match annotation {
-                annotation if *is_required || matches!(annotation.0, Shape::Nullable(_)) => self.contained(name, annotation),
-                annotation => format!("Option<{}>", self.contained(name, annotation)),
-            };
-            format!("{}{deprecation}{attributes}    pub {member}: {annotation},\n", documentation("    ", description.as_deref()))
+            let content = self.contained(name, annotation);
+            let content = if *is_required || matches!(annotation.0, Shape::Nullable(_)) { content } else { format!("Option<{content}>") };
+            format!("{}{deprecation}{attributes}    pub {member}: {content},\n", documentation("    ", description.as_deref()))
         });
         format!("#[derive(Debug, Clone, {default}PartialEq, serde::Deserialize, serde::Serialize)]\n{refusal}pub struct {name} {{\n{}}}\n", fields.chain(rest).format(""))
     }
 
     // --- [UNIONS]
 
-    fn union(&self, name: &str, union: &Union) -> String {
-        let Union { cases, tag, is_open } = union;
+    fn union(&self, name: &str, Union { cases, reading, is_open }: &Union) -> String {
         let names = unique_names(["Self", UNRECOGNIZED], cases.iter().map(|case| pascal(&case.label)));
-        let variants = iter::zip(cases, &names).map(|(case, variant)| (case, format!("    {variant}({}),\n", self.contained(name, &case.annotation))));
-        let other = is_open.then(|| format!("    {UNRECOGNIZED}({JSON}),\n"));
-        match tag {
-            Some(tag) => {
-                let other = other.map(|variant| format!("    {UNTAGGED}{variant}"));
-                match tag {
-                    Tag::Internal(key) => {
-                        let variants = variants.map(|(case, variant)| format!("    #[serde(rename = {:?})]\n{variant}", case.label));
-                        format!("{DERIVE}#[serde(tag = {key:?})]\npub enum {name} {{\n{}}}\n", variants.chain(other).format(""))
-                    }
-                    Tag::External => format!("{DERIVE}pub enum {name} {{\n{}}}\n", self.external(name, cases).into_iter().chain(other).format("")),
-                }
-            }
-            None if union.is_read_by_mark() => {
-                let derive = "#[derive(Debug, Clone, PartialEq, serde::Serialize)]\n";
-                let reading = reading(name, iter::zip(cases, &names), *is_open);
-                format!("{derive}{UNTAGGED}pub enum {name} {{\n{}}}\n\n{reading}", variants.map(|(_, variant)| variant).chain(other).format(""))
-            }
-            None => format!("{DERIVE}{UNTAGGED}pub enum {name} {{\n{}}}\n", variants.map(|(_, variant)| variant).chain(other).format("")),
-        }
+        let variants = iter::zip(cases, &names).map(|(case, variant)| {
+            let rename = if matches!(reading, Reading::Tag(_)) { format!("    #[serde(rename = {:?})]\n", case.label) } else { String::new() };
+            format!("{rename}    {variant}({}),\n", self.contained(name, &case.annotation))
+        });
+        let untagged = if matches!(reading, Reading::Tag(_) | Reading::Key) { UNTAGGED_VARIANT } else { "" };
+        let other = is_open.then(|| format!("{untagged}    {UNRECOGNIZED}({JSON}),\n"));
+        let (head, reader) = match reading {
+            Reading::Tag(key) => (format!("{DERIVE}#[serde(tag = {key:?})]\n"), String::new()),
+            Reading::Key => return format!("{DERIVE}pub enum {name} {{\n{}}}\n", self.external(name, cases).into_iter().chain(other).format("")),
+            Reading::Type | Reading::Trial => (format!("{DERIVE}#[serde(untagged)]\n"), String::new()),
+            Reading::Mark => ("#[derive(Debug, Clone, PartialEq, serde::Serialize)]\n#[serde(untagged)]\n".to_owned(), format!("\n{}", reader(name, iter::zip(cases, &names), *is_open))),
+        };
+        format!("{head}pub enum {name} {{\n{}}}\n{reader}", variants.chain(other).format(""))
     }
 
     fn external(&self, name: &str, cases: &[Case]) -> Vec<String> {
         let words = cases.iter().flat_map(|case| match &case.annotation.0 {
-            Shape::Word { word, .. } => vec![(word, None, None)],
+            Shape::Word { word, .. } => vec![(&word.text, None, word.description.as_deref())],
             Shape::Named(declared) => self.types.declarations.get(declared).map_or_default(|Declaration { description, body, .. }| match body {
                 Body::Record { fields, .. } => fields.iter().map(|field| (&field.key, Some(&field.annotation), description.as_deref())).collect_vec(),
                 Body::Words { words, .. } => words.iter().map(|word| (&word.text, None, word.description.as_deref())).collect_vec(),
-                Body::Union(_) | Body::Alias(_) => Vec::new(),
+                Body::Union(_) | Body::Alias(_) | Body::Recursive(_) => Vec::new(),
             }),
             _ => Vec::new(),
         });
@@ -162,19 +148,19 @@ pub fn declarations<'types>(types: &'types Types, messages: impl IntoIterator<It
 
 fn constants<'types>(types: impl Iterator<Item = &'types Type>) -> impl Iterator<Item = String> {
     let words = types.flat_map(Type::parts).filter_map(|part| if let Shape::Word { name, word } = &part.0 { Some((name, word)) } else { None });
-    words.unique().map(|(name, word)| enumeration(name, &[Word { text: word.clone(), description: None }], false))
+    words.unique().map(|(name, word)| enumeration(name, slice::from_ref(word), false))
 }
 
 fn enumeration(name: &str, words: &[Word], is_open: bool) -> String {
     let variants = unique_names(["Self", UNRECOGNIZED], words.iter().map(|word| pascal(&word.text)));
     let variants =
         iter::zip(words, variants).map(|(Word { text, description }, variant)| format!("{}    #[serde(rename = {text:?})]\n    {variant},\n", documentation("    ", description.as_deref())));
-    let (copy, other) = if is_open { ("", Some(format!("    {UNTAGGED}    {UNRECOGNIZED}(String),\n"))) } else { ("Copy, ", None) };
+    let (copy, other) = if is_open { ("", Some(format!("{UNTAGGED_VARIANT}    {UNRECOGNIZED}(String),\n"))) } else { ("Copy, ", None) };
     let derive = format!("#[derive(Debug, Clone, {copy}PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize, serde::Serialize)]\n");
     format!("{derive}pub enum {name} {{\n{}}}\n", variants.chain(other).format(""))
 }
 
-fn reading<'case>(name: &str, cases: impl Iterator<Item = (&'case Case, &'case String)>, is_open: bool) -> String {
+fn reader<'case>(name: &str, cases: impl Iterator<Item = (&'case Case, &'case String)>, is_open: bool) -> String {
     let cases = cases.filter_map(|(case, variant)| Some(format!("if {} {{\n            serde_json::from_value(value).map(Self::{variant})\n        }} else ", condition(case.mark.as_ref()?))));
     let other = if is_open { format!("Ok(Self::{UNRECOGNIZED}(value))") } else { format!("Err(serde::de::Error::custom(\"no case of `{name}` has this form\"))") };
     format!(
@@ -196,8 +182,10 @@ fn condition(mark: &Mark) -> String {
     match mark {
         Mark::Constant { key, values } => values.iter().map(|value| format!("value[{key:?}] == {}", literal(value))).join(" || "),
         Mark::Property(keys) => keys.iter().map(|key| format!("value.get({key:?}).is_some()")).join(" || "),
-        Mark::Kind { key, types } => types.iter().map(|word| is_type(&format!("value[{key:?}]"), word)).join(" || "),
-        Mark::Types(types) => types.iter().map(|word| is_type("value", word)).join(" || "),
+        Mark::Types { key, types } => {
+            let value = key.as_ref().map_or_else(|| "value".to_owned(), |key| format!("value[{key:?}]"));
+            types.iter().map(|word| is_type(&value, word)).join(" || ")
+        }
     }
 }
 
@@ -216,7 +204,7 @@ fn literal(value: &Value) -> String {
     }
 }
 
-pub fn documentation(indentation: &str, text: Option<&str>) -> String { text.map_or_default(|text| format!("{indentation}/// {}\n", text.split_whitespace().format(" "))) }
+pub fn documentation(indentation: &str, text: Option<&str>) -> String { text.unwrap_or_default().lines().map(|line| [format!("{indentation}/// {line}").trim_end(), "\n"].concat()).collect() }
 
 // --- [ANNOTATIONS]
 
@@ -231,7 +219,7 @@ fn spelled(shape: Shape<Spelled>, is_holder: impl Fn(&str) -> bool) -> Spelled {
         Shape::Constants(values) => alike(scalar_name(constant_type(&values)).to_owned()),
         Shape::Named(name) if is_holder(&name) => Spelled { boxed: format!("Box<{name}>"), plain: name },
         Shape::Word { name, .. } | Shape::Named(name) => alike(name),
-        Shape::List { item, .. } => alike(format!("Vec<{}>", item.plain)),
+        Shape::List { item, .. } | Shape::OneOrMany(item) => alike(format!("Vec<{}>", item.plain)),
         Shape::Map { names, values } => alike(format!("std::collections::BTreeMap<{}, {}>", names.as_deref().unwrap_or("String"), values.plain)),
         Shape::Tuple { items, .. } => {
             let [boxed, plain] = [|item: &Spelled| format!("{},", item.boxed), |item: &Spelled| format!("{},", item.plain)].map(|part| format!("({})", items.iter().map(part).join(" ")));

@@ -1,4 +1,5 @@
 use core::error::Error;
+use core::net::Ipv4Addr;
 use core::num::NonZero;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,6 +10,7 @@ use url::Host;
 use uuid::Uuid;
 use zirbana::app::source::ImageDigest;
 use zirbana::hosting::{HostedService, ServiceKind};
+use zirbana::names::Name;
 use zirbana::quantities::{Cpus, Size};
 use zirbana::reference::{Address, ComputeTarget, EnvironmentAddress, Id, Kind, Origin, RecordedName, Segment};
 use zirbana::values::SettingValue;
@@ -17,15 +19,18 @@ use zirbana_managed_databases::copies::CopyOrder;
 use zirbana_managed_databases::servers::Source;
 use zirbana_placement::candidates::Assignment;
 use zirbana_placement::catalog::ServiceEngine;
+use zirbana_placement::connection::{Credential, DatabaseEndpoint};
 use zirbana_postgres::connection::{NamedPool, Tls};
 use zirbana_provisioning::procedure::{Cause, Undo};
 use zirbana_provisioning::record::{Record, Request};
 use zirbana_reachability::paths::{self, Binding, Listener, Port, Transport, Trust};
 
 use super::branches::{BranchedArchive, ServerBranch};
-use super::continuity::{RecoveryStage, RestorePhase};
+use super::continuity::RecoveryStage;
 use super::{Infrastructure, Outputs, Rewrite, Supplied, stored};
+use crate::DeploymentError;
 use crate::state::Snapshot;
+use crate::state::record::MemberRecord;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -36,7 +41,7 @@ pub struct Server {
     pub category: ServiceKind,
     pub on: Assignment,
     pub image: ImageDigest,
-    pub major: Option<NonZero<u16>> = None,
+    pub major: NonZero<u16>,
     pub memory: Option<Size> = None,
     pub cpus: Option<Cpus> = None,
     pub volume: Option<Id<{ Kind::Volume }>> = None,
@@ -106,6 +111,19 @@ impl PublicEndpoint {
     pub(crate) const fn socket(&self) -> (&Host<String>, NonZero<u16>) { (&self.host, self.port) }
 }
 
+impl From<PublicEndpoint> for DatabaseEndpoint {
+    fn from(PublicEndpoint { host, port, tls }: PublicEndpoint) -> Self { Self { host, port, tls, pool: None } }
+}
+
+#[derive(Debug, Clone)]
+pub struct ServedShare<'state> {
+    pub server: &'state Name,
+    pub machine: Option<&'state Id<{ Kind::Machine }>>,
+    pub endpoint: PublicEndpoint,
+    pub login: Credential<'state>,
+    pub administrator: Option<Credential<'state>>,
+}
+
 #[stored]
 pub enum PoolAccess {
     Direct,
@@ -142,8 +160,6 @@ pub enum ReplacementStage {
 impl RecoveryStage for ReplacementStage {
     const FIRST: Self = Self::Ordering;
 
-    fn phase(&self) -> RestorePhase { RestorePhase { finishes_alone: matches!(self, Self::Moving(_) | Self::Removing { .. }), .. } }
-
     fn undo<E: Error>(self, cause: Cause<'_, E>) -> Undo<Self> {
         match (self, cause) {
             (Self::Ordering, Cause::Failed(_)) => Undo::Nothing,
@@ -157,7 +173,7 @@ impl RecoveryStage for ReplacementStage {
 
 impl ReplacementStage {
     pub(super) fn effect(&self, address: &Address, request: &Request<Infrastructure>) -> Option<impl FnOnce(&mut Snapshot)> {
-        let (Self::Moving(replacement), None) = (self, &request.outcome) else { return None };
+        let (Self::Moving(replacement), true) = (self, request.is_open()) else { return None };
         let (runtime, source) = (address.parent()?.child(Segment::Runtime), &request.work_of::<RestoredServer>()?.copy.source);
         Some(move |state: &mut Snapshot| {
             state.serving_mut(&runtime, source).into_iter().for_each(|serving| {
@@ -168,18 +184,33 @@ impl ReplacementStage {
     }
 }
 
+impl MemberRecord<'_> {
+    pub(crate) fn loopback(self) -> Result<PublicEndpoint, DeploymentError> {
+        let [port, ..] = ServiceEngine::from(&self.ownership()?.engine).ports() else { return Err(self.missing("port of its engine".to_owned())) };
+        Ok(PublicEndpoint { host: Host::Ipv4(Ipv4Addr::LOCALHOST), port: self.port(*port)?, tls: Tls::Disabled })
+    }
+}
+
 impl Snapshot {
+    pub(crate) fn hosted_endpoint(&self, server: &Name) -> Option<&PublicEndpoint> { self.outputs::<HostedServer>(&self.services.address(server).child(Segment::Runtime))?.details.endpoint.as_ref() }
+
+    pub fn served_share(&self, share: &str) -> Option<ServedShare<'_>> {
+        let (RecordedName(server), held) = self.services.instances.iter().find(|(_, held)| held.logins.contains_key(share))?;
+        let hosted = self.hosted_endpoint(server).map(|endpoint| (None, endpoint.clone()));
+        let (machine, endpoint) = hosted.or_else(|| {
+            let writer = self.writer(server).ok()?;
+            Some((writer.machine, writer.loopback().ok()?))
+        })?;
+        let administrator = held.administrator.as_ref().map(|login| login.current().into());
+        Some(ServedShare { server, machine, endpoint, login: held.logins.get(share)?.current().into(), administrator })
+    }
+
     pub(crate) fn serving_mut(&mut self, runtime: &Address, server: &ObjectReference) -> Option<&mut Supplied<HostedDetails>> {
         match self.records.get_mut(runtime).and_then(Record::outputs_mut).map(|outputs| &mut outputs.values) {
             Some(Outputs::HostedServer(serving)) if serving.object == *server => Some(serving),
             _ => None,
         }
     }
-}
-
-#[stored]
-pub struct Replacement {
-    pub former: ObjectReference,
 }
 
 // --- [COPIES]
@@ -226,7 +257,7 @@ impl Snapshot {
     }
 
     pub(crate) fn archive_branches(&self) -> impl Iterator<Item = ArchiveBranch<'_>> {
-        self.works::<ServerCopy>().filter_map(|(address, copy)| Some(ArchiveBranch { address, request: self.record(address)?.current.as_ref()?.id, copy, object: self.object(address)? }))
+        self.works::<ServerCopy>().filter_map(|(address, copy)| Some(ArchiveBranch { address, request: self.current(address)?.id, copy, object: self.object(address)? }))
     }
 
     pub(crate) fn forget_ended(&mut self, address: &Address) {

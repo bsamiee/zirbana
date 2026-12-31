@@ -1,27 +1,26 @@
-use core::time::Duration;
-use std::collections::BTreeMap;
 use std::io::{self, ErrorKind};
 use std::sync::Arc;
 
-use futures::future::{join, join_all};
+use futures::future::join;
 use futures::{Stream, StreamExt};
 use jiff::Timestamp;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use zirbana::reference::{Address, Segment};
 use zirbana_state::{Claim, Scope, StateFailure};
 
+use super::Controller;
 use super::duties::Schedule;
 use super::scaling::Scaler;
-use super::{Controller, changes, every};
 use crate::DeploymentError;
 use crate::host::Run;
 use crate::observation::monitoring::ControllerHealth;
+use crate::observation::ticks;
 use crate::operator::Context;
 use crate::releases::runs::source::Deployed;
 use crate::state::Snapshot;
-use crate::state::controllers::{Duty, Enrollment, Fleet, Session};
+use crate::state::controllers::{Enrollment, Fleet, Leadership, Session};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -36,12 +35,16 @@ pub(super) struct Leader<'controller> {
 impl Leader<'_> {
     async fn work(&self, run: &Run) {
         let lease = self.controller.fleet.main.lease;
-        let (confirmed, cancellation) = (watch::Sender::new(None), CancellationToken::new());
+        let cancellation = CancellationToken::new();
         let worker = run.clone().with_cancellation(cancellation.clone());
-        let duties = join_all(Duty::lanes().map(|lane| self.take_turns(&worker, lane)));
-        let reports = changes(&confirmed).take_until(worker.interrupted()).for_each(async |at| {
-            let reported = worker.renewed().connected(async |run| self.report(run, at).await).await;
-            self.controller.report("report to the monitor", reported);
+        let duties = self.perform_duties(&worker);
+        let reports = ticks(self.controller.period()).take_until(worker.interrupted()).for_each(async |_| {
+            let at = Timestamp::now();
+            let reporting = async {
+                self.controller.within_period(self.claim.require_current()).await?;
+                worker.renewed().connected(async |run| self.report(run, at).await).await
+            };
+            self.controller.report("report to the monitor who leads", reporting.await);
         });
         let ending = async {
             let left = tokio::select! {
@@ -51,7 +54,6 @@ impl Leader<'_> {
                     tracing::warn!(environment = %self.controller.configuration.environment, ?left, "the store no longer renews the leadership, so its duties end");
                     left
                 }
-                never = self.confirm(&confirmed) => never,
             };
             cancellation.cancel();
             sleep(left).await;
@@ -65,29 +67,14 @@ impl Leader<'_> {
         }
     }
 
-    async fn confirm(&self, confirmed: &watch::Sender<Option<Timestamp>>) -> ! {
-        let period = self.controller.period();
-        let mut clock = every(period);
-        loop {
-            clock.tick().await;
-            let at = Timestamp::now();
-            let current = timeout(period, self.claim.require_current()).await.map_err(io::Error::from).map_err(DeploymentError::from).and_then(|current| Ok(current?));
-            if self.controller.report("confirm leadership", current).is_some() {
-                confirmed.send_replace(Some(at));
-            }
-        }
-    }
-
     async fn report(&self, run: &Run, at: Timestamp) -> Result<(), DeploymentError> {
         let Some((deployed, state)) = self.deployed(run).await? else { return Ok(()) };
         let Deployed { document, host, .. } = &*deployed;
-        let failures = self.controller.leading.borrow().as_ref().map_or_default(|schedule| schedule.overdue(at));
+        let Leadership { failures, unmet } = self.controller.leading.borrow().as_ref().map_or_default(|schedule| schedule.overdue(at));
         let waiting = state.operations.iter().filter_map(|(subject, record)| match subject.segments() {
             [Segment::Machine(machine)] => Some((machine.clone(), record.open()?.waiting()?)),
             _ => None,
         });
-        let is_lasting = |since: Timestamp| Duration::try_from(at.duration_since(since)).is_ok_and(|age| age >= self.controller.period());
-        let unmet = self.controller.unmet.borrow().iter().filter(|(_, unmet)| is_lasting(unmet.since)).map(|(process, unmet)| (process.clone(), unmet.clone())).collect();
         let health = ControllerHealth { session: self.session, through: at, failures, unmet, waiting: waiting.collect() };
         Context::new(run, host, document).operator(&self.controller.configuration.environment)?.review_controllers(health).await
     }
@@ -125,14 +112,14 @@ impl Controller {
             self.leading.send_replace(Some(Schedule::new(self.fleet.main.lease, Instant::now())));
             Leader { controller: self, claim: &claim, session, release: Mutex::default(), scaler: Mutex::default() }.work(&run).await;
             self.leading.send_replace(None);
-            self.unmet.send_replace(BTreeMap::new());
-            match timeout(self.period(), claim.release()).await {
-                Ok(Err(StateFailure::Ended { .. })) => (),
-                released => {
-                    self.report("release leadership", released.map_err(io::Error::from).map_err(DeploymentError::from).and_then(|released| Ok(released?)));
-                }
-            }
+            let released = self.within_period(async { claim.release().await.or_else(|failure| if let StateFailure::Ended { .. } = failure { Ok(()) } else { Err(failure) }) });
+            self.report("release leadership", released.await);
         });
         electing.await;
+    }
+
+    pub(super) async fn within_period<T, E>(&self, work: impl Future<Output = Result<T, E>>) -> Result<T, DeploymentError>
+    where DeploymentError: From<E> {
+        Ok(timeout(self.period(), work).await.map_err(io::Error::from)??)
     }
 }

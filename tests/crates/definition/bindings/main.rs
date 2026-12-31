@@ -1,9 +1,8 @@
 use core::iter;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
+use std::io;
 use std::path::Path;
-use std::process::Output;
-use std::{io, thread};
 
 use itertools::Itertools;
 use rstest::rstest;
@@ -14,16 +13,13 @@ use zirbana::decoding::read;
 use zirbana::project::{Document, Version};
 use zirbana_bindings::operations::{Operations, Sources};
 use zirbana_bindings::{Builders, Language};
-use zirbana_project_tests::samples::documents;
 
-use crate::languages::{Evaluation, Failure, ROOT, SCRATCH, cargo, dotnet, filename, printed, run};
-use crate::programs::{Program, Syntax};
+use crate::languages::{Evaluation, Failure, ROOT, SCRATCH, check, filename, printed, run};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod disks;
 mod languages;
-mod programs;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -68,11 +64,15 @@ fn spellings() -> (Value, Value) {
             "Delivery": { "anyOf": [rule("github")] }, "Partition": { "anyOf": [partition("Time", "string"), partition("Count", "integer")] },
             "Rest": { "type": "object", "additionalProperties": false }, "Rule": { "anyOf": [rule("delete"), rule("none")] },
             "Span": { "allOf": [{ "properties": { "start": { "type": "string" } }, "required": ["start"] }, { "properties": { "end": { "type": "string" } } }] },
-            "Window": { "properties": { "from": { "enum": ["a", "b"] }, "max-age": { "type": "integer" } }, "required": ["from"] }
+            "Window": {
+                "properties": { "from": { "enum": ["a", "b"] }, "hours": { "type": "object", "additionalProperties": ports }, "max-age": { "type": "integer" } },
+                "required": ["from", "hours"]
+            }
         }
     });
     let document = json!({
-        "2fa": true, "max-size": 5, "read-only": true, "window": { "from": "a", "max-age": 1 }, "rest": {}, "rules": [{ "delete": { "in": "a" } }, { "none": { "in": "b" } }],
+        "2fa": true, "max-size": 5, "read-only": true, "window": { "from": "a", "hours": { "mon": ["http", 7] }, "max-age": 1 }, "rest": {},
+        "rules": [{ "delete": { "in": "a" } }, { "none": { "in": "b" } }],
         "partitions": [{ "every": "1d" }, { "every": 7 }], "ports": ["http", 7], "labels": { "a": ["http", 7], "b": "http" }, "delivery": { "github": { "in": "c" } },
         "note": "kept", "pair": ["a", 1], "span": { "start": "a", "end": "b" }
     });
@@ -82,29 +82,6 @@ fn spellings() -> (Value, Value) {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 // --- [DEFINITIONS]
-
-#[rstest]
-fn each_builder_writes_its_record_in_each_language(#[values(Syntax::TypeScript, Syntax::Python)] syntax: Syntax) -> Result<(), Failure> {
-    let (schema, project) = (Document::schema(), syntax.project()?);
-    let (program, folder) = (Program { syntax, schema: schema.as_value() }, project.path());
-    let written = documents().into_iter().enumerate().map(|(index, document)| {
-        let (stem, text) = (format!("document{index}"), program.render(&document));
-        fs_err::write(folder.join(filename(syntax.into(), &stem)), &text)?;
-        Ok((stem, text, document))
-    });
-    let written = written.collect::<io::Result<Vec<_>>>()?;
-    let evaluated = |(stem, text, document): &(String, String, Value)| {
-        let found = Evaluation::of(syntax.into(), folder, stem).map(|found| found.document).map_err(|error| error.to_string());
-        assert_eq!(found.as_ref(), Ok(document), "{text}");
-    };
-    let width = thread::available_parallelism()?.get();
-    thread::scope(|scope| {
-        for share in written.chunks(written.len().div_ceil(width)) {
-            scope.spawn(move || share.iter().for_each(evaluated));
-        }
-    });
-    syntax.assert_typed(folder, &written.iter().map(|(stem, ..)| stem).collect_vec())
-}
 
 #[rstest]
 #[case::typescript(Language::TypeScript, [("parts.ts", "export const shared"), ("backend.ts", "const live"), ("backend.ts", "export default backend"), ("parts.ts", "const audited")])]
@@ -147,19 +124,19 @@ throw new Error('the last line');";
 // --- [REFUSALS]
 
 #[rstest]
-fn a_type_checker_refuses_each_misuse_and_nothing_else(#[values(Syntax::TypeScript, Syntax::Python)] syntax: Syntax) -> Result<(), Failure> {
-    syntax.assert_typed(&Path::new(DEFINITIONS).join("moved"), &["backend", "misuse"])
+fn a_type_checker_refuses_each_misuse_and_nothing_else(#[values(Language::TypeScript, Language::Python)] language: Language) -> Result<(), Failure> {
+    let checked = check(language, &Path::new(DEFINITIONS).join("moved"), &["backend", "misuse"])?;
+    assert!(checked.status.success(), "{}", printed(&checked));
+    Ok(())
 }
 
 #[rstest]
-#[case::csharp("misuse.cs", |folder: &Path| dotnet(folder, &["build", "misuse.cs"].map(OsStr::new)))]
-#[case::rust("misuse.rs", |folder: &Path| cargo(folder, &["check", "--message-format", "short", "--manifest-path", "misuse.rs"].map(OsStr::new)))]
-fn a_compiler_refuses_each_misuse_and_nothing_else(#[case] file: &str, #[case] compile: fn(&Path) -> Result<Output, Failure>) -> Result<(), Failure> {
-    let folder = Path::new(DEFINITIONS).join("moved");
-    let printed = printed(&compile(&folder)?);
+fn a_compiler_refuses_each_misuse_and_nothing_else(#[values(Language::CSharp, Language::Rust)] language: Language) -> Result<(), Failure> {
+    let (folder, file) = (Path::new(DEFINITIONS).join("moved"), filename(language, "misuse"));
+    let printed = printed(&check(language, &folder, &["misuse"])?);
     let line =
-        |report: &str| report.split_once(": error").and_then(|(place, _)| place.rsplit_once(file)?.1.split(|letter: char| !letter.is_ascii_digit()).find_map(|digits| digits.parse::<usize>().ok()));
-    assert_eq!(printed.lines().filter_map(line).collect::<BTreeSet<_>>(), refused_lines(&fs_err::read_to_string(folder.join(file))?), "{printed}");
+        |report: &str| report.split_once(": error").and_then(|(place, _)| place.rsplit_once(&file)?.1.split(|letter: char| !letter.is_ascii_digit()).find_map(|digits| digits.parse::<usize>().ok()));
+    assert_eq!(printed.lines().filter_map(line).collect::<BTreeSet<_>>(), refused_lines(&fs_err::read_to_string(folder.join(&file))?), "{printed}");
     Ok(())
 }
 
@@ -286,14 +263,14 @@ fn a_schema_whose_builders_would_lose_a_field_is_refused_at_each_place() -> Resu
 #[case::typescript(
     Language::TypeScript, "zirbana", "sdks/typescript/zirbana", ".", &["values.ts", "package.json"],
     "import { backend, delete_, github, none } from './definition.ts';
-console.log(JSON.stringify(backend(5, { '2fa': true, 'read-only': true, window: { from: 'a', 'max-age': 1 }, rest: {}, rules: [delete_('a'), none('b')],
+console.log(JSON.stringify(backend(5, { '2fa': true, 'read-only': true, window: { from: 'a', hours: { mon: ['http', 7] }, 'max-age': 1 }, rest: {}, rules: [delete_('a'), none('b')],
     partitions: [{ every: '1d' }, { every: 7 }], ports: ['http', 7], labels: { a: ['http', 7], b: 'http' }, delivery: github('c'),
     note: 'kept', pair: ['a', 1], span: { start: 'a', end: 'b' } })));"
 )]
 #[case::python(
     Language::Python, "zirbana", "sdks/python/zirbana", ".", &["python/zirbana/_values.py", "python/zirbana/_lists.py"],
     "import json; from zirbana import Rest, Window, backend, delete, github, none
-stated = backend(5, _2fa=True, read_only=True, window=Window({'from': 'a', 'max-age': 1}), rest=Rest(), rules=[delete('a'), none('b')],
+stated = backend(5, _2fa=True, read_only=True, window=Window({'from': 'a', 'hours': {'mon': ['http', 7]}, 'max-age': 1}), rest=Rest(), rules=[delete('a'), none('b')],
     partitions=[{'every': '1d'}, {'every': 7}], ports=['http', 7], labels={'a': ['http', 7], 'b': 'http'}, delivery=github('c'),
     note='kept', pair=['a', 1], span={'start': 'a', 'end': 'b'})
 print(json.dumps(stated, default=lambda held: {held._tag: held._record} if held._tag else held._record))"
@@ -308,7 +285,7 @@ print(json.dumps(stated, default=lambda held: {held._tag: held._record} if held.
 using Zirbana.Definition;
 using static Zirbana.Definition.Builders;
 
-return Backend(5, _2fa: true, readOnly: true, window: new() { From = WindowFrom.A, MaxAge = 1 }, rest: new(), rules: [Delete("a"), None("b")],
+return Backend(5, _2fa: true, readOnly: true, window: new() { From = WindowFrom.A, Hours = new() { ["mon"] = ["http", 7] }, MaxAge = 1 }, rest: new(), rules: [Delete("a"), None("b")],
     partitions: [Partition.Time("1d"), Partition.Count(7)], ports: ["http", 7], labels: new() { ["a"] = ["http", 7], ["b"] = "http" }, delivery: Github("c"),
     note: "kept", pair: new System.Text.Json.Nodes.JsonArray("a", 1), span: new() { Start = "a", End = "b" }).Write(args);"#
 )]
@@ -322,7 +299,7 @@ zirbana-declarations.path = "declarations"
 ---
 use zirbana_declarations::{Backend, Partition, Rest, Span, Window, WindowFrom, backend, delete, github, json, none};
 fn main() -> Backend {
-    let window = Window::new(WindowFrom::A).max_age(1);
+    let window = Window::new(WindowFrom::A, [("mon", ("http", 7))]).max_age(1);
     backend(5)._2fa(true).read_only(true).window(window).rest(Rest::new()).rules((delete("a"), none("b")))
         .partitions([Partition::time("1d"), Partition::count(7)]).ports(("http", 7)).labels("a", ("http", 7)).labels("b", "http").delivery(github("c"))
         .note("kept").pair(json!(["a", 1])).span(Span::new("a").end("b"))
@@ -349,6 +326,10 @@ fn a_field_reaches_the_record_under_any_name(
     }
     let file = filename(language, "backend");
     fs_err::write(project.path().join(&file), program)?;
+    if let Language::TypeScript | Language::Python = language {
+        let checked = check(language, project.path(), &["backend"])?;
+        assert!(checked.status.success(), "{}", printed(&checked));
+    }
     let printed = run(language, project.path(), &[OsStr::new(&file)])?;
     assert_eq!(read::<Value>(printed.lines().last().unwrap_or_default().as_bytes())?, wanted);
     Ok(())

@@ -12,5 +12,5 @@ mod service;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use client::{ServerClient, public_address};
-pub use service::{Administrator, DatabaseService, Trust};
+pub use client::{Administrator, ServerClient, public_address};
+pub use service::{DatabaseService, Trust};

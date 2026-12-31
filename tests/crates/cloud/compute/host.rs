@@ -7,11 +7,12 @@ use uuid::Uuid;
 use zirbana_accounts::aws::Account;
 use zirbana_accounts::{Lookup, ObjectReference, ProviderError, Refusal, Submission, Supplier};
 use zirbana_accounts_tests::{Internet, Moto, Outcome, accounts, bought, census, converges, keeps_the_contract, online, orders_once};
+use zirbana_compute::LoginKey;
 use zirbana_compute::addresses::{self, Address, AddressFamily};
 use zirbana_compute::attachments;
-use zirbana_compute::disks::{self, Disk, Exclusivity, Snapshot};
+use zirbana_compute::disks::{self, Disk, Snapshot};
 use zirbana_compute::fencing::{Ending, Evidence, fence};
-use zirbana_compute::machines::{self, BootDisk, Change, DiskDisposition, DiskRetention, Machine, Power, Size, aws};
+use zirbana_compute::machines::{self, BootDisk, Change, DiskDisposition, DiskRetention, Machine, MachineOrder, Size, aws};
 use zirbana_docker_tests::Service;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -37,16 +38,16 @@ async fn opened(internet: &Internet) -> Outcome<(Account, Client, String)> {
     Ok((account, client, image))
 }
 
-async fn server(client: &Client, image: &str) -> Outcome<(aws::Launch, Size)> {
+async fn server(client: &Client, image: &str) -> Outcome<MachineOrder> {
     let subnets = client.describe_subnets().send().await?;
     let subnet = subnets.subnets().iter().find(|subnet| subnet.availability_zone() == Some(ZONE)).and_then(|subnet| subnet.subnet_id()).map(str::to_owned);
-    let launch = aws::Launch { image: image.to_owned(), subnet, security_groups: Vec::new(), ssh_key: None, public_ip: None };
-    Ok((launch, Size::Named("t3.micro".to_owned())))
+    let launch = aws::Launch { image: image.to_owned(), subnet, .. };
+    let boot = BootDisk { bytes: Some(const { GIBIBYTE.saturating_mul(NonZero::new(8).unwrap()) }), .. };
+    Ok(MachineOrder { size: Size::Named("t3.micro".to_owned()), boot, launch: Some(Box::new(launch)) })
 }
 
-const fn ordered((launch, size): &(aws::Launch, Size)) -> machines::Request<'_> {
-    let boot = BootDisk { bytes: Some(const { GIBIBYTE.saturating_mul(NonZero::new(8).unwrap()) }), kind: None };
-    machines::Request { name: "web", size, boot, network: None, user: "deploy", public_key: "ssh-ed25519 AAAA web", port: NonZero::new(2222), launch }
+const fn ordered(order: &MachineOrder) -> machines::Request<'_> {
+    machines::Request { name: "web", order, login: LoginKey { user: "deploy", public: "ssh-ed25519 AAAA web" }, port: NonZero::new(2222) }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -73,12 +74,12 @@ fn aws_keeps_the_contract(#[values(Kind::Machine, Kind::Disk, Kind::Snapshot, Ki
 }
 
 #[test]
-fn a_machine_and_its_disk_are_changed_and_retired_across_a_cut_at_any_write() -> Outcome {
+fn a_halted_machine_is_changed_and_gives_its_disk_to_the_next_writer_across_a_cut_at_any_write() -> Outcome {
     online(Moto::ec2(Service::moto()?.url()), async |internet| {
         let (account, client, image) = &opened(internet).await?;
         let (machines, disks): (&dyn Supplier<Machine>, &dyn Supplier<Disk>) = (account, account);
         let (larger, doubled) = (Size::Named("t3.small".to_owned()), const { GIBIBYTE.saturating_mul(NonZero::new(2).unwrap()) });
-        let kept = DiskDisposition { boot: DiskRetention::Delete, data: DiskRetention::Retain };
+        let kept = DiskDisposition { boot: DiskRetention::Delete, .. };
         let is_refused = |answer: Result<Submission, ProviderError>| answer.is_err_and(|error| matches!(error.refusal(), Some(Refusal::State(_))));
         let launched = async || {
             let (server, owner) = (server(client, image).await?, Uuid::new_v4());
@@ -88,7 +89,9 @@ fn a_machine_and_its_disk_are_changed_and_retired_across_a_cut_at_any_write() ->
         };
         let retired = async |(machine, disk): &(ObjectReference, ObjectReference)| {
             let Some(server) = machines.read(Lookup::Id(&machine.identity.id)).await? else { return Outcome::Ok(()) };
-            for change in [Change::Power(Power::Off), Change::Resize(&larger), Change::Retain(kept)] {
+            let halted = fence(machines, machine, Ending::Cut, Uuid::new_v4(), machines.limits().step).await?;
+            assert_eq!(halted.evidence, Evidence::Off, "{halted}");
+            for change in [Change::Resize(&larger), Change::Retain(kept)] {
                 machines.change(machine, &change, Uuid::new_v4()).await?;
             }
             let place = attachments::Placement { machine: &server, interface: None };
@@ -96,7 +99,7 @@ fn a_machine_and_its_disk_are_changed_and_retired_across_a_cut_at_any_write() ->
             disks.change(disk, &disks::Change::Grow(doubled), Uuid::new_v4()).await?;
             assert!(is_refused(disks.remove(disk, Uuid::new_v4()).await), "an attached disk stays");
             assert_eq!(machines.require(machine).await?.observed.size.as_deref(), Some("t3.small"));
-            disks.change(disk, &disks::Change::Attachment(attachments::Change::Detach(place)), Uuid::new_v4()).await?;
+            disks.change(disk, &disks::Change::Attachment(attachments::Change::Detach { from: &halted.place, halted: Some(&halted) }), Uuid::new_v4()).await?;
             machines.remove(machine, Uuid::new_v4()).await?;
             Ok(())
         };
@@ -106,25 +109,6 @@ fn a_machine_and_its_disk_are_changed_and_retired_across_a_cut_at_any_write() ->
             Ok(remaining)
         };
         converges(internet, launched, retired, left).await
-    })
-}
-
-#[test]
-fn a_disk_is_free_for_the_next_writer_once_it_is_taken_from_its_halted_machine() -> Outcome {
-    online(Moto::ec2(Service::moto()?.url()), async |internet| {
-        let (account, client, image) = &opened(internet).await?;
-        let (machines, disks): (&dyn Supplier<Machine>, &dyn Supplier<Disk>) = (account, account);
-        let (server, owner) = (server(client, image).await?, Uuid::new_v4());
-        let machine = bought(machines, ordered(&server), owner).await?;
-        let disk = ObjectReference::new::<Disk>(bought(disks, DISK, owner).await?.identity, Some(owner));
-        let to = attachments::Placement { machine: &machine, interface: None };
-        disks.settle(&disk, &disks::Change::Attachment(attachments::Change::Attach { to, .. }), Uuid::new_v4(), disks.limits().step).await?;
-        let halted = fence(machines, &ObjectReference::new::<Machine>(machine.identity.clone(), Some(owner)), Ending::Cut, Uuid::new_v4(), machines.limits().step).await?;
-        let shared = Exclusivity::read(disks, &disk, None).await?;
-        disks.settle(&disk, &disks::Change::Attachment(attachments::Change::Release(&halted)), Uuid::new_v4(), disks.limits().step).await?;
-        let freed = Exclusivity::read(disks, &disk, None).await?;
-        assert_eq!((halted.evidence, shared.is_some(), freed.is_some()), (Evidence::Off, false, true), "{halted}");
-        Ok(())
     })
 }
 

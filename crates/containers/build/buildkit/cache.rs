@@ -4,10 +4,13 @@ use std::collections::HashMap;
 use bollard_buildkit_proto::moby::buildkit::v1::{CacheOptions, CacheOptionsEntry, frontend};
 use oci_spec::distribution::Reference;
 use oci_spec::image::Platform;
-use serde::Serialize;
 use zirbana_registry::{Client, Connection, Host, platforms, tagged};
 
-use super::COMPRESSION;
+use super::{COMPRESSION, frontend::option};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const REGISTRY: &str = "registry";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -18,39 +21,23 @@ pub struct Cache {
 }
 
 impl Cache {
-    pub(super) fn imports(&self, platform: &Platform, registry: &Client) -> Vec<Entry> { self.imports.iter().map(|reference| Entry::new(reference, platform, registry)).collect() }
+    pub(super) fn imports(&self, platform: &Platform, registry: &Client) -> Vec<frontend::CacheOptionsEntry> {
+        self.imports.iter().map(|reference| frontend::CacheOptionsEntry { r#type: REGISTRY.to_owned(), attrs: attributes(reference, platform, registry, &[]) }).collect()
+    }
 
     pub(super) fn exports(&self, platform: &Platform, registry: &Client) -> CacheOptions {
-        let exports = self.export.iter().map(|reference| {
-            let Entry { kind, attributes } = Entry::new(reference, platform, registry);
-            let written = [("mode", "max"), ("compression", COMPRESSION), ("ignore-error", "true")].map(|(key, value)| (key.to_owned(), value.to_owned()));
-            CacheOptionsEntry { r#type: kind.to_owned(), attrs: attributes.into_iter().chain(written).collect() }
-        });
+        let written = [("mode", "max"), ("compression", COMPRESSION), ("ignore-error", "true")];
+        let exports = self.export.iter().map(|reference| CacheOptionsEntry { r#type: REGISTRY.to_owned(), attrs: attributes(reference, platform, registry, &written) });
         CacheOptions { exports: exports.collect(), ..CacheOptions::default() }
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct Entry {
-    #[serde(rename = "Type")]
-    kind: &'static str,
-    #[serde(rename = "Attrs")]
-    attributes: HashMap<String, String>,
-}
-
-impl Entry {
-    fn new(reference: &Reference, platform: &Platform, registry: &Client) -> Self {
-        let name = with_platform(reference, platform).whole();
-        let attributes = iter::once(("ref".to_owned(), name)).chain(insecure(registry, reference).map(|(key, value)| (key.to_owned(), value.to_owned())));
-        Self { kind: "registry", attributes: attributes.collect() }
-    }
-}
-
-impl From<Entry> for frontend::CacheOptionsEntry {
-    fn from(Entry { kind, attributes }: Entry) -> Self { Self { r#type: kind.to_owned(), attrs: attributes } }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn attributes(reference: &Reference, platform: &Platform, registry: &Client, written: &[(&str, &str)]) -> HashMap<String, String> {
+    let name = with_platform(reference, platform).whole();
+    iter::once(("ref", name.as_str())).chain(insecure(registry, reference)).chain(written.iter().copied()).map(|(key, value)| option(key, value)).collect()
+}
 
 pub(super) fn insecure(registry: &Client, reference: &Reference) -> Option<(&'static str, &'static str)> {
     match registry.connection(&Host::from(reference)) {

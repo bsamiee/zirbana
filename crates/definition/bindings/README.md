@@ -119,7 +119,7 @@ use zirbana_bindings::operations::{Operations, ResultParameter, Sources};
 use zirbana_deployment::Failure;
 use zirbana_deployment::host::progress::Progress;
 use zirbana_deployment::requests::releases::Apply;
-use zirbana_deployment::requests::{Declaration, Operation, OperationResult, PROGRESS_PREFIX};
+use zirbana_deployment::requests::{Operation, OperationResult, PROGRESS_PREFIX};
 
 let mut operations = Operations::new::<OperationResult<ResultParameter>, Progress>(PROGRESS_PREFIX);
 operations.template::<Failure<ResultParameter>>();
@@ -127,7 +127,7 @@ operations.register::<Apply, <Apply as Operation>::Output>(Apply::ID);
 let Sources { typescript, python, csharp } = operations.render()?;
 ```
 
-Types that share a name with another one, or have a word that a language keeps for itself, take the name of the type that first holds them in front. So the `Status` of a `Machine` becomes `MachineStatus`. Where that reads badly, state the whole name on the Rust type with `#[schemars(rename = "…")]`. Generic types always need one with their argument, such as `"{T}Survey"`.
+Types that share a name with another one, or have a word that a language keeps for itself, take the name of a type that holds them in front. So the `Status` of a `Machine` becomes `MachineStatus`. Where that reads badly, state the whole name on the Rust type with `#[schemars(rename = "…")]`. Generic types always need one with their argument, such as `"{T}Survey"`.
 
 Each source string defines the models and operations for an SDK's engine client. `cargo xtask generate` registers every operation and writes the files.
 
@@ -179,17 +179,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         "type": "object",
         "properties": { "lines": { "type": "array", "items": { "$ref": "#/$defs/Line" } } }
     }))?;
-    let name = |_: Direction, reference: &Reference| if reference.is_whole() { "Order".to_owned() } else { format!("Order{}", pascal(&reference.names().join("_"))) };
-    let (_, types) = Types::lower([Contract::new(Direction::Received, message.schemas())], &mut BTreeSet::new(), name);
+    let name = |_: Direction, reference: &Reference| if reference.is_whole() { String::new() } else { pascal(&reference.names().join("_")) };
+    let (_, types) = Types::lower([Contract::new(Direction::Received, message.schemas())], "Order", &mut BTreeSet::new(), name);
     println!("{}", Spelling { json: "unknown" }.declarations(&types));
     Ok(())
 }
 ```
 
-That prints the interfaces `Order` and `OrderLine`.
+That prints the interfaces `Order` and `OrderLine`. The closure names definitions, and `Order` stands before every name.
 
+- Types inside a definition take its name and the path to them, such as `OrderLineSize`
+- Definitions of one name take that of a definition that holds them in front. In what a program sends, `Input` tells a type from the one it receives
 - Schemas with a whole document make types of that document and what it uses. Without one, every definition becomes a type
 - Definitions with the keyword `x-result` become one generic type per name
 - Union cases take their name from the constant that tells them apart, or else from their title, their definition or the property they alone have
-- `Mark` says how a case is told apart: by a constant, by a property, by the kind of a property or by its own kind of JSON. C# and Rust read by it
+- `Reading` says how the cases of a union are told apart: by a tag, their only key, their kind of JSON, the `Mark` of each or by trying them in order
 - `Types::holds_json` says whether the Rust types need `serde_json`

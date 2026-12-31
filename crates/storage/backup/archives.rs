@@ -1,27 +1,17 @@
-use core::{cmp::Reverse, error::Error, fmt, str::FromStr, time::Duration};
-use std::io::{self, Read};
-use std::{collections::HashMap, error::Report, path::Path, sync::Arc};
+use core::{cmp::Reverse, fmt, str::FromStr, time::Duration};
+use std::{error::Report, io, path::Path};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
-use flate2::Compression;
-use flate2::read::{DeflateDecoder, DeflateEncoder};
-use http::StatusCode;
+use base64::{engine::general_purpose::STANDARD, read::DecoderReader, write::EncoderStringWriter};
+use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
 use itertools::Itertools;
 use jiff::Timestamp;
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_with::{DeserializeFromStr, SerializeDisplay, hex::Hex, serde_as};
 use uuid::Uuid;
-use zirbana_accounts::{ProviderError, http::parse};
 
 use crate::errors::RepositoryError;
 use crate::stores::{Hold, Object};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const RECORD: &str = "archive";
-const DESCRIPTION: &str = "description";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -31,16 +21,6 @@ const DESCRIPTION: &str = "description";
 pub struct Subject {
     pub service: String,
     pub name: String,
-}
-
-impl Subject {
-    pub(crate) fn object_prefix(&self) -> String { format!("{}/{}/", escape(&self.service), escape(&self.name)) }
-
-    pub(crate) fn from_key(key: &str) -> Option<(Self, Uuid)> {
-        let [service, name, id] = key.split('/').collect_array()?;
-        let (subject, id) = (Self { service: unescape(service)?, name: unescape(name)? }, id.parse::<Uuid>().ok()?);
-        (format!("{}{id}", subject.object_prefix()) == key).then_some((subject, id))
-    }
 }
 
 impl fmt::Display for Subject {
@@ -73,12 +53,10 @@ pub struct Capture<'archive, Description: ?Sized> {
 #[serde(rename_all = "camelCase")]
 pub struct Archive {
     pub subject: Subject,
-    pub id: Uuid,
+    pub id: ArchiveId,
     #[schemars(with = "String")]
     pub captured: Timestamp,
     pub expiry: Expiry,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
     pub bytes: u64,
     #[schemars(with = "String")]
     #[serde_as(as = "Hex")]
@@ -87,20 +65,11 @@ pub struct Archive {
     pub description: Value,
 }
 
-#[serde_as]
-#[derive(Serialize, Deserialize)]
-struct Record {
-    captured: Timestamp,
-    expiry: Expiry,
-    #[serde_as(as = "Hex")]
-    sha256: [u8; 32],
-}
-
 impl Archive {
-    pub const fn capture_order(&self) -> (Timestamp, Uuid) { (self.captured, self.id) }
+    pub const fn capture_order(&self) -> (Timestamp, Uuid) { (self.captured, self.id.uuid) }
 
     pub fn started(&self) -> Timestamp {
-        let stamped = self.id.get_timestamp().and_then(|stamp| {
+        let stamped = self.id.uuid.get_timestamp().and_then(|stamp| {
             let (seconds, nanos) = stamp.to_unix();
             Timestamp::UNIX_EPOCH.checked_add(Duration::new(seconds, nanos)).ok()
         });
@@ -110,59 +79,45 @@ impl Archive {
     pub fn is_same_copy(&self, other: &Self) -> bool { *self == Self { hold: self.hold, ..other.clone() } }
 
     pub fn read_description<'archive, Description: Deserialize<'archive>>(&'archive self) -> Result<Description, RepositoryError> {
-        serde_path_to_error::deserialize(&self.description).map_err(|source| RepositoryError::Description { subject: self.subject.clone(), id: self.id, source })
+        serde_path_to_error::deserialize(&self.description).map_err(|source| RepositoryError::Description { subject: self.subject.clone(), id: self.id.uuid, source })
     }
 
-    pub(crate) fn metadata(&self) -> io::Result<HashMap<String, String>> {
-        let record = Record { captured: self.captured, expiry: self.expiry, sha256: self.sha256 };
-        let description = contents(DeflateEncoder::new(&*serde_json::to_vec(&self.description)?, Compression::best()))?;
-        Ok(HashMap::from([(RECORD.to_owned(), serde_json::to_string(&record)?), (DESCRIPTION.to_owned(), STANDARD.encode(description))]))
+    pub(crate) fn record(&self) -> io::Result<String> {
+        let mut record = DeflateEncoder::new(EncoderStringWriter::new(&STANDARD), Compression::best());
+        serde_json::to_writer(&mut record, self)?;
+        Ok(record.finish()?.into_inner())
     }
 
-    pub(crate) fn from_object(subject: Subject, id: Uuid, Object { version, bytes, metadata, hold }: Object) -> Result<Self, RepositoryError> {
-        let field = |name: &str| metadata.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map_or_default(|(_, text)| text.as_str());
-        let decode = || {
-            let record = parse::<Record>(field(RECORD).as_bytes())?;
-            let description = parse::<Value>(&contents(DeflateDecoder::new(&*STANDARD.decode(field(DESCRIPTION))?))?)?;
-            Ok::<_, Box<dyn Error + Send + Sync>>((record, description))
-        };
-        match decode() {
-            Ok((Record { captured, expiry, sha256 }, description)) => Ok(Self { subject, id, captured, expiry, version, bytes, sha256, hold, description }),
-            Err(reason) => Err(Unread { subject, id, version, defect: Defect::Malformed { bytes, hold, reason: reason.into() } }.into()),
+    pub(crate) fn from_object(subject: Subject, uuid: Uuid, Object { version, bytes, record, hold }: Object) -> Result<Self, RepositoryError> {
+        let (id, record) = (ArchiveId { uuid, version }, record.unwrap_or_default());
+        let mut reader = serde_json::Deserializer::from_reader(DeflateDecoder::new(DecoderReader::new(record.as_bytes(), &STANDARD)));
+        match serde_path_to_error::deserialize::<_, Self>(&mut reader) {
+            Ok(archive) => Ok(Self { subject, id, bytes, hold, ..archive }),
+            Err(malformed) => Err(Unread { subject, id, bytes: Some(bytes), hold, reason: format!("its metadata is missing or in another form: {}", Report::new(malformed)) }.into()),
         }
     }
 }
 
 // --- [SELECTION]
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, SerializeDisplay, DeserializeFromStr, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, SerializeDisplay, DeserializeFromStr, schemars::JsonSchema)]
 #[schemars(with = "String", description = "Archive UUID or UUID@VERSION")]
 pub struct ArchiveId {
-    pub id: Uuid,
+    pub uuid: Uuid,
     pub version: Option<String>,
 }
 
 impl ArchiveId {
-    pub fn selects(&self, archive: &Archive) -> bool { self.overlaps(&archive.into()) }
-
-    pub(crate) fn overlaps(&self, other: &Self) -> bool { self.id == other.id && self.version.as_ref().zip(other.version.as_ref()).is_none_or(|(version, other)| version == other) }
+    pub fn selects(&self, other: &Self) -> bool { self.uuid == other.uuid && self.version.as_ref().zip(other.version.as_ref()).is_none_or(|(version, other)| version == other) }
 }
 
 impl From<Uuid> for ArchiveId {
-    fn from(id: Uuid) -> Self { Self { id, version: None } }
-}
-
-impl From<&Archive> for ArchiveId {
-    fn from(Archive { id, version, .. }: &Archive) -> Self { Self { id: *id, version: version.clone() } }
-}
-
-impl From<&Unread> for ArchiveId {
-    fn from(Unread { id, version, .. }: &Unread) -> Self { Self { id: *id, version: version.clone() } }
+    fn from(uuid: Uuid) -> Self { Self { uuid, version: None } }
 }
 
 impl fmt::Display for ArchiveId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}", self.id)?;
+        write!(formatter, "{}", self.uuid)?;
         self.version.iter().try_for_each(|version| write!(formatter, "@{version}"))
     }
 }
@@ -175,22 +130,24 @@ impl FromStr for ArchiveId {
     type Err = InvalidArchiveId;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let (id, version) = text.split_once('@').map_or((text, None), |(id, version)| (id, Some(version.to_owned())));
-        let id = id.parse().ok().filter(|_| version.as_deref() != Some(""));
-        id.map(|id| Self { id, version }).ok_or_else(|| InvalidArchiveId(text.to_owned()))
+        let (uuid, version) = text.split_once('@').map_or((text, None), |(uuid, version)| (uuid, Some(version.to_owned())));
+        let uuid = uuid.parse().ok().filter(|_| version.as_deref() != Some(""));
+        uuid.map(|uuid| Self { uuid, version }).ok_or_else(|| InvalidArchiveId(text.to_owned()))
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, DeserializeFromStr, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, DeserializeFromStr, derive_more::Display, derive_more::From, schemars::JsonSchema)]
 #[schemars(with = "String", description = "Archive UUID, UUID@VERSION or latest")]
 pub enum Selection {
     #[default]
+    #[display("latest")]
     Latest,
+    #[from(ArchiveId, Uuid)]
     Exact(ArchiveId),
 }
 
 impl Selection {
-    pub fn selects(&self, archive: &Archive) -> bool {
+    pub fn selects(&self, archive: &ArchiveId) -> bool {
         match self {
             Self::Latest => true,
             Self::Exact(selected) => selected.selects(archive),
@@ -234,59 +191,11 @@ impl FromIterator<Result<Archive, Unread>> for Listing {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, thiserror::Error, schemars::JsonSchema)]
-#[error("cannot read the archive for `{subject}` ({id}{}), as {defect}", .version.as_ref().map_or_default(|version| format!("@{version}")))]
+#[error("cannot read the archive for `{subject}` ({id}), as {reason}")]
 pub struct Unread {
     pub subject: Subject,
-    pub id: Uuid,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
-    #[serde(flatten)]
-    pub defect: Defect,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, thiserror::Error, schemars::JsonSchema)]
-#[serde(untagged)]
-pub enum Defect {
-    #[error("its metadata is missing or in another form: {reason}")]
-    Malformed {
-        bytes: u64,
-        hold: Option<Hold>,
-        #[serde(serialize_with = "serialize_error", deserialize_with = "deserialize_error")]
-        #[schemars(with = "String")]
-        reason: Arc<dyn Error + Send + Sync>,
-    },
-    #[error("the store refuses to describe it: {}. Check what the login may read, as the archive can be whole", Report::new(.refusal))]
-    Undescribed {
-        #[serde(serialize_with = "serialize_error", deserialize_with = "deserialize_error")]
-        #[schemars(with = "String")]
-        refusal: Arc<dyn Error + Send + Sync>,
-    },
-}
-
-impl Defect {
-    pub(crate) fn undescribed(refusal: ProviderError) -> Result<Self, ProviderError> {
-        let is_transient = |status: StatusCode| matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS);
-        let is_refused = refusal.status().is_some_and(|status| status.is_client_error() && !is_transient(status));
-        if is_refused || matches!(refusal, ProviderError::Unusable { .. }) { Ok(Self::Undescribed { refusal: Arc::new(refusal) }) } else { Err(refusal) }
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn escape(text: &str) -> String {
-    const ESCAPED: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_');
-    utf8_percent_encode(text, ESCAPED).to_string().replace('%', "=")
-}
-
-fn unescape(text: &str) -> Option<String> { String::from_utf8(percent_decode_str(&text.replace('=', "%")).collect()).ok() }
-
-fn contents(mut reader: impl Read) -> io::Result<Vec<u8>> {
-    let mut contents = Vec::new();
-    reader.read_to_end(&mut contents).map(|_| contents)
-}
-
-fn serialize_error<S: Serializer>(error: &Arc<dyn Error + Send + Sync>, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_str(&Report::new(error)) }
-
-fn deserialize_error<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<dyn Error + Send + Sync>, D::Error> {
-    String::deserialize(deserializer).map(|message| Box::<dyn Error + Send + Sync>::from(message).into())
+    pub id: ArchiveId,
+    pub bytes: Option<u64>,
+    pub hold: Option<Hold>,
+    pub reason: String,
 }

@@ -1,10 +1,10 @@
 use core::net::{Ipv4Addr, SocketAddr};
 use core::{any::Any, num::NonZero, time::Duration};
-use std::{ffi::OsString, io::ErrorKind, sync::Arc};
+use std::{borrow::Cow, ffi::OsString, io::ErrorKind, sync::Arc};
 
 use async_trait::async_trait;
 use zirbana_ssh::{Client, SshError};
-use zirbana_terminal::process::{CommandError, Process};
+use zirbana_terminal::process::Process;
 
 use crate::errors::{ConnectionError, MachineError};
 use crate::machine::{Connection, Duplex, Endpoint, Forward, Machine};
@@ -13,14 +13,14 @@ use crate::machine::{Connection, Duplex, Endpoint, Forward, Machine};
 
 impl Machine {
     pub fn client(&self) -> Option<&Client> {
-        let connection: &dyn Any = self.connection.as_deref()?;
+        let connection: &dyn Any = self.connection();
         connection.downcast_ref()
     }
 }
 
 #[async_trait]
 impl Connection for Client {
-    fn host(&self) -> &str { &self.config().host }
+    fn host(&self) -> Cow<'_, str> { (&*self.config().host).into() }
 
     fn is_root(&self) -> bool { &*self.config().user == "root" }
 
@@ -38,9 +38,9 @@ impl Connection for Client {
 
     fn keep_open(&self) -> Option<Box<dyn Send + Sync>> { Some(Box::new(self.background_task())) }
 
-    async fn current(&self) -> Result<Arc<dyn Connection>, MachineError> { Ok(Arc::new(Self::current(self).await.map_err(|failure| MachineError::Connection(failure))?)) }
+    async fn current(&self) -> Result<Option<Arc<dyn Connection>>, MachineError> { Ok(Some(Arc::new(Self::current(self).await.map_err(|failure| MachineError::Connection(failure))?))) }
 
-    async fn reconnect(&self) -> Result<Arc<dyn Connection>, MachineError> { Ok(Arc::new(Self::reconnect(self).await?)) }
+    async fn reconnect(&self) -> Result<Option<Arc<dyn Connection>>, MachineError> { Ok(Some(Arc::new(Self::reconnect(self).await?))) }
 
     async fn open(&self, name: String, command: Vec<OsString>) -> Result<Process<MachineError>, MachineError> { Ok(renamed(self.process(command).await?, name)) }
 
@@ -66,8 +66,7 @@ impl From<Endpoint> for zirbana_ssh::Endpoint {
 }
 
 fn renamed(process: Process<SshError>, name: String) -> Process<MachineError> {
-    process.map_err(move |failure| match failure {
-        SshError::Command { host, source } => MachineError::Command { host, source: CommandError { command: name.clone(), ..source } },
+    process.named(name.clone()).map_err(move |failure| match failure {
         SshError::NoExitStatus { host, reason, stderr, source, .. } => SshError::NoExitStatus { host, command: name.clone(), reason, stderr, source }.into(),
         failure => failure.into(),
     })

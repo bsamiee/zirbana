@@ -1,10 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use zirbana::reference::{Address, Id, Kind, RecordedName, Rewrite};
 
 use super::record::{Instance, Record};
 use super::releases::Releases;
-use super::volumes::{AnonymousVolume, MountPoint, Volumes};
+use super::volumes::{VolumeKey, Volumes};
 use super::work::Infrastructure;
 use super::{differing, environment_address};
 use crate::definition::disclosure::{Disclosable, Disclose, Disclosure};
@@ -27,8 +27,8 @@ where for<'id> Address: From<&'id Self>
     fn address(&self, _: &V) -> Address { self.into() }
 }
 
-impl Located<AnonymousVolume> for MountPoint {
-    fn address(&self, _: &AnonymousVolume) -> Address { self.replica.owner.clone() }
+impl<V> Located<V> for VolumeKey {
+    fn address(&self, _: &V) -> Address { self.into() }
 }
 
 impl Located<Instance> for RecordedName {
@@ -43,8 +43,6 @@ pub(super) trait Partitioned: Default {
     fn changed<'held>(&'held self, base: &'held Self) -> impl Iterator<Item = Address>;
 
     fn join(&mut self, part: Self);
-
-    fn retain(&mut self, is_kept: impl Fn(&Address) -> bool);
 }
 
 impl<K: Located<V> + Ord, V: PartialEq> Partitioned for BTreeMap<K, V> {
@@ -55,8 +53,6 @@ impl<K: Located<V> + Ord, V: PartialEq> Partitioned for BTreeMap<K, V> {
     }
 
     fn join(&mut self, part: Self) { self.extend(part); }
-
-    fn retain(&mut self, is_kept: impl Fn(&Address) -> bool) { self.retain(|key, value| is_kept(&key.address(value))); }
 }
 
 impl<T: PartialEq> Partitioned for Option<T> {
@@ -65,8 +61,14 @@ impl<T: PartialEq> Partitioned for Option<T> {
     fn changed<'held>(&'held self, base: &'held Self) -> impl Iterator<Item = Address> { (self != base).then(environment_address).into_iter() }
 
     fn join(&mut self, part: Self) { *self = part.or_else(|| self.take()); }
+}
 
-    fn retain(&mut self, is_kept: impl Fn(&Address) -> bool) { drop(self.take_if(|_| !is_kept(&environment_address()))); }
+impl<T: Ord> Partitioned for BTreeSet<T> {
+    fn parts(self) -> impl Iterator<Item = (Address, Self)> { (!self.is_empty()).then(|| (environment_address(), self)).into_iter() }
+
+    fn changed<'held>(&'held self, base: &'held Self) -> impl Iterator<Item = Address> { (self != base).then(environment_address).into_iter() }
+
+    fn join(&mut self, part: Self) { self.extend(part); }
 }
 
 macro_rules! entries_of {
@@ -81,8 +83,6 @@ macro_rules! entries_of {
             }
 
             fn join(&mut self, part: Self) { $(self.$entries.join(part.$entries);)+ }
-
-            fn retain(&mut self, is_kept: impl Fn(&Address) -> bool) { $(Partitioned::retain(&mut self.$entries, &is_kept);)+ }
         }
     )+};
 }
@@ -90,7 +90,7 @@ macro_rules! entries_of {
 entries_of! {
     Record { instances }
     Releases { 0 }
-    Volumes { anonymous, named, moves }
+    Volumes { stored, moves }
 }
 
 // --- [ROLES]
@@ -122,13 +122,13 @@ macro_rules! partitioned {
     attr() {
         $(#[$($rule:tt)+])*
         $vis:vis struct $name:ident {
-            $(#[part($role:ident, $report:ident)] $(#[$($field_rule:tt)+])* $seen:vis $field:ident: $type:ty,)+
+            $(#[part($role:ident $(, $hidden:ident)? $(=> $report:ident)?)] $(#[$($field_rule:tt)+])* $seen:vis $field:ident: $type:ty,)+
             $(#[serde(skip)] $context_seen:vis $context:ident: $context_type:ty,)*
         }
     } => {
         $(#[$($rule)+])*
         $vis struct $name {
-            $($(#[$($field_rule)+])* $seen $field: $type,)+
+            $($(${ignore($hidden)} #[schemars(skip)])? $(#[$($field_rule)+])* $seen $field: $type,)+
             $(#[serde(skip)] $context_seen $context: $context_type,)*
         }
 
@@ -142,10 +142,6 @@ macro_rules! partitioned {
             }
 
             fn join(&mut self, part: Self) { $($crate::state::partitions::Partitioned::join(&mut self.$field, part.$field);)+ }
-
-            fn retain(&mut self, is_kept: impl Fn(&Address) -> bool) {
-                $($crate::state::partitions::Partitioned::retain(&mut self.$field, |subject| is_kept(&$crate::state::partitions::Role::$role.address(subject.clone())));)+
-            }
         }
 
         impl $name {
@@ -159,7 +155,7 @@ macro_rules! partitioned {
         }
 
         impl $crate::definition::disclosure::Disclose for $name {
-            fn disclosed(self) -> Self { Self { $($field: $crate::state::partitions::$report(self.$field),)+ ..Self::default() } }
+            fn disclosed(self) -> Self { Self { $($($field: $crate::state::partitions::$report(self.$field),)?)+ ..Self::default() } }
         }
     };
 }
@@ -177,5 +173,3 @@ fn filled<T: Default>(fill: impl FnOnce(&mut T)) -> T {
 pub(super) fn shown<T: Rewrite<Infrastructure> + Disclosable>(field: T) -> T { field.rewritten(&mut Disclosure) }
 
 pub(super) fn disclosed<T: Disclose>(field: T) -> T { field.disclosed() }
-
-pub(super) fn hidden<T: Default>(_: T) -> T { T::default() }
