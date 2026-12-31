@@ -224,6 +224,8 @@ Rust callers choose supplier features per library and can enroll mesh peers or o
 
 Bundles include Linux x64, Linux ARM64 and macOS ARM64 executables. Python wheels include the engine, npm uses platform packages and `Zirbana.Engine` includes .NET runtime assets. `Zirbana` on .NET and `zirbana-resources` in Rust supply app connection types without the engine. Rust libraries come from the source tree.
 
+Linux x64 runners build every executable, as compiling `zirbana-deployment` takes about 21 GB and GitHub's macOS runner has 7 GB. Zig compiles the C libraries and links. Apple licenses its SDK for its own computers only, so the `engine` shell of the [flake](../flake.nix) holds stubs that name Apple's frameworks, and macOS looks up their functions when the engine starts. If a dependency needs another framework, linking fails with its name, which then belongs in that list.
+
 [Remote installation](../cli/README.md#016-installation) uses a matching static Linux executable, staged assets or a release download. `ZIRBANA_ENGINE_ASSETS` can point to the bundle's `engines` directory with its `SHA256SUMS`.
 
 `controller update` stages Linux builds for the enrolled architectures in shared state. Each controller fetches the builds by digest and starts its new executable once beside the running one. If that succeeds, it activates the executable and the updated definition together and restarts. Moving state requires [enrolling controllers again](../crates/infrastructure/deployment/README.md#013-controllers).

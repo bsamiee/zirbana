@@ -28,6 +28,39 @@
             node = { };
             dotnet = { };
           };
+          stub =
+            library:
+            pkgs.writeText "${baseNameOf library}.tbd" ''
+              --- !tapi-tbd
+              tbd-version: 4
+              targets: [ arm64-macos ]
+              install-name: /${library}
+              ...
+            '';
+          macosSdk = pkgs.linkFarm "macos-sdk" (
+            {
+              "usr/lib/libSystem.tbd" = "${pkgs.zig}/lib/zig/libc/darwin/libSystem.tbd";
+              "usr/lib/libobjc.tbd" = stub "usr/lib/libobjc.A.dylib";
+            }
+            //
+              lib.genAttrs'
+                [
+                  "CoreFoundation"
+                  "CoreServices"
+                  "Foundation"
+                  "IOKit"
+                  "OpenDirectory"
+                  "Security"
+                  "SystemConfiguration"
+                ]
+                (
+                  framework:
+                  let
+                    library = "System/Library/Frameworks/${framework}.framework/${framework}";
+                  in
+                  lib.nameValuePair "${library}.tbd" (stub library)
+                )
+          );
         in
         {
           packages = lib.optionalAttrs isLinux (import ./images/postgres/image.nix { inherit lib pkgs; });
@@ -51,9 +84,13 @@
               python.sync = false;
               rust = {
                 components = [ ];
-                targets = lib.optional isLinux pkgs.pkgsMusl.stdenv.hostPlatform.rust.rustcTarget;
+                inherit ((lib.importTOML ./rust-toolchain.toml).toolchain) targets;
               };
-              packages = lib.optional isLinux pkgs.zig;
+              packages = [ pkgs.zig ];
+              variables = {
+                CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS = "-Clink-arg=-Wl,-undefined,dynamic_lookup";
+                SDKROOT = "${macosSdk}";
+              };
             };
             pins.packages = [
               pkgs.gh-actions-lock

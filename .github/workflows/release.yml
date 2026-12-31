@@ -59,8 +59,7 @@ jobs:
                             $platform,
                             package: "@\($npm)/cli-\($platform)",
                             artifact: "engine-\($platform)",
-                            system: "\($arch)-\($os)",
-                            wheel: ({linux: "--zig --auditwheel check --compatibility manylinux2014 musllinux_1_2"}[$os] // "")
+                            wheel: ({linux: "--auditwheel check --compatibility manylinux2014 musllinux_1_2"}[$os] // "")
                           }
                       ] as $engines
                     | (select($ENV.GITHUB_REF_TYPE == "tag" and $ENV.GITHUB_REF_NAME != "v\($version)") | error("tag \($ENV.GITHUB_REF_NAME) names another version than \($version)")),
@@ -76,8 +75,8 @@ jobs:
         strategy:
             fail-fast: false
             matrix: ${{ fromJSON(needs.plan.outputs.engines) }}
-        runs-on: ${{ fromJSON(vars.CI_RUNNERS)[matrix.system].runner }}
-        timeout-minutes: 180
+        runs-on: ${{ fromJSON(vars.CI_RUNNERS)['x86_64-linux'].runner }}
+        timeout-minutes: 120
         permissions:
             contents: read
         steps:
@@ -88,7 +87,6 @@ jobs:
                     uses: bsamiee/Parametric_Forge/.github/actions/nix-env@fd612f3b0f467391553b63a2c0aafef6a398fe2e # main
                     timeout-minutes: *net
             - name: Add swap for the largest crate
-              if: ${{ runner.os == 'Linux' }}
               run: |-
                   sudo fallocate --length 12G /var/swap
                   sudo chmod 600 /var/swap
@@ -99,7 +97,7 @@ jobs:
               env:
                   CARGO_RESOLVER_FEATURE_UNIFICATION: selected
                   ENGINE_BUILD_REVISION: ${{ github.sha }}
-                  MATURIN_PEP517_ARGS: --target ${{ matrix.target }} ${{ matrix.wheel }}
+                  MATURIN_PEP517_ARGS: --zig --target ${{ matrix.target }} ${{ matrix.wheel }}
               run: |-
                   ! type -P dev-setup >/dev/null || dev-setup
                   SOURCE_DATE_EPOCH="$(git show -s --format=%ct)" uv build --wheel sdks/python/zirbana --out-dir wheels

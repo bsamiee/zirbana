@@ -585,7 +585,7 @@ trim-paths = "all"
 [profile.dist]
 inherits        = "release"
 codegen-units   = 1
-lto             = "fat"
+lto             = "off"
 opt-level       = "z"
 overflow-checks = true
 panic           = "abort"
