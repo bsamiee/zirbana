@@ -235,7 +235,7 @@ fn write_apps(folder: &Path, (language, library): (Language, Library), document:
 
 fn csproj(output: &str, items: &str) -> String {
     format!(
-        r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net11.0</TargetFramework><OutputType>{output}</OutputType>
+        r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net12.0</TargetFramework><OutputType>{output}</OutputType>
         <ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><NuGetAudit>false</NuGetAudit></PropertyGroup><ItemGroup>{items}</ItemGroup></Project>"#,
     )
 }

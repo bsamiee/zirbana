@@ -62,7 +62,8 @@ const PYTHON: [(&str, &str); 8] = [
 const CSHARP: [(&str, &str); 7] = [
     (
         "shop/Directory.Build.props",
-        r#"<Project><PropertyGroup><IsAotCompatible>true</IsAotCompatible><JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault></PropertyGroup>
+        r#"<Project><PropertyGroup><IsAotCompatible>true</IsAotCompatible><JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
+<RestoreAdditionalProjectSources>https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet12/nuget/v3/index.json</RestoreAdditionalProjectSources></PropertyGroup>
     <ItemGroup><PackageReference Include="Google.Protobuf" Version="3.37.1" /><PackageReference Include="Grpc.Net.Client" Version="2.85.0" />
     <PackageReference Include="Grpc.Tools" Version="2.86.0" PrivateAssets="all" /></ItemGroup></Project>"#,
     ),

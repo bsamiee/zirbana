@@ -20,7 +20,7 @@ ROOT: Final = Path(__file__).resolve().parents[4]
 
 PROJECT: Final = f"""\
 <Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup><TargetFramework>net11.0</TargetFramework><OutputType>Exe</OutputType><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
+  <PropertyGroup><TargetFramework>net12.0</TargetFramework><OutputType>Exe</OutputType><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
   <ItemGroup>
     <Compile Include="{ROOT}/tests/sdks/dotnet/Zirbana.Engine/*.cs" />
     <PackageReference Include="Npgsql" Version="11.0.0" />

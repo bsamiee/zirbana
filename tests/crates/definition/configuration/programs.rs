@@ -79,7 +79,7 @@ zirbana-resources.path = ""#,
     const CSHARP: [(&str, &str); 1] = [(
         "shop/Shop.csproj",
         concat!(
-            r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net11.0</TargetFramework><OutputType>Exe</OutputType>
+            r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net12.0</TargetFramework><OutputType>Exe</OutputType>
 <ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><NuGetAudit>false</NuGetAudit></PropertyGroup><ItemGroup><ProjectReference Include=""#,
             env!("CARGO_MANIFEST_DIR"),
             r#"/../../../sdks/dotnet/Zirbana/Zirbana.csproj" /></ItemGroup></Project>"#

@@ -4,16 +4,17 @@ Compute a decision from values, let the compiler check its cases and perform the
 
 Where C# runs here decides which forms it can take. No project sets `LangVersion`, so each takes the default of its framework, also under a newer SDK.
 
-| [INDEX] | [SOURCE]                                                      | [FRAMEWORK] | [LANGUAGE] |
-| :-----: | :------------------------------------------------------------ | :---------- | :--------- |
-|  [01]   | `Zirbana.Engine`, its generated operations, programs in tests | .NET 11     | C# 15      |
-|  [02]   | `Zirbana` and its generated connections                       | .NET 10     | C# 14      |
-|  [03]   | `Zirbana.Definition` and its generated builders               | .NET 10     | C# 14      |
-|  [04]   | `Reading.cs`, compiled in `Zirbana` and copied into apps      | .NET 10     | C# 14      |
+| [INDEX] | [SOURCE]                                                 | [FRAMEWORK] | [LANGUAGE] |
+| :-----: | :------------------------------------------------------- | :---------- | :--------- |
+|  [01]   | `Zirbana.Engine` and its generated operations            | .NET 11     | C# 15      |
+|  [02]   | Programs in tests                                        | .NET 12     | C# 15      |
+|  [03]   | `Zirbana` and its generated connections                  | .NET 10     | C# 14      |
+|  [04]   | `Zirbana.Definition` and its generated builders          | .NET 10     | C# 14      |
+|  [05]   | `Reading.cs`, compiled in `Zirbana` and copied into apps | .NET 10     | C# 14      |
 
 Apps compile the copy of `Reading.cs` under their own settings. It takes nothing newer than C# 14, names every namespace it uses and assumes no implicit `using`.
 
-- `closed record`, `union`, `with(…)` in a collection expression, a labeled `break` and joins that return tuples are for the first row alone
+- `closed record`, `union`, `with(…)` in a collection expression, a labeled `break` and joins that return tuples are for C# 15 alone
 - Elsewhere an `abstract record` with a private constructor and nested cases takes the place of `closed record` and `union`
 - Every row has `extension` blocks, `field`, `owner?.Member = value` and `(text, out value) =>` without types
 

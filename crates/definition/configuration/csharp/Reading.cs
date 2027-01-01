@@ -230,13 +230,14 @@ public static class ProcessConnections
     {
         /// <summary>
         /// Handler of an <c>HttpClient</c>. It trusts the authority of this connection and no other, follows no redirect and keeps no cookies between calls.
+        /// Sessions under that authority are not resumed, as .NET 12 on Linux offers them to handlers that do not trust it.
         /// Like every <c>HttpClient</c>, it asks nobody whether a certificate was revoked. <c>SslOptions</c> can change that.
         /// </summary>
         public SocketsHttpHandler CreateHandler() => new()
         {
             AllowAutoRedirect = false,
             EnableMultipleHttp2Connections = true,
-            SslOptions = { CertificateChainPolicy = connection.Authority is { } authority ? Trust(authority) : null },
+            SslOptions = { AllowTlsResume = connection.Authority is null, CertificateChainPolicy = connection.Authority is { } authority ? Trust(authority) : null },
             UseCookies = false,
         };
     }

@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use tempfile::TempDir;
 use walkdir::WalkDir;
-use zirbana::{app::App, decoding::read};
+use zirbana::app::App;
 use zirbana_filesystem::existing;
 
 use super::{Workspace, diagnostic};
@@ -127,7 +127,7 @@ struct Restoration {
 impl Restoration {
     async fn read(assets: &Path) -> Result<Self, ProjectError> {
         let text = existing(fs_err::tokio::read(assets).await).map_err(inaccessible(assets))?;
-        text.map_or_else(|| Ok(Self::default()), |text| read(&text).map_err(|error| refused(assets, format_args!("holds no restored packages: {error}"))))
+        text.map_or_else(|| Ok(Self::default()), |text| serde_json::from_slice(&text).map_err(|error| refused(assets, format_args!("holds no restored packages: {error}"))))
     }
 }
 
