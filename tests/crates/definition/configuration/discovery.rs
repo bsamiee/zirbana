@@ -247,7 +247,8 @@ async fn an_app_finds_its_file_beside_the_code_that_imports_it(#[case] files: &[
     "Zirbana", false
 )]
 #[case::nuget_package_that_another_brings(
-    &[COMPANY, ("obj/project.assets.json", r#"{ "version": 4, "targets": { "net11.0": { "Zirbana/1.0.0": { "type": "package", "compile": { "lib/net10.0/Zirbana.dll": {} } } } }, "project": { "restore": { "sources": { "feed": {}, "feed": {} } } } }"#)],
+    &[COMPANY, ("obj/project.assets.json", r#"{ "version": 4, "targets": { "net11.0": { "Zirbana/1.0.0": { "type": "package", "compile": { "lib/net10.0/Zirbana.dll": {} } } } },
+        "project": { "restore": { "sources": { "feed": {}, "feed": {} } } } }"#)],
     "Zirbana", true
 )]
 #[case::nuget_package_that_another_keeps_out_of_compilation(
